@@ -168,7 +168,7 @@ def test_inventory_matches_all_actual_registrations(monkeypatch):
             collect(handler)
     assert names == set(menu.SAFE | menu.PERSONAL | menu.COMMON | menu.ANALYST | menu.HISTORICAL
                         | menu.ADMIN | menu.OWNER_ACTIVE | menu.CONTEXTUAL)
-    assert len(names) == 56   # W4 baseline plus /audit_text, private /tvdrafts, D /upgrade + /upgrade_requests
+    assert len(names) == 58   # W4 baseline plus /audit_text, private /tvdrafts, D /upgrade + /upgrade_requests, G /ops_status + /owner_record
 
 
 @pytest.mark.asyncio

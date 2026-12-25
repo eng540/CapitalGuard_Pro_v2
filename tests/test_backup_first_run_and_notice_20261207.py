@@ -103,7 +103,10 @@ def test_multipart_backup_manifest_proves_exact_reassembly(tmp_path, monkeypatch
         assert b"".join(blob for _, blob in sent[:3]) == data
         assert all(len(blob) <= 8 for _, blob in sent[:3])
         assert sent[-1][0].endswith(".complete.txt")
+        # G: digest preserved inside the manifest attachment (owner-retrievable
+        # verification evidence), not on the conversation caption face.
         assert hashlib.sha256(data).hexdigest().encode() in sent[-1][1]
+        assert 'بيان اكتمال'.encode() in sent[-1][1]
 
 
 def test_notice_failure_never_raises(monkeypatch):

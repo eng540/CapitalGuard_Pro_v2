@@ -162,13 +162,13 @@ describe("Admin R4.1 Core read model", () => {
       { id: 9, ref: "HB-000009", status: "EVIDENCE_INGESTED", source_kind: "FORWARD", total_records: 1, accepted_records: 1, rejected_records: 0, replay_ready: true, replay_signal_count: 1, replay_block_reason: null },
     ] };
     render(<Admin />);
-    expect(screen.getAllByRole("button", { name: /تشغيل المحاكاة التاريخية Binance/ })).toHaveLength(2);
-    fireEvent.click(screen.getAllByRole("button", { name: /تشغيل المحاكاة التاريخية Binance/ })[1]);
+    expect(screen.getAllByRole("button", { name: /^تشغيل المحاكاة التاريخية \(1\)$/ })).toHaveLength(2);
+    fireEvent.click(screen.getAllByRole("button", { name: /^تشغيل المحاكاة التاريخية \(1\)$/ })[1]);
     expect(replayMutation).not.toHaveBeenCalled();
-    fireEvent.click(screen.getByRole("button", { name: /تأكيد تشغيل المحاكاة التاريخية Binance/ }));
+    fireEvent.click(screen.getByRole("button", { name: /تأكيد تشغيل المحاكاة التاريخية/ }));
     expect(replayMutation).toHaveBeenCalledWith({ batchId: 9 });
     expect(screen.getAllByRole("button", { name: "جارٍ تشغيل المحاكاة التاريخية…" })).toHaveLength(1);
-    expect(screen.getAllByRole("button", { name: /تشغيل المحاكاة التاريخية Binance/ })).toHaveLength(1);
+    expect(screen.getAllByRole("button", { name: /^تشغيل المحاكاة التاريخية \(1\)$/ })).toHaveLength(1);
   });
   it("shows the exact approval snapshot from Core and confirms only what is visible", () => {
     const batch = { id: 17, ref: "HIMP-000017", status: "DRY_RUN", source_kind: "FORWARD", total_records: 2, accepted_records: 1, rejected_records: 1 };
@@ -273,7 +273,7 @@ describe("Admin R4.1 Core read model", () => {
     expect(noopMutation.mutate).not.toHaveBeenCalled();
     expect(replayMutation).not.toHaveBeenCalled();
   });
-  it("does not offer Binance replay when Core has no reviewed signals", () => { batchesState = { isLoading: false, isError: false, isSuccess: true, refetch: vi.fn(), data: [{ id: 52, ref: "HB-000052", status: "EVIDENCE_INGESTED", source_kind: "FORWARD", total_records: 1, accepted_records: 1, rejected_records: 0, replay_ready: false, replay_signal_count: 0, replay_block_reason: "HISTORICAL_REPLAY_NOT_READY" }] }; render(<Admin />); expect(screen.queryByRole("button", { name: /تشغيل المحاكاة التاريخية Binance/ })).toBeNull(); expect(screen.getByText("بانتظار تجهيز إشارات المراجعة")).toBeTruthy(); });
+  it("does not offer Binance replay when Core has no reviewed signals", () => { batchesState = { isLoading: false, isError: false, isSuccess: true, refetch: vi.fn(), data: [{ id: 52, ref: "HB-000052", status: "EVIDENCE_INGESTED", source_kind: "FORWARD", total_records: 1, accepted_records: 1, rejected_records: 0, replay_ready: false, replay_signal_count: 0, replay_block_reason: "HISTORICAL_REPLAY_NOT_READY" }] }; render(<Admin />); expect(screen.queryByRole("button", { name: /^تشغيل المحاكاة التاريخية \(1\)$/ })).toBeNull(); expect(screen.getByText("بانتظار تجهيز إشارات المراجعة")).toBeTruthy(); });
   it("renders an explicit Core error for the owner queue", () => { batchesState = { isLoading: false, isError: true, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("تعذر جلب طابور المراجعة. لم تُعرض أي بيانات بديلة؛ راجع الاتصال وصلاحية المالك ثم أعد المحاولة.")).toBeTruthy(); });
   it("renders an explicit Core loading state for the owner queue", () => { batchesState = { isLoading: true, isError: false, isSuccess: false, data: undefined, refetch: vi.fn() }; render(<Admin />); expect(screen.getByText("جارٍ تحميل طابور المراجعة…")).toBeTruthy(); });
 });

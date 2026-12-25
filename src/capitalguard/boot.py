@@ -136,6 +136,11 @@ def build_services(ptb_app: Optional[Application] = None, *,
         )
 
         alert_service.plan_evidence_owner = LivePlanEvidenceRegistry()
+        # G: owner ops alarm reads live price-stream age from here.
+        from capitalguard.application.services.owner_operations import (
+            set_health_providers, set_outbox_waker)
+        set_health_providers(health=alert_service.monitoring_health)
+        set_outbox_waker(publication_outbox_service.wake)
 
         if offline_spot_evidence is not None:
             if type(offline_spot_evidence) is not OfflineSpotEvidenceReader:

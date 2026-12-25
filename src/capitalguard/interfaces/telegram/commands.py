@@ -1153,12 +1153,49 @@ async def channels_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_se
     if not channels:
         await _reply_with_menu(update, context, CHANNELS_EMPTY_TEXT, account=db_user, baseline_markup=get_main_menu_keyboard(True))
         return
-    lines = ["<b>📡 قنواتك المرتبطة</b>"]
+    page = 1
+    if getattr(context, "args", None):
+        try:
+            page = max(1, int(context.args[0]))
+        except (TypeError, ValueError):
+            page = 1
+    # Size-aware stable paging over rendered lines (Telegram 4096).
+    from capitalguard.application.services.owner_operations import _pack_lines
+    channel_lines = []
     for ch in channels:
         state = "مفعّلة للنشر" if ch.is_active else "غير مفعّلة للنشر — فعّلها من إدارة القنوات أو أعد الربط"
-        lines.append(f"• <b>{_h(ch.title)}</b> — {state}")
+        title = str(ch.title or "")
+        channel_lines.append(f"• <b>{_h(title[:100] + ('…' if len(title) > 100 else ''))}</b> — {state}")
+    packed = _pack_lines(channel_lines, budget=2600)
+    link_pages = len(packed)
+    # One shared page model: delivery may need more pages than links.
+    try:
+        from capitalguard.application.services.owner_operations import analyst_delivery_pages
+        delivery_pages = analyst_delivery_pages(db_session, analyst_id=db_user.id)
+    except Exception:
+        delivery_pages = 1
+    pages = max(link_pages, delivery_pages)
+    page = min(page, pages)
+    link_page = min(page, link_pages)
+    lines = [f"<b>📡 قنواتك المرتبطة</b> — صفحة {link_page} من {link_pages}"] + packed[link_page - 1]
+    # G: analyst-owner delivery face for his own channels only.
+    analyst_text = None
+    try:
+        from capitalguard.application.services.owner_operations import analyst_delivery_text
+        analyst_text = analyst_delivery_text(db_session, analyst_id=db_user.id, page=page)
+    except Exception:
+        log.warning("analyst delivery face unavailable")
+        lines.append("\nتعذّرت قراءة حالة تسليم قنواتك الآن؛ قائمتها أعلاه كما هي.")
+    if page < pages:
+        lines.append(f"الصفحة التالية: /channels {page + 1}")
     lines.append("\n" + pf.channel_link_word_text())
-    await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
+    combined = "\n".join(lines) + (("\n\n" + analyst_text) if analyst_text else "")
+    if len(combined) <= 3900:
+        await _reply_with_menu(update, context, combined, account=db_user, baseline_markup=get_main_menu_keyboard(True))
+    else:
+        await _reply_with_menu(update, context, "\n".join(lines), account=db_user, baseline_markup=get_main_menu_keyboard(True))
+        if analyst_text:
+            await update.message.reply_html(analyst_text)
 
 def _parse_profile_updates(raw: str) -> dict[str, object]:
     """Parse `key=value | key=value` profile edits without accepting unknown fields."""

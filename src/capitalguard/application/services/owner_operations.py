@@ -1,0 +1,917 @@
+"""Owner operations face (outputs package G).
+
+One Arabic operational alarm model over the existing durable outbox:
+- متراكم (accumulated): a projection failure past its path bound — card
+  edit 10 minutes, publish 2 minutes, PROCESSING untouched 600 seconds —
+  or attempts exhausted.
+- عالق (stuck): the oldest queued item past its path bound with no
+  recorded progress; respecting Retry-After inside the bound is not stuck.
+Plus price-stream outage, stall-guard, tamper, absence and exhaustion
+alarms.  First alarm immediate; repeats of the same kind inside one hour
+are grouped into one summary after the hour.  No fingerprint, no raw
+English field, no internal identifier ever reaches the owner chat.
+The record itself is never deleted: grouping only counts repeats.
+"""
+from __future__ import annotations
+
+import json
+import logging
+import re
+from html import escape
+
+log = logging.getLogger(__name__)
+from dataclasses import dataclass
+from datetime import datetime, timedelta, timezone
+from typing import Any, Callable, Mapping, Optional
+
+EDIT_BOUND_SECONDS = 600.0        # card edit completion bound
+PUBLISH_BOUND_SECONDS = 120.0     # publish stuck bound
+PROCESSING_BOUND_SECONDS = 600.0  # PROCESSING untouched bound
+GROUP_WINDOW_SECONDS = 3600.0     # repeats grouped for one hour after first
+PRICE_STREAM_BOUND_SECONDS = 120.0
+GUARD_BOUND_SECONDS = 120.0
+SUMMARY_INTERVAL_SECONDS = 86400.0
+
+ATTEMPT_LIMITS = {"CREATE": 5, "UPDATE": 8, "REPLY": 5, "CLOSE": 5,
+                  "FOLLOWER_NOTICE": 5, "REPLACE": 5, "DELIVERY_ALERT": 5}
+_PUBLISH_OPS = {"CREATE", "REPLY", "CLOSE", "REPLACE", "FOLLOWER_NOTICE", "DELIVERY_ALERT"}
+_SUPERSEDED = {"SUPERSEDED", "EDIT_BOUND_REPLACED"}
+# Outbox terminal codes: Telegram may already hold the message; never
+# re-send, never advise resending (publication_outbox_service rules).
+_UNCONFIRMED_CODES = {
+    "LIVE_LIFECYCLE_REPLY_UNCONFIRMED", "POST_EDIT_ALERT_UNCONFIRMED",
+    "POST_ABSENCE_ALERT_UNCONFIRMED", "CREATE_SEND_UNCONFIRMED",
+    "REPLACE_SEND_UNCONFIRMED", "PRIVATE_SEND_UNCONFIRMED",
+    "TELEGRAM_SEND_UNCONFIRMED", "ORDERED_SPOT_SEND_UNCONFIRMED"}
+_TERMINAL_CODES = {
+    "LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED": "anchor_blocked",
+    "ORDERED_SPOT_DESTINATION_CHANGED": "destination_changed",
+    "CARD_BUILD_FAILED": "card_build_failed"}
+
+_KIND_AR = {
+    "accumulated": "إسقاط متراكم تجاوز حد مساره",
+    "stuck": "عنصر عالق في أول الطابور",
+    "exhausted": "استنفاد محاولات التسليم",
+    "price_stream": "تعطل بث السعر",
+    "stall_guard": "حارس التوقف رصد صمتاً",
+    "tamper": "عبث ببطاقة قناة",
+    "absence": "غياب منشور مسجل",
+    "unconfirmed": "إسقاط غير مثبت الوصول",
+    "anchor_blocked": "مرساة إشعار مفقودة",
+    "destination_changed": "وجهة إشعار تغيّرت",
+    "card_build_failed": "تعذّر بناء بطاقة",
+}
+_IMPACT_AR = {
+    "accumulated": "بطاقة أو إشعار لم يصل وجهته داخل حده؛ السجل والبطاقة الأحدث هما الحاضر، والتسليم وحده متأخر.",
+    "stuck": "أقدم عنصر في الطابور لم يتقدم، فقد تتأخر العناصر خلفه في المسار نفسه؛ بقية القنوات لا تُحجب به.",
+    "exhausted": "تسليم لم يصل بعد كل محاولاته؛ لا يُعاد تلقائياً حتى لا يتكرر، والسجل محفوظ كاملاً.",
+    "price_stream": "لا أسعار حية جديدة تصل محرك المتابعة؛ الأحداث السعرية قد تتأخر حتى يعود البث، ولا يُخترع سعر.",
+    "stall_guard": "حلقة المتابعة لم تُجب في حدها؛ قد تتأخر التنبيهات حتى تعود، والسجل الدائم لا يضيع.",
+    "tamper": "بطاقة قناة عُدّلت أو حُذفت خارج النظام؛ أُعيد رسمها من السجل والحادث مسجل بسياقه.",
+    "absence": "منشور مسجل تعذّر الوصول إليه عند الرد؛ لا يثبت ذلك حذفاً، ونُشرت بطاقة بديلة مرتبطة بالسجل.",
+    "unconfirmed": "قد يكون تيليجرام سلّم الرسالة فعلاً؛ إعادة إرسالها قد تكررها، فهي نهائية بلا إعادة تلقائية والسجل محفوظ.",
+    "anchor_blocked": "أصل الإشعار المحكوم غير موجود فلا مرساة للرد؛ الصندوق أوقف هذا الصف نهائياً ووجّه الإصلاح منفصلاً، والسجل محفوظ.",
+    "destination_changed": "وجهة الإشعار المرتب تغيّرت عن المحكومة؛ الصندوق أوقف الصف نهائياً حتى لا يصل وجهة خاطئة، والسجل محفوظ.",
+    "card_build_failed": "تعذّر بناء البطاقة من السجل؛ الصندوق أوقف الصف نهائياً بدل إرسال ناقص، والسجل محفوظ.",
+}
+_ACTION_AR = {
+    "accumulated": "راجع حالة إسقاط القناة من لوحة الإدارة؛ إن بقي متجاوزاً أعد الإرسال من مسار الحالة.",
+    "stuck": "راجع أول الطابور من لوحة الإدارة؛ لا تحذف السجل، فالاستئناف يكون من موضعه المسجل.",
+    "exhausted": "راجع حالة التسليم في السجل ثم أعد الإرسال من مسار الحالة إن لزم.",
+    "price_stream": "تحقق من اتصال مصدر السعر؛ عند عودته تُستأنف المتابعة من السجل دون فقد.",
+    "stall_guard": "راجع سجل التشغيل؛ إن استمر الصمت أعد تشغيل الخدمة، فالاستئناف من السجل الدائم.",
+    "tamper": "راجع مقتطف قبل/بعد في السجل الداخلي؛ البطاقة البديلة والسجل هما الحاضر.",
+    "absence": "افتح رابط المنشور المسجل من السجل الداخلي؛ البديلة قائمة ولا إجراء عاجلاً.",
+    "unconfirmed": "راجع السجل الداخلي؛ لا تعيد الإرسال من مسار الحالة حتى يثبت عدم الوصول.",
+    "anchor_blocked": "راجع إصلاح المرساة الموثق في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
+    "destination_changed": "راجع ربط القناة المحكوم في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
+    "card_build_failed": "راجع سبب البناء في السجل الداخلي وأصلح مصدره؛ لا إعادة إرسال عامة لهذا الصف.",
+}
+
+
+def _get(row: Any, key: str, default=None):
+    if isinstance(row, Mapping):
+        return row.get(key, default)
+    return getattr(row, key, default)
+
+
+def _dt(value: Any) -> Optional[datetime]:
+    if isinstance(value, datetime):
+        parsed = value
+    elif value:
+        try:
+            parsed = datetime.fromisoformat(str(value).replace("Z", "+00:00"))
+        except ValueError:
+            return None
+    else:
+        return None
+    return parsed if parsed.tzinfo is not None else parsed.replace(tzinfo=timezone.utc)
+
+
+def _duration_ar(seconds: float) -> str:
+    total = max(0, int(seconds))
+    if total < 60:
+        return "أقل من دقيقة"
+    minutes = total // 60
+    if minutes < 60:
+        return "دقيقة واحدة" if minutes == 1 else "دقيقتان" if minutes == 2 else f"{minutes} دقائق"
+    hours, mins = divmod(minutes, 60)
+    head = "ساعة واحدة" if hours == 1 else "ساعتان" if hours == 2 else f"{hours} ساعات"
+    return head + (f" و{_duration_ar(mins * 60)}" if mins else "")
+
+
+def _aden(value: datetime) -> str:
+    return value.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M") + " بتوقيت عدن"
+
+
+@dataclass(frozen=True)
+class Incident:
+    kind: str
+    since: datetime
+    detail_ar: str = ""
+    # Stable identity of the underlying fact (delivery row / channel queue /
+    # health episode). Polling the same unresolved fact is not a repeat;
+    # a distinct fact of the same kind inside the hour is grouped.
+    key: str = ""
+    headline_ar: str = ""
+    impact_ar: str = ""
+
+    def render(self, *, now: Optional[datetime] = None) -> str:
+        now = now or datetime.now(timezone.utc)
+        lines = [f"🚨 <b>إنذار تشغيلي: {self.headline_ar or _KIND_AR.get(self.kind, 'حدث تشغيلي')}</b>"]
+        if self.detail_ar:
+            lines.append(self.detail_ar)
+        lines.append(f"الأثر: {self.impact_ar or _IMPACT_AR.get(self.kind, '')}")
+        lines.append(f"منذ متى: {_duration_ar((now - self.since).total_seconds())} "
+                     f"(من {_aden(self.since)})")
+        lines.append(f"الإجراء: {_ACTION_AR.get(self.kind, '')}")
+        return "\n".join(lines)
+
+
+def path_bound_seconds(operation: str, status: str) -> float:
+    if str(status).upper() == "PROCESSING":
+        return PROCESSING_BOUND_SECONDS
+    if str(operation).upper() == "UPDATE":
+        return EDIT_BOUND_SECONDS
+    return PUBLISH_BOUND_SECONDS
+
+
+def _failure_start(row: Any) -> Optional[datetime]:
+    payload = _get(row, "payload_json") or {}
+    first_failed = _dt(payload.get("first_failed_at")) if isinstance(payload, Mapping) else None
+    if str(_get(row, "status") or "").upper() == "PROCESSING":
+        return _dt(_get(row, "updated_at")) or _dt(_get(row, "created_at"))
+    if str(_get(row, "operation") or "").upper() == "UPDATE" and first_failed:
+        return first_failed
+    return first_failed or _dt(_get(row, "created_at"))
+
+
+def _retry_after_waiting(row: Any, now: datetime) -> bool:
+    payload = _get(row, "payload_json") or {}
+    until = _dt(payload.get("retry_after_until")) if isinstance(payload, Mapping) else None
+    if until and until > now:
+        return True
+    return "RETRY_AFTER" in str(_get(row, "last_error") or "").upper() and (
+        _dt(_get(row, "next_attempt_at")) or now) > now
+
+
+def _exhausted(row: Any) -> bool:
+    operation = str(_get(row, "operation") or "").upper()
+    payload = _get(row, "payload_json") or {}
+    confirmed = payload.get("confirmed_failures") if isinstance(payload, Mapping) else None
+    limit = ATTEMPT_LIMITS.get(operation, 5)
+    if isinstance(confirmed, int) and confirmed >= limit:
+        return True
+    return str(_get(row, "status") or "").upper() == "FAILED" and (
+        _get(row, "attempts") or 0) >= limit
+
+
+def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[Incident]:
+    """Accumulated/exhausted for one projection row, or None inside bounds."""
+    now = now or datetime.now(timezone.utc)
+    status = str(_get(row, "status") or "").upper()
+    if status == "SENT" or str(_get(row, "last_error") or "").upper() in _SUPERSEDED:
+        return None
+    if str(_get(row, "operation") or "").upper() == "DELIVERY_ALERT":
+        return None  # never alarm about an alarm
+    start = _failure_start(row)
+    if start is None:
+        return None
+    identity = _get(row, "id")
+    def _key(kind):
+        return f"delivery:{identity}:{kind}:{start.isoformat()}" if identity is not None else ""
+    error_code = str(_get(row, "last_error") or "").upper()
+    if error_code in _UNCONFIRMED_CODES:
+        return Incident("unconfirmed", start, _where_ar(row), _key("unconfirmed"))
+    if error_code in _TERMINAL_CODES:
+        kind = _TERMINAL_CODES[error_code]
+        return Incident(kind, start, _where_ar(row), _key(kind))
+    if _exhausted(row):
+        return Incident("exhausted", start, _where_ar(row), _key("exhausted"))
+    if status in {"PENDING", "RETRY", "PROCESSING", "FAILED"}:
+        bound = path_bound_seconds(_get(row, "operation"), status)
+        if (now - start).total_seconds() > bound:
+            return Incident("accumulated", start, _where_ar(row), _key("accumulated"))
+    return None
+
+
+def _where_ar(row: Any) -> str:
+    title = _get(row, "channel_title")
+    operation = str(_get(row, "operation") or "").upper()
+    what = {"UPDATE": "تحرير بطاقة", "CREATE": "نشر بطاقة", "REPLY": "نشر إشعار حدث",
+            "CLOSE": "نشر إشعار إغلاق", "REPLACE": "نشر بطاقة بديلة",
+            "FOLLOWER_NOTICE": "إشعار خاص"}.get(operation, "تسليم")
+    return f"{what}" + (f" في قناة «{escape(str(title))}»" if title else "") + " لم يكتمل داخل حده."
+
+
+def classify_queue(rows, *, now: Optional[datetime] = None) -> Optional[Incident]:
+    """Stuck = oldest queued item past its bound with no recorded progress.
+    Respecting Retry-After inside the bound is never stuck."""
+    now = now or datetime.now(timezone.utc)
+    queued = [r for r in rows
+              if str(_get(r, "status") or "").upper() in {"PENDING", "RETRY"}
+              and str(_get(r, "operation") or "").upper() != "DELIVERY_ALERT"]
+    if not queued:
+        return None
+    oldest = min(queued, key=lambda r: _dt(_get(r, "created_at")) or now)
+    created = _dt(_get(oldest, "created_at"))
+    if created is None:
+        return None
+    bound = path_bound_seconds(_get(oldest, "operation"), _get(oldest, "status"))
+    age = (now - created).total_seconds()
+    if age <= bound:
+        return None  # inside its bound (incl. a Retry-After wait) — not stuck
+    if _retry_after_waiting(oldest, now):
+        return None  # provider-ordered wait is recorded progress, not a stall
+    updated = _dt(_get(oldest, "updated_at")) or created
+    progress = (_get(oldest, "attempts") or 0) > 0 or (updated - created).total_seconds() > 1
+    if progress:
+        return None
+    identity = _get(oldest, "id")
+    key = f"queue:{identity}:{created.isoformat()}" if identity is not None else ""
+    return Incident("stuck", created, _where_ar(oldest), key)
+
+
+def classify_queues(rows, *, now: Optional[datetime] = None) -> list[Incident]:
+    """One stuck incident per destination queue: parallel channels are
+    distinct facts and never collapse into a single alarm."""
+    by_destination: dict[Any, list] = {}
+    for row in rows:
+        by_destination.setdefault(_get(row, "telegram_channel_id"), []).append(row)
+    out = []
+    for destination_rows in by_destination.values():
+        incident = classify_queue(destination_rows, now=now)
+        if incident is not None:
+            out.append(incident)
+    return out
+
+
+def health_incidents(*, price_stream_age_seconds=None, guard_age_seconds=None,
+                     price_stream_state=None, guard_state=None,
+                     price_stream_episode_id=None, guard_episode_id=None,
+                     now: Optional[datetime] = None) -> list[Incident]:
+    """Separate evidence, stable episode identity from the source, and
+    headline/impact assert only what the evidence proves."""
+    now = now or datetime.now(timezone.utc)
+    out = []
+    stream_age = price_stream_age_seconds
+    if stream_age is not None and stream_age > PRICE_STREAM_BOUND_SECONDS:
+        since = now - timedelta(seconds=stream_age)
+        key = f"health:price_stream:{price_stream_episode_id}" if price_stream_episode_id else f"health:price_stream:{price_stream_state or 'known'}:{since.isoformat()}"
+        if price_stream_state == "unknown_no_tick":
+            out.append(Incident("price_stream", since,
+                                "لم يصل أول سعر بعد منذ بدء المتابعة.",
+                                key, "حالة بث السعر غير معروفة بعد",
+                                "لا دليل بعد على انقطاع مؤكد ولا على سلامة البث؛ الأحداث السعرية لا تُحسب بسعر مخترع حتى يصل أول سعر."))
+        elif price_stream_state == "unknown":
+            out.append(Incident("price_stream", since,
+                                "تعذّرت قراءة حالة بث السعر من مصدر الصحة.",
+                                key, "حالة بث السعر غير معروفة",
+                                "لا يُدّعى انقطاع مؤكد؛ قد تتأخر الأحداث السعرية إن كان البث متوقفاً فعلاً، ولا يُخترع سعر."))
+        else:
+            out.append(Incident("price_stream", since, "", key))
+    guard_age = guard_age_seconds
+    if guard_age is not None and guard_age > GUARD_BOUND_SECONDS and guard_state in {"stopped", "unknown", None}:
+        since = now - timedelta(seconds=guard_age)
+        key = f"health:stall_guard:{guard_episode_id}" if guard_episode_id else f"health:stall_guard:{guard_state or 'age'}:{since.isoformat()}"
+        if guard_state == "unknown":
+            out.append(Incident("stall_guard", since,
+                                "تعذّرت قراءة حالة حلقة المتابعة من مصدر الصحة.",
+                                key, "حالة حلقة المتابعة غير معروفة",
+                                "لا يُدّعى توقف مؤكد؛ إن كانت الحلقة متوقفة فعلاً فقد تتأخر التنبيهات، والسجل الدائم لا يضيع."))
+        elif guard_state == "stopped":
+            out.append(Incident("stall_guard", since,
+                                "نبض حلقة المتابعة نفسه توقف؛ هذا دليل الحارس وحده، لا استنتاج من غياب الأسعار.",
+                                key))
+        else:
+            out.append(Incident("stall_guard", since, "", key))
+    return out
+
+
+# --- durable grouping over the existing outbox (no second ledger) ---
+
+def _admin_id() -> Optional[int]:
+    from capitalguard.config import settings
+    raw = str(getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "").strip()
+    return int(raw) if re.fullmatch(r"[1-9][0-9]{0,15}", raw) else None
+
+
+def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
+                      admin_id: Optional[int] = None) -> dict:
+    """First distinct fact of a kind immediate; distinct repeats inside
+    the hour grouped once each; polling the same unresolved fact is
+    neither a repeat nor a new alarm after the hour.
+    Returns {kind: 'immediate'|'grouped'|'known'} (immediate wins)."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    now = now or datetime.now(timezone.utc)
+    admin_id = admin_id or _admin_id()
+    result = {}
+    if not admin_id:
+        return result
+    alarms = (session.query(PublicationDelivery)
+              .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
+                      PublicationDelivery.telegram_channel_id == admin_id)
+              .order_by(PublicationDelivery.id).all())
+    firsts = [r for r in alarms if (r.payload_json or {}).get("ops_first")]
+    known_keys = set()
+    for row in firsts:
+        payload = row.payload_json or {}
+        if payload.get("ops_incident_key"):
+            known_keys.add(payload["ops_incident_key"])
+        known_keys.update(payload.get("ops_grouped_keys") or [])
+    rank = {"known": 0, "grouped": 1, "immediate": 2}
+    def note(kind, status):
+        if rank[status] > rank.get(result.get(kind), -1):
+            result[kind] = status
+    for incident in incidents:
+        key = incident.key or f"{incident.kind}:{incident.since.isoformat()}:{incident.detail_ar}"
+        if key in known_keys:
+            note(incident.kind, "known")
+            continue
+        evidence = incident.headline_ar or _KIND_AR.get(incident.kind, "")
+        recent = [r for r in firsts
+                  if (r.payload_json or {}).get("ops_kind") == incident.kind
+                  and ((r.payload_json or {}).get("ops_headline") or _KIND_AR.get(incident.kind, "")) == evidence
+                  and (_dt(r.created_at) or now) >= now - timedelta(seconds=GROUP_WINDOW_SECONDS)]
+        if recent:
+            first = recent[-1]
+            payload = dict(first.payload_json or {})
+            grouped_keys = list(payload.get("ops_grouped_keys") or [])
+            grouped_keys.append(key)
+            payload["ops_grouped_keys"] = grouped_keys
+            payload["ops_grouped_count"] = len(grouped_keys)
+            first.payload_json = payload
+            known_keys.add(key)
+            note(incident.kind, "grouped")
+            continue
+        bucket = int(now.timestamp()) // int(GROUP_WINDOW_SECONDS)
+        idem = f"ops-owner:{admin_id}:{incident.kind}:{bucket}:{abs(hash(key)) % 10**12}"
+        existing = session.query(PublicationDelivery).filter_by(idempotency_key=idem).one_or_none()
+        if existing is not None:
+            note(incident.kind, "known")
+            known_keys.add(key)
+            continue
+        row = PublicationDelivery(
+            recommendation_id=None, user_trade_id=None, telegram_channel_id=admin_id,
+            operation="DELIVERY_ALERT", status="PENDING", idempotency_key=idem,
+            payload_json={"text": incident.render(now=now), "priority": 0,
+                          "ops_kind": incident.kind, "ops_first": True,
+                          "ops_headline": incident.headline_ar or _KIND_AR.get(incident.kind, ""),
+                          "ops_impact": incident.impact_ar or _IMPACT_AR.get(incident.kind, ""),
+                          "ops_incident_key": key,
+                          "ops_first_at": now.isoformat(), "ops_grouped_count": 0,
+                          "ops_grouped_keys": []},
+            next_attempt_at=now, created_at=now, updated_at=now)
+        session.add(row); session.flush()
+        firsts.append(row)
+        known_keys.add(key)
+        note(incident.kind, "immediate")
+    session.flush()
+    return result
+
+
+def grouped_summaries_due(session, *, now: Optional[datetime] = None,
+                          admin_id: Optional[int] = None) -> list[str]:
+    """After the grouping hour, exactly one Arabic summary per first
+    alarm that grouped distinct repeats."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    now = now or datetime.now(timezone.utc)
+    admin_id = admin_id or _admin_id()
+    if not admin_id:
+        return []
+    rows = (session.query(PublicationDelivery)
+            .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
+                    PublicationDelivery.telegram_channel_id == admin_id,
+                    PublicationDelivery.created_at < now - timedelta(seconds=GROUP_WINDOW_SECONDS))
+            .order_by(PublicationDelivery.id).all())
+    sent = []
+    for row in rows:
+        payload = dict(row.payload_json or {})
+        grouped_keys = payload.get("ops_grouped_keys") or []
+        count = len(grouped_keys) if grouped_keys else int(payload.get("ops_grouped_count") or 0)
+        if not payload.get("ops_first") or not count or payload.get("ops_summary_sent"):
+            continue
+        kind = payload.get("ops_kind")
+        headline = payload.get("ops_headline") or _KIND_AR.get(kind, "حدث تشغيلي")
+        impact = payload.get("ops_impact") or _IMPACT_AR.get(kind, "")
+        text = (f"🚨 <b>إنذار تشغيلي مجمع: {headline}</b>\n"
+                f"وقع {count} حدثاً متميزاً إضافياً بالدليل نفسه خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
+                f"الأثر: {impact}\n"
+                f"الإجراء: {_ACTION_AR.get(kind, '')}")
+        key = f"ops-owner-summary:{admin_id}:{kind}:{row.id}"
+        if session.query(PublicationDelivery.id).filter_by(idempotency_key=key).first() is None:
+            session.add(PublicationDelivery(
+                recommendation_id=None, user_trade_id=None, telegram_channel_id=admin_id,
+                operation="DELIVERY_ALERT", status="PENDING", idempotency_key=key,
+                payload_json={"text": text, "priority": 0, "ops_kind": kind,
+                              "ops_summary": True},
+                next_attempt_at=now, created_at=now, updated_at=now))
+            sent.append(kind)
+        payload["ops_summary_sent"] = True
+        row.payload_json = payload
+    session.flush()
+    return sent
+
+
+# --- owner / analyst read faces (record intact, nothing deleted) ---
+
+def channel_projection_rows(session, *, analyst_id: Optional[int] = None) -> list[dict]:
+    """Per-channel projection outcomes; one channel's failure never
+    hides another.  A predecessor whose deletion is confirmed is not
+    coexisting; a historically superseded row is not a current failure."""
+    from capitalguard.infrastructure.db.models import Channel, PublicationDelivery
+    query = session.query(Channel).filter(Channel.is_active.is_(True))
+    if analyst_id is not None:
+        query = query.filter(Channel.analyst_id == analyst_id)
+    rows = []
+    for channel in query.order_by(Channel.id).all():
+        deliveries = (session.query(PublicationDelivery)
+                      .filter(PublicationDelivery.telegram_channel_id == channel.telegram_channel_id)
+                      .all())
+        deleted_predecessors = set()
+        for d in deliveries:
+            payload = d.payload_json or {}
+            if payload.get("previous_live_outcome") == "deleted" and payload.get("previous_live_delivery_id"):
+                deleted_predecessors.add(payload["previous_live_delivery_id"])
+        counts: dict[str, int] = {}
+        live_notices: dict[Any, int] = {}
+        failed_terminal = failed_retryable = 0
+        for d in deliveries:
+            if str(d.last_error or "").upper() in _SUPERSEDED:
+                continue  # historical, replaced — not a current outcome
+            counts[d.status] = counts.get(d.status, 0) + 1
+            if d.status == "FAILED":
+                if (_exhausted(d) or str(d.last_error or "").upper() in _UNCONFIRMED_CODES
+                        or str(d.last_error or "").upper() in _TERMINAL_CODES):
+                    failed_terminal += 1
+                else:
+                    failed_retryable += 1
+            if (d.operation in {"REPLY", "CLOSE"} and d.status == "SENT"
+                    and d.recommendation_id and d.id not in deleted_predecessors
+                    and not (d.payload_json or {}).get("ordered_spot_notice")):
+                live_notices[d.recommendation_id] = live_notices.get(d.recommendation_id, 0) + 1
+        rows.append({
+            "title": channel.title or "قناة بلا اسم",
+            "sent": counts.get("SENT", 0), "pending": counts.get("PENDING", 0),
+            "retry": counts.get("RETRY", 0), "processing": counts.get("PROCESSING", 0),
+            "failed": failed_terminal, "failed_retryable": failed_retryable,
+            "coexisting_references": sum(1 for n in live_notices.values() if n > 1),
+        })
+    return rows
+
+
+_PROVIDER_REASON_AR = {
+    "PROVIDER_USAGE_NOT_REPORTED": "المزود لم يبلّغ عن الاستخدام",
+    "PROVIDER_COST_NOT_REPORTED": "المزود لم يبلّغ عن الكلفة",
+    "PROVIDER_COST_CURRENCY_MISMATCH": "عملات الكلفة المسجلة غير موحدة",
+}
+
+
+def provider_usage_summary(session, *, scope_limit: int = 200) -> dict:
+    """Measured provider usage over a declared scope (latest audit
+    batches), or explicit null with a named Arabic reason.  A part is
+    a total only when every batch in scope measured it; a partial sum
+    is labelled partial with its coverage, never presented as total,
+    and unknown is never a fabricated zero."""
+    from capitalguard.infrastructure.db.models import HistoricalImportBatch
+    batches = (session.query(HistoricalImportBatch)
+               .order_by(HistoricalImportBatch.id.desc()).limit(scope_limit).all())
+    scope = len(batches)
+    parts = {"provider_calls": [], "provider_tokens": [], "provider_cost": []}
+    cost_by_currency: dict[str, list] = {}
+    currencies = set()
+    reason = None
+    for batch in batches:
+        meta = batch.metadata_json or {}
+        ai_cost = meta.get("ai_cost") if isinstance(meta, Mapping) else None
+        if not isinstance(ai_cost, Mapping):
+            continue
+        for field in parts:
+            value = ai_cost.get(field)
+            if isinstance(value, bool):
+                continue
+            if field == "provider_cost":
+                if isinstance(value, (int, float)):
+                    parts[field].append(float(value))
+                    currency = ai_cost.get("provider_cost_currency")
+                    if currency:
+                        currencies.add(currency)
+                        cost_by_currency.setdefault(currency, []).append(float(value))
+            elif isinstance(value, int):
+                parts[field].append(value)
+        reason = reason or ai_cost.get("provider_usage_unavailable_reason")
+    def total(field):
+        values = parts[field]
+        return sum(values) if scope and len(values) == scope else None
+    cost = total("provider_cost")
+    if cost is not None and len(currencies) > 1:
+        cost = None
+        reason = reason or "PROVIDER_COST_CURRENCY_MISMATCH"
+    complete = scope > 0 and all(len(v) == scope for v in parts.values()) and cost is not None
+    return {
+        "scope_batches": scope,
+        "provider_calls": total("provider_calls"),
+        "provider_tokens": total("provider_tokens"),
+        "cost": round(cost, 6) if cost is not None else None,
+        "currency": next(iter(currencies)) if cost is not None and len(currencies) == 1 else None,
+        "partial": {field: {"sum": sum(values), "measured_batches": len(values)}
+                    for field in ("provider_calls", "provider_tokens")
+                    for values in [parts[field]] if values and len(values) < scope},
+        # Cost partials are per currency only — never summed across currencies.
+        "partial_cost_by_currency": {
+            currency: {"sum": round(sum(values), 6), "measured_batches": len(values)}
+            for currency, values in sorted(cost_by_currency.items())
+            if len(parts["provider_cost"]) < scope or len(currencies) > 1},
+        "complete": complete,
+        "unavailable_reason": (None if complete else
+                               _PROVIDER_REASON_AR.get(reason) or
+                               ("لا دفعات تدقيق مسجلة بعد؛ يظهر القياس عند أول تدقيق قناة طبيعي"
+                                if scope == 0 else
+                                "قياس المزود غير مكتمل في كل دفعات النطاق المعلن")),
+    }
+
+
+def _pack_lines(lines, *, budget: int = 2800) -> list[list[str]]:
+    """Stable size-aware pages over rendered lines (Telegram 4096)."""
+    pages, current, size = [], [], 0
+    for line in lines:
+        if current and size + len(line) + 1 > budget:
+            pages.append(current); current, size = [], 0
+        current.append(line); size += len(line) + 1
+    if current or not pages:
+        pages.append(current)
+    return pages
+
+
+def _title_face(title) -> str:
+    text = str(title)
+    return escape(text[:100] + ("…" if len(text) > 100 else ""))
+
+
+def owner_operations_text(session, *, now: Optional[datetime] = None,
+                          page: int = 1, per_page: int = 20) -> str:
+    now = now or datetime.now(timezone.utc)
+    all_rows = channel_projection_rows(session)
+    channel_lines = []
+    if not all_rows:
+        channel_lines.append("لا قنوات مرتبطة بعد.")
+    for row in all_rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
+        if row["pending"] or row["retry"] or row["processing"]:
+            parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
+        if row["failed"]:
+            parts.append(f"تعذر نهائياً {row['failed']}")
+        if row.get("failed_retryable"):
+            parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
+        parts.append(f"إحالات متعايشة {row['coexisting_references']}")
+        channel_lines.append(" · ".join(parts))
+    packed = _pack_lines(channel_lines, budget=2800)
+    pages = len(packed)
+    page = min(max(1, page), pages)
+    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
+    usage = provider_usage_summary(session)
+    scope = usage["scope_batches"]
+    if scope == 0:
+        lines.append(f"قياس المزود: {usage['unavailable_reason']}.")
+    elif usage["complete"]:
+        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {usage['provider_calls']} استدعاء · "
+                     f"{usage['provider_tokens']} رمز · الكلفة {usage['cost']} {usage['currency'] or ''}.".replace(" .", "."))
+    else:
+        partial_bits = []
+        labels = {"provider_calls": "استدعاء", "provider_tokens": "رمز", "provider_cost": "كلفة"}
+        for field, info in usage["partial"].items():
+            partial_bits.append(f"{labels[field]} مقاس جزئياً {info['sum']} في "
+                                f"{info['measured_batches']} من {scope} دفعة")
+        for currency, info in usage.get("partial_cost_by_currency", {}).items():
+            partial_bits.append(f"كلفة مقاسة جزئياً {info['sum']} {currency} في "
+                                f"{info['measured_batches']} من {scope} دفعة")
+        detail = " · ".join(partial_bits) if partial_bits else "لا قياس مكتمل"
+        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
+                     f"لا مجموع كامل ({usage['unavailable_reason']}).")
+    lines.append(f"آخر قراءة {_aden(now)}.")
+    if page < pages:
+        lines.append(f"الصفحة التالية: /ops_status {page + 1}")
+    return "\n".join(lines)
+
+
+def _record_entries(session) -> list[str]:
+    """Complete retrievable record entries as plain text (escaped at
+    render): every event with type/time/data, failed attempts with
+    reason and text, deleted predecessor notices with their text,
+    tamper/absence with context.  Read-only."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery, RecommendationEvent
+    entries: list[str] = []
+    events = (session.query(RecommendationEvent)
+              .order_by(RecommendationEvent.id.desc()).all())
+    for event in events:
+        when = _dt(event.event_timestamp)
+        data = json.dumps(event.event_data, ensure_ascii=False, sort_keys=True, default=str)
+        entries.append(f"حدث توصية · النوع: {event.event_type} · "
+                       f"الوقت: {_aden(when) if when else 'غير مسجل'} · البيانات: {data}")
+    deliveries = (session.query(PublicationDelivery)
+                  .order_by(PublicationDelivery.id.desc()).all())
+    by_id = {d.id: d for d in deliveries}
+    for d in deliveries:
+        payload = d.payload_json or {}
+        when = _dt(d.created_at)
+        stamp = _aden(when) if when else "غير مسجل"
+        if d.operation in {"POST_EDIT_ALERT", "POST_ABSENT"}:
+            entries.append(f"{'عبث ببطاقة قناة' if d.operation == 'POST_EDIT_ALERT' else 'غياب منشور مسجل'} · "
+                           f"الوقت: {stamp} · السياق: {payload.get('text') or ''}")
+        if payload.get("previous_live_outcome") == "deleted":
+            previous = by_id.get(payload.get("previous_live_delivery_id"))
+            previous_text = (previous.payload_json or {}).get("text") if previous else None
+            if previous_text is None:
+                previous_text = "نص السلف المحفوظ مفقود من السجل — لا يُخترع"
+            elif previous_text == "":
+                previous_text = "نص السلف المحفوظ فارغ كما سُجل"
+            entries.append(f"إشعار قناة حُذف بعد استبداله · الوقت: {stamp} · "
+                           f"نص الإشعار المحذوف كما سُجل: {previous_text} · "
+                           f"نص البديل: {payload.get('text') or ''}")
+        if d.status == "FAILED":
+            entries.append(f"محاولة تسليم فاشلة · العملية: {d.operation} · المحاولات: {d.attempts} · "
+                           f"الوقت: {stamp} · سبب الفشل: {d.last_error or 'غير مسجل'} · "
+                           f"النص كما سُجل: {payload.get('text') or ''}")
+    # Chunk long entries so a page never truncates or breaks markup.
+    chunked: list[str] = []
+    for entry in entries:
+        if len(entry) <= 600:
+            chunked.append(entry)
+        else:
+            for index in range(0, len(entry), 600):
+                chunked.append(entry[index:index + 600] + (" …(يتبع)" if index + 600 < len(entry) else ""))
+    return chunked
+
+
+def owner_record_text(session, *, page: int = 1, per_page: int = 4) -> str:
+    """Admin sees the whole internal record, page by page, complete
+    and retrievable.  Read-only — nothing is deleted by viewing."""
+    entries = _record_entries(session)
+    pages = max(1, (len(entries) + per_page - 1) // per_page)
+    page = min(max(1, page), pages)
+    lines = [f"<b>السجل الداخلي الكامل</b> (قراءة فقط، لا يُحذف منه شيء) — صفحة {page} من {pages}"]
+    if not entries:
+        lines.append("لا أحداث ولا محاولات مسجلة بعد.")
+    for entry in entries[(page - 1) * per_page: page * per_page]:
+        lines.append(escape(entry))
+    if page < pages:
+        lines.append(f"الصفحة التالية: /owner_record {page + 1}")
+    return "\n".join(lines)
+
+
+def analyst_delivery_pages(session, *, analyst_id: int) -> int:
+    """Delivery page count under the same size-aware packing, so a
+    combined command can share one page model with its link list."""
+    rows = channel_projection_rows(session, analyst_id=analyst_id)
+    lines = []
+    for row in rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
+        if row["pending"] or row["retry"] or row["processing"]:
+            parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
+        if row["failed"]:
+            parts.append(f"تعذر نهائياً {row['failed']} — راجع حالة التسليم في سجل التوصية")
+        lines.append(" · ".join(parts))
+    return len(_pack_lines(lines, budget=2800)) if lines else 1
+
+
+def analyst_delivery_text(session, *, analyst_id: int, page: int = 1,
+                          per_page: int = 20) -> str:
+    """An analyst-owner sees his channels' delivery, his alarms and his
+    correction path — never his followers' trades or their data.
+    Bounded page; titles escaped like every other surface."""
+    all_rows = channel_projection_rows(session, analyst_id=analyst_id)
+    channel_lines = []
+    if not all_rows:
+        channel_lines.append("لا قنوات مرتبطة بحسابك بعد؛ اربط قناتك من /link_channel.")
+    for row in all_rows:
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
+        if row["pending"] or row["retry"] or row["processing"]:
+            parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
+        if row["failed"]:
+            parts.append(f"تعذر نهائياً {row['failed']} — راجع حالة التسليم في سجل التوصية")
+        channel_lines.append(" · ".join(parts))
+    packed = _pack_lines(channel_lines, budget=2800)
+    pages = len(packed)
+    page = min(max(1, page), pages)
+    lines = [f"<b>تسليم قنواتك</b> — صفحة {page} من {pages}"] + packed[page - 1]
+    if page < pages:
+        lines.append(f"الصفحة التالية: /channels {page + 1}")
+    lines.append("إنذاراتك تصلك هنا فوراً عند تعذر تسليم أو عبث ببطاقة قناتك.")
+    lines.append("تصحيحك: من لوحة التوصية بعد النشر، ويظهر القديم ← الجديد للتأكيد قبل أي تغيير.")
+    return "\n".join(lines)
+
+
+def periodic_summary_text(session, *, now: Optional[datetime] = None) -> str:
+    now = now or datetime.now(timezone.utc)
+    return ("<b>ملخص تشغيلي دوري</b>\n" + owner_operations_text(session, now=now)
+            + "\nالإنذارات الفورية تصلك عند حدوثها، وتكراراتها تُجمع ساعة بعد أولها.")
+
+
+def maybe_enqueue_periodic_summary(session, *, now: Optional[datetime] = None,
+                                   admin_id: Optional[int] = None) -> bool:
+    """Scheduled periodic summary: at most one per interval, durable."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    now = now or datetime.now(timezone.utc)
+    admin_id = admin_id or _admin_id()
+    if not admin_id:
+        return False
+    recent = (session.query(PublicationDelivery.id)
+              .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
+                      PublicationDelivery.telegram_channel_id == admin_id,
+                      PublicationDelivery.created_at >= now - timedelta(seconds=SUMMARY_INTERVAL_SECONDS))
+              .all())
+    for (row_id,) in recent:
+        row = session.get(PublicationDelivery, row_id)
+        if row is not None and (row.payload_json or {}).get("ops_periodic_summary"):
+            return False
+    bucket = int(now.timestamp()) // int(SUMMARY_INTERVAL_SECONDS)
+    key = f"ops-owner-periodic:{admin_id}:{bucket}"
+    if session.query(PublicationDelivery.id).filter_by(idempotency_key=key).first():
+        return False
+    session.add(PublicationDelivery(
+        recommendation_id=None, user_trade_id=None, telegram_channel_id=admin_id,
+        operation="DELIVERY_ALERT", status="PENDING", idempotency_key=key,
+        payload_json={"text": periodic_summary_text(session, now=now), "priority": 5,
+                      "ops_periodic_summary": True},
+        next_attempt_at=now, created_at=now, updated_at=now))
+    session.flush()
+    return True
+
+
+_MODULE_STARTED_AT = datetime.now(timezone.utc)
+_price_stream_age_provider: Optional[Callable[[], Optional[float]]] = None
+_guard_age_provider: Optional[Callable[[], Optional[float]]] = None
+_health_provider: Optional[Callable[[], Mapping]] = None
+_health_wired_at: Optional[datetime] = None
+_outbox_waker: Optional[Callable[[], None]] = None
+
+
+def set_health_providers(*, price_stream_age=None, guard_age=None, health=None) -> None:
+    """Wired at boot from the live AlertService: one governing health
+    source with separate stream/guard evidence.  Absent = honestly
+    unknown past the bound, never silence and never fabricated."""
+    global _price_stream_age_provider, _guard_age_provider, _health_provider, _health_wired_at
+    if price_stream_age is not None:
+        _price_stream_age_provider = price_stream_age
+    if guard_age is not None:
+        _guard_age_provider = guard_age
+    if health is not None:
+        _health_provider = health
+    _health_wired_at = datetime.now(timezone.utc)
+
+
+def set_outbox_waker(waker) -> None:
+    """Live outbox worker wake, called after the sweep transaction
+    commits so a first alarm is picked up now, not at reconciliation."""
+    global _outbox_waker
+    _outbox_waker = waker
+
+
+def wake_outbox() -> bool:
+    if _outbox_waker is None:
+        return False
+    try:
+        _outbox_waker()
+        return True
+    except Exception as exc:
+        log.warning("owner ops outbox wake failed: %s", type(exc).__name__)
+        return False
+
+
+def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = None,
+          price_stream_age_seconds=None, guard_age_seconds=None,
+          price_stream_state=None, guard_state=None,
+          price_stream_episode_id=None, guard_episode_id=None) -> dict:
+    """One ops sweep over the durable outbox + health signals.
+
+    Active rows only: terminal/superseded history never consumes the
+    scan window.  Distinct facts (per delivery, per destination queue)
+    stay distinct; exhaustion/tamper/absence already alarmed on their
+    direct durable path are not alarmed a second time here."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    now = now or datetime.now(timezone.utc)
+    rows = (session.query(PublicationDelivery)
+            .filter(PublicationDelivery.status.in_(("PENDING", "RETRY", "PROCESSING", "FAILED")),
+                    PublicationDelivery.operation != "DELIVERY_ALERT")
+            .order_by(PublicationDelivery.created_at).all())
+    rows = [r for r in rows if str(r.last_error or "").upper() not in _SUPERSEDED]
+    titles = {}
+    try:
+        from capitalguard.infrastructure.db.models import Channel
+        titles = {c.telegram_channel_id: c.title for c in session.query(Channel).all()}
+    except Exception as exc:
+        log.warning("owner ops channel titles read failed: %s", type(exc).__name__)
+        titles = {}
+    # Direct-path alarms already durable for these deliveries.
+    direct_alarmed = set()
+    for (payload,) in (session.query(PublicationDelivery.payload_json)
+                       .filter(PublicationDelivery.operation == "DELIVERY_ALERT").all()):
+        if isinstance(payload, Mapping) and payload.get("alarm_for_delivery_id"):
+            direct_alarmed.add(payload["alarm_for_delivery_id"])
+    incidents: list[Incident] = []
+    for row in rows:
+        if row.id in direct_alarmed:
+            continue  # already alarmed directly to analyst+owner
+        incident = classify_delivery(
+            {**{k: getattr(row, k) for k in
+                ("id", "operation", "status", "created_at", "updated_at", "next_attempt_at",
+                 "attempts", "payload_json", "last_error", "telegram_channel_id")},
+             "channel_title": titles.get(row.telegram_channel_id)}, now=now)
+        if incident:
+            incidents.append(incident)
+    incidents.extend(classify_queues(
+        [{**{k: getattr(r, k) for k in
+             ("id", "operation", "status", "created_at", "updated_at", "next_attempt_at",
+              "attempts", "payload_json", "last_error", "telegram_channel_id")},
+          "channel_title": titles.get(r.telegram_channel_id)} for r in rows], now=now))
+    # One governing health source, separate evidence per component.
+    if price_stream_age_seconds is None and guard_age_seconds is None and _health_provider is not None:
+        try:
+            health = _health_provider() or {}
+            price_stream_age_seconds = health.get("price_stream_age_seconds")
+            price_stream_state = health.get("price_stream_state")
+            guard_age_seconds = health.get("guard_age_seconds")
+            guard_state = health.get("guard_state")
+            price_stream_episode_id = health.get("price_stream_episode_id")
+            guard_episode_id = health.get("guard_episode_id")
+            # Successful reading without an age (monitor not started):
+            # fall back to wired age, named unknown — never silence.
+            if price_stream_age_seconds is None or guard_age_seconds is None:
+                wired_age = ((now - _health_wired_at).total_seconds()
+                             if _health_wired_at is not None else PRICE_STREAM_BOUND_SECONDS + 1)
+                if price_stream_age_seconds is None:
+                    price_stream_age_seconds = wired_age
+                    price_stream_state = price_stream_state or "unknown"
+                    price_stream_episode_id = price_stream_episode_id or "absent-age"
+                if guard_age_seconds is None:
+                    guard_age_seconds = wired_age
+                    guard_state = guard_state or "unknown"
+                    guard_episode_id = guard_episode_id or "absent-age"
+        except Exception as exc:
+            log.warning("owner ops health provider failed: %s", type(exc).__name__)
+            wired_age = ((now - _health_wired_at).total_seconds()
+                         if _health_wired_at is not None else PRICE_STREAM_BOUND_SECONDS + 1)
+            price_stream_age_seconds = guard_age_seconds = wired_age
+            price_stream_state = guard_state = "unknown"
+    else:
+        if price_stream_age_seconds is None and _price_stream_age_provider is not None:
+            try:
+                price_stream_age_seconds = _price_stream_age_provider()
+            except Exception as exc:
+                log.warning("owner ops stream age provider failed: %s", type(exc).__name__)
+                price_stream_age_seconds = None
+                price_stream_state = "unknown"
+        if guard_age_seconds is None and _guard_age_provider is not None:
+            try:
+                guard_age_seconds = _guard_age_provider()
+            except Exception as exc:
+                log.warning("owner ops guard age provider failed: %s", type(exc).__name__)
+                guard_age_seconds = None
+                guard_state = "unknown"
+        # Cold start / provider silence past the bound is named unknown.
+        if price_stream_age_seconds is None and _health_wired_at is not None:
+            wired_age = (now - _health_wired_at).total_seconds()
+            if wired_age > PRICE_STREAM_BOUND_SECONDS:
+                price_stream_age_seconds = wired_age
+                price_stream_state = price_stream_state or "unknown_no_tick"
+    if (price_stream_age_seconds is None and guard_age_seconds is None
+            and _health_provider is None and _price_stream_age_provider is None
+            and _guard_age_provider is None):
+        # No provider wired at all: unknown past the bound, not silence.
+        base = _health_wired_at or _MODULE_STARTED_AT
+        wired_age = (now - base).total_seconds()
+        if wired_age > PRICE_STREAM_BOUND_SECONDS:
+            price_stream_age_seconds = guard_age_seconds = wired_age
+            price_stream_state = guard_state = "unknown"
+            price_stream_episode_id = guard_episode_id = "provider-absent"
+    incidents.extend(health_incidents(price_stream_age_seconds=price_stream_age_seconds,
+                                      guard_age_seconds=guard_age_seconds,
+                                      price_stream_state=price_stream_state,
+                                      guard_state=guard_state,
+                                      price_stream_episode_id=price_stream_episode_id,
+                                      guard_episode_id=guard_episode_id, now=now))
+    result = enqueue_incidents(session, incidents, now=now, admin_id=admin_id)
+    grouped = grouped_summaries_due(session, now=now, admin_id=admin_id)
+    periodic = maybe_enqueue_periodic_summary(session, now=now, admin_id=admin_id)
+    return {"incidents": result, "grouped_summaries": grouped,
+            "periodic_summary": periodic, "wake_needed": True}

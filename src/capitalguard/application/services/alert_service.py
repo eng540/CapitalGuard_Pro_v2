@@ -316,9 +316,26 @@ class AlertService:
                 task.get_name(),
                 type(exc).__name__,
             )
+            self._guard_stopped_at = time.monotonic()
+            self._loop_heartbeat_mono = None
             loop = self._bg_loop
-            if loop is not None and loop.is_running():
+            if loop is not None and loop.is_running() and not hasattr(loop, "create_task"):
                 loop.stop()
+            elif loop is not None and loop.is_running():
+                # Fatal exit drains owned tasks (heartbeat included)
+                # before loop teardown, exactly like a normal stop.
+                owned = [t for t in (getattr(self, "_heartbeat_task", None),
+                                     getattr(self, "_price_cache_task", None),
+                                     getattr(self, "_index_sync_task", None),
+                                     *getattr(self, "_symbol_workers", {}).values())
+                         if t is not None and t is not task]
+                async def _fatal_shutdown():
+                    for owned_task in owned:
+                        owned_task.cancel()
+                    if owned:
+                        await asyncio.gather(*owned, return_exceptions=True)
+                    loop.stop()
+                loop.create_task(_fatal_shutdown())
 
     def _sample_loop_thread(self, samples: int = 40, interval_s: float = 0.025) -> str:
         """Diagnostic only (runs in the watchdog thread, about 1s, only while price_queue is backed up): where the
@@ -505,6 +522,63 @@ class AlertService:
                                  'status': str(getattr(state, 'value', state)), 'kind': kind})
         return generation, sorted(rows, key=lambda row: (row['cohort'], row['id']))
 
+    def monitoring_health(self) -> dict:
+        """One governing health source, separate evidence, stable
+        episode identity from the source: stream freshness from routed
+        ticks; guard liveness from the loop's own heartbeat task —
+        never thread existence, never tick silence.  No first tick is
+        unknown, named as such."""
+        now = time.monotonic()
+        started = getattr(self, "_started_mono", None)
+        uptime = (now - started) if started else None
+        last_tick = getattr(self, "_last_tick_at", None)
+        if last_tick is None:
+            stream_state, stream_age = "unknown_no_tick", uptime
+            stream_episode = f"no-tick:{started}" if started else "no-tick:absent"
+        else:
+            stream_state, stream_age = "known", now - last_tick
+            stream_episode = f"tick:{last_tick:.6f}"
+        heartbeat = getattr(self, "_loop_heartbeat_mono", None)
+        thread = getattr(self, "_bg_thread", None)
+        if getattr(self, "_stopping", False) or (started is not None and thread is not None and not thread.is_alive()):
+            stopped_at = getattr(self, "_guard_stopped_at", None)
+            return {"price_stream_age_seconds": stream_age,
+                    "price_stream_state": stream_state,
+                    "price_stream_episode_id": stream_episode,
+                    "guard_age_seconds": (now - stopped_at) if stopped_at else uptime,
+                    "guard_state": "stopped",
+                    "guard_episode_id": f"guard:stopped:{stopped_at or started}",
+                    "uptime_seconds": uptime}
+        loop = getattr(self, "_bg_loop", None)
+        routing = getattr(self, "_routing_task", None)
+        if started is None:
+            guard_state, guard_age, guard_episode = "unknown", None, "guard:not-started"
+        elif heartbeat is not None and now - heartbeat <= 30:
+            guard_state, guard_age = "running", now - heartbeat
+            guard_episode = f"guard:running:{started:.6f}"
+        elif heartbeat is not None:
+            guard_state, guard_age = "stopped", now - heartbeat
+            guard_episode = f"guard:heartbeat:{heartbeat:.6f}"
+        elif (thread is not None and thread.is_alive()
+              and (loop is None or loop.is_running())
+              and routing is not None and not routing.done()):
+            # Loop up but heartbeat task has not beaten yet: unknown
+            # until it does, bounded by uptime.
+            guard_state, guard_age = "unknown", uptime
+            guard_episode = f"guard:no-heartbeat:{started:.6f}"
+        else:
+            stopped_at = getattr(self, "_guard_stopped_at", None)
+            guard_state = "stopped"
+            guard_age = (now - stopped_at) if stopped_at else uptime
+            guard_episode = f"guard:stopped:{stopped_at or started}"
+        return {"price_stream_age_seconds": stream_age,
+                "price_stream_state": stream_state,
+                "price_stream_episode_id": stream_episode,
+                "guard_age_seconds": guard_age,
+                "guard_state": guard_state,
+                "guard_episode_id": guard_episode,
+                "uptime_seconds": uptime}
+
     def last_tick_age_seconds(self) -> Optional[float]:
         """Seconds since the last routed price tick; None if no tick yet."""
         if self._last_tick_at is None:
@@ -625,11 +699,14 @@ class AlertService:
         return PriceStreamer(self.price_queue, self.repo, plan_evidence=self.plan_evidence_owner)
 
     def start(self) -> None:
-        self._started_mono = time.monotonic()
         if self._bg_thread and self._bg_thread.is_alive():
             log.warning("AlertService already running.")
             return
+        self._started_mono = time.monotonic()
         self._stopping = False
+        self._loop_heartbeat_mono = None
+        self._guard_stopped_at = None
+        self._heartbeat_task = None
 
         def _bg_runner():
             try:
@@ -654,6 +731,7 @@ class AlertService:
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
                 self._routing_task   = loop.create_task(self._route_ticks())
+                self._heartbeat_task = loop.create_task(self._loop_heartbeat())
                 self._index_sync_task = loop.create_task(self._run_index_sync())
                 self._price_cache_task = loop.create_task(self._price_cache_flush_loop())
                 # B3b: a dead router means no tick ever reaches a worker.
@@ -719,9 +797,21 @@ class AlertService:
                     type(e).__name__,
                 )
             finally:
+                # Runner exit (fatal or normal): drain any owned task
+                # still pending before dropping loop/task references.
                 try:
-                    if self._bg_loop and self._bg_loop.is_running():
-                        self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
+                    loop = self._bg_loop
+                    if loop is not None and not loop.is_closed() and not loop.is_running():
+                        pending = [t for t in asyncio.all_tasks(loop) if not t.done()]
+                        if pending:
+                            for pending_task in pending:
+                                pending_task.cancel()
+                            loop.run_until_complete(asyncio.wait_for(
+                                asyncio.gather(*pending, return_exceptions=True), timeout=5))
+                    heartbeat = getattr(self, "_heartbeat_task", None)
+                    if heartbeat is not None and heartbeat.done():
+                        self._heartbeat_task = None
+                        self._loop_heartbeat_mono = None
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:215", _exc, level=logging.DEBUG)
 
@@ -734,6 +824,13 @@ class AlertService:
     # ─────────────────────────────────────────────────────────────────────────
     # Tier 1 — Router
     # ─────────────────────────────────────────────────────────────────────────
+
+    async def _loop_heartbeat(self) -> None:
+        """Real loop-responsiveness proof for owner health: beats only
+        while this event loop actually schedules tasks."""
+        while True:
+            self._loop_heartbeat_mono = time.monotonic()
+            await asyncio.sleep(5)
 
     async def _route_ticks(self) -> None:
         """
@@ -2738,24 +2835,44 @@ class AlertService:
 
     def stop(self) -> None:
         self._stopping = True
+        self._guard_stopped_at = time.monotonic()
+        self._loop_heartbeat_mono = None
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()
-            if self._bg_loop:
-                # إلغاء Router
-                if self._routing_task:
-                    self._bg_loop.call_soon_threadsafe(self._routing_task.cancel)
-                if self._price_cache_task:
-                    self._bg_loop.call_soon_threadsafe(self._price_cache_task.cancel)
-                if self._index_sync_task:
-                    self._bg_loop.call_soon_threadsafe(self._index_sync_task.cancel)
-                # إلغاء كل symbol workers
-                for task in self._symbol_workers.values():
-                    if not task.done():
-                        self._bg_loop.call_soon_threadsafe(task.cancel)
-                self._bg_loop.call_soon_threadsafe(self._bg_loop.stop)
+            if self._bg_loop and self._bg_loop.is_running():
+                # Drain owned tasks (heartbeat included) before stopping
+                # the loop: cancelling and stopping in one batch leaves
+                # the heartbeat coroutine pending at thread exit.
+                owned = [t for t in (self._routing_task,
+                                     getattr(self, "_heartbeat_task", None),
+                                     self._price_cache_task,
+                                     self._index_sync_task,
+                                     *self._symbol_workers.values()) if t is not None]
+                loop = self._bg_loop
+                def _schedule_shutdown():
+                    async def _shutdown():
+                        for task in owned:
+                            task.cancel()
+                        await asyncio.gather(*owned, return_exceptions=True)
+                        loop.stop()
+                    loop.create_task(_shutdown())
+                loop.call_soon_threadsafe(_schedule_shutdown)
+            elif self._bg_loop and not self._bg_loop.is_closed():
+                # Already-stopped loop: run it briefly to drain the
+                # owned heartbeat cancellation to completion.
+                heartbeat_task = getattr(self, "_heartbeat_task", None)
+                if heartbeat_task is not None and not heartbeat_task.done():
+                    heartbeat_task.cancel()
+                    try:
+                        self._bg_loop.run_until_complete(asyncio.wait_for(
+                            asyncio.gather(heartbeat_task, return_exceptions=True), timeout=5))
+                    except Exception as exc:
+                        log.warning("AlertService heartbeat drain failed (%s)", type(exc).__name__)
             if self._bg_thread:
                 self._bg_thread.join(timeout=5.0)
+            self._heartbeat_task = None
+            self._loop_heartbeat_mono = None
         except Exception as _e:
             log.error("Error stopping AlertService. (%s)", type(_e).__name__)
 

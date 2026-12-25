@@ -86,8 +86,8 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/revokeaccess &lt;telegram_user_id&gt;</code> — سحب الوصول\n"
         "<code>/makeanalyst &lt;telegram_user_id&gt;</code> — ترقية إلى محلل\n"
         "<code>/upgrade_requests</code> — طلبات الترقية المعلقة وقرارها\n"
-        "<code>/grantalpha &lt;telegram_user_id&gt; &lt;FEATURES&gt;</code> — منح Alpha مجاني\n"
-        "<code>/setplan &lt;telegram_user_id&gt; &lt;FREE|PRO|ANALYST&gt; [days]</code> — تعيين خطة (بدون دفع)\n"
+        "<code>/grantalpha &lt;telegram_user_id&gt; &lt;المزايا&gt;</code> — منح وصول مبكر مجاني\n"
+        "<code>/setplan &lt;telegram_user_id&gt; &lt;الخطة&gt; [الأيام]</code> — تعيين خطة (بدون دفع)\n"
         "<code>/planusage &lt;telegram_user_id&gt;</code> — عرض الخطة والاستخدام\n\n"
         "<b>الاستقبال التاريخي</b>\n"
         "أعد توجيه أي منشور قناة إلى الخاص — اكتشاف وتدقيق تلقائي\n"
@@ -100,6 +100,8 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/historical_forward_ingest BATCH</code> — إدخال الأدلة بعد الاعتماد\n"
         "<code>/historical_forward_cancel</code> — إلغاء الدفعة دون إدخال\n\n"
         "<b>التشغيل</b>\n"
+        "<code>/ops_status</code> — حالة إسقاط كل قناة وعدد تعايش الإحالات وقياس المزود\n"
+        "<code>/owner_record</code> — السجل الداخلي الكامل (أحداث ونصوص محذوفة ومحاولات فاشلة وعبث بسياقه)\n"
         "<code>/backup</code> — إنشاء وإرسال نسخة احتياطية\n"
         "إرسال ملف <code>.sql</code> أو <code>.sql.gz</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
         "<b>السلامة</b>\n"
@@ -107,6 +109,24 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<b>التدقيق</b>\n"
         "راجع سجلات النشر والصحة والمقاييس بعد أي عملية حساسة."
     )
+    # G: pending trader upgrade requests stay visible until decided;
+    # rejection requires a recorded reason that reaches the requester.
+    try:
+        from capitalguard.infrastructure.db.models import AnalystUpgradeRequest
+        from capitalguard.infrastructure.db.uow import session_scope as _scope
+        with _scope() as _s:
+            _pending_count = (_s.query(AnalystUpgradeRequest)
+                              .filter(AnalystUpgradeRequest.status == "pending").count())
+        if _pending_count:
+            text += (f"\n\n<b>طلبات ترقية معلقة: {_pending_count}</b>\n"
+                     "كل طلب باسمه وزرّي قراره في /upgrade_requests — "
+                     "يبقى حتى قرارك بالموافقة أو الرفض بسبب مسجل يصل صاحبه.")
+        else:
+            text += "\n\n<b>طلبات ترقية معلقة:</b> لا طلبات معلقة."
+    except Exception as exc:
+        log.warning("pending upgrade read failed: %s", type(exc).__name__)
+        text += ("\n\n<b>طلبات ترقية معلقة:</b> تعذّرت قراءتها الآن — "
+                 "هذا ليس إثباتاً لعدم وجودها؛ راجع /upgrade_requests.")
     if not role_menu.is_test_menu_update(update):
         await update.message.reply_html(text)
         return
@@ -492,7 +512,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
         return
 
     await update.message.reply_text(
-        "⏳ جاري إنشاء النسخة الاحتياطية من Supabase...\n"
+        "⏳ جارٍ إنشاء النسخة الاحتياطية...\n"
         "قد يستغرق ذلك بضع ثوانٍ."
     )
 
@@ -528,9 +548,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
                 f"⚠️ لم يكتمل إرسالها عبر تيليجرام: {_safe_failure_label(e)}. "
                 "إن وصلت أجزاء منها فهي ناقصة؛ لا تستخدمها.\n"
-                f"الملف محفوظ على السيرفر: `{backup_path}`\n"
-                "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها.",
-                parse_mode="Markdown",
+                f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء.",
             )
         except Exception as notify_exc:
             log.error("cmd_backup send-failure notice failed (%s)", type(notify_exc).__name__)
@@ -568,9 +586,7 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر.\n"
                 f"{delivery_note}"
                 f"{size_note}"
-                f"الملف محفوظ على السيرفر: `{backup_path}`\n"
-                "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها.",
-                parse_mode="Markdown",
+                f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء.",
             )
     except Exception as e:
         # The send result above already stands; only the confirmation
@@ -584,23 +600,20 @@ async def cmd_backup(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم يكتمل إرسالها عبر تيليجرام: "
                     "وصلت أجزاء ناقصة لا تُستخدم (تعذّرت رسالة التأكيد الأولى).\n"
-                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
-                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             elif sent in ("UNCERTAIN", "PARTIAL_UNCERTAIN"):
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، وتعذّر تأكد وصولها كاملة "
                     "عبر تيليجرام: قد تكون وصلت أو بقيت ناقصة (تعذّرت رسالة التأكيد الأولى). "
                     "تحقق مما وصلك قبل إعادة الإرسال، ولا تستخدم أجزاء دون بيان الاكتمال.\n"
-                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
-                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             else:
                 fallback = (
                     "✅ تم إنشاء النسخة الاحتياطية وحفظها على السيرفر، ولم تُرسل عبر تيليجرام "
                     "(تعذّرت رسالة التأكيد الأولى).\n"
-                    f"الملف محفوظ على السيرفر: `{backup_path}`\n"
-                    "لا حاجة لإعادة الإنشاء؛ النسخة موجودة بمسارها."
+                    f"الملف محفوظ على السيرفر: `{backup_path}`\nلا حاجة لإعادة الإنشاء."
                 )
             await update.message.reply_text(fallback, parse_mode="Markdown")
         except Exception as notify_exc:
@@ -1453,8 +1466,71 @@ async def verify_sample_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) 
         await update.message.reply_text(text[i:i + 3800])
 
 
+async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner face: per-channel projection, coexistence, provider usage."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.owner_operations import owner_operations_text
+    from capitalguard.infrastructure.db.uow import session_scope
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except (TypeError, ValueError):
+            page = 1
+    def _run():
+        with session_scope() as s:
+            return owner_operations_text(s, page=page)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("ops_status failed: %s", type(exc).__name__)
+        text = "تعذّرت قراءة حالة التشغيل؛ لم يتغير أي سجل، أعد المحاولة لاحقاً."
+    await update.message.reply_html(text)
+
+
+async def owner_record_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner internal record, read-only, nothing deleted."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.owner_operations import owner_record_text
+    from capitalguard.infrastructure.db.uow import session_scope
+    page = 1
+    if context.args:
+        try:
+            page = max(1, int(context.args[0]))
+        except (TypeError, ValueError):
+            page = 1
+    def _run():
+        with session_scope() as s:
+            return owner_record_text(s, page=page)
+    try:
+        text = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("owner_record failed: %s", type(exc).__name__)
+        text = "تعذّرت قراءة السجل الداخلي؛ لم يتغير أي سجل، أعد المحاولة لاحقاً."
+    await update.message.reply_html(text)
+
+
+async def _owner_ops_sweep_job(context) -> None:
+    """Scheduled ops sweep: immediate alarms, hourly grouping, periodic summary."""
+    import asyncio
+    from capitalguard.application.services.owner_operations import sweep, wake_outbox
+    from capitalguard.infrastructure.db.uow import session_scope
+    def _run():
+        with session_scope() as s:
+            return sweep(s)
+    try:
+        await asyncio.to_thread(_run)
+        wake_outbox()  # after commit: first alarm picked up now
+    except Exception as exc:
+        log.warning("owner ops sweep failed: %s", type(exc).__name__)
+
+
 ADMIN_COMMAND_NAMES = (
-    "admin", "close_stale_recommendations", "ops_counters", "active_users",
+    "admin", "ops_status", "owner_record", "close_stale_recommendations", "ops_counters", "active_users",
     "watch_items", "protection_counts", "db_defaults", "verify_gap",
     "verify_sample", "golden_replay_audit", "golden_replay_mae",
     "extracteval", "charteval", "grantaccess", "makeanalyst", "revokeaccess",
@@ -1480,6 +1556,12 @@ def register_admin_commands(app: Application) -> None:
 
     # لوحة الإدارة — نقطة دخول واحدة قابلة للاكتشاف
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("ops_status", ops_status_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("owner_record", owner_record_cmd, filters=admin_filter))
+    _jq = getattr(app, "job_queue", None)
+    if _jq is not None:
+        _jq.run_repeating(_owner_ops_sweep_job, interval=60, first=30,
+                          name="owner-ops-sweep", job_kwargs={"max_instances": 1})
     app.add_handler(CommandHandler("close_stale_recommendations", close_stale_recommendations_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_counters", ops_counters_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("active_users", active_users_cmd, filters=admin_filter))
