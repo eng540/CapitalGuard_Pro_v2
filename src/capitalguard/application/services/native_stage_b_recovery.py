@@ -273,7 +273,7 @@ class BoundedLivePlanEvidence:
         self._live_received = False
         self._held_head_seq = None  # observed head a backfill must reach
         self._attempt_conflict = False
-        self._conflict_seq = None
+        self._conflict_seqs = set()
         self._attempt_corroborated = set()
 
     @property
@@ -362,12 +362,12 @@ class BoundedLivePlanEvidence:
                     return
                 self._recovering = False
                 if (not self._attempt_conflict
-                        and (self._conflict_seq is None or self._conflict_seq in self._attempt_corroborated)
+                        and self._conflict_seqs <= self._attempt_corroborated
                         and (self._held_head_seq is None or last >= self._held_head_seq)):
                     # Exact contiguous backfill reached the observed head.
                     self.held_reason = None
                     self._held_head_seq = None
-                    self._conflict_seq = None
+                    self._conflict_seqs = set()
                 # else: empty/incomplete resync — hold stays, honestly.
             return
         if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
@@ -398,7 +398,7 @@ class BoundedLivePlanEvidence:
                 self.held_reason = 'PLAN_CONFLICTING_POINT'
                 self._attempt_conflict = True
                 if type(point.sequence) is int:
-                    self._conflict_seq = point.sequence
+                    self._conflict_seqs.add(point.sequence)
                     self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
             elif payload.get('replay') and payload.get('plan_exact_replay') is True:
                 self._attempt_corroborated.add(point.sequence)
