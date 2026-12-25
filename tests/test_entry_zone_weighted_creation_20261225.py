@@ -107,6 +107,31 @@ def test_futures_plan_evidence_supported_with_individual_id_continuity():
                                     "plan_last_trade_id": 21})
     assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
     assert not owner.accepting_new
+    # Governed recovery: exact resync backfill contiguous from the stored
+    # tail clears the hold; a second gap re-arms it.
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
+    for seq, price, first in ((3, "1490", 14), (4, "1485", 16)):
+        owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": seq,
+                                        "venue_ts": 1_700_000_000_000 + seq,
+                                        "plan_price": price, "replay": True,
+                                        "plan_exact_replay": True,
+                                        "plan_first_trade_id": first,
+                                        "plan_last_trade_id": first + 1})
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
+                                    "plan_resync_through": 4})
+    assert owner.held_reason is None
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 5,
+                                    "venue_ts": 1_700_000_000_005,
+                                    "plan_price": "1480",
+                                    "plan_first_trade_id": 18,
+                                    "plan_last_trade_id": 19})
+    assert owner.accepting_new
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 6,
+                                    "venue_ts": 1_700_000_000_006,
+                                    "plan_price": "1475",
+                                    "plan_first_trade_id": 30,
+                                    "plan_last_trade_id": 31})
+    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
 
 
 def test_bot_preview_futures_weighted_three_legs_and_partial():

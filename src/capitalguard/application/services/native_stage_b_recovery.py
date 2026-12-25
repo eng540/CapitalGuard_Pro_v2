@@ -324,9 +324,20 @@ class BoundedLivePlanEvidence:
     def observe_point(self, market, payload):
         symbol = payload.get('symbol')
         key = market, symbol
-        if key != self.key or self.held_reason is not None:
+        if key != self.key:
             return
         ctrl = payload.get('control')
+        if self.held_reason is not None:
+            # Governed recovery only: a resync whose exact replay fills the
+            # contiguous sequence from the stored tail (agg sequence and
+            # individual trade ids) may clear the hold at resync_done.
+            # Anything else stays held, unproved, never guessed.
+            if ctrl in {'plan_connection_lost', 'resync_start', 'resync_done'}:
+                pass
+            elif payload.get('replay') and payload.get('plan_exact_replay') is True and not ctrl:
+                pass
+            else:
+                return
         if ctrl in {'plan_connection_lost', 'resync_start'}:
             self._recovering = bool(self._points)
             self._live_received = False
@@ -338,6 +349,7 @@ class BoundedLivePlanEvidence:
                     self.held_reason = 'PLAN_RECONNECT_PREFIX_UNPROVED'
                     return
                 self._recovering = False
+                self.held_reason = None  # exact contiguous backfill proved
             return
         if (ctrl in {'resync_start', 'unsubscribed', 'plan_connection_lost'}
                 or payload.get('window') or payload.get('venue_ts_end') is not None
