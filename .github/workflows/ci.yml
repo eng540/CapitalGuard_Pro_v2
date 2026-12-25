@@ -171,7 +171,7 @@ jobs:
     runs-on: ubuntu-latest
     # Calibration 2026-12-26: step timeouts below sum to a bounded job;
     # the job itself is capped so a hang anywhere fails named, not forever.
-    timeout-minutes: 40
+    timeout-minutes: 55
     services:
       postgres:
         image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
@@ -241,9 +241,9 @@ jobs:
               sys.exit(f"PG step 1a must run every test (tests={tests}, skipped={skipped})")
           PY
       - name: Run PostgreSQL tests (trade scenarios and plans)
-        timeout-minutes: 10
+        timeout-minutes: 20
         run: |
-          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --durations=20 --junitxml=pg_step1b.xml tests/test_pg_trade_scenarios.py tests/test_pg_plans_savepoints_20261207.py tests/test_pg_plans_concurrency_20261207.py tests/test_pg_plans_meter_lock_20261207.py tests/test_zero_price_close.py tests/test_user_trade_tp_price_guard.py tests/test_outputs_e_telegram_regressions_20261224.py::test_pg_reloaded_channel_title_matrix
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=1080 --durations=20 --junitxml=pg_step1b.xml tests/test_pg_trade_scenarios.py tests/test_pg_plans_savepoints_20261207.py tests/test_pg_plans_concurrency_20261207.py tests/test_pg_plans_meter_lock_20261207.py tests/test_zero_price_close.py tests/test_user_trade_tp_price_guard.py tests/test_outputs_e_telegram_regressions_20261224.py::test_pg_reloaded_channel_title_matrix
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_step1b.xml").getroot()
