@@ -971,9 +971,9 @@ def _face_plan_state(rec, plan):
         effect = data.get('plan_effect')
         if not isinstance(effect, dict):
             continue
+        held = None  # any later ordered effect proves recovery
         if effect.get('kind') == 'FILL' and type(effect.get('leg')) is int:
             filled.add(effect['leg'])
-            held = None  # ordered evidence recovered and wrote again
         for key in ('cancelled_entry_legs', 'canceled_entry_legs'):
             legs = data.get(key)
             if isinstance(legs, (list, tuple)):

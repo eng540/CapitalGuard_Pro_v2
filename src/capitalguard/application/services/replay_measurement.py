@@ -314,7 +314,7 @@ def measure(levels: Levels, events: Sequence[Any], candles: Iterable[Any] | None
                 'LONG' if sign > 0 else 'SHORT')
             planned_risk_pct = sum(w * abs(price - levels.stop) / price * 100
                                    for price, w in _entry_levels if w is not None)
-            r = pnl / planned_risk_pct if planned_risk_pct and not stop_wrong_side else None
+            r = pnl / planned_risk_pct if pnl is not None and planned_risk_pct and not stop_wrong_side else None
             return pnl, r, funded_share * weights, funded_share
         if _entry_levels and not entry_money_ok:
             return None, None, None, None

@@ -4046,11 +4046,17 @@ class LifecycleService:
                 or rec.status not in (RecommendationStatusEnum.PENDING,
                                       RecommendationStatusEnum.ACTIVE)):
             return False
-        for ev in (rec.events or []):
+        last_held_id = None
+        recovered = False
+        for ev in sorted(rec.events or [], key=lambda row: row.id or 0):
             data = ev.event_data or {}
             if (ev.event_type == 'PLAN_EVIDENCE_HELD' and data.get('revision') == revision
                     and data.get('reason') == reason):
-                return False
+                last_held_id, recovered = ev.id, False
+            elif last_held_id is not None and isinstance(data.get('plan_effect'), dict):
+                recovered = True  # ordered writing resumed; a fresh hold re-arms
+        if last_held_id is not None and not recovered:
+            return False
         from capitalguard.infrastructure.db.models import RecommendationEvent
         row = RecommendationEvent(
             recommendation_id=rec.id, event_type='PLAN_EVIDENCE_HELD',
@@ -4852,6 +4858,9 @@ class LifecycleService:
         for event in sorted(rec.events or [], key=lambda row: row.id):
             data = event.event_data or {}
             if 'plan_effect' not in data:
+                if event.event_type == 'PLAN_EVIDENCE_HELD' and data.get('mode') == 'NATIVE_PLAN' \
+                        and data.get('revision') == revision:
+                    continue  # tracking metadata, never an ordered effect
                 if event.event_type != 'CREATED_PENDING' and not (
                         event.event_type.startswith('TP') and event.event_type.endswith('_HIT') and data.get('mode') == 'NATIVE_PLAN'):
                     return None

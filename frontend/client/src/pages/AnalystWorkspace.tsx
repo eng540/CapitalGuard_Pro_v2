@@ -13,7 +13,7 @@ import { Dialog, DialogContent, DialogDescription, DialogTitle, DialogTrigger } 
 import { Button } from "@/components/ui/button";
 import { Input } from "@/components/ui/input";
 import { Textarea } from "@/components/ui/textarea";
-import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable, canonicalDecimalLiteral, canonicalShareLiteral } from "@/lib/financial-input";
+import { normalizeFinancialNumber, normalizeSymbol, declaredRemainderPercent, shareHundredths, shareLiteralIsStorable, canonicalDecimalLiteral, canonicalShareLiteral, compareDecimalLiterals } from "@/lib/financial-input";
 import { analystConfirmRejectionReason, analystValidationMessage } from "@/lib/analyst-validation-message";
 import { analystMarketQuoteRefreshDelay, analystVenueView, exactMarketPriceDelta, getAnalystTradeFlow, signedMarketReviewProblem, defaultSlippagePct, indicativeSlippageBand, priceInsideSlippageBand, validSlippagePct, type AnalystMarket, type AnalystOrderType, type AnalystSide } from "@/lib/analyst-trade-flow";
 import { trpc } from "@/lib/trpc";
@@ -397,12 +397,29 @@ export default function AnalystWorkspace() {
     newTargetPrice.current.focus();
     newTargetFocus.current = null;
   }, [targets.length]);
-  const stopInvalid = stopLoss !== '' && (!Number.isFinite(stopValue) || stopValue <= 0 || (Number.isFinite(reference) &&
-    (side === 'LONG' ? stopValue >= reference : stopValue <= reference)));
+  const planGeometryActive = orderType === "LIMIT" && entryMode !== "single";
+  const planLegPrices = !planGeometryActive ? [] : entryMode === "zone"
+    ? [canonicalDecimalLiteral(entry), canonicalDecimalLiteral(zoneTo)]
+    : entryRows.map(row => canonicalDecimalLiteral(row.price));
+  const planLegsExact = planLegPrices.length > 0 && planLegPrices.every((price): price is string => price !== null && price !== "0");
+  const exactBeyondLegs = (value: string, direction: "stop" | "target") => {
+    if (!planLegsExact) return null;
+    const comparisons = planLegPrices.map(leg => compareDecimalLiterals(value, leg!));
+    if (comparisons.some(cmp => cmp === null)) return null;
+    // LONG stop below every leg, target above every leg; SHORT mirrored.
+    const want = (side === "LONG") === (direction === "stop") ? -1 : 1;
+    return comparisons.every(cmp => cmp === want);
+  };
+  const stopInvalid = stopLoss !== '' && (planGeometryActive && !relativeStop && canonicalDecimalLiteral(stopLoss) !== null
+    ? exactBeyondLegs(stopLoss, "stop") !== true
+    : (!Number.isFinite(stopValue) || stopValue <= 0 || (Number.isFinite(reference) &&
+      (side === 'LONG' ? stopValue >= reference : stopValue <= reference))));
   const targetError = (index: number) => {
     const value = parsedTargets[index];
-    if ((targets[index].relative?.raw ?? targets[index].price) && (!Number.isFinite(value.price) || value.price <= 0 ||
-        (Number.isFinite(targetReference) && (side === 'LONG' ? value.price <= targetReference : value.price >= targetReference))))
+    if ((targets[index].relative?.raw ?? targets[index].price) && (planGeometryActive && !targets[index].relative && canonicalDecimalLiteral(targets[index].price) !== null
+        ? exactBeyondLegs(targets[index].price, "target") !== true
+        : (!Number.isFinite(value.price) || value.price <= 0 ||
+          (Number.isFinite(targetReference) && (side === 'LONG' ? value.price <= targetReference : value.price >= targetReference)))))
       return `هدف ${index + 1}: أدخل سعراً موجباً ${side === 'LONG' ? 'فوق' : 'تحت'} ${isMarket ? 'نطاق الانزلاق' : 'الدخول'}.`;
     if (targets[index].percent && (!Number.isFinite(value.percent) || value.percent < 0 || value.percent > 100))
       return `حصة هدف ${index + 1}: أدخل نسبة من 0 إلى 100%.`;

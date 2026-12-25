@@ -85,3 +85,17 @@ export function canonicalDecimalLiteral(value: string, maxDecimals = 24): string
 export function canonicalShareLiteral(value: string): string | null {
   return canonicalDecimalLiteral(value, 2);
 }
+
+/** Exact comparison of canonical decimal literals via BigInt scaling;
+ * never binary float geometry on signed levels. */
+export function compareDecimalLiterals(a: string, b: string): number | null {
+  const ca = canonicalDecimalLiteral(a), cb = canonicalDecimalLiteral(b);
+  if (ca === null || cb === null) return null;
+  const scale = (value: string, places: number) => {
+    const [whole, decimals = ""] = value.split(".");
+    return BigInt(whole + decimals.padEnd(places, "0"));
+  };
+  const places = Math.max(ca.split(".")[1]?.length ?? 0, cb.split(".")[1]?.length ?? 0);
+  const left = scale(ca, places), right = scale(cb, places);
+  return left < right ? -1 : left > right ? 1 : 0;
+}
