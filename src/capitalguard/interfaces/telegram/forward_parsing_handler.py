@@ -456,6 +456,8 @@ async def forwarded_photo_handler(update: Update, context: ContextTypes.DEFAULT_
                 log.error(f"Failed to re-hydrate JSON from AI service (Image) ({type(e).__name__}).")
                 final_error_message = "Failed to process valid response from AI."
                 hydrated_data = None
+        elif parsing_result_json.get("error_code") == "image_service_not_configured":
+            final_error_message = "خدمة تحليل الصور غير مهيأة حاليًا؛ لم تُقرأ الصورة."
         else:
             final_error_message = "Image analysis failed: the service reported an error."  # provider text is never shown, logged or stored
 

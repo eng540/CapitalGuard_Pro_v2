@@ -33,6 +33,7 @@ class ImageParsingService:
                 "ImageParsingService FATAL: AI_SERVICE_URL or TELEGRAM_BOT_TOKEN is not set."
             )
             self.base_ai_url = None
+            self.parse_image_url = None
         else:
             # Construct the URL for the new image parsing endpoint
             self.base_ai_url = AI_SERVICE_URL.rsplit('/', 1)[0]
@@ -64,7 +65,7 @@ class ImageParsingService:
         """Lab/eval only (design v5 Part 3): the ai-service /ai/chart_levels endpoint, which runs the
         chart-levels pass directly and is independent of CHART_READING_ENABLED. Read-only, same proxy rules."""
         if not self.base_ai_url:
-            return {"status": "error", "error_code": "image_service_not_configured", "error": "Image parsing service is not configured."}
+            return {"status": "error", "error_code": "image_service_not_configured", "error": "خدمة تحليل الصور غير مهيأة حاليًا؛ لم تُقرأ الصورة."}
         file_download_url = await self._get_telegram_file_url(file_id)
         if not file_download_url:
             return {"status": "error", "error_code": "telegram_file_unavailable", "error": "Failed to retrieve file from Telegram."}
@@ -85,7 +86,7 @@ class ImageParsingService:
     async def parse_image_from_file_id(self, user_db_id: int, file_id: str, caption: Optional[str] = None) -> Dict[str, Any]:
         """Main method: Proxies request to AI service."""
         if not self.parse_image_url:
-            return {"status": "error", "error_code": "image_service_not_configured", "error": "Image parsing service is not configured."}
+            return {"status": "error", "error_code": "image_service_not_configured", "error": "خدمة تحليل الصور غير مهيأة حاليًا؛ لم تُقرأ الصورة."}
 
         file_download_url = await self._get_telegram_file_url(file_id)
         if not file_download_url:
