@@ -43,12 +43,13 @@ def chart_plan(*, entry, stop, side, targets, events=(), entry_legs=None):
     """
     entry, stop = _number(entry), _number(stop)
 
-    def level(kind, price, number=None, share=None):
+    def level(kind, price, number=None, share=None, label=None):
         distance = price_return_pct(entry, price, side, strict=True) if entry is not None and price is not None else None
         ratio = (planned_reward_risk(entry, stop, price, side)
                  if kind == "target" and None not in (entry, stop, price) else None)
         return {
             "kind": kind, "number": number, "price": _display(price), "share_pct": _display(share),
+            "label": label,
             "distance_pct": _display(distance, places=6), "reward_risk": _display(ratio, places=4),
         }
 
@@ -56,13 +57,16 @@ def chart_plan(*, entry, stop, side, targets, events=(), entry_legs=None):
         # Signed zone/weighted terms: every leg is a chart level with its
         # stated share; a zone shows both edges. Never one scalar alone.
         levels = []
+        zone = len(entry_legs) == 1 and isinstance(entry_legs[0], dict) and entry_legs[0].get("price_to") is not None
         for index, leg in enumerate(entry_legs, 1):
             share = _number(leg.get("weight"), allow_zero=True) if isinstance(leg, dict) else None
+            share = share if share is not None and share <= 100 else None
             levels.append(level("entry", _number(leg.get("price")) if isinstance(leg, dict) else None,
-                                index, share if share is not None and share <= 100 else None))
+                                index, share,
+                                label="zone_edge_1" if zone else f"entry_leg_{index}"))
             price_to = _number(leg.get("price_to")) if isinstance(leg, dict) else None
             if price_to is not None:
-                levels.append(level("entry", price_to, index, share if share is not None and share <= 100 else None))
+                levels.append(level("entry", price_to, index, share, label="zone_edge_2"))
         levels.append(level("stop", stop))
     else:
         levels = [level("entry", entry), level("stop", stop)]

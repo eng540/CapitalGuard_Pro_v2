@@ -71,6 +71,7 @@ const analystRecommendationInput = z.object({
   reviewedMarketEntry: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
   marketSlippagePct: z.string().regex(/^[0-9]{1,2}(?:\.[0-9]{1,6})?$/).optional(),
   stopLoss: z.number().positive(),
+  stopLossExact: z.string().regex(/^[0-9]{1,24}(?:\.[0-9]{1,24})?$/).optional(),
   targetsRaw: z.string().trim().min(1).max(1_000),
   notes: z.string().max(2_000).optional(),
   leverage: z.string().trim().max(16).optional(),

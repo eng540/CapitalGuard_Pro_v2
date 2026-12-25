@@ -4052,11 +4052,32 @@ class LifecycleService:
                     and data.get('reason') == reason):
                 return False
         from capitalguard.infrastructure.db.models import RecommendationEvent
-        session.add(RecommendationEvent(
+        row = RecommendationEvent(
             recommendation_id=rec.id, event_type='PLAN_EVIDENCE_HELD',
             event_data={'mode': 'NATIVE_PLAN', 'revision': revision, 'reason': reason,
-                        'action_ar': 'تتبع مرتب موقوف بلا تخمين؛ يلزم تدخل المحلل أو عودة دليل متصل'}))
+                        'action_ar': 'تتبع مرتب موقوف بلا تخمين؛ يلزم تدخل المحلل أو عودة دليل متصل'})
+        session.add(row)
         session.flush()
+        # Visible where the recommendation already lives: reply + card
+        # update on published channels, and a direct analyst notice.
+        if self.outbox_service is not None:
+            channels = [msg.telegram_channel_id
+                        for msg in self.repo.get_published_messages(session, rec.id)]
+            if channels:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, channels, 'REPLY', f'plan-event:{row.id}',
+                    payload={'plan_event_id': row.id})
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, channels, 'UPDATE', f'plan-held:{row.id}')
+            analyst_chat = (session.query(User.telegram_user_id)
+                            .join(Recommendation, Recommendation.analyst_id == User.id)
+                            .filter(Recommendation.id == rec.id).scalar())
+            if type(analyst_chat) is int and analyst_chat > 0:
+                self.outbox_service.enqueue_operation(
+                    session, rec.id, [analyst_chat], 'FOLLOWER_NOTICE',
+                    f'analyst:plan-event:{row.id}',
+                    payload={'plan_event_id': row.id, 'notice_event_seq': row.id,
+                             'supersede_scope': f'analyst:{rec.id}'})
         return True
 
     def bind_live_plan_fence(self, session, item_id, revision, owner):

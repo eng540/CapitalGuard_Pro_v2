@@ -585,7 +585,16 @@ class PublicationOutboxService:
         row = session.query(RecommendationEvent).filter_by(id=event_id, recommendation_id=recommendation_id).one_or_none()
         data = row.event_data if row is not None else None
         if (not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN'
-                or data.get('revision') != revision or not isinstance(data.get('plan_effect'), dict)):
+                or data.get('revision') != revision):
+            return None
+        if row.event_type == 'PLAN_EVIDENCE_HELD':
+            identity = session.query(Recommendation.asset, Recommendation.side).filter(
+                Recommendation.id == recommendation_id).one_or_none()
+            asset, side = identity if identity else (None, None)
+            return event_line('⏸️', asset, side,
+                              'توقف التتبع المرتب: الدليل غير متصل ولا يُخمَّن ترتيب؛ '
+                              'يلزم تدخل المحلل أو عودة دليل متصل')
+        if not isinstance(data.get('plan_effect'), dict):
             return None
         effect = data['plan_effect']
         position = effect.get('position')

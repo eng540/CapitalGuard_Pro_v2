@@ -961,7 +961,8 @@ def _face_plan_state(rec, plan):
     for event in _face_events(rec):
         data = _get_attr(event, 'event_data')
         if str(_get_attr(event, 'event_type') or '') == 'PLAN_EVIDENCE_HELD' and isinstance(data, dict):
-            held = data.get('reason') or held
+            if revision is None or data.get('revision') == revision:
+                held = data.get('reason') or held
             continue
         if not isinstance(data, dict) or data.get('mode') != 'NATIVE_PLAN':
             continue
@@ -972,6 +973,7 @@ def _face_plan_state(rec, plan):
             continue
         if effect.get('kind') == 'FILL' and type(effect.get('leg')) is int:
             filled.add(effect['leg'])
+            held = None  # ordered evidence recovered and wrote again
         for key in ('cancelled_entry_legs', 'canceled_entry_legs'):
             legs = data.get(key)
             if isinstance(legs, (list, tuple)):
@@ -1256,12 +1258,16 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             cancelled_share = sum((plan.legs[i].share or Decimal(0)) for i in _cancelled
                                   if 0 <= i < len(plan.legs))
             unallocated = Decimal(100) - planned if planned is not None else Decimal(0)
+            pending_share = sum((leg.share or Decimal(0)) for i, leg in enumerate(plan.legs)
+                                if i not in filled and i not in _cancelled)
             parts = [f'Funded {_face_share_text(_funded)}']
+            if pending_share:
+                parts.append(f'Pending {_face_share_text(pending_share)}')
             if cancelled_share:
                 parts.append(f'Cancelled {_face_share_text(cancelled_share)}')
             if unallocated:
                 parts.append(f'Unallocated {_face_share_text(unallocated)}')
-            if not cancelled_share and not unallocated:
+            if not cancelled_share and not unallocated and not pending_share:
                 parts.append(f'Unfunded {_face_share_text(Decimal(100) - _funded)}')
             lines.append('│ 💼 ' + ' · '.join(parts) + ' of planned capital')
         elif planned is not None and planned < 100:

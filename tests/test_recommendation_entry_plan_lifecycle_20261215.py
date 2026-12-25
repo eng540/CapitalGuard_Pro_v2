@@ -283,7 +283,7 @@ async def test_verified_point_series_flows_through_existing_cut_and_locked_write
     assert await service.stage_native_stage_b(db, rec_id, **request)
     db.commit()
     row = db.get(Recommendation, rec_id)
-    assert recorded_recommendation_result(row) == (True, D('-17.9487'))
+    assert recorded_recommendation_result(row) == (True, D('-17.8947'))  # per-leg planned basis
     assert [ev.event_type for ev in row.events] == ['CREATED_PENDING', 'ACTIVATED', 'ENTRY_LEG_FILLED', 'FINAL_CLOSE']
     assert not await service.stage_native_stage_b(db, rec_id, **request)
 
@@ -676,7 +676,7 @@ async def test_real_review_creation_commits_venue_cut_then_existing_writer_for_l
     db.commit()
     projected = creator.repo._to_entity_from_user_trade(follower)
     card = await build_trade_card_text(projected, 'CapitalGuardTest', raise_on_error=True)
-    assert 'متابعة خطة المصدر' in card and 'العائد السعري الموزون' in card and '-18.97%' in card
+    assert 'متابعة خطة المصدر' in card and 'العائد السعري الموزون' in card and '-18.92%' in card
     assert '97.5' in card and '100%' in card
     deliveries = db.query(PublicationDelivery).filter_by(recommendation_id=rec_id, operation='UPDATE').all()
     assert [entry.telegram_channel_id for entry in deliveries] == [-1025]

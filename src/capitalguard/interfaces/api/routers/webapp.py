@@ -127,7 +127,7 @@ class WebAppSignal(BaseModel):
     reviewed_market_entry: str | None = None
     market_entry_band: MarketEntryBand | None = None  # deprecated; rejected rather than silently reinterpreted
     market_slippage_pct: str | None = None
-    stop_loss: float
+    stop_loss: Decimal
     targets_raw: str
     notes: Optional[str] = None
     valid_until: Optional[str] = None  # analyst pending validity, ISO with timezone

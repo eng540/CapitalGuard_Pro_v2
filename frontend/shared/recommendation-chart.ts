@@ -25,6 +25,7 @@ export type RecommendationChartLevel = {
   number: number | null;
   price: string | null;
   share_pct: string | null;
+  label?: string | null;
   distance_pct: string | null;
   reward_risk: string | null;
 };

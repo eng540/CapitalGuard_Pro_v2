@@ -415,7 +415,14 @@ export default function AnalystWorkspace() {
     ? { mode: "zone" as const, price: canonicalDecimalLiteral(entry) ?? "", priceTo: canonicalDecimalLiteral(zoneTo) ?? "" }
     : { mode: "weighted" as const, rows: entryRows.map(row => ({ price: canonicalDecimalLiteral(row.price) ?? "", share: row.share.trim() ? canonicalShareLiteral(row.share) : null })) };
   const entryShareHundredths = entryRows.reduce((sum, row) => sum + (shareHundredths(row.share) ?? 0), 0);
-  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), ...(entryPlan ? { entryPlan } : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(planActive && entryMode === "weighted" ? entryRows[0]?.price ?? "" : entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
+  const planExactStop = planActive && !relativeStop ? canonicalDecimalLiteral(stopLoss) : null;
+  const planExactTargets = planActive && targets.every(target => !target.relative && canonicalDecimalLiteral(target.price) !== null
+    && (!target.percent.trim() || canonicalShareLiteral(target.percent) !== null))
+    ? targets.map(target => target.percent.trim()
+        ? `${canonicalDecimalLiteral(target.price)}@${canonicalShareLiteral(target.percent)}`
+        : `${canonicalDecimalLiteral(target.price)}`).join(" ")
+    : null;
+  const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), ...(entryPlan ? { entryPlan } : {}), ...(planExactStop ? { stopLossExact: planExactStop } : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(planActive && entryMode === "weighted" ? entryRows[0]?.price ?? "" : entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: planExactTargets ?? parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid
     : planActive && entryMode === "zone"
       ? [entry, zoneTo].every(value => { const c = canonicalDecimalLiteral(value); return c !== null && c !== "0"; })
@@ -424,7 +431,7 @@ export default function AnalystWorkspace() {
       ? entryRows.length >= 2 && entryRows.every(row => { const c = canonicalDecimalLiteral(row.price); const sh = canonicalShareLiteral(row.share); return c !== null && c !== "0" && sh !== null && sh !== "0"; })
         && entryShareHundredths <= 10000 && entryShareHundredths > 0 && new Set(entryRows.map(row => canonicalDecimalLiteral(row.price))).size === entryRows.length
     : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
-  const canPreview = symbol.length >= 3 && entryIsValid && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
+  const canPreview = symbol.length >= 3 && entryIsValid && (!planActive || (planExactStop !== null && planExactStop !== "0" && planExactTargets !== null)) && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {
