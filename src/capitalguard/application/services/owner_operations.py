@@ -604,10 +604,13 @@ def _latest_stream_price_line(latest_quote, now: datetime) -> str:
     age = max(0, int((now - observed).total_seconds()))
     price_text = f"{price:,.2f}" if isinstance(price, (int, float)) else str(price)
     try:
-        from decimal import Decimal
+        from decimal import Decimal, InvalidOperation
         price_text = f"{Decimal(str(price)):,.2f}".rstrip('0').rstrip('.')
-    except Exception:
-        pass
+    except (InvalidOperation, ValueError, ArithmeticError) as exc:
+        # Declared fallback: keep the plain price text above; a malformed
+        # retained tick must not break the ops face, but is never silent.
+        log.warning("ops last stream price format fallback for %s: %s",
+                    symbol, type(exc).__name__)
     return (f"آخر سعر بث: {escape(str(symbol))} {price_text} · "
             f"المصدر: {price_source_label(getattr(quote, 'source', None), getattr(quote, 'market', None))} · "
             f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن · قبل {age} ثانية.")

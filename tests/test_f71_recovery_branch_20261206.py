@@ -783,7 +783,7 @@ async def test_dispatcher_confirm_validation_failure_stays_live_then_retry(
     async with tg.app:
         sent = await _press(tg, "fwd_parse:cf:activate")
         _one_answer(sent, alert=False)
-        assert any("LONG SL must be &lt; Entry." in p["text"]  # HTML-escaped
+        assert any("ضع وقف LONG تحت سعر الدخول." in p["text"]  # Arabic face, HTML card
                    for p in _payloads(sent, "editMessageText"))
         fake.create_trade_from_forwarding_async.assert_not_awaited()
         assert fh.CURRENT_EDIT_DATA_KEY in _user_data(tg)
