@@ -102,6 +102,7 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<b>التشغيل</b>\n"
         "<code>/ops_status</code> — حالة إسقاط كل قناة وعدد تعايش الإحالات وقياس المزود\n"
         "<code>/owner_record</code> — السجل الداخلي الكامل (أحداث ونصوص محذوفة ومحاولات فاشلة وعبث بسياقه)\n"
+        "<code>/ops_drill</code> — تمرين قبول الإنذار التشغيلي (حقن فشل مصمم قابل للعكس)\n"
         "<code>/backup</code> — إنشاء وإرسال نسخة احتياطية\n"
         "إرسال ملف <code>.sql</code> أو <code>.sql.gz</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
         "<b>السلامة</b>\n"
@@ -1514,6 +1515,58 @@ async def owner_record_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_html(text)
 
 
+async def ops_drill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner-only G acceptance drill: inject a designed, reversible
+    operational failure (accumulated/stuck/price_stream) or clean it up.
+    The real sweep then alarms through the normal pipeline, labelled as
+    a drill; no recommendation or financial data is created."""
+    if not _is_admin_private_user(update):
+        if update.message:
+            await update.message.reply_html(pf.admin_only_refusal())
+        return
+    import asyncio
+    from capitalguard.application.services.owner_operations import (
+        DRILL_KINDS, inject_drill, sweep, wake_outbox)
+    from capitalguard.infrastructure.db.uow import session_scope
+    kind = str(context.args[0]).strip().lower() if context.args else ""
+    if kind not in DRILL_KINDS:
+        await update.message.reply_html(
+            "تمرين قبول الإنذار التشغيلي — اختر نوعاً واحداً:\n"
+            "• <code>/ops_drill accumulated</code> إسقاط متراكم تجاوز حد مساره\n"
+            "• <code>/ops_drill stuck</code> أقدم عنصر طابور عالق بلا تقدم\n"
+            "• <code>/ops_drill price_stream</code> تعطل بث السعر\n"
+            "• <code>/ops_drill cleanup</code> إزالة أثر التمرين\n"
+            "الإنذار يصلك هنا موسوماً تمريناً، ولا تُنشأ توصية ولا بيانات مالية.")
+        return
+    def _run():
+        with session_scope() as s:
+            result = inject_drill(s, kind)
+            swept = sweep(s) if result.get("ok") and kind != "cleanup" else None
+            return result, swept
+    try:
+        result, swept = await asyncio.to_thread(_run)
+        wake_outbox()  # after commit: first alarm picked up now
+    except Exception as exc:
+        log.warning("ops_drill failed: %s", type(exc).__name__)
+        await update.message.reply_html(
+            "تعذّر تنفيذ تمرين القبول؛ لم يُحقن شيء، أعد المحاولة لاحقاً.")
+        return
+    if not result.get("ok"):
+        await update.message.reply_html(
+            "تعذّر تنفيذ تمرين القبول؛ تحقق من إعداد محادثة المالك ثم أعد المحاولة.")
+        return
+    if kind == "cleanup":
+        await update.message.reply_html(
+            f"أُزيل أثر التمرين ({result.get('cleaned', 0)} صف حقن)؛ "
+            "سجل الإنذار الموسوم تمريناً باقٍ كما هو.")
+        return
+    await update.message.reply_html(
+        "حُقن فشل التمرين المصمم وجرى المسح التشغيلي؛ "
+        "الإنذار العربي الموسوم تمريناً يصلك هنا فوراً، "
+        "والتكرار المتميز داخل الساعة يُجمع لا يُغرقك. "
+        "لإزالة الأثر: <code>/ops_drill cleanup</code>")
+
+
 async def _owner_ops_sweep_job(context) -> None:
     """Scheduled ops sweep: immediate alarms, hourly grouping, periodic summary."""
     import asyncio
@@ -1530,7 +1583,7 @@ async def _owner_ops_sweep_job(context) -> None:
 
 
 ADMIN_COMMAND_NAMES = (
-    "admin", "ops_status", "owner_record", "close_stale_recommendations", "ops_counters", "active_users",
+    "admin", "ops_status", "owner_record", "ops_drill", "close_stale_recommendations", "ops_counters", "active_users",
     "watch_items", "protection_counts", "db_defaults", "verify_gap",
     "verify_sample", "golden_replay_audit", "golden_replay_mae",
     "extracteval", "charteval", "grantaccess", "makeanalyst", "revokeaccess",
@@ -1558,6 +1611,7 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("admin", admin_panel_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_status", ops_status_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("owner_record", owner_record_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("ops_drill", ops_drill_cmd, filters=admin_filter))
     _jq = getattr(app, "job_queue", None)
     if _jq is not None:
         _jq.run_repeating(_owner_ops_sweep_job, interval=60, first=30,
