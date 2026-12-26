@@ -27,17 +27,21 @@ def test_shadow_record_model_info_none_when_service_gives_none():
 def test_http_call_sends_ai_only_only_when_asked(monkeypatch):
     import httpx
     sent = []
+    sent_headers = []
 
     class C:
         async def __aenter__(self): return self
         async def __aexit__(self, *a): return False
-        async def post(self, url, json=None, timeout=None):
+        async def post(self, url, json=None, timeout=None, headers=None, **kwargs):
             sent.append(json)
+            sent_headers.append(headers)
             return httpx.Response(200, json={"status": "error"})
+    monkeypatch.setenv("AI_SERVICE_SHARED_SECRET", "test-shared-secret-shadow-model-20261227")
     monkeypatch.setattr(httpx, "AsyncClient", lambda: C())
     asyncio.run(rt.make_http_ai_call("http://x", 1)("hello world"))
     asyncio.run(rt.make_http_ai_call("http://x", 1, ai_only=True)("hello world"))
     assert "ai_only" not in sent[0] and sent[1]["ai_only"] is True
+    assert sent_headers == [{"X-AI-Service-Key": "test-shared-secret-shadow-model-20261227"}] * 2
 
 
 
