@@ -581,6 +581,36 @@ def _pack_lines(lines, *, budget: int = 2800) -> list[list[str]]:
     return pages
 
 
+def _number_face(value, *, max_len: int = 18) -> str:
+    """Bounded rendered number: normal values verbatim, monster
+    magnitudes compressed with a declared ellipsis so no single
+    count can push the owner face past Telegram's 4096 limit."""
+    if isinstance(value, bool) or not isinstance(value, (int, float)):
+        return str(value)
+    if isinstance(value, float) and (
+            value != value or value in (float("inf"), float("-inf"))):
+        return "غير متاح"
+    if isinstance(value, int) and abs(value) >= 10 ** (max_len - 1):
+        # Compare before converting: str() of a >4300-digit int raises.
+        bound = 10 ** (max_len - 1) - 1
+        return f">{bound}…" if value > 0 else f"<-{bound}…"
+    text = str(value)
+    return text if len(text) <= max_len else text[:max_len - 1] + "…"
+
+
+def _seconds_face(value) -> str:
+    """Bounded whole-seconds face; non-finite ages are unavailable,
+    never an int(inf) crash or a 300-digit rendering."""
+    if not isinstance(value, (int, float)) or isinstance(value, bool):
+        return "غير متاح"
+    if value != value or value in (float("inf"), float("-inf")):
+        return "غير متاح"
+    if abs(value) >= 10 ** 15:
+        return ("أكثر من 1000000000000000" if value > 0
+                else "أقل من -1000000000000000")
+    return str(int(value))
+
+
 def _title_face(title) -> str:
     # Cap the RENDERED (escaped) length: a title of bare "&" characters
     # would otherwise expand five-fold past any page budget.
@@ -709,7 +739,7 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
     lines = []
     watched = feed.get("watched_keys") or []
     triggers = feed.get("active_trigger_count")
-    trigger_face = triggers if type(triggers) is int else "غير متاح"
+    trigger_face = _number_face(triggers) if type(triggers) is int else "غير متاح"
     lines.append(f"الرموز المراقبة: {len(watched)} ({_feed_names(watched, cap=name_cap, char_budget=name_budget)}) · "
                  f"محفزات نشطة: {trigger_face}.")
     degraded = feed.get("degraded_symbols") or []
@@ -720,12 +750,24 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
     else:
         lines.append("الرموز المتدهورة: لا شيء.")
     blind = feed.get("feed_blind")
+    blind_state = feed.get("feed_blind_state")
     uptime = feed.get("uptime_seconds")
-    uptime_face = (f"عمر العملية {int(uptime)} ثانية"
+    uptime_face = (f"عمر العملية {_seconds_face(uptime)} ثانية"
                    if isinstance(uptime, (int, float)) else "عمر العملية غير متاح")
-    if blind is True:
-        lines.append("عمى البث: نعم — محفزات نشطة بلا أي تيك موجه في هذه "
-                     f"العملية بعد مهلة البدء والتأكيد ({uptime_face}).")
+    if blind is True or blind_state == "confirmed":
+        lines.append("عمى البث: نعم — عمى مؤكد: محفزات نشطة بلا أي تيك موجه "
+                     "في هذه العملية بعد مهلة البدء واكتمال تأكيد "
+                     f"60 ثانية منذ أقدم محفز نشط ({uptime_face}).")
+    elif blind_state == "early_warning":
+        remaining = feed.get("feed_blind_confirm_remaining_seconds")
+        remaining_face = (
+            f"يكتمل التأكيد بعد {_seconds_face(remaining)} ثانية إن استمر"
+            if isinstance(remaining, (int, float))
+            else "طابع إضافة أقدم محفز غير متاح فلا يُثبت اكتمال التأكيد")
+        lines.append("عمى البث: إنذار مبكر — ليس عمى مؤكداً بعد: محفزات "
+                     "نشطة بلا أي تيك موجه، ولم يكتمل تأكيد 60 ثانية "
+                     "منذ أقدم محفز نشط (نفس مرجع /ready)؛ "
+                     f"{remaining_face} ({uptime_face}).")
     elif blind is False:
         lines.append(f"عمى البث: لا ({uptime_face}).")
     else:
@@ -733,7 +775,7 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                      f"بلا طابع بدء ({uptime_face})؛ لا تيك موجه حتى الآن.")
     tick_age = feed.get("last_tick_age_seconds")
     if isinstance(tick_age, (int, float)):
-        lines.append(f"عمر آخر تيك موجه: {int(tick_age)} ثانية.")
+        lines.append(f"عمر آخر تيك موجه: {_seconds_face(tick_age)} ثانية.")
     else:
         lines.append("عمر آخر تيك موجه: لا تيك موجه في هذه العملية بعد.")
     streamer = feed.get("streamer")
@@ -784,7 +826,7 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
         rejection = client.get("last_subscription_rejection")
         if isinstance(rejection, Mapping):
             venue_code = rejection.get("venue_code")
-            code_face = (f"رمز المنصة {venue_code}"
+            code_face = (f"رمز المنصة {_number_face(venue_code)}"
                          if type(venue_code) is int else "رمز المنصة غير متاح")
             proof_face += (f"؛ آخر رفض اشتراك: {code_face} لـ "
                            f"{_feed_names(rejection.get('symbols'), cap=name_cap, char_budget=name_budget)} · "
@@ -799,7 +841,7 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
         failures = client.get("backfill_failures") or {}
         failure_face = ""
         if isinstance(failures, Mapping) and failures:
-            entries = [f"{escape(str(sym))} ×{count}"
+            entries = [f"{escape(str(sym))} ×{_number_face(count)}"
                        for sym, count in failures.items()
                        if _FEED_NAME_RE.match(str(sym))
                        and type(count) is int]
@@ -855,14 +897,16 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
     if not all_rows:
         channel_lines.append("لا قنوات مرتبطة بعد.")
     for row in all_rows:
-        parts = [f"قناة «{_title_face(row['title'])}»: وصل {row['sent']}"]
+        parts = [f"قناة «{_title_face(row['title'])}»: وصل {_number_face(row['sent'])}"]
         if row["pending"] or row["retry"] or row["processing"]:
-            parts.append(f"قيد التسليم {row['pending'] + row['retry'] + row['processing']}")
+            parts.append("قيد التسليم " + _number_face(
+                row['pending'] + row['retry'] + row['processing']))
         if row["failed"]:
-            parts.append(f"تعذر نهائياً {row['failed']}")
+            parts.append(f"تعذر نهائياً {_number_face(row['failed'])}")
         if row.get("failed_retryable"):
-            parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
-        parts.append(f"إحالات متعايشة {row['coexisting_references']}")
+            parts.append(
+                f"فشل قابل لإعادة المحاولة {_number_face(row['failed_retryable'])}")
+        parts.append(f"إحالات متعايشة {_number_face(row['coexisting_references'])}")
         channel_lines.append(" · ".join(parts))
     usage = provider_usage_summary(session)
     scope = usage["scope_batches"]
@@ -870,57 +914,103 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
         provider_line = f"قياس المزود: {usage['unavailable_reason']}."
     elif usage["complete"]:
         currency = escape(str(usage["currency"] or "")[:12])
-        provider_line = (f"قياس المزود في أحدث {scope} دفعة تدقيق: {usage['provider_calls']} استدعاء · "
-                         f"{usage['provider_tokens']} رمز · الكلفة {usage['cost']} {currency}.".replace(" .", "."))
+        provider_line = (f"قياس المزود في أحدث {_number_face(scope)} دفعة تدقيق: {_number_face(usage['provider_calls'])} استدعاء · "
+                         f"{_number_face(usage['provider_tokens'])} رمز · الكلفة {_number_face(usage['cost'])} {currency}.".replace(" .", "."))
     else:
         partial_bits = []
         labels = {"provider_calls": "استدعاء", "provider_tokens": "رمز", "provider_cost": "كلفة"}
         for field, info in usage["partial"].items():
-            partial_bits.append(f"{labels[field]} مقاس جزئياً {info['sum']} في "
-                                f"{info['measured_batches']} من {scope} دفعة")
+            partial_bits.append(f"{labels[field]} مقاس جزئياً {_number_face(info['sum'])} في "
+                                f"{_number_face(info['measured_batches'])} من {_number_face(scope)} دفعة")
         for currency, info in usage.get("partial_cost_by_currency", {}).items():
-            partial_bits.append(f"كلفة مقاسة جزئياً {info['sum']} "
+            partial_bits.append(f"كلفة مقاسة جزئياً {_number_face(info['sum'])} "
                                 f"{escape(str(currency)[:12])} في "
-                                f"{info['measured_batches']} من {scope} دفعة")
+                                f"{_number_face(info['measured_batches'])} من {_number_face(scope)} دفعة")
         if len(partial_bits) > 4:
             hidden = len(partial_bits) - 4
             partial_bits = partial_bits[:4] + [f"و{hidden} قياساً جزئياً آخر"]
         detail = " · ".join(partial_bits) if partial_bits else "لا قياس مكتمل"
-        provider_line = (f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
+        provider_line = (f"قياس المزود في أحدث {_number_face(scope)} دفعة تدقيق: {detail}؛ "
                          f"لا مجموع كامل ({usage['unavailable_reason']}).")
-    # Whole-face bound (Telegram 4096): the channel page budget is what
-    # remains after the measured fixed tail — never a floor that lets
-    # the feed block overflow the message (reviewer case 2026-12-26:
-    # ten 20-char symbols per market reached 4,164 before the last
-    # error line).  3750 leaves room for the appended handler-failure
-    # line (capped at 240) and the periodic-summary wrapper.  If the
-    # tail still crowds the page, the feed lists compact further with
-    # declared remainders instead of truncating the diagnosis layers.
+    # Whole-face bound (Telegram 4096): the channel page budget is
+    # exactly what remains after the measured fixed tail — NO floor.
+    # The old max(260, channel_budget) floor let a compressed tail
+    # larger than text_budget-150-260 push the whole face past 4096
+    # again (reviewer case 2026-12-26).  3750 leaves room for the
+    # appended handler-failure line (capped at ~240) and the
+    # periodic-summary wrapper.  Degradation is declared, in order:
+    # feed lists compact with declared remainders; if the tail still
+    # leaves no room for even one channel line, channel detail is
+    # omitted from this face with its count declared (never silently,
+    # never deleted from the record); provider/latest-price detail
+    # then compress to declared short forms; a final hard cap with a
+    # declared marker makes exceeding the budget impossible in any
+    # case, while the critical diagnosis layers (watched/degraded/
+    # blind/tick age + WS/subscription/backfill of the shown client,
+    # hidden clients counted) survive every realistic compression
+    # because every numeric/name face inside them is bounded.
     text_budget = 3750
+    latest_line = _latest_stream_price_line(latest_quote, now)
     feed_lines = []
     tail: list[str] = []
     channel_budget = 0
     for name_cap, name_budget, max_clients in (
-            (4, 120, 4), (2, 64, 2), (1, 44, 2), (0, 0, 1)):
+            (4, 120, 4), (2, 64, 2), (1, 44, 2), (0, 0, 2), (0, 0, 1)):
         feed_lines = feed_diagnosis_lines(
             feed_diagnosis, name_cap=name_cap, name_budget=name_budget,
             max_clients=max_clients)
-        tail = [provider_line, _latest_stream_price_line(latest_quote, now),
+        tail = [provider_line, latest_line,
                 *feed_lines, f"آخر قراءة {_aden(now)}."]
         tail_size = sum(len(line) + 1 for line in tail)
         # Reserve: header, next-page line, joining newlines.
         channel_budget = text_budget - tail_size - 150
         if channel_budget >= 320:
             break
-    packed = _pack_lines(
-        channel_lines, budget=min(2800, max(260, channel_budget)))
-    pages = len(packed)
-    page = min(max(1, page), pages)
-    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
-    lines.extend(tail)
-    if page < pages:
-        lines.append(f"الصفحة التالية: /ops_status {page + 1}")
-    return "\n".join(lines)
+    if channel_budget >= 320:
+        packed = _pack_lines(
+            channel_lines, budget=min(2800, channel_budget))
+        pages = len(packed)
+        page = min(max(1, page), pages)
+        lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] \
+            + packed[page - 1]
+        lines.extend(tail)
+        if page < pages:
+            lines.append(f"الصفحة التالية: /ops_status {page + 1}")
+    else:
+        # Declared omission: the diagnosis tail owns the face; the
+        # channel count stays named and nothing is deleted.
+        lines = ["<b>حالة التشغيل والإسقاط</b> — صفحة 1 من 1",
+                 f"قنوات الإسقاط: {_number_face(len(all_rows))} قناة؛ "
+                 "حُذفت تفاصيلها من هذه الواجهة مؤقتاً لضغط تشخيص "
+                 "البث ضمن حد تيليجرام (حذف معلن من العرض فقط، "
+                 "لا من السجل)."]
+        lines.extend(tail)
+    text = "\n".join(lines)
+    if len(text) > text_budget:
+        # Declared compression of the non-critical tail detail; the
+        # diagnosis layers are re-rendered at maximum compression.
+        feed_lines = feed_diagnosis_lines(
+            feed_diagnosis, name_cap=0, name_budget=0, max_clients=1)
+        lines = ["<b>حالة التشغيل والإسقاط</b> — صفحة 1 من 1",
+                 f"قنوات الإسقاط: {_number_face(len(all_rows))} قناة؛ "
+                 "حُذفت تفاصيلها من هذه الواجهة مؤقتاً لضغط تشخيص "
+                 "البث ضمن حد تيليجرام (حذف معلن من العرض فقط، "
+                 "لا من السجل).",
+                 "قياس المزود: مختصر لحد تيليجرام؛ تفاصيله محذوفة من "
+                 "هذه الواجهة (حذف معلن).",
+                 "آخر سعر بث: مختصر لحد تيليجرام؛ تفاصيله محذوفة من "
+                 "هذه الواجهة (حذف معلن).",
+                 *feed_lines, f"آخر قراءة {_aden(now)}."]
+        text = "\n".join(lines)
+    if len(text) > text_budget:
+        # Final hard cap, declared: unreachable once every face above
+        # is bounded, but it makes exceeding 4096 impossible in ANY
+        # case (e.g. a future tail line without its own bound).  The
+        # cut lands after the header/diagnosis starts, never inside
+        # the <b> header markup.
+        marker = "\n…حُذف باقي العرض لحد تيليجرام (حذف معلن)."
+        text = text[:text_budget - len(marker)] + marker
+    return text
 
 
 def _record_entries(session) -> list[str]:

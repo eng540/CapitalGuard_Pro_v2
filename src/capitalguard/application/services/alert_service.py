@@ -654,12 +654,22 @@ class AlertService:
         """Owner-only feed diagnosis snapshot (plain copied data).
 
         Names the watched trigger keys, degraded symbols, whether the
-        feed is blind (active triggers but no routed tick in this
-        process past the startup grace + confirmation bound), the age
-        of the last routed tick, and each venue client's connection /
-        subscription-proof / backfill state. Anything whose source is
-        absent is None (declared unavailable by the renderer), never
-        invented. Read-only: mutates nothing.
+        feed is blind, the age of the last routed tick, and each venue
+        client's connection / subscription-proof / backfill state.
+        Anything whose source is absent is None (declared unavailable
+        by the renderer), never invented. Read-only: mutates nothing.
+
+        Blindness uses the SAME reference as /ready
+        (interfaces.api.main._alert_feed_blind): the startup grace
+        from process start AND the confirmation window held
+        continuously. /ready measures the confirmation window from
+        its first observation of the condition; here the oldest
+        active trigger's load stamp is that reference, so a trigger
+        added just now to a long-running tickless process is an
+        early warning, never confirmed blindness, until the window
+        completes — the owner face and /ready cannot contradict.
+        ``feed_blind`` is True only for confirmed blindness;
+        ``feed_blind_state`` names early_warning / undecided / no.
         """
         now = time.monotonic()
         started = getattr(self, "_started_mono", None)
@@ -668,15 +678,52 @@ class AlertService:
         watched_keys = sorted(k for k, v in list(triggers.items()) if v)
         trigger_count = sum(len(v) for v in list(triggers.values()) if v)
         symbol_ages = self.symbol_tick_ages()
+        # Oldest load stamp among the ACTIVE triggers: the moment the
+        # current tickless-with-triggers condition provably began (a
+        # rebuild preserves original stamps; an edit never restamps).
+        loaded = getattr(self, "_trigger_loaded", None) or {}
+        stamps = []
+        for rows in list(triggers.values()):
+            for row in rows or []:
+                if not isinstance(row, dict):
+                    continue
+                stamp = loaded.get((row.get("item_type"), row.get("id")))
+                if (isinstance(stamp, (tuple, list)) and len(stamp) >= 3
+                        and isinstance(stamp[2], (int, float))):
+                    stamps.append(float(stamp[2]))
+        oldest_trigger_age = (now - min(stamps)) if stamps else None
+        confirm_remaining: Optional[float] = None
         if trigger_count <= 0 or symbol_ages:
             blind: Optional[bool] = False
+            blind_state = "no"
         elif uptime is None:
             blind = None  # no start stamp: blindness cannot be judged
-        elif uptime >= (self._FEED_BLIND_GRACE_SECONDS
-                        + self._FEED_BLIND_CONFIRM_SECONDS):
-            blind = True
+            blind_state = "undecided"
+        elif uptime < self._FEED_BLIND_GRACE_SECONDS:
+            blind = None  # inside startup grace: undecided
+            blind_state = "undecided"
         else:
-            blind = None  # inside startup grace/confirmation: undecided
+            # Confirmation completes at the later of grace+confirm
+            # from process start (the /ready bound when the condition
+            # held since startup) and confirm after the oldest active
+            # trigger appeared (the /ready bound when it was added
+            # later). No load stamp: confirmation cannot be proven,
+            # so it stays an early warning, declared as such.
+            confirm_at = started + self._FEED_BLIND_GRACE_SECONDS \
+                + self._FEED_BLIND_CONFIRM_SECONDS
+            if stamps:
+                confirm_at = max(
+                    confirm_at, min(stamps) + self._FEED_BLIND_CONFIRM_SECONDS)
+                if now >= confirm_at:
+                    blind = True
+                    blind_state = "confirmed"
+                else:
+                    blind = None
+                    blind_state = "early_warning"
+                    confirm_remaining = round(confirm_at - now, 1)
+            else:
+                blind = None
+                blind_state = "early_warning"
         streamer = getattr(self, "streamer", None)
         snapshot = getattr(streamer, "feed_diagnostics", None)
         return {
@@ -684,6 +731,11 @@ class AlertService:
             "active_trigger_count": trigger_count,
             "degraded_symbols": self.degraded_symbols(),
             "feed_blind": blind,
+            "feed_blind_state": blind_state,
+            "oldest_trigger_age_seconds": (
+                round(oldest_trigger_age, 1)
+                if oldest_trigger_age is not None else None),
+            "feed_blind_confirm_remaining_seconds": confirm_remaining,
             "uptime_seconds": (round(uptime, 1) if uptime is not None else None),
             "last_tick_age_seconds": self.last_tick_age_seconds(),
             "symbol_tick_age_seconds": symbol_ages,

@@ -190,7 +190,12 @@ def _alert(**fields):
     svc._symbol_last_tick = {}
     svc._degraded_symbols = set()
     svc._symbol_queues = {}
-    svc.active_triggers = {"BTCUSDT:Futures": [{"id": 2}]}
+    svc.active_triggers = {"BTCUSDT:Futures": [
+        {"id": 2, "item_type": "recommendation"}]}
+    # Oldest active trigger loaded with the process: confirmation can
+    # complete. Reviewer-case tests override this stamp.
+    svc._trigger_loaded = {("recommendation", 2): (
+        1, "rebuild", time.monotonic() - 600)}
     svc.streamer = None
     for key, value in fields.items():
         setattr(svc, key, value)
@@ -382,3 +387,158 @@ def test_reviewer_case_ten_20char_symbols_per_market_stays_under_4096(
         page += 1
         assert page < 20
     assert page > 1  # channels paged, not dropped
+
+
+# --- blind verdict reference: reviewer case 2026-12-26 -----------------------
+# Process up 10 minutes, no tick ever, trigger added just now: /ready
+# applies its 60s confirmation window, so /ops_status must not already
+# declare blindness. Same reference, two named states.
+
+def test_blind_early_warning_when_trigger_just_added_to_old_process():
+    from capitalguard.interfaces.api import main as api_main
+    now = time.monotonic()
+    svc = _alert(
+        _started_mono=now - 600,
+        _trigger_loaded={("recommendation", 2): (1, "add", now - 5)},
+    )
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind"] is None
+    assert feed["feed_blind_state"] == "early_warning"
+    assert 50 < feed["feed_blind_confirm_remaining_seconds"] <= 55
+    text = _lines(feed)
+    assert "عمى البث: إنذار مبكر" in text
+    assert "ليس عمى مؤكداً بعد" in text
+    assert "عمى البث: نعم" not in text
+    # /ready, same instant, same verdict: not blind yet.
+    assert api_main._alert_feed_blind(svc, {}, state=[None]) is False
+
+    # Confirmation completes 60s after the trigger appeared: both
+    # faces now agree on confirmed blindness.
+    svc2 = _alert(
+        _started_mono=now - 600,
+        _trigger_loaded={("recommendation", 2): (1, "add", now - 61)},
+    )
+    feed2 = svc2.feed_diagnostics()
+    assert feed2["feed_blind"] is True
+    assert feed2["feed_blind_state"] == "confirmed"
+    assert "عمى مؤكد" in _lines(feed2)
+    assert api_main._alert_feed_blind(
+        svc2, {}, state=[now - 61]) is True
+
+
+def test_blind_missing_trigger_stamp_is_early_warning_never_confirmed():
+    feed = _alert(_trigger_loaded={}).feed_diagnostics()
+    assert feed["feed_blind"] is None
+    assert feed["feed_blind_state"] == "early_warning"
+    text = _lines(feed)
+    assert "إنذار مبكر" in text and "غير متاح" in text
+    assert "عمى البث: نعم" not in text
+
+
+# --- extreme pressure: whole face can never exceed 4096 ----------------------
+
+def test_extreme_pressure_monster_numbers_and_lists_stay_under_4096(
+        db_session, monkeypatch):
+    from capitalguard.infrastructure.db.models import Channel, User
+    from capitalguard.infrastructure.observability.handler_failure import (
+        last_handler_failure_line,
+    )
+    owner = User(telegram_user_id=31338, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    for i in range(100):
+        db_session.add(Channel(
+            analyst_id=owner.id, telegram_channel_id=-9000 - i,
+            title=("قناة & طويلة " * 20) + str(i), is_active=True))
+    db_session.flush()
+    # Provider numbers of monster magnitude.
+    monkeypatch.setattr(ops, "provider_usage_summary", lambda session: {
+        "scope_batches": 10 ** 4000, "complete": True,
+        "provider_calls": 10 ** 4000, "provider_tokens": 10 ** 4000,
+        "cost": 1e308, "currency": "USD" * 100,
+        "partial": {}, "partial_cost_by_currency": {},
+        "unavailable_reason": None})
+    at = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+    symbols = [f"SYM{i:04d}" + "X" * 33 for i in range(2000)]
+    assert all(len(s) == 40 for s in symbols[:5])
+
+    def client(market):
+        return {
+            "market": market, "connected": False, "connected_at": at,
+            "last_ws_error": {"error_type": "E" * 40,
+                              "http_status": 451, "at": at},
+            "desired_symbols": symbols, "verified_symbols": symbols,
+            "pending_subscribe": symbols,
+            "last_subscription_rejection": {
+                "venue_code": 10 ** 5000, "symbols": symbols, "at": at},
+            "last_backfill": {
+                "outcome": "failure", "symbol": symbols[0],
+                "error_type": "E" * 40, "http_status": 451,
+                "reason_code": "CONTINUITY", "at": at},
+            "backfill_running": symbols,
+            "backfill_failures": {s: 10 ** 5000 for s in symbols},
+        }
+
+    feed = {
+        "watched_keys": [s + ":Futures" for s in symbols],
+        "active_trigger_count": 10 ** 5000,
+        "degraded_symbols": symbols,
+        "feed_blind": True, "feed_blind_state": "confirmed",
+        "uptime_seconds": 1e308,
+        "last_tick_age_seconds": float("inf"),
+        "streamer": {"clients": [client("Futures"), client("Spot")]
+                     + [client("Futures") for _ in range(48)]},
+    }
+    page = 1
+    while True:
+        text = ops.owner_operations_text(
+            db_session,
+            now=datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),
+            page=page, feed_diagnosis=feed)
+        whole = text + "\n" + last_handler_failure_line()
+        assert len(text) <= 3750, f"page {page}: {len(text)} chars"
+        assert len(whole) < 4096, f"page {page}: {len(whole)} chars"
+        # Critical diagnosis layers survive the compression.
+        assert "الرموز المراقبة: 2000" in text
+        assert "الرموز المتدهورة: 2000" in text
+        assert "عمى مؤكد" in text
+        assert "بث Futures: اتصال WS غير متصل" in text
+        assert "اشتراك Futures: مرغوبة 2000" in text
+        assert "إثبات الاشتراك: غير مثبت" in text
+        assert "آخر رفض اشتراك: رمز المنصة" in text
+        assert "آخر ملء REST (Futures): فشل" in text
+        assert "رمز HTTP 451" in text
+        assert "انقطاع استمرارية التسلسل" in text
+        assert "أخرى" in text  # capped lists declare their remainder
+        assert "…" in text  # monster numbers compressed, declared
+        if f"/ops_status {page + 1}" not in text:
+            break
+        page += 1
+        assert page < 60
+    assert page > 1  # channels paged under pressure, not dropped
+
+
+def test_tail_larger_than_budget_omits_channels_declared_never_overflows(
+        db_session, monkeypatch):
+    # A future/unbounded tail line: compressed tail alone exceeds
+    # text_budget-150-260, the exact reviewer floor case. Channel
+    # detail must be omitted declared, and the hard cap must hold.
+    from capitalguard.infrastructure.observability.handler_failure import (
+        last_handler_failure_line,
+    )
+    monkeypatch.setattr(
+        ops, "feed_diagnosis_lines",
+        lambda feed, **kwargs: [
+            "الرموز المراقبة: 1 (BTCUSDT:Futures) · محفزات نشطة: 1.",
+            "عمى البث: نعم — عمى مؤكد.",
+            "طبقة تشخيص طويلة " + "x" * 5000])
+    text = ops.owner_operations_text(
+        db_session,
+        now=datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),
+        feed_diagnosis={"watched_keys": ["BTCUSDT:Futures"]})
+    whole = text + "\n" + last_handler_failure_line()
+    assert len(text) <= 3750
+    assert len(whole) < 4096
+    assert "حُذفت تفاصيلها من هذه الواجهة" in text  # declared omission
+    assert "حذف معلن" in text
+    assert "الرموز المراقبة: 1" in text
+    assert "عمى مؤكد" in text
