@@ -20,7 +20,7 @@ import re
 from html import escape
 
 log = logging.getLogger(__name__)
-from dataclasses import dataclass
+from dataclasses import dataclass, replace as _dc_replace
 from datetime import datetime, timedelta, timezone
 from typing import Any, Callable, Mapping, Optional
 
@@ -135,6 +135,10 @@ class Incident:
     key: str = ""
     headline_ar: str = ""
     impact_ar: str = ""
+    # Owner-injected acceptance drill (ops_drill): same classification,
+    # grouping and delivery pipeline, honestly labelled in the alarm so
+    # a designed failure is never mistaken for a real outage.
+    drill: bool = False
 
     def render(self, *, now: Optional[datetime] = None) -> str:
         now = now or datetime.now(timezone.utc)
@@ -164,6 +168,11 @@ def _failure_start(row: Any) -> Optional[datetime]:
     if str(_get(row, "operation") or "").upper() == "UPDATE" and first_failed:
         return first_failed
     return first_failed or _dt(_get(row, "created_at"))
+
+
+def _is_drill_row(row: Any) -> bool:
+    payload = _get(row, "payload_json") or {}
+    return bool(isinstance(payload, Mapping) and payload.get("ops_drill_row"))
 
 
 def _retry_after_waiting(row: Any, now: datetime) -> bool:
@@ -202,16 +211,16 @@ def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[I
         return f"delivery:{identity}:{kind}:{start.isoformat()}" if identity is not None else ""
     error_code = str(_get(row, "last_error") or "").upper()
     if error_code in _UNCONFIRMED_CODES:
-        return Incident("unconfirmed", start, _where_ar(row), _key("unconfirmed"))
+        return Incident("unconfirmed", start, _where_ar(row), _key("unconfirmed"), drill=_is_drill_row(row))
     if error_code in _TERMINAL_CODES:
         kind = _TERMINAL_CODES[error_code]
-        return Incident(kind, start, _where_ar(row), _key(kind))
+        return Incident(kind, start, _where_ar(row), _key(kind), drill=_is_drill_row(row))
     if _exhausted(row):
-        return Incident("exhausted", start, _where_ar(row), _key("exhausted"))
+        return Incident("exhausted", start, _where_ar(row), _key("exhausted"), drill=_is_drill_row(row))
     if status in {"PENDING", "RETRY", "PROCESSING", "FAILED"}:
         bound = path_bound_seconds(_get(row, "operation"), status)
         if (now - start).total_seconds() > bound:
-            return Incident("accumulated", start, _where_ar(row), _key("accumulated"))
+            return Incident("accumulated", start, _where_ar(row), _key("accumulated"), drill=_is_drill_row(row))
     return None
 
 
@@ -249,7 +258,7 @@ def classify_queue(rows, *, now: Optional[datetime] = None) -> Optional[Incident
         return None
     identity = _get(oldest, "id")
     key = f"queue:{identity}:{created.isoformat()}" if identity is not None else ""
-    return Incident("stuck", created, _where_ar(oldest), key)
+    return Incident("stuck", created, _where_ar(oldest), key, drill=_is_drill_row(oldest))
 
 
 def classify_queues(rows, *, now: Optional[datetime] = None) -> list[Incident]:
@@ -375,10 +384,14 @@ def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
             note(incident.kind, "known")
             known_keys.add(key)
             continue
+        text = incident.render(now=now)
+        if incident.drill:
+            text = DRILL_LABEL_AR + "\n" + text
         row = PublicationDelivery(
             recommendation_id=None, user_trade_id=None, telegram_channel_id=admin_id,
             operation="DELIVERY_ALERT", status="PENDING", idempotency_key=idem,
-            payload_json={"text": incident.render(now=now), "priority": 0,
+            payload_json={"text": text, "priority": 0,
+                          "ops_drill": bool(incident.drill),
                           "ops_kind": incident.kind, "ops_first": True,
                           "ops_headline": incident.headline_ar or _KIND_AR.get(incident.kind, ""),
                           "ops_impact": incident.impact_ar or _IMPACT_AR.get(incident.kind, ""),
@@ -418,7 +431,8 @@ def grouped_summaries_due(session, *, now: Optional[datetime] = None,
         kind = payload.get("ops_kind")
         headline = payload.get("ops_headline") or _KIND_AR.get(kind, "حدث تشغيلي")
         impact = payload.get("ops_impact") or _IMPACT_AR.get(kind, "")
-        text = (f"🚨 <b>إنذار تشغيلي مجمع: {headline}</b>\n"
+        text = ((DRILL_LABEL_AR + "\n") if payload.get("ops_drill") else "") + (
+                f"🚨 <b>إنذار تشغيلي مجمع: {headline}</b>\n"
                 f"وقع {count} حدثاً متميزاً إضافياً بالدليل نفسه خلال الساعة التالية للإنذار الأول، وجُمعت هنا بدل إغراقك بها.\n"
                 f"الأثر: {impact}\n"
                 f"الإجراء: {_ACTION_AR.get(kind, '')}")
@@ -802,6 +816,95 @@ def wake_outbox() -> bool:
         return False
 
 
+# --- owner acceptance drill: designed, reversible failure injection ---
+# G live acceptance injects a bound-crossing failure and a stuck oldest
+# queue item.  Drill rows are real outbox rows past their path bound, so
+# the real sweep/classify/group/deliver pipeline alarms on them; they are
+# never due for delivery (next attempt 30 days out, synthetic destination
+# that is not a channel), carry no recommendation or financial data, are
+# labelled a drill in the alarm, expire within the hour (the sweep
+# deletes expired drill rows), and cleanup removes them on demand.  The
+# alarm rows themselves stay as the record, marked as drill.
+DRILL_LABEL_AR = "🧪 تمرين قبول مصمم — ليس عطلاً حقيقياً"
+DRILL_CHANNEL_ID = -100999000111  # synthetic, not a real channel
+DRILL_TTL_SECONDS = 3600.0
+DRILL_KINDS = ("accumulated", "stuck", "price_stream", "cleanup")
+
+
+def _drill_rows(session):
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    return [r for r in (session.query(PublicationDelivery)
+                        .filter(PublicationDelivery.idempotency_key.like("ops-drill:%"))
+                        .all())
+            if (r.payload_json or {}).get("ops_drill_row")]
+
+
+def cleanup_drill(session) -> int:
+    """Remove injected drill rows; alarm record rows are never deleted."""
+    rows = _drill_rows(session)
+    for row in rows:
+        session.delete(row)
+    session.flush()
+    return len(rows)
+
+
+def inject_drill(session, kind: str, *, now: Optional[datetime] = None,
+                 admin_id: Optional[int] = None) -> dict:
+    """Inject one designed G failure for owner acceptance.
+
+    accumulated/stuck insert a real bound-crossing outbox row for the
+    next sweep; price_stream enqueues the health incident directly (no
+    row can represent a stream).  Prior drill rows are replaced first.
+    """
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    now = now or datetime.now(timezone.utc)
+    admin_id = admin_id or _admin_id()
+    if kind not in DRILL_KINDS:
+        return {"ok": False, "reason": "unknown_kind"}
+    if not admin_id:
+        return {"ok": False, "reason": "no_admin"}
+    cleaned = cleanup_drill(session)
+    if kind == "cleanup":
+        return {"ok": True, "kind": kind, "cleaned": cleaned}
+    if kind == "price_stream":
+        incidents = health_incidents(
+            price_stream_age_seconds=PRICE_STREAM_BOUND_SECONDS + 60,
+            price_stream_state="drill",
+            price_stream_episode_id=f"drill-{int(now.timestamp())}", now=now)
+        incidents = [_dc_replace(i, drill=True) for i in incidents]
+        result = enqueue_incidents(session, incidents, now=now, admin_id=admin_id)
+        return {"ok": True, "kind": kind, "cleaned": cleaned, "enqueue": result}
+    expires = (now + timedelta(seconds=DRILL_TTL_SECONDS)).isoformat()
+    if kind == "accumulated":
+        # Card edit failing past its 10-minute bound, progress recorded
+        # (attempts/updated) so it is accumulated, never stuck.
+        start = now - timedelta(seconds=EDIT_BOUND_SECONDS + 1)
+        row = PublicationDelivery(
+            recommendation_id=None, user_trade_id=None,
+            telegram_channel_id=DRILL_CHANNEL_ID, operation="UPDATE",
+            status="RETRY", attempts=1,
+            idempotency_key=f"ops-drill:accumulated:{int(now.timestamp())}",
+            payload_json={"ops_drill_row": True, "ops_drill_kind": kind,
+                          "ops_drill_expires_at": expires,
+                          "first_failed_at": start.isoformat()},
+            next_attempt_at=now + timedelta(days=30),
+            created_at=start, updated_at=now)
+    else:  # stuck: oldest queued, past publish bound, no progress
+        start = now - timedelta(seconds=PUBLISH_BOUND_SECONDS + 180)
+        row = PublicationDelivery(
+            recommendation_id=None, user_trade_id=None,
+            telegram_channel_id=DRILL_CHANNEL_ID, operation="REPLY",
+            status="PENDING", attempts=0,
+            idempotency_key=f"ops-drill:stuck:{int(now.timestamp())}",
+            payload_json={"ops_drill_row": True, "ops_drill_kind": kind,
+                          "ops_drill_expires_at": expires},
+            next_attempt_at=now + timedelta(days=30),
+            created_at=start, updated_at=start)
+    session.add(row)
+    session.flush()
+    return {"ok": True, "kind": kind, "cleaned": cleaned, "row_id": row.id}
+
+
 def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = None,
           price_stream_age_seconds=None, guard_age_seconds=None,
           price_stream_state=None, guard_state=None,
@@ -819,6 +922,18 @@ def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = 
                     PublicationDelivery.operation != "DELIVERY_ALERT")
             .order_by(PublicationDelivery.created_at).all())
     rows = [r for r in rows if str(r.last_error or "").upper() not in _SUPERSEDED]
+    # Expired acceptance-drill rows remove themselves: a forgotten drill
+    # never lingers as a fake failure (its alarm record stays).
+    live_rows = []
+    for r in rows:
+        payload = r.payload_json or {}
+        expires = _dt(payload.get("ops_drill_expires_at")) if isinstance(payload, Mapping) else None
+        if payload.get("ops_drill_row") and expires is not None and expires <= now:
+            session.delete(r)
+        else:
+            live_rows.append(r)
+    rows = live_rows
+    session.flush()
     titles = {}
     try:
         from capitalguard.infrastructure.db.models import Channel
