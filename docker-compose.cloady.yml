@@ -14,9 +14,11 @@
 #     the deployed repository.
 #   - REDIS_URL is optional: unset, Telegram persistence falls back
 #     to PostgreSQL and the price cache runs memory-only.
-#   - AI_SERVICE_URL is set in the panel once the AI service is
-#     hosted externally; unset is the declared "unconfigured" mode,
-#     never a pointer at an unpublished internal service.
+#   - AI_SERVICE_URL=http://127.0.0.1:8001/ai/parse in the panel:
+#     the AI service runs beside Core in this same container on
+#     loopback only (unauthenticated endpoints, never published).
+#     Unsetting it is the instant rollback to declared
+#     "unconfigured" mode.
 #   - No volumes at all: Cloady Free rejects services.api.volumes
 #     even with a declared top-level named volume. Backups are
 #     external only (scheduled pg_dump to R2 / outside the

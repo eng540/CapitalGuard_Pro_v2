@@ -71,6 +71,9 @@ RUN python -m pip install --upgrade pip \
 COPY src        /app/src
 COPY alembic    /app/alembic
 COPY alembic.ini /app/alembic.ini
+# ai-service runs beside Core in the same container (loopback only,
+# supervised separately); its imports are already in requirements.txt.
+COPY ai_service /app/ai_service
 
 # ── supervisord config ────────────────────────────────────────────
 COPY config/supervisord.conf /etc/supervisor/conf.d/supervisord.conf
