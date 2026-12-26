@@ -1945,7 +1945,10 @@ def _quote_line_ar(quote, market) -> str | None:
     when = ''
     if isinstance(observed, datetime) and observed.utcoffset() is not None:
         aden = observed.astimezone(timezone.utc) + timedelta(hours=3)
-        when = f' · <code>{aden:%Y-%m-%d %H:%M:%S} Aden</code>'
+        # Declared honestly: this stamp is when the price was read (the
+        # read may serve a cache up to 10s old), not a market tick time.
+        when = (f' · وقت القراءة: <code>{aden:%Y-%m-%d %H:%M:%S} Aden</code>'
+                ' (وقت قراءة السعر، وقد يكون من كاش حتى 10 ثوانٍ؛ ليس وقت نبضة السوق)')
     return (f'السعر الحالي: <code>{_format_price_clean(price)}</code> · '
             f'المصدر: {source}{when}')
 

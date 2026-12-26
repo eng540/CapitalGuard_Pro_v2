@@ -79,6 +79,10 @@ def test_creation_start_line_names_price_source_and_time():
          "observed_at": "2026-12-26T08:22:03+00:00"}, "Futures")
     assert "49,163.4" in line and "Binance USD-M Futures" in line
     assert "11:22:03" in line and "Aden" in line
+    # observed_at is read time (cache up to 10s), declared as such,
+    # never presented as a market tick time.
+    assert "وقت القراءة" in line and "ليس وقت نبضة السوق" in line
+    assert "10 ثوانٍ" in line
     # A bare price with no quote record never invents a source.
     bare = _live_price_line({"price": 49163.4}, "Futures")
     assert "المصدر غير مسجل" in bare
@@ -99,6 +103,7 @@ def test_preview_names_source_below_face_not_on_it():
     face, _, below = text.rpartition("━━━━━━━━━━━━━━")
     assert "Binance" not in face and "49163" not in face  # face 2k: no current price
     assert "Binance USD-M Futures" in below and "11:24:17" in below
+    assert "وقت القراءة" in below and "ليس وقت نبضة السوق" in below
 
 
 # --- 2) funded / unfunded planned-capital basis ------------------------------
@@ -184,7 +189,7 @@ def test_delivery_alarm_names_destination_operation_attempts_reason(db_session):
     svc = PublicationOutboxService.__new__(PublicationOutboxService)
     alarms = svc._enqueue_delivery_alarm(
         db_session, delivery, kind="exhausted",
-        reason_ar="رفض تيليغرام التسليم أو تعذّر حتى حد المحاولات المسمى",
+        reason_ar="",  # no manual reason: derived from the row's last_error
         recipients_override={777001})
     db_session.flush()
     text = alarms[0].payload_json["text"]
@@ -245,3 +250,122 @@ def test_ops_status_shows_latest_price_source_time_or_declares_absence(db_sessio
     assert "11:25:18" in text
     absent = ops.owner_operations_text(db_session, now=now)
     assert "آخر سعر بث" in absent and "غير متاح" in absent
+
+
+def test_delivery_alarm_escapes_channel_title_tags(db_session):
+    """HTML parse mode: a stored channel title carrying tags is escaped,
+    so it can neither break the alarm send nor inject markup."""
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.infrastructure.db.models import (
+        Channel, PublicationDelivery, User)
+    owner = User(telegram_user_id=777002, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    db_session.add(Channel(
+        analyst_id=owner.id, telegram_channel_id=-1005663180772,
+        title='<b>CG</b> & <a href="https://example.invalid">Lab</a>',
+        is_active=True))
+    delivery = PublicationDelivery(
+        recommendation_id=None, user_trade_id=None,
+        telegram_channel_id=-1005663180772, operation="REPLY", status="FAILED",
+        idempotency_key="gaps:exhausted:tags", attempts=5,
+        last_error="TELEGRAM_SEND_REJECTED", payload_json={},
+        next_attempt_at=SNAP_AT)
+    db_session.add(delivery); db_session.flush()
+    svc = PublicationOutboxService.__new__(PublicationOutboxService)
+    alarms = svc._enqueue_delivery_alarm(
+        db_session, delivery, kind="exhausted", reason_ar="",
+        recipients_override={777002})
+    db_session.flush()
+    text = alarms[0].payload_json["text"]
+    assert "&lt;b&gt;CG&lt;/b&gt; &amp; &lt;a href=" in text
+    assert "<b>CG</b>" not in text and '<a href=' not in text
+    assert "رفض تيليغرام إرسال الرسالة" in text  # derived from the row code
+    assert "TELEGRAM_SEND_REJECTED" not in text
+
+
+def test_delivery_alarm_unknown_row_code_is_declared_general(db_session):
+    """An unknown last_error code renders an explicitly declared general
+    reason: no invented detail, no raw internal code, and a caller's
+    generic text never overrides the row."""
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    delivery = PublicationDelivery(
+        recommendation_id=None, user_trade_id=None,
+        telegram_channel_id=-1009999999998, operation="REPLY", status="FAILED",
+        idempotency_key="gaps:exhausted:unknown", attempts=5,
+        last_error="SomeTransportError:status=502", payload_json={},
+        next_attempt_at=SNAP_AT)
+    db_session.add(delivery); db_session.flush()
+    svc = PublicationOutboxService.__new__(PublicationOutboxService)
+    alarms = svc._enqueue_delivery_alarm(
+        db_session, delivery, kind="exhausted",
+        reason_ar="سبب عام ثابت من المستدعي",
+        recipients_override={777001})
+    db_session.flush()
+    text = alarms[0].payload_json["text"]
+    assert "سبب عام معلن" in text and "غير معروف من سجل التسليم" in text
+    assert "SomeTransportError" not in text
+    assert "سبب عام ثابت من المستدعي" not in text
+
+
+def test_stale_update_exhaustion_alarm_derives_reason_from_row(
+        db_session, monkeypatch):
+    """Real natural path (recover_stale_processing, the ~3105 caller):
+    the row's own last_error, set by recovery itself, becomes the alarm
+    reason; nothing is passed in manually."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+    from capitalguard.application.services import (
+        publication_outbox_service as outbox_mod)
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.infrastructure.db.models import (
+        Channel, OrderTypeEnum, PublicationDelivery, Recommendation,
+        RecommendationStatusEnum, User)
+    from capitalguard.infrastructure.db.repository import (
+        RecommendationRepository)
+    owner = User(telegram_user_id=777003, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    db_session.add(Channel(analyst_id=owner.id,
+                           telegram_channel_id=-1005663180773,
+                           title="CG <i>Lab</i>", is_active=True))
+    rec_row = Recommendation(
+        analyst_id=owner.id, asset="BTCUSDT", side="LONG",
+        entry=Decimal(49000), stop_loss=Decimal(47000),
+        targets=[{"price": "50000", "close_percent": 100.0}],
+        status=RecommendationStatusEnum.PENDING,
+        order_type=OrderTypeEnum.LIMIT, market="Futures")
+    db_session.add(rec_row); db_session.flush()
+    delivery = PublicationDelivery(
+        recommendation_id=rec_row.id, user_trade_id=None,
+        telegram_channel_id=-1005663180773, operation="UPDATE",
+        status="PROCESSING", idempotency_key="gaps:stale-update:1",
+        attempts=8, last_error=None,
+        payload_json={"confirmed_failures": 8},
+        next_attempt_at=SNAP_AT)
+    db_session.add(delivery); db_session.flush()
+    stale_at = datetime.now(timezone.utc) - timedelta(seconds=601)
+    db_session.query(PublicationDelivery).filter_by(id=delivery.id).update(
+        {"updated_at": stale_at})
+    db_session.flush()
+
+    @contextmanager
+    def scope():
+        yield db_session
+    monkeypatch.setattr(outbox_mod, "session_scope", scope)
+    svc = PublicationOutboxService(RecommendationRepository(), MagicMock())
+    assert svc.recover_stale_processing() == 1
+    db_session.flush()
+    row = db_session.query(PublicationDelivery).filter_by(
+        id=delivery.id).one()
+    assert row.status == "FAILED" and row.last_error == "STALE_PROCESSING"
+    alarms = db_session.query(PublicationDelivery).filter_by(
+        operation="DELIVERY_ALERT").all()
+    assert alarms, "exhaustion alarm enqueued by the natural path"
+    text = alarms[0].payload_json["text"]
+    assert "توقفت معالجة التسليم قبل اكتمالها" in text  # from the row code
+    assert "STALE_PROCESSING" not in text
+    assert "CG &lt;i&gt;Lab&lt;/i&gt;" in text and "<i>Lab</i>" not in text
+    assert "تحديث البطاقة" in text and "8" in text
