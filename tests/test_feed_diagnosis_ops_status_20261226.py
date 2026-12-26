@@ -614,6 +614,15 @@ def test_extreme_pressure_monster_numbers_and_lists_stay_under_4096(
         "active_trigger_count": 10 ** 5000,
         "degraded_symbols": symbols,
         "feed_blind": True, "feed_blind_state": "confirmed",
+        # Per-market blind naming at its longest realistic rendering:
+        # one market confirmed, the other still early-warning (the
+        # staggered clocks render both clauses -- longer than both
+        # confirmed), and no routed tick in either market, so the
+        # per-market age line carries its longest form for each.
+        "feed_blind_markets": ["Futures"],
+        "feed_blind_pending_markets": ["Spot"],
+        "last_tick_age_seconds_by_market": {"Futures": None,
+                                            "Spot": None},
         "uptime_seconds": 1e308,
         "last_tick_age_seconds": float("inf"),
         "streamer": {"clients": [client("Futures"), client("Spot")]
@@ -632,6 +641,15 @@ def test_extreme_pressure_monster_numbers_and_lists_stay_under_4096(
         assert "الرموز المراقبة: 2000" in text
         assert "الرموز المتدهورة: 2000" in text
         assert "عمى مؤكد" in text
+        # Blind-market naming and per-market tick ages survive the
+        # same pressure: confirmed Futures, early-warning Spot, and
+        # each market's age named on its own line.
+        assert "عمى مؤكد في Futures" in text
+        assert "محفزات Futures نشطة بلا أي تيك موجه لها" in text
+        assert "إنذار مبكر في Spot لم يكتمل تأكيده بعد" in text
+        assert ("عمر آخر تيك موجه لكل سوق: "
+                "Futures لا تيك موجه في هذه العملية بعد · "
+                "Spot لا تيك موجه في هذه العملية بعد.") in text
         assert "بث Futures: اتصال WS غير متصل" in text
         assert "اشتراك Futures: مرغوبة 2000" in text
         assert "إثبات الاشتراك: غير مثبت" in text
