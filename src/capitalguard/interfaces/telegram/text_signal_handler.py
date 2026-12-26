@@ -561,6 +561,40 @@ def _fmt_targets(targets: List[Dict[str, Any]]) -> str:
     return "، ".join(parts)
 
 
+def _funded_basis_preview_line(preview: Dict[str, Any]) -> str:
+    """Planned-capital basis on the editable preview itself.
+
+    The final review card and channel face already declare planned /
+    unfunded, but the first editable preview showed only the leg weights:
+    a partial weighted plan (e.g. 40+35+10) never told the analyst the
+    remaining 15% is declared unfunded on planned capital before approval.
+    Unstated weights and a single entry declare their share unrecorded
+    instead of inventing 100%; a zone is one 100% order by contract.
+    """
+    terms = [t for t in (preview.get("entry_terms") or [])
+             if isinstance(t, dict) and t.get("price") not in (None, "")]
+    if terms:
+        if len(terms) == 1 and terms[0].get("price_to") not in (None, ""):
+            return ("أساس رأس المال المخطط: المخطط <code>100%</code> · "
+                    "غير الممول المعلن <code>0%</code> (منطقة: أمر واحد عند أول حافة).")
+        weights = [_canonical_number(t.get("weight")) for t in terms]
+        if any(not isinstance(w, Decimal) or not w.is_finite() for w in weights):
+            return ("أساس رأس المال المخطط: حصص الدخول غير مذكورة، "
+                    "فالممول/غير الممول غير معلن ولا يُفترض.")
+        planned = sum(weights, Decimal(0))
+        if planned > Decimal(100):
+            return (f"أساس رأس المال المخطط: المخطط <code>{_fmt(planned)}%</code> "
+                    "يتجاوز 100% — صحّح الحصص قبل الاعتماد.")
+        return (f"أساس رأس المال المخطط: المخطط <code>{_fmt(planned)}%</code> · "
+                f"غير الممول المعلن <code>{_fmt(Decimal(100) - planned)}%</code>، "
+                "بلا تطبيع؛ النتيجة على رأس المال المخطط.")
+    if preview.get("entry_high") not in (None, ""):
+        return ("أساس رأس المال المخطط: المخطط <code>100%</code> · "
+                "غير الممول المعلن <code>0%</code> (منطقة: أمر واحد عند أول حافة).")
+    return ("أساس الدخول: دخول مفرد · حصة الدخول غير مذكورة في السجل، "
+            "فلا يُفترض ممول/غير ممول؛ النتيجة على سعر الدخول المعلن.")
+
+
 def _review_actor_matches(preview, actor, message) -> bool:
     return (getattr(actor, "id", None) == preview.get("review_actor")
             and preview.get("review_actor") is not None
@@ -844,6 +878,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
          else f"السعر المستخرج من النص (غير موثّق، لن يُسجّل دخول MARKET): <code>{entry}</code>"
          if not fwd and str(preview.get('order_type')).upper() == 'MARKET' else f"الدخول: <code>{entry}</code>"),
     ]
+    if not fwd and not review_only:
+        lines.append(_funded_basis_preview_line(preview))
     if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
         from capitalguard.domain.preview_binding import market_slippage_pct
         lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")

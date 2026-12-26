@@ -129,6 +129,52 @@ def test_unstated_weights_basis_declared_not_invented():
     assert "غير مذكورة" in text and "المخطط <code>100%" not in text
 
 
+def test_editable_preview_declares_partial_weighted_basis():
+    # Live gap 2026-12-26 23:47 Aden: the editable preview for a partial
+    # weighted plan (40+35+10 near BTCUSDT 49,423.40 Binance USD-M Futures
+    # read 23:43:07 Aden) showed leg weights only, never the declared
+    # unfunded remainder or the planned-capital basis.
+    from capitalguard.interfaces.telegram.text_signal_handler import (
+        render_preview_card)
+    preview = {"asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+               "order_type": "LIMIT", "entry": Decimal(49250),
+               "stop_loss": Decimal(47750),
+               "targets": [{"price": Decimal(50400), "close_percent": 50},
+                           {"price": Decimal(51700), "close_percent": 50}],
+               "entry_terms": [{"price": Decimal(49250), "weight": Decimal(40)},
+                               {"price": Decimal(48950), "weight": Decimal(35)},
+                               {"price": Decimal(48650), "weight": Decimal(10)}]}
+    text = render_preview_card(preview)
+    assert "المخطط <code>85%</code>" in text
+    assert "غير الممول المعلن <code>15%</code>" in text
+    assert "رأس المال المخطط" in text and "بلا تطبيع" in text
+
+
+def test_editable_preview_basis_full_zone_unstated_and_single():
+    from capitalguard.interfaces.telegram.text_signal_handler import (
+        render_preview_card)
+    base = {"asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+            "order_type": "LIMIT", "entry": Decimal(49250),
+            "stop_loss": Decimal(47750),
+            "targets": [{"price": Decimal(50400), "close_percent": 100}]}
+    full = render_preview_card({**base, "entry_terms": [
+        {"price": Decimal(49250), "weight": Decimal(40)},
+        {"price": Decimal(48950), "weight": Decimal(35)},
+        {"price": Decimal(48650), "weight": Decimal(25)}]})
+    assert "المخطط <code>100%</code>" in full
+    assert "غير الممول المعلن <code>0%</code>" in full
+    zone = render_preview_card({**base, "entry_terms": [
+        {"price": Decimal(49250), "price_to": Decimal(48950), "weight": None}]})
+    assert "المخطط <code>100%</code>" in zone and "منطقة" in zone
+    unstated = render_preview_card({**base, "entry_terms": [
+        {"price": Decimal(49250), "weight": None},
+        {"price": Decimal(48950), "weight": Decimal(40)}]})
+    assert "حصص الدخول غير مذكورة" in unstated
+    assert "المخطط <code>100%" not in unstated
+    single = render_preview_card(base)
+    assert "دخول مفرد" in single and "حصة الدخول غير مذكورة" in single
+
+
 def test_preview_declares_basis_below_face():
     draft = {"asset": "BTCUSDT", "side": "LONG", "market": "Futures",
              "order_type": "LIMIT", "entry": Decimal(49000),
