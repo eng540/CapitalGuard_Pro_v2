@@ -1481,6 +1481,7 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         except (TypeError, ValueError):
             page = 1
     latest_quote = None
+    feed_diagnosis = None
     try:
         from capitalguard.application.services.lifecycle_service import LifecycleService
         from capitalguard.interfaces.telegram.helpers import get_service
@@ -1488,10 +1489,20 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         latest = getattr(alert, 'latest_stream_quote', None)
         latest_quote = latest() if callable(latest) else None
     except Exception as exc:
+        alert = None
         log.warning("ops_status stream quote unavailable: %s", type(exc).__name__)
+    try:
+        # Owner-only feed layer diagnosis; a failure here is declared
+        # unavailable on the face, never silently dropped.
+        diagnose = getattr(alert, 'feed_diagnostics', None)
+        feed_diagnosis = diagnose() if callable(diagnose) else None
+    except Exception as exc:
+        log.warning("ops_status feed diagnosis unavailable: %s", type(exc).__name__)
     def _run():
         with session_scope() as s:
-            return owner_operations_text(s, page=page, latest_quote=latest_quote)
+            return owner_operations_text(
+                s, page=page, latest_quote=latest_quote,
+                feed_diagnosis=feed_diagnosis)
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:

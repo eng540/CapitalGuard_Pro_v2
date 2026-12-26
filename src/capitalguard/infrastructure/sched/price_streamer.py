@@ -115,6 +115,29 @@ class PriceStreamer:
             return self.spot_client
         return self.client
 
+    def feed_diagnostics(self) -> dict:
+        """Read-only per-venue feed snapshot for the owner face.
+
+        Each venue client names its own connection/subscription/backfill
+        state; a client without the snapshot reads as unavailable
+        (None) rather than being invented here.
+        """
+        clients = []
+        for client in (getattr(self, "client", None),
+                       getattr(self, "spot_client", None)):
+            if client is None:
+                continue
+            snapshot = getattr(client, "diagnostics", None)
+            clients.append(snapshot() if callable(snapshot) else None)
+        return {
+            "clients": clients,
+            "subscribed_futures": sorted(
+                getattr(self, "_subscribed_symbols", None) or []),
+            "subscribed_spot": sorted(
+                getattr(self, "_subscribed_spot", None) or []),
+            "spot_enabled": bool(getattr(self, "spot_enabled", False)),
+        }
+
     def set_active_triggers_ref(self, triggers_dict: Dict) -> None:
         """
         يُمرِّر مرجع active_triggers من AlertService.

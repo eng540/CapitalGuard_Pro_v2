@@ -644,6 +644,53 @@ class AlertService:
         latest = getattr(getattr(streamer, 'card_quotes', None), 'latest', None)
         return latest() if callable(latest) else None
 
+    # Mirrors the /ready feed-blind bounds (interfaces.api.main
+    # FEED_BLIND_GRACE_SECONDS / FEED_BLIND_CONFIRM_SECONDS); a test
+    # pins the two definitions together so they cannot drift silently.
+    _FEED_BLIND_GRACE_SECONDS = 180.0
+    _FEED_BLIND_CONFIRM_SECONDS = 60.0
+
+    def feed_diagnostics(self) -> Dict[str, Any]:
+        """Owner-only feed diagnosis snapshot (plain copied data).
+
+        Names the watched trigger keys, degraded symbols, whether the
+        feed is blind (active triggers but no routed tick in this
+        process past the startup grace + confirmation bound), the age
+        of the last routed tick, and each venue client's connection /
+        subscription-proof / backfill state. Anything whose source is
+        absent is None (declared unavailable by the renderer), never
+        invented. Read-only: mutates nothing.
+        """
+        now = time.monotonic()
+        started = getattr(self, "_started_mono", None)
+        uptime = (now - started) if isinstance(started, (int, float)) else None
+        triggers = getattr(self, "active_triggers", None) or {}
+        watched_keys = sorted(k for k, v in list(triggers.items()) if v)
+        trigger_count = sum(len(v) for v in list(triggers.values()) if v)
+        symbol_ages = self.symbol_tick_ages()
+        if trigger_count <= 0 or symbol_ages:
+            blind: Optional[bool] = False
+        elif uptime is None:
+            blind = None  # no start stamp: blindness cannot be judged
+        elif uptime >= (self._FEED_BLIND_GRACE_SECONDS
+                        + self._FEED_BLIND_CONFIRM_SECONDS):
+            blind = True
+        else:
+            blind = None  # inside startup grace/confirmation: undecided
+        streamer = getattr(self, "streamer", None)
+        snapshot = getattr(streamer, "feed_diagnostics", None)
+        return {
+            "watched_keys": watched_keys,
+            "active_trigger_count": trigger_count,
+            "degraded_symbols": self.degraded_symbols(),
+            "feed_blind": blind,
+            "uptime_seconds": (round(uptime, 1) if uptime is not None else None),
+            "last_tick_age_seconds": self.last_tick_age_seconds(),
+            "symbol_tick_age_seconds": symbol_ages,
+            "alert_thread_alive": self.is_running(),
+            "streamer": snapshot() if callable(snapshot) else None,
+        }
+
     def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
         """Read-only monitoring snapshot for the authenticated internal diagnostics route.
 

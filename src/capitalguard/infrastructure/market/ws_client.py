@@ -22,6 +22,7 @@ import logging
 import math
 import time
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Set
 
@@ -203,6 +204,16 @@ class BinanceWSClient:
         self._rejects: Dict[str, int] = {}
         self._recovery_price_rejects: Dict[str, int] = {}
 
+        # Owner feed diagnosis (read-only snapshot via diagnostics()):
+        # the failure LAYER must be nameable from /ops_status when host
+        # logs are unavailable. Only the exception type, an HTTP/close
+        # code, an allowlisted internal reason code and the wall time
+        # are retained -- never the raw message, URL or any secret.
+        self._diag_connected_at: Optional[datetime] = None
+        self._diag_last_ws_error: Optional[Dict[str, Any]] = None
+        self._diag_last_backfill: Optional[Dict[str, Any]] = None
+        self._diag_last_subscription_rejection: Optional[Dict[str, Any]] = None
+
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
@@ -252,6 +263,80 @@ class BinanceWSClient:
 
     def is_degraded(self, symbol: str) -> bool:
         return symbol.upper() in self._degraded
+
+    # ─────────────────────────────────────────────────────────────
+    # Owner feed diagnosis (type/code/time only, never raw text)
+    # ─────────────────────────────────────────────────────────────
+
+    # Internal backfill failures raised by this module carry fixed
+    # messages; map them to stable reason codes so the owner face can
+    # tell a continuity break from a REST transport failure without
+    # ever echoing exception text.
+    _BACKFILL_REASON_CODES = {
+        "continuity": "CONTINUITY",
+        "backfill page guard exceeded": "PAGE_GUARD",
+        "invalid recovery sequence": "INVALID_SEQUENCE",
+        "invalid recovery timestamp": "INVALID_TIMESTAMP",
+        "unexpected aggTrades response shape": "UNEXPECTED_RESPONSE_SHAPE",
+        "spot REST paused until Retry-After has passed": "REST_PAUSED_RETRY_AFTER",
+    }
+
+    @staticmethod
+    def _error_facts(exc: BaseException) -> Dict[str, Any]:
+        """Exception type + HTTP/close code only. The raw message may
+        carry a URL or credential and is never retained."""
+        facts: Dict[str, Any] = {"error_type": type(exc).__name__}
+        response = getattr(exc, "response", None)
+        status = getattr(response, "status_code", None)
+        if type(status) is not int:
+            status = getattr(exc, "status_code", None)
+        if type(status) is int and 100 <= status <= 599:
+            facts["http_status"] = status
+        close_code = getattr(exc, "code", None)
+        if type(close_code) is int and 1000 <= close_code <= 4999:
+            facts["close_code"] = close_code
+        return facts
+
+    def _record_ws_error(self, exc: BaseException) -> None:
+        self._diag_last_ws_error = {
+            **self._error_facts(exc), "at": datetime.now(timezone.utc)}
+
+    def _record_backfill_result(self, symbol: str, outcome: str,
+                                exc: Optional[BaseException] = None) -> None:
+        record: Dict[str, Any] = {
+            "symbol": symbol, "outcome": outcome,
+            "at": datetime.now(timezone.utc)}
+        if exc is not None:
+            record.update(self._error_facts(exc))
+            reason = self._BACKFILL_REASON_CODES.get(str(exc))
+            if reason is not None:
+                record["reason_code"] = reason
+        self._diag_last_backfill = record
+
+    def diagnostics(self) -> Dict[str, Any]:
+        """Read-only feed snapshot for the owner face: connection,
+        subscription proof, degradation and the last WS/backfill
+        outcome of THIS process. Plain copied data; no raw error
+        text, URL or secret can appear in it."""
+        def _copy(record):
+            return dict(record) if isinstance(record, dict) else None
+
+        return {
+            "market": self.MARKET,
+            "connected": bool(self.connected),
+            "connected_at": getattr(self, "_diag_connected_at", None),
+            "last_ws_error": _copy(getattr(self, "_diag_last_ws_error", None)),
+            "desired_symbols": sorted(s.upper() for s in self.current_symbols),
+            "verified_symbols": sorted(s.upper() for s in self._verified_subscribe),
+            "pending_subscribe": sorted(s.upper() for s in self._pending_subscribe),
+            "pending_unsubscribe": sorted(s.upper() for s in self._pending_unsubscribe),
+            "degraded_symbols": sorted(self._degraded),
+            "backfill_running": sorted(self._backfill_running),
+            "backfill_failures": dict(sorted(self._backfill_failures.items())),
+            "last_backfill": _copy(getattr(self, "_diag_last_backfill", None)),
+            "last_subscription_rejection": _copy(
+                getattr(self, "_diag_last_subscription_rejection", None)),
+        }
 
     def request_resync(self, symbol: str, from_agg_id: int) -> None:
         """External gap report (e.g. a locally dropped tick): lower the
@@ -384,6 +469,13 @@ class BinanceWSClient:
             log.warning("BinanceWSClient: %s rejected by venue (code=%s); "
                         "symbols stay pending for retry.",
                         method, data.get("code"))
+            venue_code = data.get("code")
+            self._diag_last_subscription_rejection = {
+                "method": method,
+                "symbols": sorted(s.upper() for s in symbols),
+                "venue_code": venue_code if type(venue_code) is int else None,
+                "at": datetime.now(timezone.utc),
+            }
             if method == "SUBSCRIBE":
                 self._verified_subscribe -= symbols
                 # A tick may already have cleared pending for this
@@ -587,6 +679,7 @@ class BinanceWSClient:
                     try:
                         await self._send_agg_request(ws, method, symbols)
                     except Exception as exc:
+                        self._record_ws_error(exc)
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
             await self._sync_plan_kline(ws)
             if wait_ack and (self._pending_subscribe
@@ -656,6 +749,7 @@ class BinanceWSClient:
                         await self._sync_plan_kline(ws, fresh=True)
                         self.ws = ws
                         self._connected = True
+                        self._diag_connected_at = datetime.now(timezone.utc)
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
 
                     # Reconnect: any symbol with a known watermark has a gap
@@ -724,11 +818,13 @@ class BinanceWSClient:
                         await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
+                self._record_ws_error(e)
                 log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in 5s...", type(e).__name__)
             except asyncio.CancelledError:
                 log.info("BinanceWSClient: listen loop cancelled.")
                 break
             except Exception as e:
+                self._record_ws_error(e)
                 log.error("BinanceWSClient: unexpected error (%s). Restarting in 5s...", type(e).__name__)
             finally:
                 self._connected = False
@@ -1145,10 +1241,12 @@ class BinanceWSClient:
                     "replay": True,
                     **self._plan_replay_payload(symbol, tick, from_wire=True),
                 })
+            self._record_backfill_result(symbol, "success")
             log.info("BinanceWSClient: %s resync complete.", symbol)
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            self._record_backfill_result(symbol, "failure", e)
             self._resync_buffers.pop(symbol, None)
             failures = self._backfill_failures.get(symbol, 0) + 1
             self._backfill_failures[symbol] = failures

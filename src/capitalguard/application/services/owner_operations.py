@@ -616,9 +616,179 @@ def _latest_stream_price_line(latest_quote, now: datetime) -> str:
             f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن · قبل {age} ثانية.")
 
 
+_FEED_NAME_RE = re.compile(r"^[A-Za-z0-9_:\.\-]{1,40}$")
+_FEED_REASON_AR = {
+    "CONTINUITY": "انقطاع استمرارية التسلسل",
+    "PAGE_GUARD": "تجاوز حد صفحات الملء",
+    "INVALID_SEQUENCE": "تسلسل استرداد غير صالح",
+    "INVALID_TIMESTAMP": "طابع زمني غير صالح في الاسترداد",
+    "UNEXPECTED_RESPONSE_SHAPE": "شكل رد REST غير متوقع",
+    "REST_PAUSED_RETRY_AFTER": "REST موقوف مؤقتاً بمهلة Retry-After",
+}
+
+
+def _feed_names(names, *, cap: int = 10) -> str:
+    """Escaped symbol names, capped so the owner message stays bounded."""
+    cleaned = [str(n) for n in (names or []) if _FEED_NAME_RE.match(str(n))]
+    if not cleaned:
+        return "لا شيء"
+    shown = "، ".join(escape(n) for n in cleaned[:cap])
+    if len(cleaned) > cap:
+        shown += f" و{len(cleaned) - cap} أخرى"
+    return shown
+
+
+def _feed_time(value) -> str:
+    if isinstance(value, datetime) and value.utcoffset() is not None:
+        aden = value.astimezone(timezone.utc) + timedelta(hours=3)
+        return f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن"
+    return "الوقت غير متاح"
+
+
+def _feed_error_face(record) -> str:
+    """Type/code only: a raw message, URL or secret can never render."""
+    if not isinstance(record, Mapping):
+        return "غير متاح"
+    error_type = str(record.get("error_type") or "")
+    if not _FEED_NAME_RE.match(error_type):
+        error_type = "نوع الخطأ غير متاح"
+    parts = [escape(error_type)]
+    http_status = record.get("http_status")
+    if type(http_status) is int and 100 <= http_status <= 599:
+        parts.append(f"رمز HTTP {http_status}")
+    close_code = record.get("close_code")
+    if type(close_code) is int and 1000 <= close_code <= 4999:
+        parts.append(f"رمز إغلاق {close_code}")
+    reason = _FEED_REASON_AR.get(str(record.get("reason_code") or ""))
+    if reason:
+        parts.append(reason)
+    return " · ".join(parts)
+
+
+def feed_diagnosis_lines(feed) -> list:
+    """Arabic owner lines naming the feed failure layer, or declaring
+    each missing source unavailable. Owner face only: symbol names
+    and error types live here, never on the public /ready."""
+    if not isinstance(feed, Mapping):
+        return ["تشخيص البث: غير متاح الآن (مصدر حالة البث لم يصل)؛ "
+                "لا يُستنتج سبب من غيابه."]
+    lines = []
+    watched = feed.get("watched_keys") or []
+    triggers = feed.get("active_trigger_count")
+    trigger_face = triggers if type(triggers) is int else "غير متاح"
+    lines.append(f"الرموز المراقبة: {len(watched)} ({_feed_names(watched)}) · "
+                 f"محفزات نشطة: {trigger_face}.")
+    degraded = feed.get("degraded_symbols") or []
+    if degraded:
+        lines.append(f"الرموز المتدهورة: {len(degraded)} "
+                     f"({_feed_names(degraded)})؛ التقييم معلّق لها حتى "
+                     "اكتمال المزامنة.")
+    else:
+        lines.append("الرموز المتدهورة: لا شيء.")
+    blind = feed.get("feed_blind")
+    uptime = feed.get("uptime_seconds")
+    uptime_face = (f"عمر العملية {int(uptime)} ثانية"
+                   if isinstance(uptime, (int, float)) else "عمر العملية غير متاح")
+    if blind is True:
+        lines.append("عمى البث: نعم — محفزات نشطة بلا أي تيك موجه في هذه "
+                     f"العملية بعد مهلة البدء والتأكيد ({uptime_face}).")
+    elif blind is False:
+        lines.append(f"عمى البث: لا ({uptime_face}).")
+    else:
+        lines.append("عمى البث: لم يُحسم بعد — داخل مهلة البدء/التأكيد أو "
+                     f"بلا طابع بدء ({uptime_face})؛ لا تيك موجه حتى الآن.")
+    tick_age = feed.get("last_tick_age_seconds")
+    if isinstance(tick_age, (int, float)):
+        lines.append(f"عمر آخر تيك موجه: {int(tick_age)} ثانية.")
+    else:
+        lines.append("عمر آخر تيك موجه: لا تيك موجه في هذه العملية بعد.")
+    streamer = feed.get("streamer")
+    clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
+    if not clients:
+        lines.append("اتصال WS وإثبات الاشتراك وملء REST: غير متاح "
+                     "(لا مصدر بث مربوط بهذه العملية).")
+        return lines
+    markets = {str(c.get("market")) for c in clients if isinstance(c, Mapping)}
+    if any(str(k).endswith(":Spot") for k in watched) and "Spot" not in markets:
+        lines.append("رموز Spot مراقبة بلا عميل بث Spot مربوط "
+                     "(بث Spot غير مفعّل أو غير متاح في هذه العملية).")
+    for client in clients:
+        if not isinstance(client, Mapping):
+            lines.append("عميل بث: حالته غير متاحة.")
+            continue
+        market = str(client.get("market") or "")
+        market_face = escape(market) if _FEED_NAME_RE.match(market) else "غير متاح"
+        if client.get("connected"):
+            ws_face = f"متصل منذ {_feed_time(client.get('connected_at'))}"
+        elif client.get("connected_at") is not None:
+            ws_face = ("غير متصل؛ آخر اتصال ناجح "
+                       f"{_feed_time(client.get('connected_at'))}")
+        else:
+            ws_face = "غير متصل؛ لا اتصال ناجح مسجل في هذه العملية"
+        last_ws_error = client.get("last_ws_error")
+        if isinstance(last_ws_error, Mapping):
+            ws_face += (f"؛ آخر خطأ اتصال: {_feed_error_face(last_ws_error)} · "
+                        f"{_feed_time(last_ws_error.get('at'))}")
+        else:
+            ws_face += "؛ لا خطأ اتصال مسجل في هذه العملية"
+        lines.append(f"بث {market_face}: اتصال WS {ws_face}.")
+        desired = client.get("desired_symbols") or []
+        verified = client.get("verified_symbols") or []
+        pending = client.get("pending_subscribe") or []
+        if not desired:
+            proof_face = "لا رموز مرغوبة أصلاً (مجموعة الاشتراك فارغة)"
+        elif pending:
+            proof_face = f"غير مثبت لـ {_feed_names(pending)}"
+        elif set(verified) >= set(desired):
+            proof_face = "مثبت كاملاً برد المنصة أو بتيك حي"
+        else:
+            proof_face = "غير مثبت (لا دليل قبول مسجل)"
+        rejection = client.get("last_subscription_rejection")
+        if isinstance(rejection, Mapping):
+            venue_code = rejection.get("venue_code")
+            code_face = (f"رمز المنصة {venue_code}"
+                         if type(venue_code) is int else "رمز المنصة غير متاح")
+            proof_face += (f"؛ آخر رفض اشتراك: {code_face} لـ "
+                           f"{_feed_names(rejection.get('symbols'))} · "
+                           f"{_feed_time(rejection.get('at'))}")
+        lines.append(
+            f"اشتراك {market_face}: مرغوبة {len(desired)} "
+            f"({_feed_names(desired)}) · مثبتة {len(verified)} "
+            f"({_feed_names(verified)}) · معلقة {len(pending)}؛ "
+            f"إثبات الاشتراك: {proof_face}.")
+        last_backfill = client.get("last_backfill")
+        running = client.get("backfill_running") or []
+        failures = client.get("backfill_failures") or {}
+        failure_face = ""
+        if isinstance(failures, Mapping) and failures:
+            failure_face = " · إخفاقات متتالية: " + "، ".join(
+                f"{escape(str(sym))} ×{count}"
+                for sym, count in list(failures.items())[:10]
+                if _FEED_NAME_RE.match(str(sym)) and type(count) is int)
+        if isinstance(last_backfill, Mapping):
+            outcome = last_backfill.get("outcome")
+            outcome_face = {"success": "نجاح", "failure": "فشل"}.get(
+                str(outcome), "نتيجة غير متاحة")
+            symbol = str(last_backfill.get("symbol") or "")
+            symbol_face = escape(symbol) if _FEED_NAME_RE.match(symbol) else "غير متاح"
+            detail = (f" · {_feed_error_face(last_backfill)}"
+                      if outcome == "failure" else "")
+            lines.append(
+                f"آخر ملء REST ({market_face}): {outcome_face} لـ {symbol_face}"
+                f"{detail} · {_feed_time(last_backfill.get('at'))}"
+                + (f" · جارٍ الآن لـ {_feed_names(running)}" if running else "")
+                + f"{failure_face}.")
+        else:
+            lines.append(
+                f"آخر ملء REST ({market_face}): لا ملء مسجل في هذه العملية"
+                + (f" · جارٍ الآن لـ {_feed_names(running)}" if running else "")
+                + f"{failure_face}.")
+    return lines
+
+
 def owner_operations_text(session, *, now: Optional[datetime] = None,
                           page: int = 1, per_page: int = 20,
-                          latest_quote=None) -> str:
+                          latest_quote=None, feed_diagnosis=None) -> str:
     now = now or datetime.now(timezone.utc)
     all_rows = channel_projection_rows(session)
     channel_lines = []
@@ -634,7 +804,12 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
             parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
         parts.append(f"إحالات متعايشة {row['coexisting_references']}")
         channel_lines.append(" · ".join(parts))
-    packed = _pack_lines(channel_lines, budget=2800)
+    feed_lines = feed_diagnosis_lines(feed_diagnosis)
+    # Keep the whole owner message inside Telegram's bound: the feed
+    # diagnosis shares the page budget instead of overflowing it.
+    feed_size = sum(len(line) + 1 for line in feed_lines)
+    packed = _pack_lines(
+        channel_lines, budget=min(2800, max(1000, 3300 - feed_size)))
     pages = len(packed)
     page = min(max(1, page), pages)
     lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
@@ -658,6 +833,7 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
         lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
                      f"لا مجموع كامل ({usage['unavailable_reason']}).")
     lines.append(_latest_stream_price_line(latest_quote, now))
+    lines.extend(feed_lines)
     lines.append(f"آخر قراءة {_aden(now)}.")
     if page < pages:
         lines.append(f"الصفحة التالية: /ops_status {page + 1}")
