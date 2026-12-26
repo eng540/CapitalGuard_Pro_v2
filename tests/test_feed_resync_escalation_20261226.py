@@ -451,3 +451,232 @@ async def test_owner_face_with_gap_line_stays_under_4096_under_pressure(db_sessi
             break
         page += 1
         assert page < 60
+
+
+# --- unsubscribe race: a backfill in flight when the symbol is removed ------
+#
+# Reviewer HOLD on c167664d: update_subscriptions cleared the counters and
+# state but did not cancel the in-flight backfill task. If REST then failed,
+# the exception block recreated _backfill_failures/_resync_total_failures
+# from zero, escalation was not due (no watermark), and retry_armed started
+# a resync buffer with no watermark that nothing ever filled: after a
+# re-subscribe the first live tick buffered forever and the symbol stalled.
+# The fix cancels the task on removal and stamps every backfill/timer with
+# a per-symbol sync generation bumped on removal, so any completion that
+# races the cancellation -- failure or success, before or after a re-add --
+# recreates and touches nothing. The gated REST below deliberately
+# completes despite the cancellation (the response raced it), which is the
+# only way the late outcome can still arrive.
+
+def _gated_rest(outcomes):
+    """REST getter whose each call waits for its release event, even if
+    the backfill task is cancelled while waiting, then raises/returns
+    the scripted outcome. Returns (getter, started_events, releases)."""
+    started = [asyncio.Event() for _ in outcomes]
+    releases = [asyncio.Event() for _ in outcomes]
+    calls = {"n": 0}
+
+    async def rest(symbol, from_id, limit):
+        i = calls["n"]
+        calls["n"] += 1
+        started[i].set()
+        try:
+            await releases[i].wait()
+        except asyncio.CancelledError:
+            await releases[i].wait()  # completion raced the cancellation
+        outcome = outcomes[i]
+        if isinstance(outcome, Exception):
+            raise outcome
+        return outcome
+
+    return rest, started, releases, calls
+
+
+def _assert_no_sync_state(client, symbol="BTCUSDT"):
+    assert symbol not in client._last_agg_id
+    assert symbol not in client._observed_head
+    assert symbol not in client._degraded
+    assert symbol not in client._resync_buffers
+    assert symbol not in client._backfill_running
+    assert symbol not in client._backfill_failures
+    assert symbol not in client._resync_total_failures
+    assert symbol not in client._backfill_not_before
+    assert symbol not in client._retry_timers
+    assert symbol not in client._gap_start_mono
+    diag = client.diagnostics()
+    assert diag["backfill_failures"] == {}
+    assert diag["resync_total_failures"] == {}
+    assert diag["degraded_symbols"] == []
+    assert diag["backfill_running"] == []
+
+
+async def test_unsubscribe_during_rest_then_failure_recreates_nothing():
+    """The reviewer's exact case: remove the symbol while REST is in
+    flight, then fail REST. No counters, buffer, timer, degraded flag
+    or watermark may be recreated, no retry may fire, a stale tick
+    after removal is dropped whole, and re-subscribe + first live
+    tick work immediately."""
+    rest, started, releases, calls = _gated_rest(
+        [httpx.ConnectTimeout("connect timed out")])
+    client, seen = _fast_client(rest_get=rest)
+    try:
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(agg_id=10))   # live, watermark 10
+        await client._route_tick(_tick(agg_id=12))   # gap: backfill starts
+        await asyncio.wait_for(started[0].wait(), 5)
+        assert "BTCUSDT" in client._backfill_running
+
+        await client.update_subscriptions([])        # unsubscribe mid-REST
+        _assert_no_sync_state(client)
+        releases[0].set()                            # REST now fails late
+        await asyncio.sleep(0.15)                    # any retry would fire
+        assert calls["n"] == 1                       # no retry was armed
+        _assert_no_sync_state(client)
+        assert not any(p.get("control") in ("resync_done",
+                                            "resync_gap_unrecovered")
+                       for p in seen.controls())
+
+        # A stale tick buffered from the earlier subscription recreates
+        # no observed head/watermark and is not emitted.
+        await client._route_tick(_tick(agg_id=13))
+        _assert_no_sync_state(client)
+        assert [p["agg_id"] for p in seen.ticks()] == [10]
+
+        # Re-subscribe: the first live tick passes live at once (the
+        # stall the reviewer proved cannot recur).
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(price=101.0, agg_id=50))
+        live = seen.ticks()[-1]
+        assert live["agg_id"] == 50 and live["replay"] is False
+        assert client._last_agg_id["BTCUSDT"] == 50
+        assert "BTCUSDT" not in client._resync_buffers
+        assert "BTCUSDT" not in client._degraded
+    finally:
+        for release in releases:
+            release.set()
+        await client.stop()
+
+
+@pytest.mark.parametrize("rows", [
+    [{"a": 11, "p": "101", "T": 1001}, {"a": 12, "p": "102", "T": 1002}],
+    [],  # empty page: pre-fix this raised continuity into the failure path
+])
+async def test_unsubscribe_during_rest_then_late_success_recreates_nothing(rows):
+    """Late REST success after removal is the same race with the other
+    outcome: no replay tick, no resync_done, no watermark/observed
+    head/degraded/buffer/counters for the unwanted symbol, and
+    re-subscribe + first live tick work."""
+    rest, started, releases, calls = _gated_rest([rows])
+    client, seen = _fast_client(rest_get=rest)
+    try:
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=12))
+        await asyncio.wait_for(started[0].wait(), 5)
+
+        await client.update_subscriptions([])
+        releases[0].set()                            # REST succeeds late
+        await asyncio.sleep(0.15)
+        assert calls["n"] == 1
+        _assert_no_sync_state(client)
+        assert [p["agg_id"] for p in seen.ticks()] == [10]  # no replay
+        assert not any(p.get("control") == "resync_done"
+                       for p in seen.controls())
+
+        await client._route_tick(_tick(agg_id=13))   # stale tick: dropped
+        _assert_no_sync_state(client)
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(price=101.0, agg_id=50))
+        live = seen.ticks()[-1]
+        assert live["agg_id"] == 50 and live["replay"] is False
+        assert client._last_agg_id["BTCUSDT"] == 50
+    finally:
+        for release in releases:
+            release.set()
+        await client.stop()
+
+
+async def test_remove_readd_before_old_rest_completes_clobbers_nothing():
+    """Remove and re-add while the old REST is still in flight, start a
+    fresh episode (live tick, new gap, new backfill), then fail the old
+    REST: the dead episode must not pop the new buffer, clear its
+    degraded/running flags, or count its failure. The new backfill
+    then completes normally."""
+    rest, started, releases, calls = _gated_rest([
+        httpx.ConnectTimeout("connect timed out"),
+        [{"a": 21, "p": "101", "T": 2001}, {"a": 22, "p": "102", "T": 2002}],
+    ])
+    client, seen = _fast_client(rest_get=rest)
+    try:
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=12))
+        await asyncio.wait_for(started[0].wait(), 5)
+
+        await client.update_subscriptions([])        # remove mid-REST
+        await client.update_subscriptions(["BTCUSDT"])  # re-add at once
+        await client._route_tick(_tick(agg_id=20))   # fresh live tick
+        await client._route_tick(_tick(agg_id=22))   # fresh gap/backfill
+        await asyncio.wait_for(started[1].wait(), 5)
+        assert client._last_agg_id["BTCUSDT"] == 20
+        assert "BTCUSDT" in client._degraded
+        assert "BTCUSDT" in client._backfill_running
+        assert [t["agg_id"] for t in client._resync_buffers["BTCUSDT"]] == [22]
+
+        releases[0].set()                            # old REST fails late
+        await asyncio.sleep(0.15)
+        # The fresh episode is untouched by the dead one's failure.
+        assert client._last_agg_id["BTCUSDT"] == 20
+        assert client._observed_head["BTCUSDT"] == 22
+        assert "BTCUSDT" in client._degraded
+        assert "BTCUSDT" in client._backfill_running
+        assert [t["agg_id"] for t in client._resync_buffers["BTCUSDT"]] == [22]
+        assert client._backfill_failures == {}
+        assert client._resync_total_failures == {}
+        assert client._retry_timers == {}
+        assert calls["n"] == 2                       # no extra retry armed
+
+        releases[1].set()                            # fresh backfill fills
+        assert await _wait_for(
+            lambda: any(p.get("control") == "resync_done"
+                        for p in seen.controls()))
+        assert client._last_agg_id["BTCUSDT"] == 22
+        assert "BTCUSDT" not in client._degraded
+        assert [p["agg_id"] for p in seen.ticks()] == [10, 20, 21, 22]
+    finally:
+        for release in releases:
+            release.set()
+        await client.stop()
+
+
+async def test_unsubscribe_with_retry_timer_pending_recreates_nothing():
+    """Removal while the backoff retry timer (not a task) is pending:
+    timer, buffer and counters are cleared and stay cleared, no retry
+    fires, and re-subscribe + first live tick work."""
+    calls = {"n": 0}
+
+    async def failing_rest(symbol, from_id, limit):
+        calls["n"] += 1
+        raise httpx.ConnectTimeout("connect timed out")
+
+    client, seen = _fast_client(rest_get=failing_rest)
+    client._BACKFILL_RETRY_SECONDS = 3600  # timer stays pending
+    try:
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=12))
+        assert await _wait_for(lambda: "BTCUSDT" in client._retry_timers)
+        assert client._backfill_failures["BTCUSDT"] == 1
+
+        await client.update_subscriptions([])
+        _assert_no_sync_state(client)
+        await asyncio.sleep(0.1)
+        assert calls["n"] == 1
+        _assert_no_sync_state(client)
+
+        await client.update_subscriptions(["BTCUSDT"])
+        await client._route_tick(_tick(price=101.0, agg_id=50))
+        assert seen.ticks()[-1]["agg_id"] == 50
+        assert client._last_agg_id["BTCUSDT"] == 50
+    finally:
+        await client.stop()

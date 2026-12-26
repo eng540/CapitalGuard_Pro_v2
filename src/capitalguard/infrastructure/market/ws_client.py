@@ -46,6 +46,14 @@ def _positive_agg_trade_price(raw: Any) -> float:
     return price
 
 
+class _BackfillSuperseded(Exception):
+    """The symbol was unsubscribed (or the client stopped) while this
+    backfill was in flight, so its episode no longer exists: abort
+    quietly without recreating or touching any per-symbol sync state.
+    Distinct from a continuity failure, which is a real defect of a
+    live episode and must stay degraded and counted."""
+
+
 @dataclass(frozen=True)
 class BinanceFinalKline:
     symbol: str
@@ -235,6 +243,25 @@ class BinanceWSClient:
         # on unsubscribe.
         self._resync_total_failures: Dict[str, int] = {}
         self._retry_timers: Dict[str, Any] = {}
+        # One coherent guard against the unsubscribe race: a per-symbol
+        # sync generation, bumped whenever the symbol's sync state is
+        # cleared (unsubscribe) or the client stops. A backfill task
+        # and a retry timer capture the generation they were launched
+        # under; every continuation after an await re-checks it, so a
+        # REST call that completes (success OR failure) after removal
+        # -- or after a remove/re-add that already started a fresh
+        # episode -- can neither recreate counters/buffer/timer/
+        # degraded state for an unwanted symbol nor clobber the new
+        # episode's state. Removal also cancels the in-flight task
+        # (the generation check covers a completion that raced the
+        # cancellation) and tombstones the symbol until it is desired
+        # again, so a stale tick buffered from the earlier
+        # subscription cannot recreate watermark/observed-head state
+        # or be emitted after "unsubscribed". A symbol never removed
+        # is never tombstoned and its behaviour is unchanged.
+        self._sync_gen: Dict[str, int] = {}
+        self._removed_symbols: Set[str] = set()
+        self._backfill_task_by_symbol: Dict[str, asyncio.Task] = {}
         self._gap_start_mono: Dict[str, float] = {}
         self._rejects: Dict[str, int] = {}
         self._recovery_price_rejects: Dict[str, int] = {}
@@ -258,6 +285,23 @@ class BinanceWSClient:
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
+    def __getattr__(self, name: str) -> Any:
+        # The sync-guard state above is also lazily created for a
+        # client constructed without __init__ (existing tests build
+        # partial clients with __new__ and drive _parse_agg_trade /
+        # _route_tick directly): a missing guard must mean "nothing
+        # removed, generation zero", never an AttributeError on a
+        # live tick path. Normal construction sets these in __init__
+        # and never reaches here.
+        if name == "_removed_symbols":
+            value: Any = set()
+        elif name in ("_sync_gen", "_backfill_task_by_symbol"):
+            value = {}
+        else:
+            raise AttributeError(name)
+        self.__dict__[name] = value
+        return value
+
     # ─────────────────────────────────────────────────────────────
     # Lifecycle
     # ─────────────────────────────────────────────────────────────
@@ -273,6 +317,11 @@ class BinanceWSClient:
         """Stop the connection and cancel every task and timer this client owns."""
         self._running = False
         self._connected = False
+        # Supersede every in-flight backfill before cancelling it: a
+        # REST completion that races the cancellation must not mutate
+        # sync state during or after stop.
+        for key in list(self._backfill_running):
+            self._sync_gen[key] = self._sync_gen.get(key, 0) + 1
         self._fail_agg_requests()
         for handle in self._retry_timers.values():
             try:
@@ -293,6 +342,8 @@ class BinanceWSClient:
                 _log_swallowed(log, "ws_client:stop", _exc, level=logging.DEBUG)
         self._listen_task = None
         self._backfill_tasks.clear()
+        self._backfill_task_by_symbol.clear()
+        self._backfill_running.clear()
         self._resync_buffers.clear()
         if self.ws:
             try:
@@ -388,6 +439,8 @@ class BinanceWSClient:
         watermark to just before the dropped id and resync from there.
         Never raises the watermark. No-op when the symbol is unknown."""
         key = symbol.upper()
+        if key in self._removed_symbols:
+            return  # unsubscribed: never recreate sync state for it
         current = self._last_agg_id.get(key)
         if current is None:
             return
@@ -687,6 +740,10 @@ class BinanceWSClient:
                     self._agg_intent_gen.get(sym, 0) + 1
             if flipped:
                 self._retire_agg_symbols(flipped)
+            for sym in new_symbols - previous:
+                # Desired again: ticks and resyncs for it are live
+                # behaviour from this moment, not stale leftovers.
+                self._removed_symbols.discard(sym.upper())
             for sym in removed:
                 if self.connected:
                     self._tick_proof_blocked.add(sym)
@@ -748,6 +805,13 @@ class BinanceWSClient:
 
     def _clear_symbol_state(self, symbol_lower: str) -> None:
         key = symbol_lower.upper()
+        # Supersede the whole sync episode first: any backfill or
+        # retry timer launched under the old generation becomes a
+        # no-op whenever it next runs, and the tombstone stops a
+        # stale tick or a fresh resync recreating state until the
+        # symbol is desired again.
+        self._sync_gen[key] = self._sync_gen.get(key, 0) + 1
+        self._removed_symbols.add(key)
         self._last_agg_id.pop(key, None)
         self._observed_head.pop(key, None)
         self._degraded.discard(key)
@@ -764,6 +828,19 @@ class BinanceWSClient:
                 handle.cancel()
             except Exception as _exc:
                 _log_swallowed(log, "ws_client:clear_timer", _exc, level=logging.DEBUG)
+        # Cancel the in-flight backfill itself, not only its timer:
+        # left running, its late REST failure would recreate the
+        # counters/buffer/timer just cleared above (and a late success
+        # could emit replay/resync_done for an unwanted symbol). The
+        # generation bump above makes any completion that races this
+        # cancellation harmless; clearing the running flag here lets a
+        # quick re-add launch its own backfill immediately, and the
+        # old task's finally must not clear that new episode's flag
+        # (it only clears state it still owns).
+        self._backfill_running.discard(key)
+        task = self._backfill_task_by_symbol.pop(key, None)
+        if task is not None and not task.done():
+            task.cancel()
 
     # ─────────────────────────────────────────────────────────────
     # Main loop
@@ -918,6 +995,8 @@ class BinanceWSClient:
         if not isinstance(payload, dict):
             return None
         symbol = str(payload.get("s") or "").upper()
+        if symbol in self._removed_symbols:
+            return None  # stale tick for an unsubscribed symbol: count nothing
         reason = None
         if payload.get("e") != "aggTrade":
             reason = "event_type"
@@ -950,6 +1029,8 @@ class BinanceWSClient:
     # ─────────────────────────────────────────────────────────────
 
     def _buffer_tick(self, symbol: str, tick: dict) -> None:
+        if symbol in self._removed_symbols:
+            return  # never recreate a resync buffer for an unwanted symbol
         buffer = self._resync_buffers.setdefault(symbol, [])
         if len(buffer) >= self._MAX_RESYNC_BUFFER:
             # Overflow: drop the buffer and stay degraded. This never loses
@@ -965,6 +1046,11 @@ class BinanceWSClient:
 
     async def _route_tick(self, tick: dict) -> None:
         symbol = tick["symbol"]
+        if symbol in self._removed_symbols:
+            # Buffered from the earlier subscription on this socket:
+            # it must not recreate watermark/observed-head state, be
+            # buffered, or be emitted after "unsubscribed".
+            return
         head = self._observed_head.get(symbol, 0)
         if tick["agg_id"] > head:
             self._observed_head[symbol] = tick["agg_id"]
@@ -993,6 +1079,8 @@ class BinanceWSClient:
 
     def _start_resync(self, symbol: str) -> None:
         """Enter resync state for a symbol and launch one bounded backfill task."""
+        if symbol in self._removed_symbols:
+            return  # unwanted symbol: no buffer, degraded flag, timer or task
         self._resync_buffers.setdefault(symbol, [])
         if symbol in self._backfill_running:
             return  # a backfill task is already in flight for this symbol
@@ -1008,6 +1096,7 @@ class BinanceWSClient:
             if symbol not in self._retry_timers:
                 self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
                     delay, self._retry_backfill, symbol,
+                    self._sync_gen.get(symbol, 0),
                 )
             return
         if symbol not in self._degraded:
@@ -1019,6 +1108,8 @@ class BinanceWSClient:
         """Rewind the transport cursor to a consumer's retained tail and
         backfill from there (the consumer rejected a later aggregate the
         transport had already emitted). Bounded by the same retry budget."""
+        if symbol in self._removed_symbols:
+            return False
         last = self._last_agg_id.get(symbol)
         if last is None or type(agg_id) is not int or agg_id >= last:
             return False
@@ -1029,16 +1120,20 @@ class BinanceWSClient:
         self._start_resync(symbol)
         return True
 
-    def _retry_backfill(self, symbol: str) -> None:
+    def _retry_backfill(self, symbol: str, gen: Optional[int] = None) -> None:
         """Timer callback: the backoff window elapsed; start the retry."""
+        if gen is not None and gen != self._sync_gen.get(symbol, 0):
+            return  # superseded episode: touch nothing of the current one
         self._retry_timers.pop(symbol, None)
         self._backfill_not_before.pop(symbol, None)
         # stop() cancels every pending timer, so a fired timer is always live.
         if symbol in self._resync_buffers:
             self._start_resync(symbol)
 
-    def _retry_exhausted(self, symbol: str) -> None:
+    def _retry_exhausted(self, symbol: str, gen: Optional[int] = None) -> None:
         """Cooldown elapsed after the retry budget ran out: grant a fresh budget."""
+        if gen is not None and gen != self._sync_gen.get(symbol, 0):
+            return  # superseded episode: touch nothing of the current one
         self._retry_timers.pop(symbol, None)
         if symbol not in self._degraded or symbol not in self._last_agg_id:
             return  # recovered or unsubscribed meanwhile
@@ -1066,7 +1161,8 @@ class BinanceWSClient:
         return False
 
     async def _escalate_unrecovered_gap(self, symbol: str, exc: BaseException,
-                                        total_failures: int) -> None:
+                                        total_failures: int,
+                                        gen: Optional[int] = None) -> None:
         """Declare this episode's gap unrecovered and resume live-only.
 
         The record names the symbol, market, the covered watermark, the
@@ -1080,6 +1176,8 @@ class BinanceWSClient:
         live tick and /ready can go green again if nothing else is red.
         A later tick that jumps past head+1 is a new gap and starts a
         fresh episode through the normal chain check."""
+        if gen is not None and gen != self._sync_gen.get(symbol, 0):
+            return  # episode superseded by unsubscribe: declare nothing
         watermark = self._last_agg_id.get(symbol)
         head = self._observed_head.get(symbol, watermark)
         record: Dict[str, Any] = {
@@ -1125,9 +1223,17 @@ class BinanceWSClient:
             **({"reason_code": reason} if reason is not None else {}),
         })
 
+    def _check_backfill_current(self, symbol: str,
+                                gen: Optional[int]) -> None:
+        """Raise _BackfillSuperseded if this backfill's episode was
+        cleared (unsubscribe/stop) after it was launched."""
+        if gen is not None and gen != self._sync_gen.get(symbol, 0):
+            raise _BackfillSuperseded(symbol)
+
     def _launch_backfill(self, symbol: str) -> None:
         task = asyncio.ensure_future(self._backfill_symbol(symbol))
         self._backfill_running.add(symbol)
+        self._backfill_task_by_symbol[symbol] = task
         self._backfill_tasks.add(task)
         task.add_done_callback(self._backfill_tasks.discard)
 
@@ -1145,16 +1251,23 @@ class BinanceWSClient:
             return {}
         return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
 
-    async def _deliver_recovery(self, symbol: str, prior: int, payload: dict) -> None:
-        """Advance only after enqueueing; preserve any concurrent rewind."""
+    async def _deliver_recovery(self, symbol: str, prior: int, payload: dict,
+                                gen: Optional[int] = None) -> None:
+        """Advance only after enqueueing; preserve any concurrent rewind.
+        A superseded episode (unsubscribed mid-delivery, possibly
+        already re-added with a fresh watermark that happens to equal
+        ``prior``) must not advance the current watermark."""
+        self._check_backfill_current(symbol, gen)
         if self._last_agg_id.get(symbol) != prior:
             raise RuntimeError("continuity")
         await self._emit(payload)
+        self._check_backfill_current(symbol, gen)
         if self._last_agg_id.get(symbol) != prior:
             raise RuntimeError("continuity")
         self._last_agg_id[symbol] = payload["agg_id"]
 
-    async def _flush_recovery_window(self, symbol: str, window: dict) -> None:
+    async def _flush_recovery_window(self, symbol: str, window: dict,
+                                     gen: Optional[int] = None) -> None:
         await self._deliver_recovery(symbol, window["first_id"] - 1, {
             "symbol": symbol,
             "price": window["close"],
@@ -1166,7 +1279,7 @@ class BinanceWSClient:
             "agg_id": window["last_id"],
             "replay": True,
             "window": window["n"],
-        })
+        }, gen)
 
     async def verified_restart_prefix(self, symbol, anchor, first):
         """Read bounded exact pages; no emission or changes to the transport watermark."""
@@ -1210,7 +1323,15 @@ class BinanceWSClient:
         then flush buffered live ticks with STRICT continuity verification, then
         report resync_done. On any failure the symbol stays degraded; retry is
         bounded by the backoff timer and the consecutive-failure cap.
+
+        The episode generation is captured at entry and re-checked
+        after every await (and in the failure handler): if the symbol
+        was unsubscribed -- or unsubscribed and re-added into a fresh
+        episode -- while REST was in flight, this task aborts quietly
+        and recreates/touches no counters, buffer, timer, degraded
+        flag, watermark or observed head, whatever REST returned.
         """
+        gen = self._sync_gen.get(symbol, 0)
         retry_armed = False
         try:
             # First, in order: the consumer snapshots its per-id horizon from
@@ -1220,22 +1341,30 @@ class BinanceWSClient:
                 "symbol": symbol,
                 "gap_started_mono": self._gap_start_mono.get(symbol) or time.monotonic(),
             })
+            self._check_backfill_current(symbol, gen)
 
             pages = 0
             while True:
+                self._check_backfill_current(symbol, gen)
                 last = self._last_agg_id.get(symbol)
                 if last is None:
-                    return  # state cleared (unsubscribed) — abort quietly
+                    return  # no watermark (never seeded) — abort quietly
                 if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
                     await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    self._check_backfill_current(symbol, gen)
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         return  # state cleared while pacing
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
+                # A late REST success after unsubscribe (or into a
+                # fresh re-added episode) ends here: no replay tick,
+                # no watermark move, no resync_done for a dead episode.
+                self._check_backfill_current(symbol, gen)
                 pages += 1
                 collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
                 window = None
                 for row in rows:
+                    self._check_backfill_current(symbol, gen)
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         return  # unsubscribed while waiting for the provider
@@ -1256,7 +1385,7 @@ class BinanceWSClient:
                         # End the preceding priced window before consuming this
                         # identified reject. Never bridge it with a price range.
                         if window is not None:
-                            await self._flush_recovery_window(symbol, window)
+                            await self._flush_recovery_window(symbol, window, gen)
                             window = None
                         if self._last_agg_id.get(symbol) != agg_id - 1:
                             raise RuntimeError("continuity")
@@ -1283,9 +1412,10 @@ class BinanceWSClient:
                         "agg_id": agg_id,
                         "replay": True,
                         **self._plan_replay_payload(symbol, row),
-                    })
+                    }, gen)
                 if window is not None:
-                    await self._flush_recovery_window(symbol, window)
+                    await self._flush_recovery_window(symbol, window, gen)
+                self._check_backfill_current(symbol, gen)
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
                     break  # server returned everything it has up to the head
                 if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
@@ -1299,6 +1429,7 @@ class BinanceWSClient:
             if buffer is not None:
                 i = 0
                 while i < len(buffer):
+                    self._check_backfill_current(symbol, gen)
                     tick = buffer[i]
                     i += 1
                     last = self._last_agg_id.get(symbol)
@@ -1316,7 +1447,8 @@ class BinanceWSClient:
                         "agg_id": agg_id,
                         "replay": True,  # streamed while degraded: snapshot-bounded
                         **self._plan_replay_payload(symbol, tick, from_wire=True),
-                    })
+                    }, gen)
+                self._check_backfill_current(symbol, gen)
                 # No await between the drain ending and this deletion.
                 del buffer[:i]
                 if buffer:
@@ -1324,6 +1456,7 @@ class BinanceWSClient:
                     # an unverified remainder: treat as a continuity failure.
                     raise RuntimeError("continuity")
 
+            self._check_backfill_current(symbol, gen)
             # Strict success gate: the watermark must cover every agg id ever
             # observed — including ticks dropped by a failed earlier cycle.
             # A short page or an absent buffer is never proof on its own.
@@ -1343,11 +1476,13 @@ class BinanceWSClient:
             if symbol.lower() in self._plan_watch_symbols:
                 complete['plan_resync_through'] = self._last_agg_id.get(symbol)
             await self._emit(complete)
+            self._check_backfill_current(symbol, gen)
 
             # Stragglers that arrived during the resync_done emit: emit them in
             # order (still chain-checked). The buffer key is gone afterwards.
             stragglers = self._resync_buffers.pop(symbol, [])
             for tick in stragglers:
+                self._check_backfill_current(symbol, gen)
                 last = self._last_agg_id.get(symbol)
                 if last is None:
                     break
@@ -1366,12 +1501,34 @@ class BinanceWSClient:
                     "agg_id": agg_id,
                     "replay": True,
                     **self._plan_replay_payload(symbol, tick, from_wire=True),
-                })
+                }, gen)
+            self._check_backfill_current(symbol, gen)
             self._record_backfill_result(symbol, "success")
             log.info("BinanceWSClient: %s resync complete.", symbol)
+        except _BackfillSuperseded:
+            # Unsubscribed (or stopped) mid-flight, possibly already
+            # re-added into a fresh episode: this dead episode
+            # recreates and touches nothing -- no counters, buffer,
+            # timer, degraded flag or diagnostic record.
+            log.debug(
+                "BinanceWSClient: %s backfill superseded by unsubscribe; "
+                "aborting quietly.", symbol)
+            return
         except asyncio.CancelledError:
             raise
         except Exception as e:
+            if gen != self._sync_gen.get(symbol, 0):
+                # REST failed after unsubscribe (the reviewer's race):
+                # counting it would recreate the failure counters and
+                # re-arm a resync buffer with no watermark, stalling
+                # the symbol's first tick after a re-subscribe. A
+                # fresh episode's buffer/counters are likewise not
+                # this dead episode's to pop or increment.
+                log.debug(
+                    "BinanceWSClient: %s backfill failed after "
+                    "unsubscribe (%s); not counted, no retry armed.",
+                    symbol, type(e).__name__)
+                return
             self._record_backfill_result(symbol, "failure", e)
             self._resync_buffers.pop(symbol, None)
             failures = self._backfill_failures.get(symbol, 0) + 1
@@ -1383,7 +1540,7 @@ class BinanceWSClient:
                 # Total cap reached: declare the gap unrecovered and
                 # resume from live ticks only, instead of granting
                 # another budget cycle with no exit.
-                await self._escalate_unrecovered_gap(symbol, e, total_failures)
+                await self._escalate_unrecovered_gap(symbol, e, total_failures, gen)
             elif failures >= self._BACKFILL_MAX_FAILURES:
                 log.error(
                     "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
@@ -1395,7 +1552,8 @@ class BinanceWSClient:
                 # until a verified resync_done.
                 if symbol not in self._retry_timers:
                     self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
-                        self._BACKFILL_EXHAUSTED_COOLDOWN, self._retry_exhausted, symbol,
+                        self._BACKFILL_EXHAUSTED_COOLDOWN, self._retry_exhausted,
+                        symbol, gen,
                     )
             else:
                 retry_armed = True
@@ -1404,8 +1562,16 @@ class BinanceWSClient:
                     symbol, type(e).__name__,
                 )
         finally:
-            self._backfill_running.discard(symbol)
-        if retry_armed:
+            # Clear the running flag only if this task still owns it:
+            # after a remove/re-add a fresh episode's backfill may
+            # already be running under the same symbol, and this dead
+            # task must not clear its flag (a duplicate backfill for
+            # the live episode could then launch beside it). Removal
+            # itself already cleared the flag for the dead episode.
+            if self._backfill_task_by_symbol.get(symbol) is asyncio.current_task():
+                del self._backfill_task_by_symbol[symbol]
+                self._backfill_running.discard(symbol)
+        if retry_armed and gen == self._sync_gen.get(symbol, 0):
             # Re-arm AFTER the running flag is cleared, else the resync start
             # short-circuits as "already in flight" and no retry ever happens.
             self._start_resync(symbol)
