@@ -24,7 +24,11 @@ def test_ai_program_binds_loopback_only_and_restarts_alone():
     assert "--host 127.0.0.1" in command
     assert "--port 8001" in command
     assert "0.0.0.0" not in command
-    assert parser.getboolean("program:ai", "autorestart") is True
+    # Conditional start (independent-worker separation): clean exit when
+    # AI_SERVICE_URL is unset/external must not restart-loop; a crash
+    # (unexpected exit) still restarts. Core always restarts.
+    assert parser.get("program:ai", "autorestart") == "unexpected"
+    assert "AI_SERVICE_URL" in command
     assert parser.getboolean("program:api", "autorestart") is True
     # Core keeps priority; AI starts after it.
     assert parser.getint("program:ai", "priority") > parser.getint(

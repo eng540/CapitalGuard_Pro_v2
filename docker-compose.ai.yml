@@ -1,0 +1,34 @@
+# docker-compose.ai.yml — standalone ai worker adapter (independent service)
+#
+# One service only, for a free no-card host that runs a Docker container
+# continuously (no sleep: Core text/audit timeouts are 20-25s, a sleeping
+# worker fails the first call after idle). The root docker-compose.yml
+# (local development) and docker-compose.cloady.yml (Core) are untouched.
+#
+# Environment comes from the host panel, never from this file. Required:
+#   AI_SERVICE_REQUIRE_AUTH=1
+#   AI_SERVICE_SHARED_SECRET  (>=32 chars; same value in Core panel)
+#   AI_ROUTER_ENABLED=1 and the provider route variables already in use
+#     (names only here; values live in the panel, never in the repo)
+# Core then points AI_SERVICE_URL at https://<worker-host>/ai/parse and
+# the embedded process in the Core container stops starting (loopback
+# condition in config/supervisord.conf). Rollback: point AI_SERVICE_URL
+# back to http://127.0.0.1:8001/ai/parse and redeploy Core; or unset it
+# for the declared unconfigured mode. No volumes: the worker is stateless.
+
+services:
+  ai:
+    build:
+      context: ./ai_service
+      dockerfile: Dockerfile
+    ports:
+      - "8001:8001"
+    environment:
+      - PORT=8001
+      - AI_SERVICE_REQUIRE_AUTH=1
+    restart: unless-stopped
+    deploy:
+      resources:
+        limits:
+          cpus: "0.25"
+          memory: 256M

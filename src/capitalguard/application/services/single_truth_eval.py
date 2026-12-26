@@ -33,7 +33,8 @@ async def call_reader(text: str, feedback: Optional[str], client: Optional[httpx
     own = client is None
     client = client or httpx.AsyncClient(timeout=45.0)
     try:
-        resp = await client.post(url, json={"text": text, "feedback": feedback})
+        from capitalguard.application.services.ai_service_auth import ai_service_headers
+        resp = await client.post(url, json={"text": text, "feedback": feedback}, headers=ai_service_headers())
     except Exception as exc:
         raise S.AiProviderError(type(exc).__name__)
     finally:

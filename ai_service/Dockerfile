@@ -1,5 +1,5 @@
 # ai_service/Dockerfile
-FROM --platform=linux/amd64 mirror.gcr.io/library/python:3.11.9-slim-bookworm
+FROM python:3.11.9-slim-bookworm
 
 ENV PYTHONUNBUFFERED=1 \
     PYTHONDONTWRITEBYTECODE=1 \
@@ -27,7 +27,8 @@ USER aiservice
 
 EXPOSE 8001
 HEALTHCHECK --interval=30s --timeout=5s --start-period=30s --retries=3 \
-  CMD curl -fsS http://127.0.0.1:8001/health || exit 1
+  CMD curl -fsS http://127.0.0.1:${PORT:-8001}/health || exit 1
 
 # تشغيل الخادم على المنفذ 8001
-CMD ["uvicorn", "main:app", "--host", "0.0.0.0", "--port", "8001"]
+# Standalone worker: hosts inject PORT; default stays 8001.
+CMD ["sh", "-lc", "exec uvicorn main:app --host 0.0.0.0 --port ${PORT:-8001}"]

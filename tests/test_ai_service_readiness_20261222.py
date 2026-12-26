@@ -66,9 +66,17 @@ def test_probe_url_unset_is_none_and_invalid_is_empty(monkeypatch):
 # --- one bounded probe ------------------------------------------------------
 
 def test_probe_ok_only_on_200_status_ok(monkeypatch):
+    seen = {}
+    monkeypatch.setenv("AI_SERVICE_SHARED_SECRET", "s" * 40)
     monkeypatch.setattr(
         httpx, "get",
-        lambda url, timeout: httpx.Response(200, json={"status": "ok"}),
+        lambda url, timeout, headers=None: seen.update(headers or {}) or httpx.Response(200, json={"status": "ok"}),
+    )
+    assert api_main._probe_ai_service("http://ai-service:8001/ready") == "ok"
+    assert seen == {"X-AI-Service-Key": "s" * 40}
+    monkeypatch.setattr(
+        httpx, "get",
+        lambda url, timeout, headers=None: httpx.Response(200, json={"status": "ok"}),
     )
     assert api_main._probe_ai_service("http://ai-service:8001/ready") == "ok"
 
@@ -79,12 +87,12 @@ def test_probe_ok_only_on_200_status_ok(monkeypatch):
     httpx.Response(200, text="not json"),
 ])
 def test_probe_degraded_on_bad_answer(monkeypatch, response):
-    monkeypatch.setattr(httpx, "get", lambda url, timeout: response)
+    monkeypatch.setattr(httpx, "get", lambda url, timeout, headers=None: response)
     assert api_main._probe_ai_service("http://ai-service:8001/ready") == "degraded"
 
 
 def test_probe_degraded_on_transport_error(monkeypatch):
-    def boom(url, timeout):
+    def boom(url, timeout, headers=None):
         raise httpx.ConnectError("refused", request=httpx.Request("GET", url))
 
     monkeypatch.setattr(httpx, "get", boom)

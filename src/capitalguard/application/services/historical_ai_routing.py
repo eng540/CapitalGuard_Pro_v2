@@ -650,7 +650,8 @@ def make_http_ai_call(url: str, user_id: int, timeout: float = 20.0, ai_only: bo
                     payload["historical_study"] = True
                 if ai_only and direct_historical_text:
                     payload["direct_historical_text"] = True
-                response = await client.post(url, json=payload, timeout=timeout)
+                from capitalguard.application.services.ai_service_auth import ai_service_headers
+                response = await client.post(url, json=payload, timeout=timeout, headers=ai_service_headers())
         except httpx.RequestError as exc:
             error = AiProviderError("transport")
             error.retryable = True

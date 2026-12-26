@@ -35,6 +35,7 @@ from services.parsing_manager import ParsingManager
 from services.parsing_utils import redact_sensitive_url
 from services.provider_router import get_provider_router, router_enabled
 from services.llm_parser import _side_verdict
+from services.auth_guard import assert_boot_auth_policy, request_authorized
 # ❌ REMOVED DB IMPORTS
 
 # --- تهيئة التطبيق ---
@@ -44,8 +45,17 @@ app = FastAPI(
     description="خدمة مستقلة لتحليل وتفسير توصيات التداول (نص وصور) - بدون حالة DB."
 )
 
+@app.middleware("http")
+async def _shared_secret_guard(request: Request, call_next):
+    if not request_authorized(request.url.path, request.headers):
+        from fastapi.responses import JSONResponse
+        return JSONResponse(status_code=401, content={"detail": "unauthorized"})
+    return await call_next(request)
+
+
 @app.on_event("startup")
 async def startup_event():
+    assert_boot_auth_policy()
     log.info("AI Parsing Service (Decoupled) is starting up...")
     if not os.getenv("LLM_API_KEY"):
         log.warning("LLM_API_KEY is not set. Legacy LLM/Vision fallback will be disabled.")

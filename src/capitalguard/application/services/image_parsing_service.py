@@ -70,9 +70,11 @@ class ImageParsingService:
         if not file_download_url:
             return {"status": "error", "error_code": "telegram_file_unavailable", "error": "Failed to retrieve file from Telegram."}
         try:
+            from capitalguard.application.services.ai_service_auth import ai_service_headers
             response = await self.http_client.post(
                 f"{self.base_ai_url}/chart_levels",
                 json={"user_id": user_db_id, "image_url": file_download_url},
+                headers=ai_service_headers(),
             )
             if response.status_code >= 400:
                 sc = response.status_code
@@ -94,8 +96,10 @@ class ImageParsingService:
 
         log.debug(f"Sending image to AI service (User: {user_db_id})")
         try:
+            from capitalguard.application.services.ai_service_auth import ai_service_headers
             response = await self.http_client.post(
                 self.parse_image_url,
+                headers=ai_service_headers(),
                 json=({"user_id": user_db_id, "image_url": file_download_url, "caption": str(caption).strip()[:4000]}
                       if caption and str(caption).strip() else {"user_id": user_db_id, "image_url": file_download_url})
             )

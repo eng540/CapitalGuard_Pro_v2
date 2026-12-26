@@ -284,10 +284,12 @@ async def forwarded_message_handler(update: Update, context: ContextTypes.DEFAUL
     try:
         log.debug(f"Calling AI Service for user {user_db_id} (Attempt {attempt_id})")
         async with httpx.AsyncClient() as client:
+            from capitalguard.application.services.ai_service_auth import ai_service_headers
             response = await client.post(
-                AI_SERVICE_URL, 
+                AI_SERVICE_URL,
                 json={"text": message.text, "user_id": user_db_id},
-                timeout=20.0
+                timeout=20.0,
+                headers=ai_service_headers(),
             )
         
         json_data = response.json()

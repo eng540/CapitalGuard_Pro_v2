@@ -62,6 +62,8 @@ class Settings(BaseSettings):
     # ✅ NEW (ADR-003): URL for the AI microservice
     # This setting is now loaded from the .env file
     AI_SERVICE_URL: str | None = None
+    # Shared secret for an independent ai worker; unset = embedded loopback.
+    AI_SERVICE_SHARED_SECRET: str | None = None
 
     # Observability
     SENTRY_DSN: str | None = None

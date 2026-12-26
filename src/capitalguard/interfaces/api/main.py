@@ -450,7 +450,8 @@ def _probe_ai_service(url: str) -> str:
     import httpx
 
     try:
-        response = httpx.get(url, timeout=AI_SERVICE_PROBE_TIMEOUT_SECONDS)
+        from capitalguard.application.services.ai_service_auth import ai_service_headers
+        response = httpx.get(url, timeout=AI_SERVICE_PROBE_TIMEOUT_SECONDS, headers=ai_service_headers())
         if response.status_code != 200:
             return "degraded"
         body = response.json()
