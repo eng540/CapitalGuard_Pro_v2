@@ -16,7 +16,13 @@ from capitalguard.infrastructure.db.models.base import Base
 config = context.config
 
 if config.config_file_name is not None:
-    fileConfig(config.config_file_name)
+    # disable_existing_loggers=False: fileConfig defaults to disabling
+    # every logger created before it runs.  In-process migrations
+    # (tests, embedded upgrades) would otherwise silently silence the
+    # application's loggers for the rest of the process (CI 2026-12-26:
+    # entitlement shadow-check warnings vanished after an Alembic
+    # upgrade in the same pytest process).
+    fileConfig(config.config_file_name, disable_existing_loggers=False)
 
 target_metadata = Base.metadata
 

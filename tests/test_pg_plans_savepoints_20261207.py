@@ -3,6 +3,8 @@ key in /setplan, must roll back only its savepoint; the surrounding transaction 
 from decimal import Decimal
 from types import SimpleNamespace
 
+import logging
+
 import pytest
 from sqlalchemy import select, text
 
@@ -68,7 +70,11 @@ def test_tracked_rec_shadow_db_error_leaves_the_transaction_usable(factory, monk
         session.execute(text("select 1/0"))
 
     monkeypatch.setattr(EntitlementService, "tracked_rec_decision", boom)
-    assert EntitlementService().shadow_tracked_rec_cap(s, t) is None
+    # Explicit level: capture must not depend on global logging state
+    # left by earlier tests in the step (seed-dependent empty caplog).
+    with caplog.at_level(logging.WARNING,
+                         logger="capitalguard.application.services.entitlement_service"):
+        assert EntitlementService().shadow_tracked_rec_cap(s, t) is None
     assert "tracked rec cap shadow check skipped" in caplog.text
     assert s.execute(text("select 1")).scalar() == 1  # not InFailedSqlTransaction
     _user(s, 7603)  # a later write in the same transaction
@@ -89,7 +95,9 @@ def test_forward_cap_shadow_db_error_leaves_the_transaction_usable(factory, monk
 
     monkeypatch.setattr(EntitlementService, "historical_forward_decision", boom)
     receipt = SimpleNamespace(forwarding_user_id=u.id, id=1)
-    assert HistoricalForwardingService()._shadow_plan_cap(s, receipt) is None
+    with caplog.at_level(logging.WARNING,
+                         logger="capitalguard.application.services.historical_forwarding_service"):
+        assert HistoricalForwardingService()._shadow_plan_cap(s, receipt) is None
     assert "plan cap shadow check skipped" in caplog.text
     assert s.execute(text("select 1")).scalar() == 1
     _user(s, 7605)

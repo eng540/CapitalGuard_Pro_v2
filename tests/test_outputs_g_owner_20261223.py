@@ -620,12 +620,15 @@ def test_monitoring_health_idle_requires_current_empty_index():
 
 
 def test_idle_never_classified_while_index_work_is_unapplied():
-    # Concurrency: a post-commit rebuild is asynchronous, so inside the
-    # 720s coverage window the empty snapshot may predate a committed
-    # trigger.  Any unapplied index work — pending read ticket,
-    # scheduled rebuild, missed rebuild — must fail closed to unknown,
-    # never idle.  Only settled, current, empty coverage reads idle.
+    # Concurrency through the REAL call path: a post-commit rebuild is
+    # asynchronous, so inside the 720s coverage window the empty
+    # snapshot may predate a committed trigger.  schedule_rebuild_index
+    # itself (not hand-flipped flags) must make idle fail closed to
+    # unknown — both when it cannot schedule (missed) and while the
+    # scheduled rebuild is still unapplied — and idle returns only
+    # once that work settles on a current, empty index.
     import asyncio, threading, time
+    from unittest.mock import MagicMock
     from capitalguard.application.services.alert_service import AlertService
     svc = object.__new__(AlertService)
     svc._diag_lock = threading.Lock()
@@ -633,6 +636,7 @@ def test_idle_never_classified_while_index_work_is_unapplied():
     svc._last_tick_at = None
     svc._stopping = False
     svc._bg_thread = None
+    svc._bg_loop = None
     svc._loop_heartbeat_mono = time.monotonic()
     svc.active_triggers = {}
     svc._index_generation = 3
@@ -642,18 +646,6 @@ def test_idle_never_classified_while_index_work_is_unapplied():
     svc._index_read_ticket = 0
     svc._rebuild_missed = False
     svc._rebuild_pending = 0
-    assert svc.monitoring_health()["price_stream_state"] == "idle_no_symbols"
-    # Missed rebuild (could not be scheduled after a commit).
-    svc._rebuild_missed = True
-    assert svc.monitoring_health()["price_stream_state"] == "unknown_no_tick"
-    svc._rebuild_missed = False
-    # Scheduled rebuild not yet finished (read ticket not yet issued).
-    svc._rebuild_pending = 1
-    assert svc.monitoring_health()["price_stream_state"] == "unknown_no_tick"
-    svc._rebuild_pending = 0
-    # Real concurrent read: block the DB read mid-rebuild; while its
-    # ticket is unapplied the empty snapshot must not read idle, and
-    # once it applies (still empty) idle is proven again.
     svc._patch_seq = 0
     svc._inflight_reads = []
     svc._recent_patches = {}
@@ -664,8 +656,25 @@ def test_idle_never_classified_while_index_work_is_unapplied():
     svc._index_counts = {"symbols": 0, "recommendation": 0, "user_trade": 0}
     svc.streamer = None
     svc._trailing_restore_active = set()
-    from unittest.mock import MagicMock
     svc.strategy_engine = MagicMock()
+    assert svc.monitoring_health()["price_stream_state"] == "idle_no_symbols"
+
+    # Missed rebuild via the real entry point: no background loop, so
+    # scheduling fails, the miss is remembered, and idle fails closed
+    # until the runner honours the miss and the rebuild applies.
+    svc._read_trigger_index = lambda: {}
+    assert svc.schedule_rebuild_index() is False
+    assert svc._rebuild_missed is True and svc._rebuild_pending == 0
+    assert svc.monitoring_health()["price_stream_state"] == "unknown_no_tick"
+    asyncio.run(svc._rebuild_if_missed())
+    assert svc._rebuild_missed is False and svc._rebuild_pending == 0
+    assert svc.monitoring_health()["price_stream_state"] == "idle_no_symbols"
+
+    # Scheduled rebuild via the real entry point on a real loop: block
+    # the DB read mid-rebuild.  From the moment schedule_rebuild_index
+    # returns until the rebuild applies, the empty snapshot must not
+    # read idle (pending counter first, then the unapplied read
+    # ticket); once applied (still empty) idle is proven again.
     entered, release = threading.Event(), threading.Event()
 
     def blocked_read():
@@ -674,18 +683,26 @@ def test_idle_never_classified_while_index_work_is_unapplied():
         return {}
 
     svc._read_trigger_index = blocked_read
-    outcome = {}
-    worker = threading.Thread(
-        target=lambda: outcome.setdefault(
-            "built", asyncio.run(svc.build_triggers_index())), daemon=True)
-    worker.start()
+    loop = asyncio.new_event_loop()
+    loop_thread = threading.Thread(target=loop.run_forever, daemon=True)
+    loop_thread.start()
+    svc._bg_loop = loop
     try:
+        assert svc.schedule_rebuild_index() is True
+        assert svc._rebuild_pending == 1
+        assert svc.monitoring_health()["price_stream_state"] == "unknown_no_tick"
         assert entered.wait(timeout=10)
         assert svc._index_read_ticket > svc._index_applied_read_ticket
         assert svc.monitoring_health()["price_stream_state"] == "unknown_no_tick"
+        release.set()
+        deadline = time.monotonic() + 10
+        while svc._rebuild_pending and time.monotonic() < deadline:
+            time.sleep(0.01)
+        assert svc._rebuild_pending == 0
+        assert svc._index_read_ticket == svc._index_applied_read_ticket
+        assert svc.monitoring_health()["price_stream_state"] == "idle_no_symbols"
     finally:
         release.set()
-    worker.join(timeout=10)
-    assert not worker.is_alive() and outcome == {"built": True}
-    assert svc._index_read_ticket == svc._index_applied_read_ticket
-    assert svc.monitoring_health()["price_stream_state"] == "idle_no_symbols"
+        loop.call_soon_threadsafe(loop.stop)
+        loop_thread.join(timeout=10)
+        loop.close()

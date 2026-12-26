@@ -38,9 +38,56 @@ def engine():
 
 @pytest.fixture
 def factory(engine):
+    # Bounded TRUNCATE: a session leaked by an earlier test (open
+    # transaction holding locks on users) must fail this setup named
+    # in seconds, never hang the whole PG step to its 20-minute cap
+    # (CI 2026-12-26: one caplog failure before s.close() leaked the
+    # session and every later factory setup blocked on TRUNCATE).
     with engine.begin() as c:
+        c.execute(text("SET LOCAL lock_timeout = '10s'"))
         c.execute(text("TRUNCATE users, scoped_identity_counters CASCADE"))
-    return sessionmaker(bind=engine, expire_on_commit=False)
+    maker = sessionmaker(bind=engine, expire_on_commit=False)
+    sessions = []
+
+    class _TrackingFactory:
+        """sessionmaker stand-in (call + begin + attribute delegation)
+        that registers every session for teardown cleanup."""
+
+        def __call__(self, **kwargs):
+            session = maker(**kwargs)
+            sessions.append(session)
+            return session
+
+        def begin(self):
+            from contextlib import contextmanager
+
+            @contextmanager
+            def _begin():
+                session = self()
+                try:
+                    yield session
+                    session.commit()
+                except Exception:
+                    session.rollback()
+                    raise
+                finally:
+                    session.close()
+
+            return _begin()
+
+        def __getattr__(self, name):
+            return getattr(maker, name)
+
+    yield _TrackingFactory()
+    # Isolation backstop: whatever a test left open (failed assert
+    # before commit/close, thread session) is rolled back and closed
+    # here, so its locks can never cascade into the next test.
+    for session in sessions:
+        try:
+            session.rollback()
+        except Exception:
+            pass
+        session.close()
 
 
 def _run_threads(n, fn):
