@@ -11,6 +11,7 @@ public /ready summary is byte-for-byte the same contract.
 import asyncio
 import time
 from datetime import datetime, timezone
+from types import SimpleNamespace
 from unittest.mock import MagicMock
 
 import pytest
@@ -192,8 +193,8 @@ def _alert(**fields):
     svc._symbol_queues = {}
     svc.active_triggers = {"BTCUSDT:Futures": [
         {"id": 2, "item_type": "recommendation"}]}
-    # Oldest active trigger loaded with the process: confirmation can
-    # complete. Reviewer-case tests override this stamp.
+    # Oldest active trigger loaded with the process. Its age alone
+    # never confirms blindness; reviewer-case tests override it.
     svc._trigger_loaded = {("recommendation", 2): (
         1, "rebuild", time.monotonic() - 600)}
     svc.streamer = None
@@ -202,9 +203,43 @@ def _alert(**fields):
     return svc
 
 
-def test_blind_yes_after_grace_with_triggers_and_no_routed_tick():
-    feed = _alert().feed_diagnostics()
+def _shared_clock(monkeypatch, start, *, spot_enabled=False):
+    """One controlled monotonic clock for both blind-verdict faces.
+
+    Module first-seen lists start empty exactly as in a fresh
+    process; no old state is injected anywhere. Tests advance the
+    clock to let the shared 60s confirmation window complete.
+    """
+    from capitalguard.application.services import alert_service as alert_mod
+    from capitalguard.interfaces.api import main as api_main
+    clock = [float(start)]
+    fake_time = SimpleNamespace(monotonic=lambda: clock[0])
+    monkeypatch.setattr(alert_mod, "time", fake_time)
+    monkeypatch.setattr(api_main, "time", fake_time)
+    monkeypatch.setattr(alert_mod, "spot_feed_enabled",
+                        lambda: spot_enabled)
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN", [None])
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN_SPOT", [None])
+    return clock, api_main
+
+
+def test_blind_yes_after_grace_with_triggers_and_no_routed_tick(
+        monkeypatch):
+    svc = _alert()
+    clock, _api_main = _shared_clock(
+        monkeypatch, svc._started_mono + 600)
+    # First observation, ten minutes in: early warning only. The
+    # trigger's age never confirms blindness by itself.
+    first = svc.feed_diagnostics()
+    assert first["feed_blind"] is None
+    assert first["feed_blind_state"] == "early_warning"
+    assert first["feed_blind_confirm_remaining_seconds"] == 60.0
+    assert "عمى البث: نعم" not in _lines(first)
+
+    clock[0] += 61
+    feed = svc.feed_diagnostics()
     assert feed["feed_blind"] is True
+    assert feed["feed_blind_state"] == "confirmed"
     assert feed["watched_keys"] == ["BTCUSDT:Futures"]
     assert feed["last_tick_age_seconds"] is None
     text = _lines(feed)
@@ -389,50 +424,146 @@ def test_reviewer_case_ten_20char_symbols_per_market_stays_under_4096(
     assert page > 1  # channels paged, not dropped
 
 
-# --- blind verdict reference: reviewer case 2026-12-26 -----------------------
-# Process up 10 minutes, no tick ever, trigger added just now: /ready
-# applies its 60s confirmation window, so /ops_status must not already
-# declare blindness. Same reference, two named states.
+# --- blind verdict clock: reviewer case 2026-12-26 ---------------------------
+# One shared first-observation clock behind /ready and /ops_status.
+# Trigger age never back-dates it: no face confirms before the 60s
+# window completes, and both confirm together afterwards. No old
+# state is injected; tests advance one controlled clock.
 
-def test_blind_early_warning_when_trigger_just_added_to_old_process():
-    from capitalguard.interfaces.api import main as api_main
+def test_blind_early_warning_when_trigger_just_added_to_old_process(
+        monkeypatch):
     now = time.monotonic()
+    clock, api_main = _shared_clock(monkeypatch, now)
     svc = _alert(
         _started_mono=now - 600,
         _trigger_loaded={("recommendation", 2): (1, "add", now - 5)},
     )
+    # Owner face observes first: early warning, full window ahead.
     feed = svc.feed_diagnostics()
     assert feed["feed_blind"] is None
     assert feed["feed_blind_state"] == "early_warning"
-    assert 50 < feed["feed_blind_confirm_remaining_seconds"] <= 55
+    assert feed["feed_blind_confirm_remaining_seconds"] == 60.0
     text = _lines(feed)
     assert "عمى البث: إنذار مبكر" in text
     assert "ليس عمى مؤكداً بعد" in text
     assert "عمى البث: نعم" not in text
-    # /ready, same instant, same verdict: not blind yet.
-    assert api_main._alert_feed_blind(svc, {}, state=[None]) is False
+    # /ready at the same instant shares that window: not blind yet,
+    # and its mirrored first-seen is the observation, not the
+    # trigger stamp five seconds earlier.
+    state = [None]
+    assert api_main._alert_feed_blind(svc, {}, state=state) is False
+    assert state[0] == now
 
-    # Confirmation completes 60s after the trigger appeared: both
-    # faces now agree on confirmed blindness.
-    svc2 = _alert(
-        _started_mono=now - 600,
-        _trigger_loaded={("recommendation", 2): (1, "add", now - 61)},
-    )
-    feed2 = svc2.feed_diagnostics()
+    clock[0] += 61
+    feed2 = svc.feed_diagnostics()
     assert feed2["feed_blind"] is True
     assert feed2["feed_blind_state"] == "confirmed"
     assert "عمى مؤكد" in _lines(feed2)
-    assert api_main._alert_feed_blind(
-        svc2, {}, state=[now - 61]) is True
+    assert api_main._alert_feed_blind(svc, {}, state=state) is True
 
 
-def test_blind_missing_trigger_stamp_is_early_warning_never_confirmed():
-    feed = _alert(_trigger_loaded={}).feed_diagnostics()
+def test_blind_first_natural_ready_observation_agrees_with_ops_face(
+        monkeypatch):
+    # Reviewer case 2026-12-26: process up 10 minutes, no tick ever,
+    # trigger present since startup, and the FIRST /ready observation
+    # happens only now. No old state is injected: module state starts
+    # empty exactly as in a fresh process. /ready must not confirm
+    # before its 60s confirmation window completes, the owner face
+    # must not already say "confirmed", and both must agree once
+    # the shared window completes.
+    now = time.monotonic()
+    started = now - 600
+    clock, api_main = _shared_clock(monkeypatch, now)
+    svc = _alert(
+        _started_mono=started,
+        _trigger_loaded={("recommendation", 2): (1, "rebuild", started)},
+    )
+    assert api_main._alert_feed_blind(svc, {}) is False
+    assert api_main._BLIND_FIRST_SEEN[0] == now
+    feed = svc.feed_diagnostics()
     assert feed["feed_blind"] is None
     assert feed["feed_blind_state"] == "early_warning"
-    text = _lines(feed)
-    assert "إنذار مبكر" in text and "غير متاح" in text
-    assert "عمى البث: نعم" not in text
+    assert feed["feed_blind_confirm_remaining_seconds"] == 60.0
+    assert "عمى البث: نعم" not in _lines(feed)
+
+    clock[0] += 59
+    assert api_main._alert_feed_blind(svc, {}) is False
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind_state"] == "early_warning"
+    assert feed["feed_blind_confirm_remaining_seconds"] == 1.0
+
+    clock[0] += 2
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind"] is True
+    assert feed["feed_blind_state"] == "confirmed"
+    assert "عمى مؤكد" in _lines(feed)
+    assert api_main._alert_feed_blind(svc, {}) is True
+
+
+def test_blind_per_market_views_share_clock_when_spot_feed_on(
+        monkeypatch):
+    # With the Spot feed on, /ready judges Futures and Spot apart;
+    # the owner face observes those same per-market windows.
+    now = time.monotonic()
+    clock, api_main = _shared_clock(monkeypatch, now, spot_enabled=True)
+    svc = _alert(_started_mono=now - 600)
+    futures_state = [None]
+    assert api_main._alert_feed_blind(
+        svc, {}, market="Futures", state=futures_state) is False
+    assert futures_state[0] == now
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind_state"] == "early_warning"
+    assert api_main._alert_feed_blind(
+        svc, {}, market="Spot", state=[None]) is False
+
+    clock[0] += 61
+    assert svc.feed_diagnostics()["feed_blind"] is True
+    assert api_main._alert_feed_blind(
+        svc, {}, market="Futures", state=futures_state) is True
+    assert api_main._alert_feed_blind(
+        svc, {}, market="Spot", state=[None]) is False
+
+
+def test_blind_window_clears_on_tick_and_restarts_on_next_silence(
+        monkeypatch):
+    now = time.monotonic()
+    clock, api_main = _shared_clock(monkeypatch, now)
+    svc = _alert(_started_mono=now - 600)
+    assert svc.feed_diagnostics()["feed_blind_state"] == "early_warning"
+    clock[0] += 61
+    assert svc.feed_diagnostics()["feed_blind"] is True
+    # A routed tick clears the window on both faces.
+    svc._symbol_last_tick = {"BTCUSDT:Futures": clock[0]}
+    svc._last_tick_at = clock[0]
+    assert svc.feed_diagnostics()["feed_blind"] is False
+    assert api_main._alert_feed_blind(
+        svc, {"BTCUSDT:Futures": 0.0}) is False
+    # Silence again is a new first observation, never an instant
+    # confirmation from the cleared window.
+    svc._symbol_last_tick = {}
+    svc._last_tick_at = None
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind"] is None
+    assert feed["feed_blind_state"] == "early_warning"
+    assert api_main._alert_feed_blind(svc, {}) is False
+
+
+def test_blind_missing_trigger_stamp_still_uses_shared_clock(
+        monkeypatch):
+    # The load stamp is informational age only; its absence neither
+    # confirms nor blocks confirmation -- the shared observation
+    # clock governs, exactly as on /ready.
+    now = time.monotonic()
+    clock, api_main = _shared_clock(monkeypatch, now)
+    svc = _alert(_started_mono=now - 600, _trigger_loaded={})
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind"] is None
+    assert feed["feed_blind_state"] == "early_warning"
+    assert feed["oldest_trigger_age_seconds"] is None
+    assert "عمى البث: نعم" not in _lines(feed)
+    clock[0] += 61
+    assert svc.feed_diagnostics()["feed_blind"] is True
+    assert api_main._alert_feed_blind(svc, {}) is True
 
 
 # --- extreme pressure: whole face can never exceed 4096 ----------------------
@@ -510,6 +641,10 @@ def test_extreme_pressure_monster_numbers_and_lists_stay_under_4096(
         assert "انقطاع استمرارية التسلسل" in text
         assert "أخرى" in text  # capped lists declare their remainder
         assert "…" in text  # monster numbers compressed, declared
+        # Invariant: with today's bounded sources the final hard cap
+        # is never reached, so it never cuts the red (blind) line --
+        # compression above it keeps the whole diagnosis intact.
+        assert "حُذف باقي العرض" not in text
         if f"/ops_status {page + 1}" not in text:
             break
         page += 1

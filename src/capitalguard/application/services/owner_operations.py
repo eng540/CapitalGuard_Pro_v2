@@ -757,21 +757,22 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
     if blind is True or blind_state == "confirmed":
         lines.append("عمى البث: نعم — عمى مؤكد: محفزات نشطة بلا أي تيك موجه "
                      "في هذه العملية بعد مهلة البدء واكتمال تأكيد "
-                     f"60 ثانية منذ أقدم محفز نشط ({uptime_face}).")
+                     "60 ثانية من أول ملاحظة مشتركة للحالة بين /ready "
+                     f"ووجه المالك ({uptime_face}).")
     elif blind_state == "early_warning":
         remaining = feed.get("feed_blind_confirm_remaining_seconds")
         remaining_face = (
             f"يكتمل التأكيد بعد {_seconds_face(remaining)} ثانية إن استمر"
             if isinstance(remaining, (int, float))
-            else "طابع إضافة أقدم محفز غير متاح فلا يُثبت اكتمال التأكيد")
+            else "موعد اكتمال التأكيد غير متاح في هذه اللقطة")
         lines.append("عمى البث: إنذار مبكر — ليس عمى مؤكداً بعد: محفزات "
                      "نشطة بلا أي تيك موجه، ولم يكتمل تأكيد 60 ثانية "
-                     "منذ أقدم محفز نشط (نفس مرجع /ready)؛ "
-                     f"{remaining_face} ({uptime_face}).")
+                     "من أول ملاحظة مشتركة للحالة بين /ready ووجه "
+                     f"المالك؛ {remaining_face} ({uptime_face}).")
     elif blind is False:
         lines.append(f"عمى البث: لا ({uptime_face}).")
     else:
-        lines.append("عمى البث: لم يُحسم بعد — داخل مهلة البدء/التأكيد أو "
+        lines.append("عمى البث: لم يُحسم بعد — داخل مهلة البدء أو "
                      f"بلا طابع بدء ({uptime_face})؛ لا تيك موجه حتى الآن.")
     tick_age = feed.get("last_tick_age_seconds")
     if isinstance(tick_age, (int, float)):

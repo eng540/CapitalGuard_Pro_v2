@@ -634,13 +634,42 @@ _BLIND_FIRST_SEEN_SPOT: list = [None]
 
 def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = None, state: Optional[list] = None) -> bool:
     """True when the index holds active triggers but no symbol has produced a tick, after the startup grace
-    (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS across
-    calls. A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes).
-    Known limit: triggers only on very thin symbols with no trade for that long can read blind; a quiet market is
-    debounced, not excluded. Service-wide only; never per symbol."""
+    (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS
+    since its first observation. That first-observation clock is shared with the owner /ops_status face:
+    a real AlertService owns it (observe_feed_blind) and both surfaces observe through it, so a first-ever
+    /ready call ten minutes into a tickless process starts the same 60s window the owner face sees --
+    neither confirms from trigger age alone, and both confirm together once the window completes.
+    The public /ready shape is unchanged. A feed that silently watches nothing must turn /ready red
+    (it did once: 0 symbols for 13 minutes). Known limit: triggers only on very thin symbols with no
+    trade for that long can read blind; a quiet market is debounced, not excluded. Service-wide only;
+    never per symbol."""
     _st = _BLIND_FIRST_SEEN if state is None else state
+    if alert_service is None:
+        _st[0] = None
+        return False
+    observer = getattr(alert_service, "observe_feed_blind", None)
+    if callable(observer):
+        try:
+            result = observer(
+                market, symbol_ages, fallback_started_mono=_BOOT_MONO)
+        except Exception as _exc:
+            _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
+            return False
+        if isinstance(result, dict) and isinstance(result.get("blind"), bool):
+            first_seen = result.get("first_seen")
+            if first_seen is None or (
+                    isinstance(first_seen, (int, float))
+                    and not isinstance(first_seen, bool)
+                    and float("-inf") < first_seen < float("inf")):
+                # Mirror for existing callers/tests that read the
+                # module state; the service state is authoritative
+                # and is never seeded from this list.
+                _st[0] = first_seen
+                return result["blind"]
+        # A stand-in without the shared observer contract falls
+        # through to the original first-seen logic below.
     now = time.monotonic()
-    if alert_service is None or symbol_ages:
+    if symbol_ages:
         _st[0] = None
         return False
     started = getattr(alert_service, "_started_mono", None)

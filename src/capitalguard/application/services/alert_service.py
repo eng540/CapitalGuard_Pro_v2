@@ -274,6 +274,13 @@ class AlertService:
         self._index_counts: Dict[str, int] = {"symbols": 0, "recommendation": 0, "user_trade": 0}
         self._worker_stats: Dict[str, Dict[str, Any]] = {}
         self._trigger_loaded: Dict[Any, Any] = {}  # (item_type, id) -> (generation, via, monotonic)
+        # Shared feed-blind confirmation state: market (None/Futures/Spot)
+        # -> monotonic first observation of active triggers with no routed
+        # tick after startup grace. /ready and the owner /ops_status face
+        # observe through observe_feed_blind(), so neither surface can
+        # confirm blindness on a different clock from the other.
+        self._feed_blind_first_seen: Dict[Optional[str], Optional[float]] = {}
+        self._feed_blind_lock = threading.Lock()
         # Stop-edit history: (item_type, id) -> ordered [(venue_stamp_ms, stop)],
         # first point (stamp 0) = stop in force before the first committed edit.
         self._stop_edits: Dict[Any, list] = {}
@@ -650,37 +657,17 @@ class AlertService:
     _FEED_BLIND_GRACE_SECONDS = 180.0
     _FEED_BLIND_CONFIRM_SECONDS = 60.0
 
-    def feed_diagnostics(self) -> Dict[str, Any]:
-        """Owner-only feed diagnosis snapshot (plain copied data).
+    def _oldest_active_trigger_stamp(self) -> Optional[float]:
+        """Monotonic load stamp of the oldest ACTIVE trigger, or None.
 
-        Names the watched trigger keys, degraded symbols, whether the
-        feed is blind, the age of the last routed tick, and each venue
-        client's connection / subscription-proof / backfill state.
-        Anything whose source is absent is None (declared unavailable
-        by the renderer), never invented. Read-only: mutates nothing.
-
-        Blindness uses the SAME reference as /ready
-        (interfaces.api.main._alert_feed_blind): the startup grace
-        from process start AND the confirmation window held
-        continuously. /ready measures the confirmation window from
-        its first observation of the condition; here the oldest
-        active trigger's load stamp is that reference, so a trigger
-        added just now to a long-running tickless process is an
-        early warning, never confirmed blindness, until the window
-        completes — the owner face and /ready cannot contradict.
-        ``feed_blind`` is True only for confirmed blindness;
-        ``feed_blind_state`` names early_warning / undecided / no.
+        Informational age only (a rebuild preserves original stamps
+        and an edit never restamps). It is deliberately NOT the
+        feed-blind confirmation reference: /ready confirms from the
+        first shared observation of the condition, so the owner face
+        must use that same observation clock (observe_feed_blind),
+        never the trigger's age.
         """
-        now = time.monotonic()
-        started = getattr(self, "_started_mono", None)
-        uptime = (now - started) if isinstance(started, (int, float)) else None
         triggers = getattr(self, "active_triggers", None) or {}
-        watched_keys = sorted(k for k, v in list(triggers.items()) if v)
-        trigger_count = sum(len(v) for v in list(triggers.values()) if v)
-        symbol_ages = self.symbol_tick_ages()
-        # Oldest load stamp among the ACTIVE triggers: the moment the
-        # current tickless-with-triggers condition provably began (a
-        # rebuild preserves original stamps; an edit never restamps).
         loaded = getattr(self, "_trigger_loaded", None) or {}
         stamps = []
         for rows in list(triggers.values()):
@@ -689,41 +676,166 @@ class AlertService:
                     continue
                 stamp = loaded.get((row.get("item_type"), row.get("id")))
                 if (isinstance(stamp, (tuple, list)) and len(stamp) >= 3
-                        and isinstance(stamp[2], (int, float))):
+                        and isinstance(stamp[2], (int, float))
+                        and not isinstance(stamp[2], bool)
+                        and float("-inf") < stamp[2] < float("inf")):
                     stamps.append(float(stamp[2]))
-        oldest_trigger_age = (now - min(stamps)) if stamps else None
+        return min(stamps) if stamps else None
+
+    @staticmethod
+    def _valid_mono(value: Any) -> Optional[float]:
+        if (isinstance(value, (int, float))
+                and not isinstance(value, bool)
+                and float("-inf") < value < float("inf")):
+            return float(value)
+        return None
+
+    def observe_feed_blind(
+            self, market: Optional[str], symbol_ages: Dict[str, Any], *,
+            fallback_started_mono: Optional[float] = None,
+            now: Optional[float] = None) -> Dict[str, Any]:
+        """Observe the feed-blind condition on the shared clock.
+
+        This is the single confirmation state behind both /ready
+        (interfaces.api.main._alert_feed_blind delegates here for a
+        real AlertService) and the owner /ops_status face
+        (feed_diagnostics below). After the startup grace, the first
+        observation -- on EITHER surface -- of active triggers with
+        no routed tick starts the 60s confirmation window; blindness
+        is confirmed only once that window completes with the
+        condition still holding at a later observation. A tick, an
+        empty trigger index, or re-entering the grace clears the
+        window. Trigger age never back-dates the window: a process
+        up ten minutes with a trigger since startup is an early
+        warning at its first observation, exactly as /ready has
+        always judged it, and both faces confirm together 60s later.
+
+        ``market`` is None for the aggregate view (Spot feed off),
+        or "Futures"/"Spot" for the per-market views /ready uses
+        when the Spot feed is on. Returns plain data: ``blind``
+        (True only when confirmed), ``state`` (confirmed /
+        early_warning / undecided / no), ``first_seen`` and
+        ``confirm_remaining_seconds``.
+        """
+        observed_at = time.monotonic() if now is None else float(now)
+        lock = getattr(self, "_feed_blind_lock", None)
+        if lock is None:  # instances built without __init__ (tests)
+            lock = self._feed_blind_lock = threading.Lock()
+        with lock:
+            first_seen_by_market = getattr(
+                self, "_feed_blind_first_seen", None)
+            if not isinstance(first_seen_by_market, dict):
+                first_seen_by_market = self._feed_blind_first_seen = {}
+            first_seen = self._valid_mono(
+                first_seen_by_market.get(market))
+
+            def verdict(state: str, seen: Optional[float],
+                        remaining: Optional[float] = None
+                        ) -> Dict[str, Any]:
+                first_seen_by_market[market] = seen
+                return {
+                    "blind": state == "confirmed",
+                    "state": state,
+                    "first_seen": seen,
+                    "confirm_remaining_seconds": remaining,
+                }
+
+            if symbol_ages or self.active_trigger_count(market) <= 0:
+                return verdict("no", None)
+            base = self._valid_mono(getattr(self, "_started_mono", None))
+            if base is None:
+                base = self._valid_mono(fallback_started_mono)
+            if base is not None:
+                grace_end = base + self._FEED_BLIND_GRACE_SECONDS
+                if observed_at < grace_end:
+                    return verdict("undecided", None)
+                if first_seen is not None and first_seen < grace_end:
+                    # Never confirm before grace+confirm, whatever
+                    # state was carried into this process.
+                    first_seen = grace_end
+            elif first_seen is None:
+                # No start stamp and no window running: blindness
+                # cannot be judged yet. An already-running window
+                # (started by /ready with its boot fallback) is
+                # still honoured below so the faces cannot split.
+                return verdict("undecided", None)
+            if first_seen is None:
+                first_seen = observed_at
+            remaining = (first_seen + self._FEED_BLIND_CONFIRM_SECONDS
+                         - observed_at)
+            if remaining <= 0:
+                return verdict("confirmed", first_seen)
+            return verdict("early_warning", first_seen,
+                           round(remaining, 1))
+
+    def feed_diagnostics(self) -> Dict[str, Any]:
+        """Owner-only feed diagnosis snapshot (plain copied data).
+
+        Names the watched trigger keys, degraded symbols, whether the
+        feed is blind, the age of the last routed tick, and each venue
+        client's connection / subscription-proof / backfill state.
+        Anything whose source is absent is None (declared unavailable
+        by the renderer), never invented. The only state it records
+        is the shared feed-blind first observation (below); it
+        mutates no trigger, feed or record.
+
+        Blindness is judged on the SAME clock as /ready
+        (observe_feed_blind): after the startup grace, the first
+        observation on either surface of active triggers with no
+        routed tick starts a 60s confirmation window, and only a
+        later observation with the condition still holding confirms
+        it. A ten-minute-old tickless process whose trigger has
+        been present since startup is therefore an early warning at
+        its first observation -- never confirmed from trigger age
+        alone -- and this face and /ready confirm together once
+        the shared window completes. With the Spot feed on, the
+        per-market views /ready uses are observed and combined
+        (any confirmed market confirms; otherwise any pending
+        window is the early warning); with it off, the aggregate
+        view /ready uses is observed. ``feed_blind`` is True only
+        for confirmed blindness; ``feed_blind_state`` names
+        confirmed / early_warning / undecided / no.
+        """
+        now = time.monotonic()
+        started = self._valid_mono(getattr(self, "_started_mono", None))
+        uptime = (now - started) if started is not None else None
+        triggers = getattr(self, "active_triggers", None) or {}
+        watched_keys = sorted(k for k, v in list(triggers.items()) if v)
+        trigger_count = sum(len(v) for v in list(triggers.values()) if v)
+        symbol_ages = self.symbol_tick_ages()
+        oldest_stamp = self._oldest_active_trigger_stamp()
+        oldest_trigger_age = (
+            now - oldest_stamp) if oldest_stamp is not None else None
+        if spot_feed_enabled():
+            views = [
+                ("Futures", {k: v for k, v in symbol_ages.items()
+                             if k.endswith(":Futures")}),
+                ("Spot", {k: v for k, v in symbol_ages.items()
+                          if k.endswith(":Spot")}),
+            ]
+        else:
+            views = [(None, symbol_ages)]
+        observations = [
+            self.observe_feed_blind(market, ages, now=now)
+            for market, ages in views
+        ]
         confirm_remaining: Optional[float] = None
-        if trigger_count <= 0 or symbol_ages:
-            blind: Optional[bool] = False
-            blind_state = "no"
-        elif uptime is None:
-            blind = None  # no start stamp: blindness cannot be judged
-            blind_state = "undecided"
-        elif uptime < self._FEED_BLIND_GRACE_SECONDS:
-            blind = None  # inside startup grace: undecided
+        if any(o["state"] == "confirmed" for o in observations):
+            blind: Optional[bool] = True
+            blind_state = "confirmed"
+        elif any(o["state"] == "early_warning" for o in observations):
+            blind = None
+            blind_state = "early_warning"
+            confirm_remaining = min(
+                o["confirm_remaining_seconds"] for o in observations
+                if o["state"] == "early_warning"
+                and o["confirm_remaining_seconds"] is not None)
+        elif any(o["state"] == "undecided" for o in observations):
+            blind = None
             blind_state = "undecided"
         else:
-            # Confirmation completes at the later of grace+confirm
-            # from process start (the /ready bound when the condition
-            # held since startup) and confirm after the oldest active
-            # trigger appeared (the /ready bound when it was added
-            # later). No load stamp: confirmation cannot be proven,
-            # so it stays an early warning, declared as such.
-            confirm_at = started + self._FEED_BLIND_GRACE_SECONDS \
-                + self._FEED_BLIND_CONFIRM_SECONDS
-            if stamps:
-                confirm_at = max(
-                    confirm_at, min(stamps) + self._FEED_BLIND_CONFIRM_SECONDS)
-                if now >= confirm_at:
-                    blind = True
-                    blind_state = "confirmed"
-                else:
-                    blind = None
-                    blind_state = "early_warning"
-                    confirm_remaining = round(confirm_at - now, 1)
-            else:
-                blind = None
-                blind_state = "early_warning"
+            blind = False
+            blind_state = "no"
         streamer = getattr(self, "streamer", None)
         snapshot = getattr(streamer, "feed_diagnostics", None)
         return {
@@ -835,6 +947,13 @@ class AlertService:
             log.warning("AlertService already running.")
             return
         self._started_mono = time.monotonic()
+        # A restart gets a fresh startup grace and a fresh blind
+        # confirmation window; no first-seen stamp survives it.
+        blind_lock = getattr(self, "_feed_blind_lock", None)
+        if blind_lock is None:
+            blind_lock = self._feed_blind_lock = threading.Lock()
+        with blind_lock:
+            self._feed_blind_first_seen = {}
         self._stopping = False
         self._loop_heartbeat_mono = None
         self._guard_stopped_at = None
