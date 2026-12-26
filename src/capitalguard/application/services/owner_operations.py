@@ -275,6 +275,10 @@ def health_incidents(*, price_stream_age_seconds=None, guard_age_seconds=None,
     now = now or datetime.now(timezone.utc)
     out = []
     stream_age = price_stream_age_seconds
+    # idle_no_symbols: current index, zero triggers, nothing subscribed
+    # — no tick is expected, so silence is not an incident.
+    if price_stream_state == "idle_no_symbols":
+        stream_age = None
     if stream_age is not None and stream_age > PRICE_STREAM_BOUND_SECONDS:
         since = now - timedelta(seconds=stream_age)
         key = f"health:price_stream:{price_stream_episode_id}" if price_stream_episode_id else f"health:price_stream:{price_stream_state or 'known'}:{since.isoformat()}"
@@ -859,7 +863,8 @@ def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = 
             if price_stream_age_seconds is None or guard_age_seconds is None:
                 wired_age = ((now - _health_wired_at).total_seconds()
                              if _health_wired_at is not None else PRICE_STREAM_BOUND_SECONDS + 1)
-                if price_stream_age_seconds is None:
+                if (price_stream_age_seconds is None
+                        and price_stream_state != "idle_no_symbols"):
                     price_stream_age_seconds = wired_age
                     price_stream_state = price_stream_state or "unknown"
                     price_stream_episode_id = price_stream_episode_id or "absent-age"

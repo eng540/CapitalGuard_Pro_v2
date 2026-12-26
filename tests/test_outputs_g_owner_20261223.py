@@ -565,3 +565,52 @@ def test_fatal_router_exit_drains_heartbeat():
     assert not thread.is_alive()
     assert holder["heartbeat"].done() and holder["heartbeat"].cancelled()
     assert svc.monitoring_health()["guard_state"] == "stopped"
+
+
+def test_idle_price_stream_no_symbols_is_not_an_incident(db_session):
+    # Proven idle (current index, zero triggers): silence is expected,
+    # never an owner alarm — even with a stale/absent tick age.
+    assert ops.health_incidents(
+        price_stream_age_seconds=900, price_stream_state="idle_no_symbols",
+        guard_age_seconds=0, guard_state="running", now=NOW) == []
+    ops.set_health_providers(health=lambda: {
+        "price_stream_age_seconds": None,
+        "price_stream_state": "idle_no_symbols",
+        "price_stream_episode_id": "idle:7",
+        "guard_age_seconds": 0, "guard_state": "running",
+        "guard_episode_id": "guard:running:1"})
+    ops._health_wired_at = NOW - timedelta(seconds=900)
+    try:
+        result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+        assert "price_stream" not in result["incidents"]
+    finally:
+        ops.set_health_providers(health=lambda: None)
+
+
+def test_monitoring_health_idle_requires_current_empty_index():
+    import threading, time
+    from capitalguard.application.services.alert_service import AlertService
+    svc = object.__new__(AlertService)
+    svc._diag_lock = threading.Lock()
+    svc._started_mono = time.monotonic() - 900
+    svc._last_tick_at = None
+    svc._stopping = False
+    svc._bg_thread = None
+    svc._loop_heartbeat_mono = time.monotonic()
+    svc.active_triggers = {}
+    svc._index_generation = 3
+    svc._index_built_at = time.monotonic()
+    svc._index_failed_read_ticket = 0
+    svc._index_applied_read_ticket = 0
+    health = svc.monitoring_health()
+    assert health["price_stream_state"] == "idle_no_symbols"
+    assert health["price_stream_age_seconds"] is None
+    # A trigger needing prices: no first tick stays unknown + alarmed.
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": 1}]}
+    health = svc.monitoring_health()
+    assert health["price_stream_state"] == "unknown_no_tick"
+    # Stale index coverage never reads idle, even when empty.
+    svc.active_triggers = {}
+    svc._index_built_at = time.monotonic() - 100000
+    health = svc.monitoring_health()
+    assert health["price_stream_state"] == "unknown_no_tick"

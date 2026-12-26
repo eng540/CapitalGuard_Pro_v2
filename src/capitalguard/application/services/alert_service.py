@@ -532,7 +532,22 @@ class AlertService:
         started = getattr(self, "_started_mono", None)
         uptime = (now - started) if started else None
         last_tick = getattr(self, "_last_tick_at", None)
-        if last_tick is None:
+        # Idle is a proven state, not an outage: a current index with
+        # zero triggers subscribes to no symbol, so no tick can arrive
+        # (clean database / every recommendation closed).  Stale or
+        # unbuilt coverage never reads idle — it stays unknown below.
+        idle = False
+        try:
+            with self._diag_lock:
+                idle = (self._index_coverage_current_locked(now)
+                        and not any(self.active_triggers.values()))
+                generation = self._index_generation
+        except Exception:
+            idle, generation = False, 0
+        if idle:
+            stream_state, stream_age = "idle_no_symbols", None
+            stream_episode = f"idle:{generation}"
+        elif last_tick is None:
             stream_state, stream_age = "unknown_no_tick", uptime
             stream_episode = f"no-tick:{started}" if started else "no-tick:absent"
         else:
