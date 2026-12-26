@@ -108,6 +108,7 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     monkeypatch.setattr(llm_parser, "_post_with_retries", transport)
     monkeypatch.setattr(llm_parser, "router_enabled", lambda: True)
     monkeypatch.setenv("AI_SERVICE_URL", "https://fixture.test")
+    monkeypatch.setenv("AI_SERVICE_SHARED_SECRET", "test-shared-secret-forward-paper-20261227")
     monkeypatch.setattr(handler, "single_truth_live", lambda: False)
     monkeypatch.setattr(handler, "defer_empty_read", AsyncMock(return_value=False))
     monkeypatch.setattr(handler, "verdict_already_sent", lambda *_: False)
@@ -131,7 +132,8 @@ def test_paper_format_uses_the_existing_reader_and_private_receipt_only(
     monkeypatch.setattr(handler.FrictionlessIngestionService, "stage_owned_direct_intake", stage_spy)
 
     # Keep the real bot HTTP request builder and AI-service request model/handler; fake only the two network legs.
-    async def ai_endpoint(_url, *, json, timeout):
+    async def ai_endpoint(_url, *, json, timeout, headers=None, **kwargs):
+        assert headers == {"X-AI-Service-Key": "test-shared-secret-forward-paper-20261227"}
         assert json.get("ai_only") is True
         assert json.get("direct_historical_text", False) is expected_context
         reply = await parse_trade_text(request(**json))

@@ -93,4 +93,5 @@ def test_standalone_image_and_adapter():
     assert "openai" not in reqs and "dotenv" not in reqs
     compose = (ROOT / "docker-compose.ai.yml").read_text()
     assert "AI_SERVICE_REQUIRE_AUTH=1" in compose
+    assert "AI_SERVICE_SHARED_SECRET=${AI_SERVICE_SHARED_SECRET:?required}" in compose
     assert "volumes" not in compose.split("services:")[1]

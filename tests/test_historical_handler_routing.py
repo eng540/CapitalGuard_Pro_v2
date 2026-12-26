@@ -230,6 +230,7 @@ def test_ai_service_503_from_the_real_image_service_is_retried_and_worded_as_bus
     from capitalguard.application.services import image_parsing_service as ips
 
     monkeypatch.setattr(h, "route_image", functools.partial(r.route_image, retry_delay=0))
+    monkeypatch.setenv("AI_SERVICE_SHARED_SECRET", "test-shared-secret-historical-20261227")
     posts = []
 
     class Svc(ips.ImageParsingService):
@@ -237,8 +238,8 @@ def test_ai_service_503_from_the_real_image_service_is_retried_and_worded_as_bus
             self.parse_image_url = "http://ai.invalid/ai/parse_image"
 
             class C:
-                async def post(s, url, json=None):
-                    posts.append(1)
+                async def post(s, url, json=None, headers=None, **kwargs):
+                    posts.append(headers)
                     return httpx.Response(503, json={"detail": "x"}, request=httpx.Request("POST", url))
 
             self.http_client = C()
@@ -249,7 +250,7 @@ def test_ai_service_503_from_the_real_image_service_is_retried_and_worded_as_bus
     e = Env(monkeypatch, "", media=PHOTO, image={"status": "error", "error": "no"})
     monkeypatch.setattr(h, "ImageParsingService", Svc)
     e.run()
-    assert len(posts) == 2 and len(e.replies) == 1
+    assert posts == [{"X-AI-Service-Key": "test-shared-secret-historical-20261227"}] * 2 and len(e.replies) == 1
     assert "مشغولة" in e.replies[0] and "غير متاحة" not in e.replies[0]
 
 

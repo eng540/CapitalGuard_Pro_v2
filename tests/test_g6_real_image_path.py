@@ -94,8 +94,8 @@ class _ProxyClient:
     def __init__(self, payload, *args, **kwargs): self.payload = payload; self.calls = []
     async def __aenter__(self): return self
     async def __aexit__(self, exc_type, exc, tb): return False
-    async def post(self, url, *, params=None, json=None):
-        self.calls.append((url, params, json))
+    async def post(self, url, *, params=None, json=None, headers=None, **kwargs):
+        self.calls.append((url, params, json, headers))
         assert url.endswith("/parse_image")
         assert json["image_url"].split("?", 1)[0].endswith("btc_signal.png")
         return _ProxyResponse({"status": "success", "data": self.payload})
@@ -109,6 +109,7 @@ async def test_file_id_proxy_reaches_existing_image_service_and_semantic_chain(d
     def make_client(*args, **kwargs):
         client = _ProxyClient(payload, *args, **kwargs); clients.append(client); return client
     monkeypatch.setattr(image_parsing_service, "AI_SERVICE_URL", "https://ai.test/ai/parse")
+    monkeypatch.setenv("AI_SERVICE_SHARED_SECRET", "test-shared-secret-g6-image-20261227")
     monkeypatch.setattr(image_parsing_service, "BOT_TOKEN", "test-token")
     monkeypatch.setattr(image_parsing_service.httpx, "AsyncClient", make_client)
     monkeypatch.setattr(image_parsing_service.ImageParsingService, "_get_telegram_file_url", lambda self, file_id: _async_value(f"https://telegram.test/file/btc_signal.png?file_id={file_id}"))
@@ -118,6 +119,7 @@ async def test_file_id_proxy_reaches_existing_image_service_and_semantic_chain(d
     assert result["data"]["entry"] == "77000"
     assert result["data"]["targets"][0]["price"] == "78000"
     assert clients and clients[0].calls[0][2]["user_id"] == 99
+    assert clients[0].calls[0][3] == {"X-AI-Service-Key": "test-shared-secret-g6-image-20261227"}
     _, receipt = make_reviewed_batch(db_session)
     receipt.raw_text = "BTCUSDT Futures LONG"
     receipt.metadata_json = {"media": {"media_type": "PHOTO", "file_id": "telegram-photo-file", "media_unique_id": "telegram-photo-unique"}}

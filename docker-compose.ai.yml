@@ -26,6 +26,7 @@ services:
     environment:
       - PORT=8001
       - AI_SERVICE_REQUIRE_AUTH=1
+      - AI_SERVICE_SHARED_SECRET=${AI_SERVICE_SHARED_SECRET:?required}
     restart: unless-stopped
     deploy:
       resources:
