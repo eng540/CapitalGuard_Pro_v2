@@ -167,9 +167,34 @@ _PREVIEW_EDIT_REPLY = _PreviewEditReplyFilter()
 
 # ---------- preview state ----------
 
+def _entry_terms_from_levels(data: Dict[str, Any]) -> Optional[List[Dict[str, Any]]]:
+    """The reading's own weighted levels, in the preview's term shape.
+
+    The AI reading carries a ladder as ``entry_levels``
+    ({price, weight_pct}); the preview/plan contract speaks
+    ``entry_terms`` ({price, weight}). Dropping the levels while keeping
+    ``entry_kind=LADDER`` left a one-leg plan that could only refuse as
+    "evidence source unavailable" with no approve button. This maps the
+    stated levels exactly — an unstated weight stays None, never filled.
+    """
+    if data.get("entry_terms"):
+        return None  # already in term shape; the spread below carries it
+    levels = data.get("entry_levels")
+    if not isinstance(levels, list) or len(levels) < 2:
+        return None
+    terms = []
+    for level in levels:
+        if not isinstance(level, dict) or level.get("price") in (None, ""):
+            return None  # a malformed level voids the mapping, never a shortened ladder
+        weight = level.get("weight_pct", level.get("weight", level.get("pct")))
+        terms.append({"price": level["price"], "weight": None if weight in (None, "") else weight})
+    return terms
+
+
 def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[int], message_date) -> Dict[str, Any]:
     """One preview per chat: the parsed reading, exactly as returned, plus explicit user choices
     (order_type/market start UNSET when the reading did not state them — never pre-chosen)."""
+    level_terms = _entry_terms_from_levels(data)
     return {
         "pid": uuid.uuid4().hex[:12],
         "issued_at": datetime.now(timezone.utc).isoformat(),
@@ -182,11 +207,12 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "stop_loss": data.get("stop_loss"),
         "stop_close": data.get("stop_close"),
         **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
+        **({"entry_terms": level_terms} if level_terms else {}),
         **({"reading_source": data["reading_source"]} if data.get("reading_source") else {}),
         "targets": list(data.get("targets") or []),
         "market": data.get("market"),          # as read; None => analyst must choose
         "leverage": data.get("leverage"),      # as read; None => no leverage line
-        "entry_kind": data.get("entry_kind"),
+        "entry_kind": data.get("entry_kind") or ("LADDER" if level_terms else None),
         **({"entry_high": data["entry_high"]} if data.get("entry_high") is not None else {}),
         "entry_note": data.get("entry_note"),  # range/ladder note, shown like the historical path
         "notes": None,

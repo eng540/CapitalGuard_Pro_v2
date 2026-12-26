@@ -361,14 +361,17 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
 def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
     """ParsES a key:value formatted text block."""
     data: Dict[str, Any] = {}
+    # The editor's own Arabic example heads its lines with the definite
+    # article (الأصل/الاتجاه/الدخول/الأهداف/السوق/الملاحظات); those exact
+    # headings must parse, not only the bare nouns.
     key_map = {
-        "asset": ["asset", "symbol", "أصل", "رمز"],
-        "side": ["side", "type", "اتجاه", "نوع"],
-        "entry": ["entry", "سعر الدخول", "دخول"],
-        "stop_loss": ["stop_loss", "stop", "sl", "وقف الخسارة", "وقف"],
-        "targets": ["targets", "tps", "أهداف", "اهداف"],
-        "market": ["market", "سوق"],
-        "notes": ["notes", "note", "ملاحظات", "ملاحظة"],
+        "asset": ["asset", "symbol", "أصل", "الأصل", "رمز", "الرمز"],
+        "side": ["side", "type", "اتجاه", "الاتجاه", "نوع", "النوع"],
+        "entry": ["entry", "سعر الدخول", "دخول", "الدخول"],
+        "stop_loss": ["stop_loss", "stop", "sl", "وقف الخسارة", "وقف", "الوقف"],
+        "targets": ["targets", "tps", "أهداف", "اهداف", "الأهداف", "الاهداف"],
+        "market": ["market", "سوق", "السوق"],
+        "notes": ["notes", "note", "ملاحظات", "الملاحظات", "ملاحظة", "الملاحظة"],
         "leverage_x": ["leverage", "lev", "رافعة", "الرافعة"],
     }
     reverse_key_map = {alias.lower(): key for key, aliases in key_map.items() for alias in aliases}
@@ -476,9 +479,11 @@ def editor_format_error(text: str) -> str:
         if ":" in line:
             key, value = line.split(":", 1)
             seen[key.strip().lower()] = value.strip()
-    aliases = {"asset": ("asset", "symbol", "أصل", "رمز"), "side": ("side", "type", "اتجاه", "نوع"),
-               "entry": ("entry", "سعر الدخول", "دخول"), "stop_loss": ("stop_loss", "stop", "sl", "وقف الخسارة", "وقف"),
-               "targets": ("targets", "tps", "أهداف", "اهداف")}
+    aliases = {"asset": ("asset", "symbol", "أصل", "الأصل", "رمز", "الرمز"),
+               "side": ("side", "type", "اتجاه", "الاتجاه", "نوع", "النوع"),
+               "entry": ("entry", "سعر الدخول", "دخول", "الدخول"),
+               "stop_loss": ("stop_loss", "stop", "sl", "وقف الخسارة", "وقف", "الوقف"),
+               "targets": ("targets", "tps", "أهداف", "اهداف", "الأهداف", "الاهداف")}
     missing = [labels[k] for k, names in aliases.items() if not any(seen.get(n) for n in names)]
     example = ("مثال قريب من السوق (عدّل الأسعار لسعرك الحالي):\n"
                "الأصل: BTCUSDT\nالاتجاه: LONG\nالدخول: 97000\nوقف الخسارة: 95500\nالأهداف: 99000@50 101000@50")

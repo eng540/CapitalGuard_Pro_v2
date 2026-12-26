@@ -1497,6 +1497,10 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception as exc:
         log.warning("ops_status failed: %s", type(exc).__name__)
         text = "تعذّرت قراءة حالة التشغيل؛ لم يتغير أي سجل، أعد المحاولة لاحقاً."
+    from capitalguard.infrastructure.observability.handler_failure import (
+        last_handler_failure_line,
+    )
+    text = text + "\n" + last_handler_failure_line()
     await update.message.reply_html(text)
 
 

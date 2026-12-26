@@ -118,6 +118,14 @@ async def safe_update_error_handler(update, context) -> None:
         type(error).__name__,
         type(update).__name__,
     )
+    if error is not None:
+        # Type + location only, for the owner face (/ops_status): hosted
+        # logs may be unreachable, and the generic reply alone cannot be
+        # diagnosed. The exception message is never recorded.
+        from capitalguard.infrastructure.observability.handler_failure import (
+            record_handler_failure,
+        )
+        record_handler_failure(error)
     if error is not None and getattr(error, USER_NOTIFIED_ATTR, False):
         return
     message = getattr(update, "effective_message", None)
