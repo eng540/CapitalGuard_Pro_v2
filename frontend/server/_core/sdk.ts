@@ -1,7 +1,7 @@
 import { COOKIE_NAME } from "@shared/const";
 import { ForbiddenError } from "@shared/_core/errors";
 import { parse as parseCookieHeader } from "cookie";
-import type { Request } from "express";
+import type { WebRequestLike } from "./context";
 import { createHash, randomUUID, timingSafeEqual } from "node:crypto";
 import { TELEGRAM_LAUNCH_HEADER, TELEGRAM_LAUNCH_MAX_LENGTH } from "../../shared/telegram-launch";
 import { SignJWT, jwtVerify } from "jose";
@@ -70,27 +70,29 @@ class SDKServer {
     }
   }
 
-  private requestToken(req: Request) {
-    const cookie = this.parseCookies(req.headers.cookie).get(COOKIE_NAME);
+  private requestToken(req: WebRequestLike) {
+    const cookieHeader = req.headers.cookie;
+    const cookie = this.parseCookies(typeof cookieHeader === "string" ? cookieHeader : undefined).get(COOKIE_NAME);
     const authorization = req.headers.authorization;
-    return cookie || (authorization?.startsWith("Bearer ") ? authorization.slice(7) : undefined);
+    return cookie || (typeof authorization === "string" && authorization.startsWith("Bearer ") ? authorization.slice(7) : undefined);
   }
 
-  private async boundRequestSession(req: Request): Promise<SessionClaims | null> {
+  private async boundRequestSession(req: WebRequestLike): Promise<SessionClaims | null> {
     const session = await this.verifySessionClaims(this.requestToken(req));
-    const currentLaunch = req.headers[TELEGRAM_LAUNCH_HEADER];
+    const currentLaunchHeader = req.headers[TELEGRAM_LAUNCH_HEADER];
+    const currentLaunch = typeof currentLaunchHeader === "string" ? currentLaunchHeader : undefined;
     if (!session?.launchBinding || typeof currentLaunch !== "string" || !BINDING.test(currentLaunch) ||
         !timingSafeEqual(Buffer.from(currentLaunch, "hex"), Buffer.from(session.launchBinding, "hex"))) return null;
     return session;
   }
 
-  async revokeRequestSession(req: Request) {
+  async revokeRequestSession(req: WebRequestLike) {
     // Logout or re-login with an unrelated launch must not delete another session.
     const session = await this.boundRequestSession(req);
     if (session) await db.deleteSession(session.id, session.appId, session.openId);
   }
 
-  async authenticateRequest(req: Request): Promise<User> {
+  async authenticateRequest(req: WebRequestLike): Promise<User> {
     const session = await this.boundRequestSession(req);
     if (!session || !await db.hasActiveSession(session.id, session.appId, session.openId)) {
       throw ForbiddenError("Invalid session");

@@ -1,6 +1,7 @@
 import { performance } from "node:perf_hooks";
 import { TRPCError } from "@trpc/server";
 import type { Request, Response } from "express";
+import type { WebRequestLike, WebResponseLike } from "./context";
 
 export const ORDINARY_JSON_BYTES = 32 * 1024;
 export const INTAKE_JSON_BYTES = 4 * 1024 * 1024;
@@ -71,9 +72,16 @@ export type WebResourceLimits = ReturnType<typeof createWebResourceLimits>;
 export const webResourceLimits = createWebResourceLimits();
 export const RATE_MESSAGE = "بلغت حد الطلبات مؤقتًا. انتظر قليلًا ثم أعد المحاولة.";
 
-export function clientNetworkKey(req: Request) {
+export function clientNetworkKey(req: WebRequestLike) {
   // Hostnames and forwarding headers cannot attest which ingress handled a
   // request. Until a trusted ingress can be verified, use only the TCP peer.
+  // Sole exception: on Cloudflare Pages the edge itself sets (and overwrites)
+  // cf-connecting-ip; that deployment opts in explicitly by environment, and
+  // the flag must never be set behind an ingress that forwards client headers.
+  if (process.env.CAPITALGUARD_TRUST_CF_CONNECTING_IP === "true") {
+    const cfIp = req.headers["cf-connecting-ip"];
+    if (typeof cfIp === "string" && cfIp.trim()) return cfIp.trim();
+  }
   return req.socket?.remoteAddress ?? "peer-unknown";
 }
 
@@ -84,7 +92,7 @@ export function writeRateLimit(res: Response, retryAfter: number) {
 }
 
 export async function withRpcPermit<T>(
-  limits: WebResourceLimits, scope: Scope, key: string, res: Response, fn: () => Promise<T>,
+  limits: WebResourceLimits, scope: Scope, key: string, res: WebResponseLike, fn: () => Promise<T>,
 ) {
   const permit = limits.enter(scope, key);
   if ("retryAfter" in permit) {
@@ -97,7 +105,7 @@ export async function withRpcPermit<T>(
 }
 
 /** Stop reading at the cap rather than buffering an entire upstream response first. */
-export async function readBoundedBody(res: globalThis.Response, limit: number): Promise<Buffer> {
+export async function readBoundedBody(res: { headers: Headers; body: ReadableStream<Uint8Array> | null }, limit: number): Promise<Buffer> {
   if (Number(res.headers.get("content-length")) > limit) {
     await res.body?.cancel().catch(() => undefined);
     throw new Error("UPSTREAM_BODY_LIMIT");

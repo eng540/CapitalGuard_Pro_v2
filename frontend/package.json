@@ -15,7 +15,8 @@
     "format": "prettier --write .",
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
-    "db:migrate": "drizzle-kit migrate"
+    "db:migrate": "drizzle-kit migrate",
+    "build:pages": "vite build && esbuild server/_core/pages-worker.ts --bundle --format=esm --platform=neutral --main-fields=module,main --conditions=worker,import,module,default --alias:pg=./server/_core/pages-pg-stub.ts --alias:@shared=./shared --external:node:* --outfile=dist/public/_worker.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.693.0",

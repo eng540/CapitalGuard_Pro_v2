@@ -1,0 +1,13 @@
+# CapitalGuard Web on Cloudflare Pages (advanced mode: dist/public/_worker.js).
+# No secrets in this file: set them as Pages environment variables / secrets.
+name = "capitalguard-web"
+pages_build_output_dir = "dist/public"
+compatibility_date = "2026-12-01"
+compatibility_flags = ["nodejs_compat"]
+
+# Non-secret configuration. Secrets (JWT_SECRET, DATABASE_URL,
+# CAPITALGUARD_CORE_API_KEY) are set in the Pages project settings only.
+[vars]
+NODE_ENV = "production"
+WEB_DB_DRIVER = "neon-http"
+CAPITALGUARD_TRUST_CF_CONNECTING_IP = "true"
