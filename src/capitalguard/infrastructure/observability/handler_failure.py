@@ -9,11 +9,13 @@ clears it, which the owner line declares by absence.
 """
 from __future__ import annotations
 
+import logging
 import os
 import threading
 from datetime import datetime, timedelta, timezone
 from typing import Any, Dict, Optional
 
+log = logging.getLogger(__name__)
 _LOCK = threading.Lock()
 _LAST: Optional[Dict[str, Any]] = None
 
@@ -38,8 +40,10 @@ def record_handler_failure(exc: BaseException) -> None:
         }
         with _LOCK:
             _LAST = entry
-    except Exception:
-        pass  # observability must never alter the caller's control flow
+    except Exception as record_exc:
+        # Observability must never alter the caller's control flow, but the
+        # failure to record is itself declared (type only, never message).
+        log.warning("handler failure record failed: %s", type(record_exc).__name__)
 
 
 def last_handler_failure() -> Optional[Dict[str, Any]]:
