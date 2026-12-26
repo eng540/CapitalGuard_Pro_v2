@@ -677,3 +677,92 @@ def test_tail_larger_than_budget_omits_channels_declared_never_overflows(
     assert "حذف معلن" in text
     assert "الرموز المراقبة: 1" in text
     assert "عمى مؤكد" in text
+
+
+# --- blind market named: reviewer case 2026-12-26 ---------------------------
+# Per-market confirmation clocks combine into one verdict; the face
+# must name WHICH market is blind and show each market's tick age, or
+# "no tick at all" sits above the other market's live tick.
+
+def _mixed_market_alert(now, *, dead_market):
+    live_market = "Spot" if dead_market == "Futures" else "Futures"
+    live_key = f"ETHUSDT:{live_market}"
+    return _alert(
+        _started_mono=now - 600,
+        active_triggers={
+            "BTCUSDT:Futures": [{"id": 2, "item_type": "recommendation"}],
+            "ETHUSDT:Spot": [{"id": 3, "item_type": "recommendation"}],
+        },
+        _trigger_loaded={
+            ("recommendation", 2): (1, "rebuild", now - 600),
+            ("recommendation", 3): (1, "rebuild", now - 600),
+        },
+        _symbol_last_tick={live_key: now - 3},
+        _last_tick_at=now - 3,
+    ), live_key, live_market
+
+
+@pytest.mark.parametrize("dead_market", ["Futures", "Spot"])
+def test_blind_face_names_dead_market_beside_live_other_market(
+        monkeypatch, dead_market):
+    now = time.monotonic()
+    clock, _api_main = _shared_clock(monkeypatch, now, spot_enabled=True)
+    svc, live_key, live_market = _mixed_market_alert(
+        now, dead_market=dead_market)
+
+    # Early warning already names the pending market, never a bare
+    # "no tick" above the live market's tick.
+    first = svc.feed_diagnostics()
+    assert first["feed_blind_state"] == "early_warning"
+    assert first["feed_blind_markets"] == []
+    assert first["feed_blind_pending_markets"] == [dead_market]
+    first_text = _lines(first)
+    assert f"إنذار مبكر في {dead_market}" in first_text
+    assert f"{live_market} 3 ثانية" in first_text
+    assert "بلا أي تيك موجه،" not in first_text
+
+    clock[0] += 61
+    svc._symbol_last_tick = {live_key: clock[0] - 2}
+    svc._last_tick_at = clock[0] - 2
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind"] is True
+    assert feed["feed_blind_state"] == "confirmed"
+    assert feed["feed_blind_markets"] == [dead_market]
+    assert feed["feed_blind_pending_markets"] == []
+    ages = feed["last_tick_age_seconds_by_market"]
+    assert ages[dead_market] is None
+    assert ages[live_market] == 2.0
+    text = _lines(feed)
+    assert f"عمى مؤكد في {dead_market}" in text
+    assert f"محفزات {dead_market} نشطة بلا أي تيك موجه لها" in text
+    assert f"عمر آخر تيك موجه لكل سوق: {dead_market} لا تيك" in text \
+        or f"· {dead_market} لا تيك" in text
+    assert f"{live_market} 2 ثانية" in text
+    # The misleading unscoped claim is gone from the same reading.
+    assert "محفزات نشطة بلا أي تيك موجه في هذه العملية" not in text
+
+
+def test_blind_face_names_both_markets_when_both_dead(monkeypatch):
+    now = time.monotonic()
+    clock, _api_main = _shared_clock(monkeypatch, now, spot_enabled=True)
+    svc = _alert(
+        _started_mono=now - 600,
+        active_triggers={
+            "BTCUSDT:Futures": [{"id": 2, "item_type": "recommendation"}],
+            "ETHUSDT:Spot": [{"id": 3, "item_type": "recommendation"}],
+        },
+        _trigger_loaded={
+            ("recommendation", 2): (1, "rebuild", now - 600),
+            ("recommendation", 3): (1, "rebuild", now - 600),
+        },
+    )
+    assert svc.feed_diagnostics()["feed_blind_pending_markets"] == [
+        "Futures", "Spot"]
+    clock[0] += 61
+    feed = svc.feed_diagnostics()
+    assert feed["feed_blind_markets"] == ["Futures", "Spot"]
+    assert feed["last_tick_age_seconds_by_market"] == {
+        "Futures": None, "Spot": None}
+    text = _lines(feed)
+    assert "عمى مؤكد في Futures وSpot" in text
+    assert "Futures لا تيك" in text and "Spot لا تيك" in text

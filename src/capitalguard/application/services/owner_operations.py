@@ -754,28 +754,83 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
     uptime = feed.get("uptime_seconds")
     uptime_face = (f"عمر العملية {_seconds_face(uptime)} ثانية"
                    if isinstance(uptime, (int, float)) else "عمر العملية غير متاح")
+
+    def _blind_market_names(value) -> list:
+        # Only the two judged markets may render; anything else in
+        # the snapshot is dropped, never echoed onto the face.
+        names = []
+        if isinstance(value, (list, tuple)):
+            for name in value:
+                if name in ("Futures", "Spot") and name not in names:
+                    names.append(name)
+        return names
+
+    def _blind_trigger_clause(names) -> str:
+        # The no-tick claim is always scoped to the named market(s)
+        # (or, for a snapshot without names, to the triggers
+        # themselves) so it can never contradict the other
+        # market's live tick shown in the same reading.
+        if len(names) == 1:
+            return f"محفزات {names[0]} نشطة بلا أي تيك موجه لها"
+        if len(names) > 1:
+            return "محفزات نشطة فيهما بلا أي تيك موجه لهما"
+        return "محفزات نشطة بلا أي تيك موجه لها"
+
+    blind_markets = _blind_market_names(feed.get("feed_blind_markets"))
+    pending_markets = _blind_market_names(
+        feed.get("feed_blind_pending_markets"))
     if blind is True or blind_state == "confirmed":
-        lines.append("عمى البث: نعم — عمى مؤكد: محفزات نشطة بلا أي تيك موجه "
+        still_pending = [name for name in pending_markets
+                         if name not in blind_markets]
+        pending_face = (
+            f"؛ وإنذار مبكر في {' و'.join(still_pending)} لم يكتمل "
+            "تأكيده بعد" if still_pending else "")
+        confirmed_scope = (
+            f" في {' و'.join(blind_markets)}: " if blind_markets else ": ")
+        lines.append("عمى البث: نعم — عمى مؤكد" + confirmed_scope
+                     + _blind_trigger_clause(blind_markets) + " "
                      "في هذه العملية بعد مهلة البدء واكتمال تأكيد "
                      "60 ثانية من أول ملاحظة مشتركة للحالة بين /ready "
-                     f"ووجه المالك ({uptime_face}).")
+                     f"ووجه المالك{pending_face} ({uptime_face}).")
     elif blind_state == "early_warning":
         remaining = feed.get("feed_blind_confirm_remaining_seconds")
         remaining_face = (
             f"يكتمل التأكيد بعد {_seconds_face(remaining)} ثانية إن استمر"
             if isinstance(remaining, (int, float))
             else "موعد اكتمال التأكيد غير متاح في هذه اللقطة")
-        lines.append("عمى البث: إنذار مبكر — ليس عمى مؤكداً بعد: محفزات "
-                     "نشطة بلا أي تيك موجه، ولم يكتمل تأكيد 60 ثانية "
-                     "من أول ملاحظة مشتركة للحالة بين /ready ووجه "
-                     f"المالك؛ {remaining_face} ({uptime_face}).")
+        pending_scope = (
+            f"في {' و'.join(pending_markets)} " if pending_markets else "")
+        lines.append(f"عمى البث: إنذار مبكر {pending_scope}— ليس عمى "
+                     f"مؤكداً بعد: {_blind_trigger_clause(pending_markets)}، ولم "
+                     "يكتمل تأكيد 60 ثانية من أول ملاحظة مشتركة "
+                     "للحالة بين /ready ووجه المالك؛ "
+                     f"{remaining_face} ({uptime_face}).")
     elif blind is False:
         lines.append(f"عمى البث: لا ({uptime_face}).")
     else:
         lines.append("عمى البث: لم يُحسم بعد — داخل مهلة البدء أو "
-                     f"بلا طابع بدء ({uptime_face})؛ لا تيك موجه حتى الآن.")
+                     f"بلا طابع بدء ({uptime_face})؛ لا يُستنتج عمى "
+                     "من هذه اللقطة.")
     tick_age = feed.get("last_tick_age_seconds")
-    if isinstance(tick_age, (int, float)):
+    ages_by_market = feed.get("last_tick_age_seconds_by_market")
+    market_age_parts = []
+    if isinstance(ages_by_market, Mapping):
+        for name in ("Futures", "Spot"):
+            if name not in ages_by_market:
+                continue
+            age = ages_by_market.get(name)
+            if isinstance(age, (int, float)) and not isinstance(age, bool):
+                market_age_parts.append(
+                    f"{name} {_seconds_face(age)} ثانية")
+            else:
+                market_age_parts.append(
+                    f"{name} لا تيك موجه في هذه العملية بعد")
+    if len(market_age_parts) > 1:
+        # Per-market ages: a dead market and a live one are each
+        # named, so neither hides behind the other's tick.
+        lines.append("عمر آخر تيك موجه لكل سوق: "
+                     + " · ".join(market_age_parts) + ".")
+    elif isinstance(tick_age, (int, float)):
         lines.append(f"عمر آخر تيك موجه: {_seconds_face(tick_age)} ثانية.")
     else:
         lines.append("عمر آخر تيك موجه: لا تيك موجه في هذه العملية بعد.")

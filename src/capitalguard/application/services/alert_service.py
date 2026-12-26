@@ -795,6 +795,13 @@ class AlertService:
         view /ready uses is observed. ``feed_blind`` is True only
         for confirmed blindness; ``feed_blind_state`` names
         confirmed / early_warning / undecided / no.
+        ``feed_blind_markets`` / ``feed_blind_pending_markets`` name
+        the confirmed / early-warning markets (Futures / Spot), so
+        the owner face never reports one market's blindness as a
+        bare "no tick at all" above the other market's live tick;
+        ``last_tick_age_seconds_by_market`` carries each judged
+        market's newest routed-tick age (None: no tick routed for
+        that market in this process).
         """
         now = time.monotonic()
         started = self._valid_mono(getattr(self, "_started_mono", None))
@@ -819,6 +826,37 @@ class AlertService:
             self.observe_feed_blind(market, ages, now=now)
             for market, ages in views
         ]
+        # Name the markets behind the combined verdict. The
+        # aggregate view (Spot feed off) judges every watched
+        # market together, so a confirmed aggregate names each
+        # market that actually carries triggers -- never a market
+        # with nothing watched, and never an unnamed blindness the
+        # face could read as "no tick anywhere".
+        watched_markets = [
+            name for name in ("Futures", "Spot")
+            if any((key.partition(":")[2] or "Futures") == name
+                   for key in watched_keys)
+        ]
+        blind_markets: List[str] = []
+        pending_markets: List[str] = []
+        tick_age_by_market: Dict[str, Optional[float]] = {}
+        for (market, _ages), observation in zip(views, observations):
+            names = [market] if market is not None else watched_markets
+            if observation["state"] == "confirmed":
+                blind_markets.extend(
+                    name for name in names if name not in blind_markets)
+            elif observation["state"] == "early_warning":
+                pending_markets.extend(
+                    name for name in names
+                    if name not in pending_markets)
+            for name in names:
+                market_ages = [
+                    age for key, age in symbol_ages.items()
+                    if (key.partition(":")[2] or "Futures") == name
+                    and isinstance(age, (int, float))
+                    and not isinstance(age, bool)]
+                tick_age_by_market[name] = (
+                    round(min(market_ages), 1) if market_ages else None)
         confirm_remaining: Optional[float] = None
         if any(o["state"] == "confirmed" for o in observations):
             blind: Optional[bool] = True
@@ -844,6 +882,9 @@ class AlertService:
             "degraded_symbols": self.degraded_symbols(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
+            "feed_blind_markets": blind_markets,
+            "feed_blind_pending_markets": pending_markets,
+            "last_tick_age_seconds_by_market": tick_age_by_market,
             "oldest_trigger_age_seconds": (
                 round(oldest_trigger_age, 1)
                 if oldest_trigger_age is not None else None),
