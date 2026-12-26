@@ -503,3 +503,5 @@ jobs:
         run: node --test tests/frontend/*.cjs
       - name: Production build
         run: pnpm build
+      - name: Cloudflare Pages build
+        run: pnpm build:pages && test -s dist/public/_worker.js

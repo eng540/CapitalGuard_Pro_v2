@@ -4,8 +4,10 @@ import { appRouter } from "../routers";
 import { createFetchContext, type WebCookieOptions, type WebRequestLike, type WebResponseLike } from "./context";
 import { refreshEnvFromProcess, requireWebSigningKey } from "./env";
 import {
-  clientNetworkKey, INTAKE_JSON_BYTES, MINIAPP_RESPONSE_BYTES, ORDINARY_JSON_BYTES,
-  RATE_MESSAGE, readBoundedBody, type WebResourceLimits, webResourceLimits,
+  clientNetworkKey, INTAKE_JSON_BYTES, LEGACY_PUBLIC_PATH_BYTES,
+  LEGACY_PUBLIC_QUERY_BYTES, LEGACY_PUBLIC_RESPONSE_BYTES, MINIAPP_RESPONSE_BYTES,
+  ORDINARY_JSON_BYTES, RATE_MESSAGE, readBoundedBody, type WebResourceLimits,
+  webResourceLimits,
 } from "./resource-limits";
 import { isKnownSpaRoute, PERMISSIONS_POLICY, staticCacheControl, WEB_CONTENT_SECURITY_POLICY } from "./security-headers";
 
@@ -259,28 +261,58 @@ const LEGACY_PUBLIC_PATHS = [/^\/methodology$/, /^\/privacy$/, /^\/archive(\/.*)
  * to the still-running legacy Web origin when one is configured, so no
  * working page is lost in the move; without it they answer the same
  * neutral 404 the flag-off Express host gives. */
-async function handleLegacyPublic(request: Request, send: typeof fetch): Promise<Response> {
+async function handleLegacyPublic(
+  request: Request, limits: WebResourceLimits, send: typeof fetch,
+): Promise<Response> {
   const origin = process.env.CAPITALGUARD_WEB_LEGACY_ORIGIN?.trim();
   const url = new URL(request.url);
-  if (!origin || request.method !== "GET") {
-    return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
+  const plain = (status: number) => new Response(status === 414 ? "URI Too Long" : "Not Found", {
+    status, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" },
+  });
+  if (!origin || request.method !== "GET") return plain(404);
+  // Same declared resource budgets as every other proxied surface: bounded
+  // request target, per-client rate/concurrency permit, bounded response.
+  const encoder = new TextEncoder();
+  if (encoder.encode(url.pathname).length > LEGACY_PUBLIC_PATH_BYTES
+    || encoder.encode(url.search).length > LEGACY_PUBLIC_QUERY_BYTES) {
+    return plain(414);
   }
-  let target: URL;
-  try {
-    target = new URL(origin);
-    if (target.protocol !== "https:" || target.hostname === url.hostname) throw new Error("invalid origin");
-  } catch {
-    return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
+  const permit = limits.enter("legacyPublic", clientNetworkKey(toWebRequest(request)));
+  if ("retryAfter" in permit) {
+    return Response.json(
+      { error: { code: "TOO_MANY_REQUESTS", message: RATE_MESSAGE } },
+      { status: 429, headers: {
+        "Cache-Control": "no-store", "X-Robots-Tag": "noindex",
+        "Retry-After": String(permit.retryAfter),
+      } },
+    );
   }
-  target.pathname = url.pathname;
-  target.search = url.search;
   try {
-    const upstream = await send(target, { method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(20_000) });
-    const headers = new Headers(upstream.headers);
-    headers.delete("set-cookie");
-    return new Response(upstream.body, { status: upstream.status, headers });
-  } catch {
-    return new Response("Not Found", { status: 502, headers: { "Cache-Control": "no-store", "X-Robots-Tag": "noindex" } });
+    let target: URL;
+    try {
+      target = new URL(origin);
+      if (target.protocol !== "https:" || target.hostname === url.hostname) throw new Error("invalid origin");
+    } catch {
+      return plain(404);
+    }
+    target.pathname = url.pathname;
+    target.search = url.search;
+    try {
+      const upstream = await send(target, { method: "GET", redirect: "error", cache: "no-store", signal: AbortSignal.timeout(20_000) });
+      const data = await readBoundedBody(upstream, LEGACY_PUBLIC_RESPONSE_BYTES);
+      const headers = new Headers(upstream.headers);
+      headers.delete("set-cookie");
+      // Body is re-buffered (and fetch may have decoded it): framing and
+      // encoding headers from upstream no longer describe these bytes.
+      headers.delete("content-length");
+      headers.delete("content-encoding");
+      headers.delete("transfer-encoding");
+      return new Response(data as BodyInit, { status: upstream.status, headers });
+    } catch {
+      return plain(502);
+    }
+  } finally {
+    permit.release();
   }
 }
 
@@ -340,7 +372,7 @@ export function createPagesHandler(
     } else if (pathname in MINI_APP_ROUTES) {
       response = await handleMiniApp(request, pathname, limits, send);
     } else if (LEGACY_PUBLIC_PATHS.some(pattern => pattern.test(pathname))) {
-      response = await handleLegacyPublic(request, send);
+      response = await handleLegacyPublic(request, limits, send);
     } else {
       response = await handleStatic(request, env);
     }

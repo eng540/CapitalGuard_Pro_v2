@@ -6,6 +6,9 @@ import type { WebRequestLike, WebResponseLike } from "./context";
 export const ORDINARY_JSON_BYTES = 32 * 1024;
 export const INTAKE_JSON_BYTES = 4 * 1024 * 1024;
 export const MINIAPP_RESPONSE_BYTES = 2 * 1024 * 1024;
+export const LEGACY_PUBLIC_RESPONSE_BYTES = 5 * 1024 * 1024;
+export const LEGACY_PUBLIC_PATH_BYTES = 2048;
+export const LEGACY_PUBLIC_QUERY_BYTES = 4096;
 
 const policies = {
   rpcMutation: { perKey: 90, total: 360, concurrent: 16, concurrentPerKey: 8 },
@@ -16,6 +19,7 @@ const policies = {
   recommendationChart: { perKey: 12, total: 48, concurrent: 4, concurrentPerKey: 1 },
   miniRead: { perKey: 180, total: 900, concurrent: 24, concurrentPerKey: 10 },
   miniWrite: { perKey: 30, total: 150, concurrent: 12, concurrentPerKey: 6 },
+  legacyPublic: { perKey: 60, total: 300, concurrent: 12, concurrentPerKey: 4 },
 } as const;
 
 type Scope = keyof typeof policies;

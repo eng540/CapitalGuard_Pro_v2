@@ -1,3 +1,4 @@
+import { neon } from "@neondatabase/serverless";
 import { and, eq, gt, lte, sql } from "drizzle-orm";
 import { drizzle } from "drizzle-orm/node-postgres";
 import { Pool } from "pg";
@@ -22,13 +23,15 @@ export async function getDb() {
 }
 
 /**
- * Neon serverless HTTP backend for hosts without TCP sockets
- * (Cloudflare Pages Functions / Workers). Same Web tables, same rows,
- * same semantics as the pg/drizzle path below; only the transport
- * differs. Selected explicitly with WEB_DB_DRIVER=neon-http, or
- * automatically when DATABASE_URL is a Neon host. WEB_DB_DRIVER=pg
- * forces the Node pool. The connection string travels only in the
- * Neon-Connection-String header to the Neon host itself, never logged.
+ * Neon serverless backend for hosts without TCP sockets (Cloudflare
+ * Pages Functions / Workers), through the official
+ * @neondatabase/serverless client (neon()/sql.query) — never a
+ * hand-rolled call to Neon's internal HTTP endpoint. Same Web tables,
+ * same rows, same semantics as the pg/drizzle path below; only the
+ * transport differs. Selected explicitly with WEB_DB_DRIVER=neon-http,
+ * or automatically when DATABASE_URL is a Neon host. WEB_DB_DRIVER=pg
+ * forces the Node pool. The connection string is handed only to the
+ * official client, never logged.
  */
 export type WebDbDriver = "pg" | "neon-http";
 
@@ -44,43 +47,49 @@ export function webDbDriver(env: NodeJS.ProcessEnv = process.env): WebDbDriver {
 
 type SqlExecutor = (query: string, params: unknown[]) => Promise<Record<string, unknown>[]>;
 
-export function createNeonHttpExecutor(
-  connectionString: string, fetchImpl: typeof fetch = fetch,
+/** The slice of the official Neon client this module uses. */
+export type NeonSqlClient = {
+  query(
+    query: string, params: unknown[],
+    options: { fetchOptions: { signal: AbortSignal } },
+  ): Promise<unknown>;
+};
+
+export function createNeonExecutor(
+  connectionString: string,
+  createClient: (connectionString: string) => NeonSqlClient =
+    cs => neon(cs) as unknown as NeonSqlClient,
 ): SqlExecutor {
-  const url = new URL(connectionString);
-  if (url.protocol !== "postgres:" && url.protocol !== "postgresql:") {
+  let protocol: string;
+  try { protocol = new URL(connectionString).protocol; }
+  catch { throw new Error("WEB_IDENTITY_STORE_UNAVAILABLE"); }
+  if (protocol !== "postgres:" && protocol !== "postgresql:") {
     throw new Error("WEB_IDENTITY_STORE_UNAVAILABLE");
   }
-  const endpoint = `https://${url.hostname}/sql`;
+  let client: NeonSqlClient;
+  try { client = createClient(connectionString); }
+  catch { throw new Error("WEB_IDENTITY_STORE_UNAVAILABLE"); }
   return async (query, params) => {
-    let response: Response;
+    let rows: unknown;
     try {
-      response = await fetchImpl(endpoint, {
-        method: "POST",
-        headers: {
-          "Content-Type": "application/json",
-          "Neon-Connection-String": connectionString,
-        },
-        body: JSON.stringify({ query, params }),
-        signal: AbortSignal.timeout(10_000),
+      rows = await client.query(query, params, {
+        fetchOptions: { signal: AbortSignal.timeout(10_000) },
       });
     } catch {
+      // Bounded classification only: provider errors can echo query text.
       throw new Error("WEB_DB_HTTP_UNAVAILABLE");
     }
-    if (!response.ok) {
-      // Bounded classification only: provider bodies can echo query text.
-      throw new Error(`WEB_DB_HTTP_${response.status}`);
+    if (!Array.isArray(rows) || rows.some(row => !row || typeof row !== "object")) {
+      throw new Error("WEB_DB_HTTP_CONTRACT_INVALID");
     }
-    const payload = await response.json() as { rows?: unknown };
-    if (!Array.isArray(payload.rows)) throw new Error("WEB_DB_HTTP_CONTRACT_INVALID");
-    return payload.rows as Record<string, unknown>[];
+    return rows as Record<string, unknown>[];
   };
 }
 
 function neonExecutor(): SqlExecutor | null {
   const connectionString = process.env.DATABASE_URL;
   if (!connectionString || webDbDriver() !== "neon-http") return null;
-  return createNeonHttpExecutor(connectionString);
+  return createNeonExecutor(connectionString);
 }
 
 function toDate(value: unknown): Date {

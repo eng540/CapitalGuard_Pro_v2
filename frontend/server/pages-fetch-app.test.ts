@@ -4,6 +4,7 @@ import { COOKIE_NAME } from "@shared/const";
 import { TELEGRAM_LAUNCH_HEADER, TELEGRAM_LAUNCH_REQUIRED } from "../shared/telegram-launch";
 import { createPagesHandler, type PagesEnv } from "./_core/fetch-app";
 import { ENV } from "./_core/env";
+import { createWebResourceLimits, LEGACY_PUBLIC_RESPONSE_BYTES } from "./_core/resource-limits";
 
 // In-memory Web identity store: the network boundary double for the Web DB.
 const fixture = vi.hoisted(() => ({
@@ -228,5 +229,68 @@ describe("Cloudflare Pages host", () => {
     const forwarded = coreCalls.find(call => call.url.endsWith("/ready"));
     expect(forwarded?.cookie).toBeNull();
     expect(forwarded?.authorization).toBeNull();
+  });
+});
+
+describe("legacy public-record proxy guards", () => {
+  const legacyEnv: PagesEnv = { ...env, CAPITALGUARD_WEB_LEGACY_ORIGIN: "https://legacy.fixture" };
+
+  it("forwards a normal page, preserves path+query, and strips set-cookie", async () => {
+    const seen: string[] = [];
+    const send = (async (input: string | URL | Request) => {
+      seen.push(String(input));
+      return new Response("<html>methodology</html>", {
+        headers: { "Content-Type": "text/html", "Set-Cookie": "session=secret" },
+      });
+    }) as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    const response = await pages(new Request(`${ORIGIN}/methodology?lang=ar`), legacyEnv);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("methodology");
+    expect(response.headers.get("set-cookie")).toBeNull();
+    expect(seen).toEqual(["https://legacy.fixture/methodology?lang=ar"]);
+  });
+
+  it("answers the neutral 404 without a legacy origin and never calls upstream", async () => {
+    delete process.env.CAPITALGUARD_WEB_LEGACY_ORIGIN;
+    const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    const response = await pages(new Request(`${ORIGIN}/methodology`), env);
+    expect(response.status).toBe(404);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects over-rate clients with 429 + Retry-After before upstream", async () => {
+    const limits = createWebResourceLimits(() => 0);
+    for (let n = 0; n < 60; n++) {
+      const permit = limits.enter("legacyPublic", "peer-unknown");
+      if ("release" in permit) permit.release();
+    }
+    const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
+    const pages = createPagesHandler(limits, send);
+    const response = await pages(new Request(`${ORIGIN}/archive/2026`), legacyEnv);
+    expect(response.status).toBe(429);
+    expect(response.headers.get("retry-after")).toBe("60");
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("rejects an oversized query with 414 before upstream", async () => {
+    const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    const response = await pages(
+      new Request(`${ORIGIN}/evidence/rec-1?q=${"a".repeat(5000)}`), legacyEnv,
+    );
+    expect(response.status).toBe(414);
+    expect(send).not.toHaveBeenCalled();
+  });
+
+  it("bounds the upstream response body instead of streaming it raw", async () => {
+    const send = (async () => new Response(
+      new Uint8Array(LEGACY_PUBLIC_RESPONSE_BYTES + 1),
+      { headers: { "Content-Type": "text/html" } },
+    )) as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    const response = await pages(new Request(`${ORIGIN}/privacy`), legacyEnv);
+    expect(response.status).toBe(502);
   });
 });
