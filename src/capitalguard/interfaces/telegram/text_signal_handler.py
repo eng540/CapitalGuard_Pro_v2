@@ -575,8 +575,13 @@ def _funded_basis_preview_line(preview: Dict[str, Any]) -> str:
              if isinstance(t, dict) and t.get("price") not in (None, "")]
     if terms:
         if len(terms) == 1 and terms[0].get("price_to") not in (None, ""):
-            return ("أساس رأس المال المخطط: المخطط <code>100%</code> · "
-                    "غير الممول المعلن <code>0%</code> (منطقة: أمر واحد عند أول حافة).")
+            zone_weight = terms[0].get("weight")
+            if zone_weight in (None, "") or _canonical_number(zone_weight) == Decimal(100):
+                return ("أساس رأس المال المخطط: المخطط <code>100%</code> · "
+                        "غير الممول المعلن <code>0%</code> (منطقة: أمر واحد عند أول حافة).")
+            return ("أساس رأس المال المخطط: حصة المنطقة المكتوبة غير صالحة "
+                    "(المنطقة أمر واحد 100% عند أول حافة) — صحّحها قبل الاعتماد؛ "
+                    "لا يُعلن ممول/غير ممول قبل الحسم.")
         weights = [_canonical_number(t.get("weight")) for t in terms]
         if any(not isinstance(w, Decimal) or not w.is_finite() for w in weights):
             return ("أساس رأس المال المخطط: حصص الدخول غير مذكورة، "

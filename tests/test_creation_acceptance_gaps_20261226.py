@@ -173,6 +173,14 @@ def test_editable_preview_basis_full_zone_unstated_and_single():
     assert "المخطط <code>100%" not in unstated
     single = render_preview_card(base)
     assert "دخول مفرد" in single and "حصة الدخول غير مذكورة" in single
+    # Reviewer HOLD a89b7dda: an explicit non-100 zone weight must never
+    # render a contradictory planned 100% / unfunded 0% basis line.
+    bad_zone = render_preview_card({**base, "entry_terms": [
+        {"price": Decimal(49250), "price_to": Decimal(48950),
+         "weight": Decimal(50)}]})
+    assert "حصة المنطقة المكتوبة غير صالحة" in bad_zone
+    assert "المخطط <code>100%</code>" not in bad_zone
+    assert "غير الممول المعلن <code>0%</code>" not in bad_zone
 
 
 def test_preview_declares_basis_below_face():
