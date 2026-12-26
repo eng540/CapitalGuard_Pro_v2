@@ -120,6 +120,17 @@ def _utc(value: Optional[datetime]) -> Optional[datetime]:
     return value
 
 
+def _is_ops_drill_payload(payload) -> bool:
+    """Owner acceptance-drill row (ops_drill): a designed bound-crossing
+    failure for the ops sweep only. It is never due, never sent, never
+    replaced and never alarmed about by the delivery path — live
+    2026-12-26 the maintenance edit-bound scan turned the accumulated
+    drill row into a real REPLACE delivery to the synthetic drill
+    destination, which exhausted its attempts and raised an unlabelled
+    exhaustion alarm indistinguishable from a real failure."""
+    return bool(isinstance(payload, dict) and payload.get('ops_drill_row'))
+
+
 _CHANNEL_NOTICE_OPERATIONS = (PublicationDeliveryOperation.REPLY.value, PublicationDeliveryOperation.CLOSE.value)
 _LIVE_NOTICE_KEY = 'LIFECYCLE_NOTICE'
 LIVE_ANCHOR_BLOCKED = 'LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED'
@@ -1659,6 +1670,8 @@ class PublicationOutboxService:
         Never alarms about an alarm."""
         if delivery.operation == DELIVERY_ALERT:
             return []
+        if _is_ops_drill_payload(delivery.payload_json):
+            return []  # a designed drill failure is alarmed, labelled, by the ops sweep only
         from capitalguard.infrastructure.db.models import User
         recipients = set(recipients_override or ())
         asset = side = None
@@ -1940,6 +1953,8 @@ class PublicationOutboxService:
     def _enqueue_replacement(self, session, source_delivery, *, reason, announce=False):
         """One replacement card for a stuck edit / deleted original, bound
         to the same logical card identity; deduplicated per source row."""
+        if _is_ops_drill_payload(source_delivery.payload_json):
+            return None  # never derive a real delivery from a drill row
         existing = session.query(PublicationDelivery).filter_by(
             idempotency_key=self._key(source_delivery.recommendation_id,
                                       source_delivery.telegram_channel_id,
@@ -2118,6 +2133,10 @@ class PublicationOutboxService:
                 elif finish == 'previous':
                     await self._delete_previous_live(delivery_id)
                 return {"bucket": "skipped", "item": {"channel_id": channel_id_sent, "reason": "Already sent"}}
+            if _is_ops_drill_payload(delivery.payload_json):
+                return {"bucket": "skipped",
+                        "item": {"channel_id": delivery.telegram_channel_id,
+                                 "reason": "Ops drill row is never delivered"}}
             if delivery.status in (PublicationDeliveryStatus.PENDING.value,
                                    PublicationDeliveryStatus.RETRY.value):
                 # Literal schedule on every path: the direct publish path
@@ -2967,6 +2986,8 @@ class PublicationOutboxService:
                 PublicationDelivery.updated_at < cutoff,
             ).with_for_update(skip_locked=True).all()
             for row in rows:
+                if _is_ops_drill_payload(row.payload_json):
+                    continue
                 attempted = (row.attempts or 0) > 0
                 accepted = (row.payload_json or {}).get('telegram_accepted')
                 if not (isinstance(accepted, dict) and _valid_post_id(accepted.get('message_id'))):
@@ -3227,6 +3248,8 @@ class PublicationOutboxService:
                 PublicationDelivery.created_at < now - timedelta(seconds=PUBLISH_STUCK_DELETE_SECONDS),
             ).limit(50).all()
             for row in stuck:
+                if _is_ops_drill_payload(row.payload_json):
+                    continue
                 if _ordered_spot_payload(row.payload_json):
                     continue
                 if not (row.payload_json or {}).get('previous_live_outcome'):
@@ -3239,6 +3262,8 @@ class PublicationOutboxService:
             ).limit(100).all()
             for row in edits:
                 payload = row.payload_json or {}
+                if _is_ops_drill_payload(payload):
+                    continue
                 first_failed = payload.get('first_failed_at')
                 if not first_failed or payload.get('replacement_enqueued'):
                     continue
@@ -3262,6 +3287,8 @@ class PublicationOutboxService:
             ).order_by(PublicationDelivery.id.desc()).limit(50).all()
             for row in sent_live:
                 payload = row.payload_json or {}
+                if _is_ops_drill_payload(payload):
+                    continue
                 if _ordered_spot_payload(payload) or payload.get('previous_live_outcome'):
                     continue
                 if (payload.get('previous_live_message_id')
@@ -3274,6 +3301,8 @@ class PublicationOutboxService:
             ).order_by(PublicationDelivery.id.desc()).limit(50).all()
             for row in replacements:
                 payload = row.payload_json or {}
+                if _is_ops_drill_payload(payload):
+                    continue
                 outcome = payload.get('original_neutralization')
                 if not outcome:
                     replace_ids.append(row.id)
@@ -3500,7 +3529,9 @@ class PublicationOutboxService:
                     PublicationDelivery.next_attempt_at.asc(),
                     PublicationDelivery.id.asc(),
                 ).limit(page_size).with_for_update(skip_locked=True).all()
-                deliveries.extend(page)
+                deliveries.extend(
+                    row for row in page
+                    if not _is_ops_drill_payload(row.payload_json))
                 batch = self._due_batch(session, deliveries, now, limit)
                 if len(batch) >= limit or len(page) < page_size:
                     break

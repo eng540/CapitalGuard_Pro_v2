@@ -132,3 +132,86 @@ def test_non_owner_command_refused_explicitly(monkeypatch):
     message.reply_html.assert_awaited_once()
     refusal = message.reply_html.await_args.args[0]
     assert "مالك النظام وحده" in refusal
+
+
+def test_drill_rows_never_enter_delivery_path(db_session, monkeypatch):
+    """Live 2026-12-26 leak: the outbox maintenance edit-bound scan
+    turned the accumulated drill UPDATE row into a real REPLACE
+    delivery to the synthetic destination; it exhausted 5 attempts
+    (IntegrityError, no recommendation) and raised an unlabelled
+    exhaustion alarm. The worker must leave drill rows untouched:
+    no replacement, no send, no delivery alarm, status unchanged."""
+    from contextlib import contextmanager
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services import publication_outbox_service as pub
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.infrastructure.db.repository import RecommendationRepository
+
+    @contextmanager
+    def _scope(session):
+        yield session
+
+    monkeypatch.setattr(pub, "session_scope", lambda: _scope(db_session))
+    notifier = MagicMock()
+    notifier.post_to_channel = AsyncMock(return_value=(ops.DRILL_CHANNEL_ID, 1))
+    notifier.edit_recommendation_card_by_ids = AsyncMock(return_value=True)
+    notifier.delete_channel_message = AsyncMock(return_value=True)
+    notifier.send_private_text = AsyncMock(return_value=(ADMIN, 1))
+    outbox = PublicationOutboxService(RecommendationRepository(), notifier)
+
+    now = datetime.now(timezone.utc)
+    assert ops.inject_drill(db_session, "accumulated", now=now,
+                            admin_id=ADMIN)["ok"]
+    db_session.commit()
+    # The real worker pass: maintenance + due collection + delivery.
+    assert asyncio.run(outbox.process_due_once()) == 0
+    drill = _drill_rows(db_session)
+    assert len(drill) == 1
+    assert drill[0].status == "RETRY"  # not EDIT_BOUND_REPLACED
+    assert drill[0].attempts == 1
+    assert db_session.query(PublicationDelivery).filter_by(
+        operation="REPLACE").all() == []
+    assert db_session.query(PublicationDelivery).filter(
+        PublicationDelivery.telegram_channel_id == ops.DRILL_CHANNEL_ID,
+        PublicationDelivery.operation != "UPDATE").all() == []
+    notifier.post_to_channel.assert_not_awaited()
+    notifier.edit_recommendation_card_by_ids.assert_not_awaited()
+
+    # Same for the stuck drill row (oldest-queue shape): no predecessor
+    # delete, no send, and cleanup then removes exactly the drill row.
+    assert ops.inject_drill(db_session, "stuck", now=now,
+                            admin_id=ADMIN)["ok"]
+    db_session.commit()
+    assert asyncio.run(outbox.process_due_once()) == 0
+    notifier.delete_channel_message.assert_not_awaited()
+    result = ops.inject_drill(db_session, "cleanup", now=now, admin_id=ADMIN)
+    assert result == {"ok": True, "kind": "cleanup", "cleaned": 1}
+    assert _drill_rows(db_session) == []
+    # No exhaustion alarm was ever raised about a drill row.
+    alarms = db_session.query(PublicationDelivery).filter_by(
+        operation="DELIVERY_ALERT").all()
+    assert all((a.payload_json or {}).get("alarm_kind") != "exhausted"
+               for a in alarms)
+
+
+def test_cleanup_removes_derived_drill_destination_residue(db_session):
+    """A delivery row already derived onto the synthetic drill
+    destination (the live REPLACE residue) is drill residue: cleanup
+    removes it, while the owner's alarm record stays."""
+    residue = PublicationDelivery(
+        recommendation_id=None, user_trade_id=None,
+        telegram_channel_id=ops.DRILL_CHANNEL_ID, operation="REPLACE",
+        status="FAILED", attempts=5, last_error="IntegrityError",
+        idempotency_key="recommendation:None:channel:-100999000111:"
+                        "operation:REPLACE:event:replace:12",
+        payload_json={"priority": 1, "replace_reason": "edit_bound",
+                      "confirmed_failures": 5},
+        next_attempt_at=NOW, created_at=NOW, updated_at=NOW)
+    db_session.add(residue)
+    db_session.flush()
+    result = ops.inject_drill(db_session, "cleanup", now=NOW, admin_id=ADMIN)
+    assert result == {"ok": True, "kind": "cleanup", "cleaned": 1}
+    assert db_session.query(PublicationDelivery).filter_by(
+        telegram_channel_id=ops.DRILL_CHANNEL_ID).all() == []
