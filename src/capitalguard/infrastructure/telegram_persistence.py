@@ -80,6 +80,7 @@ raised the same way. Bot-data storage is therefore disabled at the
 PTB level; the stored bot_data entry is still read/written by the
 baseline import and rollback export below, byte-identical.
 """
+import copy
 import json
 import logging
 import os
@@ -170,6 +171,45 @@ class _SharedPersistence(BasePersistence):
         # periodic persistence update (Bot deepcopy) and with it the
         # user/chat/callback saves in the same run.
         super().__init__(store_data=PersistenceInput(bot_data=False))
+        # Last snapshot this process wrote to (or read from) the store, per
+        # user/chat. PTB refreshes user/chat data from the store before
+        # EVERY update but only flushes in-memory changes every
+        # update_interval (60s), so a plain dict.update(loaded) on refresh
+        # overwrites newer unflushed state with the stale snapshot: live
+        # 2026-12-26 that reverted a guided draft to its pre-type_handler
+        # form (KeyError order_type at the prices step) and reverted a
+        # fresh /rec session's activity stamp to an old one (instant
+        # «انتهت مدة الجلسة»). The known snapshot lets refresh merge
+        # three ways instead: keys changed locally since the snapshot are
+        # newer and win (including local deletions, which are never
+        # resurrected); external changes apply only to untouched keys.
+        self._known_user_data: Dict[int, Dict[str, Any]] = {}
+        self._known_chat_data: Dict[int, Dict[str, Any]] = {}
+        # Identity of the in-memory dict PTB hands back on every refresh
+        # (Application.user_data[user_id] is one long-lived dict). A
+        # different dict object means a fresh local state that must be
+        # loaded from the store, not a local deletion of every key.
+        self._known_user_local: Dict[int, int] = {}
+        self._known_chat_local: Dict[int, int] = {}
+
+    @staticmethod
+    def _merge_refresh(local: Dict[str, Any], loaded: Dict[str, Any],
+                       known: Dict[str, Any]) -> Dict[str, Any]:
+        """Apply ``loaded`` (store) onto ``local`` (in memory) without
+        clobbering local changes made since ``known`` (last snapshot this
+        process wrote/read). Returns the new known snapshot."""
+        missing = object()
+        for key in set(local) | set(loaded) | set(known):
+            local_value = local.get(key, missing)
+            known_value = known.get(key, missing)
+            if local_value is not known_value and local_value != known_value:
+                continue  # locally changed (or deleted) since the snapshot: newer, keep
+            loaded_value = loaded.get(key, missing)
+            if loaded_value is missing:
+                local.pop(key, None)  # externally deleted, locally untouched
+            else:
+                local[key] = loaded_value
+        return copy.deepcopy(loaded)
 
     def _read(self, namespace: str, key: str) -> Optional[bytes]:
         raise NotImplementedError
@@ -204,16 +244,24 @@ class _SharedPersistence(BasePersistence):
         self._write("bot_data", "", dump_persistence(snapshot))
 
     async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
-        return {int(k): load_persistence(v) for k, v in self._read_all("chat_data").items()}
+        data = {int(k): load_persistence(v) for k, v in self._read_all("chat_data").items()}
+        self._known_chat_data = {chat_id: copy.deepcopy(value) for chat_id, value in data.items()}
+        self._known_chat_local = {chat_id: id(value) for chat_id, value in data.items()}
+        return data
 
     async def update_chat_data(self, chat_id: int, data: Dict[str, Any]) -> None:
         if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
             self._remove("chat_data", str(chat_id))
+            self._known_chat_data[chat_id] = {}
             return  # PTB marks even read-only first contacts; do not leave an ID-only entry.
         self._write("chat_data", str(chat_id), dump_persistence(data))
+        self._known_chat_data[chat_id] = copy.deepcopy(dict(data))
 
     async def get_user_data(self) -> Dict[int, Dict[str, Any]]:
-        return {int(k): load_persistence(v) for k, v in self._read_all("user_data").items()}
+        data = {int(k): load_persistence(v) for k, v in self._read_all("user_data").items()}
+        self._known_user_data = {user_id: copy.deepcopy(value) for user_id, value in data.items()}
+        self._known_user_local = {user_id: id(value) for user_id, value in data.items()}
+        return data
 
     async def update_user_data(self, user_id: int, data: Dict[str, Any]) -> None:
         from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
@@ -222,8 +270,10 @@ class _SharedPersistence(BasePersistence):
             snapshot.pop(PREVIEW_KEY)  # An in-flight private card has one owning bot process.
         if settings.TELEGRAM_PRIVACY_NOTICE_ENABLED and not data:
             self._remove("user_data", str(user_id))
+            self._known_user_data[user_id] = {}
             return  # Same for a PTB user key created only to handle a notice.
         self._write("user_data", str(user_id), dump_persistence(snapshot))
+        self._known_user_data[user_id] = copy.deepcopy(snapshot)
 
     async def get_conversations(self, name: str) -> Dict:
         data = self._read("conversations", name)
@@ -239,9 +289,13 @@ class _SharedPersistence(BasePersistence):
 
     async def drop_chat_data(self, chat_id: int) -> None:
         self._remove("chat_data", str(chat_id))
+        self._known_chat_data.pop(chat_id, None)
+        self._known_chat_local.pop(chat_id, None)
 
     async def drop_user_data(self, user_id: int) -> None:
         self._remove("user_data", str(user_id))
+        self._known_user_data.pop(user_id, None)
+        self._known_user_local.pop(user_id, None)
 
     async def get_callback_data(self) -> Optional[Any]:
         data = self._read("callback_data", "")
@@ -258,17 +312,22 @@ class _SharedPersistence(BasePersistence):
 
     async def refresh_chat_data(self, chat_id: int, chat_data: Dict) -> None:
         data = self._read("chat_data", str(chat_id))
-        if data:
-            chat_data.update(load_persistence(data))
+        loaded = load_persistence(data) if data else {}
+        known = self._known_chat_data.get(chat_id, {}) \
+            if self._known_chat_local.get(chat_id) == id(chat_data) else {}
+        self._known_chat_local[chat_id] = id(chat_data)
+        self._known_chat_data[chat_id] = self._merge_refresh(chat_data, loaded, known)
 
     async def refresh_user_data(self, user_id: int, user_data: Dict) -> None:
         data = self._read("user_data", str(user_id))
-        if data:
-            from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
-            loaded = load_persistence(data)
-            if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
-                loaded.pop(PREVIEW_KEY, None)
-            user_data.update(loaded)
+        loaded = load_persistence(data) if data else {}
+        from capitalguard.interfaces.telegram.text_signal_handler import PREVIEW_KEY
+        if (user_data.get(PREVIEW_KEY) or {}).get("form_actor") or (loaded.get(PREVIEW_KEY) or {}).get("form_actor"):
+            loaded.pop(PREVIEW_KEY, None)
+        known = self._known_user_data.get(user_id, {}) \
+            if self._known_user_local.get(user_id) == id(user_data) else {}
+        self._known_user_local[user_id] = id(user_data)
+        self._known_user_data[user_id] = self._merge_refresh(user_data, loaded, known)
 
     async def flush(self) -> None:
         pass

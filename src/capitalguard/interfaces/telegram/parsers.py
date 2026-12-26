@@ -442,7 +442,7 @@ _REC_FIELDS_AR = ("الأصل", "الاتجاه LONG أو SHORT", "سعر الد
 def rec_format_error(text: str) -> str:
     """Where a /rec line broke, in Arabic, with a recent-market example."""
     parts = _normalize_text(text or "").split()
-    example = "مثال قريب من السوق (عدّل الأسعار لسعرك الحالي): BTCUSDT LONG 97000 95500 99000@50 101000@50"
+    example = "مثال على التنسيق فقط — الأسعار توضيحية وليست سعر السوق الحالي (عدّلها لسعرك): BTCUSDT LONG 97000 95500 99000@50 101000@50"
     if len(parts) < 5:
         missing = _REC_FIELDS_AR[len(parts)] if len(parts) < len(_REC_FIELDS_AR) else _REC_FIELDS_AR[-1]
         return f"السطر ناقص عند الموضع {len(parts) + 1}: يلزم {missing}. الترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n{example}"
@@ -485,7 +485,7 @@ def editor_format_error(text: str) -> str:
                "stop_loss": ("stop_loss", "stop", "sl", "وقف الخسارة", "وقف", "الوقف"),
                "targets": ("targets", "tps", "أهداف", "اهداف", "الأهداف", "الاهداف")}
     missing = [labels[k] for k, names in aliases.items() if not any(seen.get(n) for n in names)]
-    example = ("مثال قريب من السوق (عدّل الأسعار لسعرك الحالي):\n"
+    example = ("مثال على التنسيق فقط — الأسعار توضيحية وليست سعر السوق الحالي (عدّلها لسعرك):\n"
                "الأصل: BTCUSDT\nالاتجاه: LONG\nالدخول: 97000\nوقف الخسارة: 95500\nالأهداف: 99000@50 101000@50")
     targets_value = next((seen[n] for n in (*aliases["targets"], "الأهداف", "الاهداف") if seen.get(n)), "")
     try:

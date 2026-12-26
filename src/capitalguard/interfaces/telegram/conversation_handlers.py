@@ -411,7 +411,7 @@ async def start_text_input_entrypoint(update: Update, context: ContextTypes.DEFA
         prompt = (
             "⚡️ <b>السطر السريع</b>\n\n"
             "أدخل التوصية في سطر واحد بالترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n\n"
-            "<b>مثال قريب من السوق (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
+            "<b>مثال على التنسيق فقط — الأسعار توضيحية وليست سعر السوق الحالي (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
             "<code>BTCUSDT LONG 97000 95500 99000@50 101000@50</code>\n"
             "الدخول أيضاً منطقة <code>97500..96500</code> أو موزون <code>97000@40+96000@35+95000@10</code>.\n"
             + _QUICK_TARGET_ALLOCATION_HINT
@@ -420,7 +420,7 @@ async def start_text_input_entrypoint(update: Update, context: ContextTypes.DEFA
         prompt = (
             "📋 <b>المحرر المنظّم</b>\n\n"
             "الصق التوصية بسطور عربية مسماة (كل معلومة في سطر):\n\n"
-            "<b>مثال قريب من السوق (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
+            "<b>مثال على التنسيق فقط — الأسعار توضيحية وليست سعر السوق الحالي (انسخ وعدّل الأسعار لسعرك الحالي):</b>\n"
             "<pre>"
             "الأصل: ETHUSDT\n"
             "الاتجاه: SHORT\n"
@@ -460,7 +460,7 @@ async def method_chosen(update: Update, context: ContextTypes.DEFAULT_TYPE, db_s
         prompt = (
             "⚡️ <b>السطر السريع</b>\n\n"
             "الترتيب: الأصل، الاتجاه، الدخول، الوقف، الأهداف.\n"
-            "مثال قريب من السوق (عدّل الأسعار لسعرك الحالي): <code>SOLUSDT LONG 210 202 222@50 235@50</code>\n"
+            "مثال على التنسيق فقط — الأسعار توضيحية وليست سعر السوق الحالي (عدّلها لسعرك): <code>SOLUSDT LONG 210 202 222@50 235@50</code>\n"
             + _QUICK_TARGET_ALLOCATION_HINT
         )
     else:
@@ -883,7 +883,15 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return ConversationHandler.END
     update_creation_activity(context)
 
-    draft = context.user_data[DRAFT_KEY]
+    draft = context.user_data.get(DRAFT_KEY) or {}
+    if not draft.get("asset") or not draft.get("side") or not draft.get("order_type"):
+        # Incomplete guided draft (state lost between steps): name it in
+        # Arabic and restart cleanly instead of a KeyError surfacing as
+        # «خطأ غير متوقع» (live 2026-12-26, prices step).
+        clean_creation_state(context)
+        await update.message.reply_text(
+            "⚠️ جلسة الإنشاء غير مكتملة ولم يُنشأ شيء. ابدأ من جديد بالأمر /newrec.")
+        return ConversationHandler.END
     tokens = (update.message.text or "").strip().split()
 
     try:
