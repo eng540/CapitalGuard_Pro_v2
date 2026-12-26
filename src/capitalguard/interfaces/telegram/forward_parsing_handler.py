@@ -80,15 +80,38 @@ _SAFE_FORWARD_VALIDATION = frozenset({
     "SHORT targets must be < Entry.",
 })
 _SAFE_FORWARD_PATTERN = re.compile(r"Target \d{1,3} (?:invalid format|price invalid)\.")
-_GENERIC_FORWARD_ERROR = "The value could not be validated. Please check it and try again."
+_GENERIC_FORWARD_ERROR = "تعذّر التحقق من القيمة. راجعها ثم حاول مرة أخرى."
+_FORWARD_ERRORS_AR = {
+    "Asset symbol cannot be empty.": "أدخل رمز الأصل.",
+    "Side must be LONG or SHORT.": "اختر الاتجاه LONG أو SHORT.",
+    "Invalid price format (must be > 0).": "أدخل سعراً رقمياً أكبر من صفر.",
+    "Invalid targets format or no valid targets found.":
+        "أدخل أهدافاً صالحة بصيغة سعر أو سعر@حصة.",
+    "Entry and SL must be positive finite Decimals.":
+        "أدخل سعر دخول ووقفاً رقميين أكبر من صفر.",
+    "Targets must be a non-empty list.": "أضف هدفاً واحداً على الأقل.",
+    "No valid target prices found.": "لم يُعثر على أسعار أهداف صالحة.",
+    "Targets close percentages must total at most 100.":
+        "اضبط حصص الأهداف بين 0% و100% لكل هدف، ومجموعها لا يتجاوز 100%.",
+    "LONG SL must be < Entry.": "ضع وقف LONG تحت سعر الدخول.",
+    "SHORT SL must be > Entry.": "ضع وقف SHORT فوق سعر الدخول.",
+    "LONG targets must be > Entry.": "ضع كل أهداف LONG فوق سعر الدخول.",
+    "SHORT targets must be < Entry.": "ضع كل أهداف SHORT تحت سعر الدخول.",
+}
 
 
 def _forward_error_text(exc: BaseException) -> str:
-    """Static text for a failed forward validation. Never echoes arbitrary exception text."""
+    """Static Arabic text for a failed forward validation.
+
+    Never echoes arbitrary exception text; the internal English validation
+    message stays internal and its Arabic action line is shown instead.
+    """
     if type(exc) is ValueError:
         msg = str(exc)
-        if msg in _SAFE_FORWARD_VALIDATION or _SAFE_FORWARD_PATTERN.fullmatch(msg):
-            return msg
+        if msg in _FORWARD_ERRORS_AR:
+            return _FORWARD_ERRORS_AR[msg]
+        if _SAFE_FORWARD_PATTERN.fullmatch(msg):
+            return "أدخل سعراً أكبر من صفر لكل هدف."
     return _GENERIC_FORWARD_ERROR
 
 

@@ -1480,9 +1480,18 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             page = max(1, int(context.args[0]))
         except (TypeError, ValueError):
             page = 1
+    latest_quote = None
+    try:
+        from capitalguard.application.services.lifecycle_service import LifecycleService
+        from capitalguard.interfaces.telegram.helpers import get_service
+        alert = get_service(context, 'lifecycle_service', LifecycleService).alert_service
+        latest = getattr(alert, 'latest_stream_quote', None)
+        latest_quote = latest() if callable(latest) else None
+    except Exception as exc:
+        log.warning("ops_status stream quote unavailable: %s", type(exc).__name__)
     def _run():
         with session_scope() as s:
-            return owner_operations_text(s, page=page)
+            return owner_operations_text(s, page=page, latest_quote=latest_quote)
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:

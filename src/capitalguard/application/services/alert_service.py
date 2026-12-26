@@ -638,6 +638,12 @@ class AlertService:
         streamer = getattr(self, 'streamer', None)
         return streamer.card_quotes.get(symbol, market) if streamer is not None else None
 
+    def latest_stream_quote(self):
+        """Newest retained stream tick (any age) for owner liveness proof."""
+        streamer = getattr(self, 'streamer', None)
+        latest = getattr(getattr(streamer, 'card_quotes', None), 'latest', None)
+        return latest() if callable(latest) else None
+
     def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
         """Read-only monitoring snapshot for the authenticated internal diagnostics route.
 

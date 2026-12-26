@@ -1,4 +1,5 @@
 import asyncio
+import html
 import json
 import inspect
 import logging
@@ -172,6 +173,53 @@ PUBLISH_STUCK_DELETE_SECONDS = 120.0    # stuck publish: try deleting previous
 PREVIOUS_DELETE_WINDOW_SECONDS = 48 * 3600.0
 ANALYST_EDIT_GROUP_SECONDS = 60.0
 SUPERSEDED = 'SUPERSEDED_BY_NEWER_EVENT'
+
+# Arabic face of the delivery row's own last_error codes. The exhaustion
+# alarm derives its reason from the outbox row itself (the natural path
+# sets last_error before alarming); a code with no entry here renders an
+# explicitly declared general reason, never an invented detail and never
+# the raw internal code.
+_ALARM_REASON_AR = {
+    'STALE_PROCESSING': 'توقفت معالجة التسليم قبل اكتمالها حتى حد المحاولات المسمى',
+    'TELEGRAM_FORBIDDEN': 'رفض تيليغرام التسليم إلى الوجهة',
+    'TELEGRAM_SEND_REJECTED': 'رفض تيليغرام إرسال الرسالة إلى الوجهة',
+    'EDIT_BOUND_REPLACED': 'تجاوز تحديث البطاقة حد المحاولات فاستُبدلت',
+    'CARD_BUILD_FAILED': 'تعذّر بناء بطاقة التوصية فلم يكتمل التسليم',
+    'ORDERED_SPOT_DESTINATION_CHANGED': 'تغيّرت وجهة التسليم قبل الإرسال فلم يُرسل',
+    'LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED': 'تعذّر تثبيت مرساة رد إشعار الحدث فلم يُرسل',
+    'SHADOW_NOT_ACTIVATED': 'لم يكتمل تفعيل التوصية فلم تُنشر',
+    'TELEGRAM_RETRY_AFTER': 'طلب تيليغرام تأجيل الإرسال (حد المعدل)',
+    'CREATE_SEND_UNCONFIRMED': 'انقطع تأكيد إرسال البطاقة قبل تثبيت النتيجة',
+    'REPLACE_SEND_UNCONFIRMED': 'انقطع تأكيد إرسال البطاقة البديلة قبل تثبيت النتيجة',
+    'PRIVATE_SEND_UNCONFIRMED': 'انقطع تأكيد إرسال الإشعار الخاص قبل تثبيت النتيجة',
+    'LIVE_LIFECYCLE_REPLY_UNCONFIRMED': 'انقطع تأكيد إرسال إشعار الحدث قبل تثبيت النتيجة',
+    'POST_EDIT_ALERT_UNCONFIRMED': 'انقطع تأكيد إرسال تنبيه تعديل المنشور قبل تثبيت النتيجة',
+    'POST_ABSENCE_ALERT_UNCONFIRMED': 'انقطع تأكيد إرسال تنبيه غياب المنشور قبل تثبيت النتيجة',
+    'TELEGRAM_SEND_UNCONFIRMED': 'انقطع تأكيد إرسال تيليغرام قبل تثبيت النتيجة',
+    'ORDERED_SPOT_SEND_UNCONFIRMED': 'انقطع تأكيد إرسال الإشعار قبل تثبيت النتيجة',
+}
+_ALARM_REASON_UNKNOWN_AR = (
+    'سبب عام معلن: تعذّر التسليم، والسبب التفصيلي غير معروف من سجل التسليم')
+_ALARM_REASON_UNRECORDED_AR = 'السبب التفصيلي غير مسجل في سجل التسليم'
+
+
+def _alarm_reason_ar(delivery, kind, reason_ar) -> str:
+    """Reason from the outbox row's last_error, not the caller's generic.
+
+    A known row code wins over any caller text; an unknown row code is a
+    declared general reason; the caller text is used only where the row
+    carries no code (or for containment, whose reason is the failed
+    delete of the original card, not this row's delivery error).
+    """
+    caller = str(reason_ar or '').strip()
+    if kind == 'containment' and caller:
+        return caller
+    code = str(getattr(delivery, 'last_error', None) or '').strip()
+    if code in _ALARM_REASON_AR:
+        return _ALARM_REASON_AR[code]
+    if code:
+        return _ALARM_REASON_UNKNOWN_AR
+    return caller or _ALARM_REASON_UNRECORDED_AR
 
 
 def _retry_after_seconds(exc):
@@ -1691,18 +1739,54 @@ class PublicationOutboxService:
         if not recipients:
             logger.error("PublicationOutbox alarm has no recipient delivery_id=%s kind=%s", delivery.id, kind)
             return []
-        where = f"{asset} {side}" if asset and side else 'التوصية'
+        # Alarm text is sent with HTML parse mode: every stored/external
+        # value (asset, side, channel title, reason) is escaped before it
+        # enters the text, so a title carrying tags can neither break the
+        # send nor inject markup.
+        where = (f"{html.escape(str(asset))} {html.escape(str(side))}"
+                 if asset and side else 'التوصية')
+        # Name the destination and the detailed reason from the outbox
+        # record itself; where the record carries neither, declare that
+        # instead of a bare «وجهته». Internal ids/codes stay internal.
+        destination = 'الوجهة غير مسجلة في سجل التسليم'
+        dest_id = delivery.telegram_channel_id
+        try:
+            if isinstance(dest_id, int) and dest_id < 0:
+                from capitalguard.infrastructure.db.models import Channel
+                title = (session.query(Channel.title)
+                         .filter(Channel.telegram_channel_id == dest_id).first())
+                if title and title[0]:
+                    destination = f'قناة «{html.escape(str(title[0]))}»'
+            elif isinstance(dest_id, int) and dest_id > 0:
+                known = (session.query(User.id)
+                         .filter(User.telegram_user_id == dest_id).first())
+                if known:
+                    destination = 'محادثة خاصة مع مستلم مسجل'
+        except Exception:
+            logger.warning("PublicationOutbox alarm destination lookup failed delivery_id=%s",
+                           delivery.id)
+        operation_ar = {
+            'CREATE': 'نشر البطاقة', 'UPDATE': 'تحديث البطاقة',
+            'REPLY': 'إشعار حدث', 'CLOSE': 'إشعار إغلاق',
+            'FOLLOWER_NOTICE': 'إشعار متابع', 'REPLACE': 'البطاقة البديلة',
+        }.get(delivery.operation, 'إشعار')
+        attempts = delivery.attempts if type(delivery.attempts) is int else None
+        attempts_text = f' بعد {attempts} محاولات مسجلة' if attempts else ''
+        reason = html.escape(_alarm_reason_ar(delivery, kind, reason_ar))
         if kind == 'containment':
             text = (f"⚠️ احتواء معلن: نُشرت بطاقة بديلة صحيحة لتوصية {where}، "
                     f"وتعذّر تحييد البطاقة الأصلية العالقة فبقيت ظاهرة ومعلنة هنا. "
-                    f"السبب: {reason_ar}. الخطوة: احذف الأصلية يدوياً من القناة؛ البديلة والسجل هما الحاضر.")
+                    f"الوجهة: {destination}. العملية: {operation_ar}{attempts_text}. "
+                    f"السبب: {reason}. الخطوة: احذف الأصلية يدوياً من القناة؛ البديلة والسجل هما الحاضر.")
         elif kind == 'unconfirmed':
-            text = (f"⚠️ إسقاط غير مثبت: لم يتأكد وصول إشعار حدث {where} إلى وجهته، "
+            text = (f"⚠️ إسقاط غير مثبت: لم يتأكد وصول {operation_ar} {where} إلى وجهته، "
                     f"ولم يُعاد نشره حتى لا يتكرر. البطاقة والسجل محدّثان، والإشعار وحده غير مثبت. "
-                    f"السبب: {reason_ar}. الخطوة: راجع سجل التوصية وحالة التسليم.")
+                    f"الوجهة: {destination}{attempts_text}. "
+                    f"السبب: {reason}. الخطوة: راجع سجل التوصية وحالة التسليم.")
         else:
-            text = (f"⚠️ استُنفدت محاولات تسليم إشعار {where} ولم يصل إلى وجهته. "
-                    f"السبب: {reason_ar}. البطاقة والسجل محدّثان. "
+            text = (f"⚠️ استُنفدت محاولات تسليم {operation_ar} {where} ولم يصل إلى وجهته. "
+                    f"الوجهة: {destination}{attempts_text}. "
+                    f"السبب: {reason}. البطاقة والسجل محدّثان. "
                     f"الخطوة: راجع حالة التسليم في السجل ثم أعد الإرسال من مسار الحالة.")
         alarms = []
         for chat_id in sorted(recipients):
@@ -2273,7 +2357,7 @@ class PublicationOutboxService:
                     sealed_row = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
                     self._enqueue_delivery_alarm(
                         session, sealed_row, kind='unconfirmed',
-                        reason_ar='انقطع تأكيد الإرسال قبل تثبيت النتيجة')
+                        reason_ar='')  # reason derived from the row's last_error
                 session.commit()
                 if sealed:
                     OUTBOX_DELIVERIES_TOTAL.labels(operation=delivery.operation, status="FAILED").inc()
@@ -2898,8 +2982,7 @@ class PublicationOutboxService:
                         self._enqueue_delivery_alarm(
                             session, delivery,
                             kind='unconfirmed' if unconfirmed else 'exhausted',
-                            reason_ar=('لم يتأكد وصول الإشعار ولا يوجد مصدر قراءة قناة مثبت للتوفيق'
-                                       if unconfirmed else 'رفض تيليغرام التسليم أو تعذّر حتى حد المحاولات المسمى'))
+                            reason_ar='')  # reason derived from the row's last_error
                     session.commit()
             OUTBOX_DELIVERIES_TOTAL.labels(operation=operation, status=next_status).inc()
             logger.warning(
@@ -2922,7 +3005,7 @@ class PublicationOutboxService:
                         if failed_row is not None:
                             self._enqueue_delivery_alarm(
                                 session, failed_row, kind='exhausted',
-                                reason_ar='تعذّر بناء بطاقة التوصية',
+                                reason_ar='',  # reason derived from the row's last_error
                                 recipients_override={admin})
                             session.commit()
             return {
@@ -3066,14 +3149,14 @@ class PublicationOutboxService:
                     settle_system_post(session, self, row)
                     self._enqueue_delivery_alarm(
                         session, row, kind='exhausted',
-                        reason_ar='تعذّر تحديث البطاقة حتى حد المحاولات المسمى')
+                        reason_ar='')  # reason derived from the row's last_error
                 else:
                     row.status = PublicationDeliveryStatus.FAILED.value
                     row.last_error = _unconfirmed_code(row)
                     if row.operation != DELIVERY_ALERT:
                         self._enqueue_delivery_alarm(
                             session, row, kind='unconfirmed',
-                            reason_ar='انقطع تأكيد الإرسال قبل تثبيت النتيجة ولا مصدر قراءة مثبت للتوفيق')
+                            reason_ar='')  # reason derived from the row's last_error
                 row.next_attempt_at = datetime.now(timezone.utc)
                 OUTBOX_DELIVERIES_TOTAL.labels(operation=row.operation, status=row.status).inc()
                 logger.warning(

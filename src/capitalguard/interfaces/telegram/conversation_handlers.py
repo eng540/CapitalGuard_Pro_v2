@@ -114,14 +114,66 @@ _SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)
 _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
 
 
+_PRICES_ERRORS_AR = {
+    "Entry and SL must be positive finite Decimals.":
+        "أدخل سعر دخول ووقفاً رقميين أكبر من صفر.",
+    "Targets must be a non-empty list.":
+        "أضف هدفاً واحداً على الأقل.",
+    "LONG SL must be < Entry.":
+        "ضع وقف LONG تحت سعر الدخول.",
+    "LONG targets must be > Entry.":
+        "ضع كل أهداف LONG فوق سعر الدخول.",
+    "SHORT SL must be > Entry.":
+        "ضع وقف SHORT فوق سعر الدخول.",
+    "SHORT targets must be < Entry.":
+        "ضع كل أهداف SHORT تحت سعر الدخول.",
+    "Side must be LONG or SHORT.":
+        "اختر الاتجاه LONG أو SHORT.",
+    "Entry and SL cannot be equal.":
+        "اجعل سعر الوقف مختلفاً عن سعر الدخول.",
+    "Targets close percentages must total at most 100.":
+        "اضبط حصص الأهداف بين 0% و100% لكل هدف، ومجموعها لا يتجاوز 100%.",
+}
+
+
 def _safe_prices_error(exc) -> str:
-    """Static allowlist for the plain-text prices reply (exact ValueError or its validation subclass)."""
+    """Static allowlist for the plain-text prices reply (exact ValueError or its validation subclass).
+
+    The internal English validation text never reaches the user: known
+    messages render their Arabic action line, everything else the fixed
+    Arabic generic.
+    """
     if type(exc) in (ValueError, RecommendationValidationError) \
             and len(exc.args) == 1 and isinstance(exc.args[0], str):
         msg = exc.args[0]
-        if msg in _SAFE_PRICES_ERRORS or _SAFE_PRICES_PATTERN.fullmatch(msg):
-            return msg
+        if msg in _PRICES_ERRORS_AR:
+            return _PRICES_ERRORS_AR[msg]
+        if msg in _SAFE_PRICES_ERRORS:
+            return msg  # already-Arabic static lines only
+        if _SAFE_PRICES_PATTERN.fullmatch(msg):
+            return "أدخل سعراً أكبر من صفر لكل هدف."
     return _GENERIC_PRICES_ERROR
+
+
+def _live_price_line(quote, market) -> str:
+    """Creation-start price with source and Aden time, or '' when absent."""
+    from .ui_texts import _quote_line_ar
+    line = _quote_line_ar(quote, market)
+    return f"، {line}" if line else ''
+
+
+async def _fetch_labelled_quote(context, asset, market):
+    """The price service's labelled quote (source + observed time).
+
+    Falls back to a bare price dict — whose source the display declares
+    unrecorded — only when the service has no labelled-quote path.
+    """
+    service = get_service(context, 'price_service', PriceService)
+    labelled = getattr(service, 'get_market_price_quote', None)
+    if callable(labelled):
+        return await labelled(asset, market)
+    price = await service.get_cached_price(asset, market)
+    return {'price': price} if price is not None else None
 
 
 def _safe_user_error(exc) -> str:
@@ -662,9 +714,8 @@ async def type_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     live_price_str = ''
     if asset:
         try:
-            live_price = await get_service(context, 'price_service', PriceService).get_cached_price(asset, market)
-            if live_price is not None:
-                live_price_str = f'، السعر الحالي: {Decimal(str(live_price)):f}'
+            quote = await _fetch_labelled_quote(context, asset, market)
+            live_price_str = _live_price_line(quote, market)
         except Exception as exc:
             log.warning('Failed to fetch live price (%s)', type(exc).__name__)
     prompt = '<b>الموجّه — الخطوة 4 من 4: الأسعار</b>\nأدخل الدخول ثم وقف الخسارة والأهداف في سطر واحد. الدخول: سعر، أو منطقة <code>1495..1480</code> (أمر واحد 100% عند أول حافة)، أو موزون <code>1495@40+1480@35+1460@10</code> (المجموع حتى 100% والباقي غير ممول معلن).'
@@ -917,7 +968,7 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         draft[_MARKET_REVIEW_KEY] = {**envelope, 'actor': actor_id, 'revision': revision}
         draft['token'] = revision
         draft['entry'] = Decimal(envelope['preview']['entry'])
-        preview_price = None
+        preview_quote = None
     else:
         actor_id = _market_actor(update)
         creation = get_service(context, 'creation_service', CreationService)
@@ -942,14 +993,19 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         except (KeyError, TypeError, ValueError, ArithmeticError):
             await message.reply_text('تعذّر توقيع المعاينة. لم تُحفظ توصية. أعد إدخال الأسعار.')
             return AWAITING_PRICES
-        preview_price = await get_service(context, 'price_service', PriceService).get_cached_price(
-            draft['asset'], draft.get('market', 'Futures'))
+        try:
+            preview_quote = await _fetch_labelled_quote(
+                context, draft['asset'], draft.get('market', 'Futures'))
+        except Exception as exc:
+            log.warning('Failed to fetch preview price (%s)', type(exc).__name__)
+            preview_quote = None
     paper = _is_paper_breakout(draft, context)
     notes = draft.get('notes') or ''
     notes_in_messages = len(notes) > 300
     try:
         card = build_review_text_with_price(
-            draft, preview_price, notes_in_messages=notes_in_messages, paper_only=paper,
+            draft, notes_in_messages=notes_in_messages, paper_only=paper,
+            preview_quote=preview_quote,
         )
     except Exception as exc:
         # No literal face, no publish buttons: the signed staging is retired

@@ -51,7 +51,7 @@ async def test_invalid_input_card_is_html_without_markdown_tokens(monkeypatch):
     sent = await _run_correction(monkeypatch, "side", "SIDEWAYS", HOSTILE)
     assert len(sent) == 1 and sent[0]["parse_mode"] == "HTML"
     t = sent[0]["text"]
-    assert "**" not in t and t.startswith("⚠️ <b>Invalid Input:</b> Side must be LONG or SHORT.")
+    assert "**" not in t and t.startswith("⚠️ <b>Invalid Input:</b> اختر الاتجاه LONG أو SHORT.")
     assert "<b>Side</b>" in t or "<b>side</b>" in t.lower()
 
 

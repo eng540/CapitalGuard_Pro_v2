@@ -30,7 +30,7 @@ from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, positive_price
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
-from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote
+from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote, price_source_label
 from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT, canonical_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -419,6 +419,38 @@ def _recorded_plan_basis_line(rec) -> str:
             basis, funded = next(iter(candidates))
             return f'\nأساس الدخول المثبت: <code>{_plan_decimal_text(basis)}</code> · الحصة المثبتة <code>{_plan_decimal_text(funded)}%</code>'
     return ''
+
+
+def price_source_label_ar(source, market) -> str:
+    """Recorded venue name, or «المصدر غير مسجل» (see card_quotes)."""
+    return price_source_label(source, market)
+
+
+def funded_basis_line_ar(rec) -> str:
+    """Planned-capital basis with funded/unfunded declared (2026-12-23).
+
+    Weighted/zone plans state the planned share and the declared unfunded
+    remainder (plus the proven funded share once fills exist); unstated
+    weights and a single entry declare their share unrecorded instead of
+    inventing 100%.
+    """
+    if _has_plan_terms(rec):
+        plan = _read_card_entry_plan(rec)
+        if plan is None:
+            return ('أساس رأس المال المخطط: تفاصيل خطة الدخول غير متاحة، '
+                    'فلا يُعلن ممول/غير ممول.')
+        planned = plan.planned_share
+        if planned is None:
+            return ('أساس رأس المال المخطط: حصص الدخول غير مذكورة، '
+                    'فالممول/غير الممول غير معلن ولا يُفترض.')
+        _filled, _basis, funded, _cancelled, _held, _planned = _face_plan_state(rec, plan)
+        line = (f'أساس رأس المال المخطط: المخطط <code>{_plan_decimal_text(planned)}%</code> · '
+                f'غير الممول المعلن <code>{_plan_decimal_text(Decimal(100) - planned)}%</code>')
+        if funded is not None:
+            line += f' · الممول المثبت <code>{_plan_decimal_text(funded)}%</code>'
+        return line
+    return ('أساس الدخول: دخول مفرد · حصة الدخول غير مذكورة في السجل، '
+            'فلا يُفترض ممول/غير ممول؛ النتيجة على سعر الدخول المعلن.')
 
 
 # Terminations before any entry: no activation, no exit, no result ever happened. The card must say
@@ -1270,8 +1302,23 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             if not cancelled_share and not unallocated and not pending_share:
                 parts.append(f'Unfunded {_face_share_text(Decimal(100) - _funded)}')
             lines.append('│ 💼 ' + ' · '.join(parts) + ' of planned capital')
-        elif planned is not None and planned < 100:
+        elif planned is not None:
             lines.append(f'│ 💼 Planned {_face_share_text(planned)} · Unfunded {_face_share_text(Decimal(100) - planned)} declared')
+        else:
+            lines.append('│ 💼 Planned share not stated · funded/unfunded not declared')
+    elif plan is not None:
+        # Single-leg plan: its stated weight is the planned share.
+        planned = plan.planned_share
+        if planned is not None:
+            lines.append(f'│ 💼 Planned {_face_share_text(planned)} · Unfunded {_face_share_text(Decimal(100) - planned)} declared')
+        else:
+            lines.append('│ 💼 Planned share not stated · funded/unfunded not declared')
+    elif _has_plan_terms(rec):
+        lines.append('│ 💼 Entry plan details unavailable · funded/unfunded not declared')
+    else:
+        # Single entry: its share is not in the record, so the face says
+        # so instead of implying a funded 100% of planned capital.
+        lines.append('│ 💼 Single entry · share not stated in record')
     if _held and not closed:
         lines.append('│ ⏸️ Evidence held: ordered tracking paused, no guessed order — '
                      'analyst action may be needed')
@@ -1682,11 +1729,14 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
                                and isinstance(observed_quote.observed_at, datetime)
                                and observed_quote.observed_at.utcoffset() is not None
                                and positive_price(observed_quote.price) is not None) else None
+    lines.append(funded_basis_line_ar(rec))
     if quote is None and status != 'CLOSED':
-        lines.append('Price: Unavailable')
+        lines.append('Price: Unavailable · المصدر غير مسجل')
     if quote is not None:
         aden = (quote.observed_at.astimezone(timezone.utc) + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S Aden')
-        lines.append(f'لقطة سعر عند التحرير: {_channel_price(quote.price)} · <code>{aden}</code>')
+        lines.append(f'لقطة سعر عند التحرير: {_channel_price(quote.price)} · '
+                     f'المصدر: {price_source_label_ar(quote.source, quote.market)} · '
+                     f'<code>{aden}</code>')
         if status == 'ACTIVE' and not _has_plan_terms(rec):
             basis_entry = effective_entry(rec)
             entry = positive_price(_get_attr(basis_entry, 'value', basis_entry))
@@ -1871,8 +1921,41 @@ async def build_trade_card_text(
         return "📊 <b>تعذّر عرض البطاقة</b>"
 
 # --- Review Function ---
+def _quote_line_ar(quote, market) -> str | None:
+    """Current price with its recorded source and Aden time, or None.
+
+    ``quote`` is the price service's labelled quote dict (or a
+    CardObservedQuote); a bare price without source/time declares the
+    source unrecorded instead of inventing a venue.
+    """
+    if quote is None:
+        return None
+    get = (lambda key: quote.get(key)) if isinstance(quote, dict) \
+        else (lambda key: getattr(quote, key, None))
+    price = positive_price(get('price'))
+    if price is None:
+        return None
+    source = price_source_label_ar(get('source'), get('market') or market)
+    observed = get('observed_at')
+    if isinstance(observed, str):
+        try:
+            observed = datetime.fromisoformat(observed)
+        except ValueError:
+            observed = None
+    when = ''
+    if isinstance(observed, datetime) and observed.utcoffset() is not None:
+        aden = observed.astimezone(timezone.utc) + timedelta(hours=3)
+        # Declared honestly: this stamp is when the price was read (the
+        # read may serve a cache up to 10s old), not a market tick time.
+        when = (f' · وقت القراءة: <code>{aden:%Y-%m-%d %H:%M:%S} Aden</code>'
+                ' (وقت قراءة السعر، وقد يكون من كاش حتى 10 ثوانٍ؛ ليس وقت نبضة السوق)')
+    return (f'السعر الحالي: <code>{_format_price_clean(price)}</code> · '
+            f'المصدر: {source}{when}')
+
+
 def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[float] = None, *,
-                                 notes_in_messages: bool = False, paper_only: bool = False) -> str:
+                                 notes_in_messages: bool = False, paper_only: bool = False,
+                                 preview_quote=None) -> str:
     """The one preview: the published channel face literally (2k), with the
     Arabic action lines below it. MARKET is the named exception: its entry
     is the recorded venue price at confirmation, shown with its band and
@@ -1911,6 +1994,16 @@ def build_review_text_with_price(draft: Dict[str, Any], preview_price: Optional[
              "يُضاف عند التسليم فقط: رقم التوصية في القناة ورابط قناتها، "
              "لأنهما لا يوجدان قبل النشر.", "", face, "",
              "━━━━━━━━━━━━━━"]
+    # Below the face only (face 2k carries no current price): the price
+    # the analyst is deciding against, with source and time, and the
+    # planned-capital basis with funded/unfunded declared.
+    quote_line = _quote_line_ar(
+        preview_quote if preview_quote is not None else
+        ({'price': preview_price} if preview_price is not None else None),
+        rec.market)
+    if quote_line:
+        lines.append(quote_line)
+    lines.append(funded_basis_line_ar(rec))
     if draft.get('reading_source') == 'local_fallback':
         lines.append("⚠️ تعذّر مزوّد الذكاء فهذه قراءة أولية غير معتمدة — راجع كل قيمة قبل الاعتماد.")
     if is_market and isinstance(card, dict):
