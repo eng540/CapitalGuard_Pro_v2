@@ -293,6 +293,10 @@ class AlertService:
         # Set when a post-commit index rebuild could not be scheduled (loop not running yet or already closed).
         # The background runner honours it as its first action once the loop actually runs.
         self._rebuild_missed: bool = False
+        # Post-commit rebuilds scheduled but not yet finished (all under _diag_lock). The read
+        # ticket only exists once a rebuild starts reading, so this counter closes the window
+        # between commit/schedule and read start for idle classification below.
+        self._rebuild_pending: int = 0
         self._mutated_keys: set = set()  # symbol keys whose lifecycle changed in the current tick (inline index refresh)
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
@@ -536,10 +540,18 @@ class AlertService:
         # zero triggers subscribes to no symbol, so no tick can arrive
         # (clean database / every recommendation closed).  Stale or
         # unbuilt coverage never reads idle — it stays unknown below.
+        # Fail closed on any unapplied index work: a pending read ticket
+        # (issued, not yet applied), a scheduled-but-unfinished rebuild,
+        # or a missed rebuild may all be carrying a just-committed
+        # trigger the current snapshot does not show, so silence inside
+        # the coverage TTL must not be classified idle until they settle.
         idle = False
         try:
             with self._diag_lock:
                 idle = (self._index_coverage_current_locked(now)
+                        and self._index_read_ticket <= self._index_applied_read_ticket
+                        and not self._rebuild_missed
+                        and self._rebuild_pending == 0
                         and not any(self.active_triggers.values()))
                 generation = self._index_generation
         except Exception:
@@ -2123,15 +2135,19 @@ class AlertService:
 
         Never raises. Returns False when nothing was scheduled; the miss is remembered so the background runner
         rebuilds as soon as its loop runs (startup window), and is logged at error level (type-only)."""
+        with self._diag_lock:
+            self._rebuild_pending += 1
         try:
             ok = self._schedule_on_background_loop(
-                lambda: self._rebuild_with_retry(), "rebuild_triggers_index"
+                lambda: self._rebuild_scheduled(), "rebuild_triggers_index"
             )
         except Exception as _e:
             log.error("schedule_rebuild_index failed (%s)", type(_e).__name__)
             ok = False
         if not ok:
-            self._rebuild_missed = True
+            with self._diag_lock:
+                self._rebuild_pending -= 1
+                self._rebuild_missed = True
             log.error("AlertService: index rebuild NOT scheduled; stop edits rely on in-place patch and the next rebuild.")
         return ok
 
@@ -2161,10 +2177,23 @@ class AlertService:
         log.error("AlertService: index rebuild failed after retries; old index kept until the next sync.")
         return False
 
+    async def _rebuild_scheduled(self) -> bool:
+        try:
+            return await self._rebuild_with_retry()
+        finally:
+            with self._diag_lock:
+                self._rebuild_pending -= 1
+
     async def _rebuild_if_missed(self) -> None:
         if self._rebuild_missed:
-            self._rebuild_missed = False
-            await self._rebuild_with_retry()
+            with self._diag_lock:
+                self._rebuild_missed = False
+                self._rebuild_pending += 1
+            try:
+                await self._rebuild_with_retry()
+            finally:
+                with self._diag_lock:
+                    self._rebuild_pending -= 1
 
     def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any) -> bool:
         """Synchronous, thread-safe, loop-independent patch of the cached stop for a stop edit that is ALREADY COMMITTED.

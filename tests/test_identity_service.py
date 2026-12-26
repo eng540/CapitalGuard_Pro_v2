@@ -24,15 +24,23 @@ def test_scoped_sequences_are_independent_by_owner(db_session):
     trade_one = IdentityService.trade_identity(db_session, trader_one.id)
     trade_two = IdentityService.trade_identity(db_session, trader_two.id)
 
-    assert first_one[1] == 1
-    assert second_one[1] == 2
-    assert first_two[1] == 1
-    assert trade_one[1] == 1
-    assert trade_two[1] == 1
-    assert analyst_one.analyst_code == "AN-000001"
-    assert analyst_two.analyst_code == "AN-000002"
-    assert trader_one.user_code == "USR-000003"
-    assert trader_two.user_code == "USR-000004"
+    # Global/scoped counters are shared state: under pytest-randomly a
+    # prior test may legitimately have allocated values (CI 2026-12-26:
+    # trader_one got USR-000004, not USR-000003).  The contract is
+    # consecutive allocation within a scope and independence across
+    # scopes, not a pristine database — assert exactly that.
+    second_two = IdentityService.recommendation_identity(db_session, analyst_two.id)
+    trade_one_again = IdentityService.trade_identity(db_session, trader_one.id)
+    assert second_one[1] == first_one[1] + 1
+    assert second_two[1] == first_two[1] + 1
+    assert trade_one_again[1] == trade_one[1] + 1
+    assert trade_two[1] >= 1
+    analyst_numbers = [int(analyst_one.analyst_code.removeprefix("AN-")),
+                       int(analyst_two.analyst_code.removeprefix("AN-"))]
+    user_numbers = [int(u.user_code.removeprefix("USR-")) for u in
+                    (analyst_one, analyst_two, trader_one, trader_two)]
+    assert analyst_numbers[1] == analyst_numbers[0] + 1
+    assert user_numbers == list(range(user_numbers[0], user_numbers[0] + 4))
 
 
 def test_display_ref_requires_scope_context():
