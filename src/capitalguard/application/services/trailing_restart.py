@@ -108,10 +108,14 @@ class TrailingDBPause:
             if control == 'resync_start':
                 self.market_busy = True
                 self.transport_started = True
-            elif control in ('resync_done', 'unsubscribed'):
+            elif control in ('resync_done', 'unsubscribed',
+                             'resync_gap_unrecovered'):
                 self.market_busy = False
                 self.transport_started = True
-                if control == 'unsubscribed':
+                if control in ('unsubscribed', 'resync_gap_unrecovered'):
+                    # The sequence inside an unrecovered gap is
+                    # unproved, exactly as after an unsubscribe: the
+                    # transport is free again, the cursor is not.
                     self.unsequenced = True
             else:
                 self.unsequenced = True  # not a scalar observation

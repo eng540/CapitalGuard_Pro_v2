@@ -1178,7 +1178,26 @@ class AlertService:
                             has_plan = any(t.get('native_order_kind') == 'PLAN' for t in self.active_triggers.get(target, ()))
                         if has_plan:
                             await self._dispatch_to_symbol(target, payload)
-                    elif ctrl in ("resync_done", "unsubscribed") and sym:
+                    elif ctrl in ("resync_done", "unsubscribed",
+                                  "resync_gap_unrecovered") and sym:
+                        if ctrl == "resync_gap_unrecovered":
+                            # The stream declared this gap unrecovered
+                            # after its total cap: degradation clears in
+                            # the same FIFO order as resync_done, but no
+                            # recovery is claimed and nothing inside the
+                            # gap is evaluated retroactively -- live
+                            # evaluation resumes from the next tick.
+                            log.error(
+                                "AlertService: %s stream gap declared "
+                                "UNRECOVERED (covered through agg_id %s, "
+                                "newest live agg_id seen %s, %s failed "
+                                "attempts, last failure %s); evaluation "
+                                "resumes from live ticks only.",
+                                sym, payload.get("watermark_agg_id"),
+                                payload.get("observed_head_agg_id"),
+                                payload.get("attempts"),
+                                payload.get("error_type"),
+                            )
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -1729,7 +1748,8 @@ class AlertService:
                     sym = self._scope_of_key(key)
                     if ctrl == "resync_start":
                         self._worker_degraded.add(key)
-                    elif ctrl in ("resync_done", "unsubscribed"):
+                    elif ctrl in ("resync_done", "unsubscribed",
+                                  "resync_gap_unrecovered"):
                         self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if ctrl == "resync_done" and self.unverified_windows():
@@ -1754,7 +1774,8 @@ class AlertService:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
                     done()
-                    if ctrl in ("resync_done", "unsubscribed") and await self._cleanup_worker_if_idle(key, queue):
+                    if ctrl in ("resync_done", "unsubscribed",
+                                "resync_gap_unrecovered") and await self._cleanup_worker_if_idle(key, queue):
                         return
                     continue
 

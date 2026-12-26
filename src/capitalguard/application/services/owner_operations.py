@@ -937,6 +937,23 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 f"آخر ملء REST ({market_face}): لا ملء مسجل في هذه العملية"
                 + (f" · جارٍ الآن لـ {_feed_names(running, cap=name_cap, char_budget=name_budget)}" if running else "")
                 + f"{failure_face}.")
+        unrecovered = client.get("last_unrecovered_gap")
+        if isinstance(unrecovered, Mapping):
+            # Declared, never hidden: the gap was not recovered, the
+            # watermark was reset to the newest live tick seen, and
+            # evaluation resumed from live ticks only. Symbol, time
+            # and failure type/code only -- every face here is bounded
+            # like the backfill line above, so the 4096 bound holds.
+            gap_symbol = str(unrecovered.get("symbol") or "")
+            gap_symbol_face = (escape(gap_symbol)
+                               if _FEED_NAME_RE.match(gap_symbol)
+                               else "غير متاح")
+            lines.append(
+                f"آخر فجوة بث غير مستردة ({market_face}): {gap_symbol_face} · "
+                f"أُعلنت غير مستردة {_feed_time(unrecovered.get('at'))} · "
+                f"السبب {_feed_error_face(unrecovered)}؛ استؤنف التقييم من "
+                "التيكات الحية بعدها دون تقييم رجعي داخل الفجوة "
+                "ودون ادعاء استرداد.")
     if hidden_clients:
         lines.append(f"عملاء بث آخرون: {hidden_clients} "
                      "(لا تُعرض تفاصيلهم هنا منعاً لتجاوز حد تيليجرام؛ "

@@ -10,9 +10,15 @@
 #     replay flagging, degraded state that never silently resumes: continuity
 #     to the live head is VERIFIED at flush time (not inferred from pagination).
 #   - Recovery is bounded: one retry timer per symbol, capped consecutive
-#     failures (then the symbol stays degraded until reconnect), capped resync
+#     failures (then a cooldown and a fresh budget), capped resync
 #     buffers (an overflow is continuity-safe: the next tick re-detects the gap
-#     via the id chain and re-backfills from the unchanged watermark).
+#     via the id chain and re-backfills from the unchanged watermark), and a
+#     total escalation cap per resync episode: after two exhausted budgets
+#     (or the episode age bound) the gap is declared UNRECOVERED -- recorded
+#     with watermark/observed head/last failure, watermark reset to the
+#     newest live agg id seen, in-gap ticks dropped unevaluated, degradation
+#     cleared, live evaluation resumed from the next tick only. A recovery
+#     is never invented; resync_done still means verified continuity.
 #   - `st` is an optional extension: observed live, no documented UM contract,
 #     never required, never branched on.
 
@@ -92,7 +98,8 @@ class BinanceWSClient:
     Live SUBSCRIBE/UNSUBSCRIBE without dropping the connection.
     Emits dict payloads through the handler:
       tick:    {"symbol", "price", "venue_ts", "agg_id", "replay"}
-      control: {"control": "resync_start"|"resync_done"|"unsubscribed",
+      control: {"control": "resync_start"|"resync_done"|"unsubscribed"
+                |"resync_gap_unrecovered",
                 "symbol", "gap_started_mono"?}
     """
 
@@ -118,6 +125,28 @@ class BinanceWSClient:
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
+    # Total escalation cap for ONE resync episode (gap start -> verified
+    # resync_done). The per-budget cycle above repeats forever on its own:
+    # live 2026-12-26 a symbol stayed degraded (evaluation suspended,
+    # /ready red) through repeated exhausted budgets with no exit but the
+    # cause vanishing or a process restart. The constitution's rule for a
+    # gap is recover the sequence immediately and record it in order, OR
+    # record the gap as unrecovered -- never invent a recovery. So after
+    # this cap the gap is declared unrecovered (recorded with symbol,
+    # market, watermark, observed head, time and last failure type), the
+    # watermark is reset to the newest live agg id actually seen, the
+    # buffered in-gap ticks are dropped unevaluated, degradation clears,
+    # and live evaluation resumes from the next tick only -- exactly what
+    # a restart did, but declared instead of silent. Sizing from the
+    # existing bounds: one exhausted budget is at most ~3 attempts x 8s
+    # REST timeout + 2 x 10s retry delay = ~44s, plus the 60s cooldown;
+    # two full budgets (6 failed attempts) therefore bound the common
+    # case to ~2.5-3.5 minutes. The 300s age bound (with at least one
+    # full budget already failed) covers slow multi-page attempts. The
+    # cap is evaluated only on a failed attempt: a backfill that is
+    # still progressing page by page is never cut off by it.
+    _BACKFILL_ESCALATION_MAX_FAILURES = 6    # two full exhausted budgets in one episode
+    _BACKFILL_ESCALATION_MAX_SECONDS = 300.0  # episode age, once >= one budget has failed
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
     _REPLAY_SUBSCRIPTIONS_ON_CONNECT = True
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
@@ -199,6 +228,12 @@ class BinanceWSClient:
         self._backfill_running: Set[str] = set()
         self._backfill_not_before: Dict[str, float] = {}
         self._backfill_failures: Dict[str, int] = {}
+        # Failed attempts across ALL budgets of the current resync
+        # episode (a cooldown or a reconnect grants a fresh per-budget
+        # count, never a fresh episode): this is what the escalation
+        # cap counts. Cleared on verified resync, on escalation, and
+        # on unsubscribe.
+        self._resync_total_failures: Dict[str, int] = {}
         self._retry_timers: Dict[str, Any] = {}
         self._gap_start_mono: Dict[str, float] = {}
         self._rejects: Dict[str, int] = {}
@@ -212,6 +247,12 @@ class BinanceWSClient:
         self._diag_connected_at: Optional[datetime] = None
         self._diag_last_ws_error: Optional[Dict[str, Any]] = None
         self._diag_last_backfill: Optional[Dict[str, Any]] = None
+        # Last gap declared unrecovered by escalation (symbol, market,
+        # watermark, observed head, attempts, last failure type/time).
+        # Retained for the process life, like the last backfill record:
+        # it is the checkable record the constitution requires instead
+        # of an invented recovery.
+        self._diag_last_unrecovered_gap: Optional[Dict[str, Any]] = None
         self._diag_last_subscription_rejection: Optional[Dict[str, Any]] = None
 
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
@@ -333,7 +374,11 @@ class BinanceWSClient:
             "degraded_symbols": sorted(self._degraded),
             "backfill_running": sorted(self._backfill_running),
             "backfill_failures": dict(sorted(self._backfill_failures.items())),
+            "resync_total_failures": dict(sorted(
+                getattr(self, "_resync_total_failures", {}).items())),
             "last_backfill": _copy(getattr(self, "_diag_last_backfill", None)),
+            "last_unrecovered_gap": _copy(
+                getattr(self, "_diag_last_unrecovered_gap", None)),
             "last_subscription_rejection": _copy(
                 getattr(self, "_diag_last_subscription_rejection", None)),
         }
@@ -709,6 +754,7 @@ class BinanceWSClient:
         self._resync_buffers.pop(key, None)
         self._backfill_not_before.pop(key, None)
         self._backfill_failures.pop(key, None)
+        self._resync_total_failures.pop(key, None)
         self._gap_start_mono.pop(key, None)
         self._rejects.pop(key, None)
         self._recovery_price_rejects.pop(key, None)
@@ -1000,6 +1046,85 @@ class BinanceWSClient:
         self._backfill_not_before.pop(symbol, None)
         self._start_resync(symbol)
 
+    def _escalation_due(self, symbol: str, total_failures: int) -> bool:
+        """Total-cap check for one resync episode, evaluated only on a
+        failed attempt (a progressing backfill is never cut off).
+        Due after two full exhausted budgets, or once the episode is
+        older than the age bound with at least one full budget failed.
+        A symbol whose state was cleared (unsubscribed) never escalates:
+        there is no watermark to declare a gap from."""
+        if symbol not in self._last_agg_id:
+            return False
+        if total_failures >= self._BACKFILL_ESCALATION_MAX_FAILURES:
+            return True
+        if total_failures >= self._BACKFILL_MAX_FAILURES:
+            gap_start = self._gap_start_mono.get(symbol)
+            if gap_start is not None and (
+                    time.monotonic() - gap_start
+                    >= self._BACKFILL_ESCALATION_MAX_SECONDS):
+                return True
+        return False
+
+    async def _escalate_unrecovered_gap(self, symbol: str, exc: BaseException,
+                                        total_failures: int) -> None:
+        """Declare this episode's gap unrecovered and resume live-only.
+
+        The record names the symbol, market, the covered watermark, the
+        newest live agg id actually seen, the failed-attempt count, the
+        time and the last failure's type/code -- never raw error text.
+        The watermark resets to that observed head; buffered in-gap
+        ticks were already dropped by the failure path and are never
+        emitted or evaluated retroactively. Degradation clears and the
+        consumer is told with a distinct control (never resync_done:
+        no recovery is claimed), so evaluation resumes from the next
+        live tick and /ready can go green again if nothing else is red.
+        A later tick that jumps past head+1 is a new gap and starts a
+        fresh episode through the normal chain check."""
+        watermark = self._last_agg_id.get(symbol)
+        head = self._observed_head.get(symbol, watermark)
+        record: Dict[str, Any] = {
+            "symbol": symbol,
+            "market": self.MARKET,
+            "watermark_agg_id": watermark,
+            "observed_head_agg_id": head,
+            "attempts": total_failures,
+            "at": datetime.now(timezone.utc),
+            **self._error_facts(exc),
+        }
+        reason = self._BACKFILL_REASON_CODES.get(str(exc))
+        if reason is not None:
+            record["reason_code"] = reason
+        self._diag_last_unrecovered_gap = record
+        log.error(
+            "BinanceWSClient: %s (%s) resync gap declared UNRECOVERED after "
+            "%d failed attempts (%s): covered through agg_id %s, newest live "
+            "agg_id seen %s; watermark reset to the observed head, in-gap "
+            "ticks dropped unevaluated, live evaluation resumes from the "
+            "next tick. No recovery is claimed.",
+            symbol, self.MARKET, total_failures, type(exc).__name__,
+            watermark, head,
+        )
+        if watermark is not None and head is not None and head > watermark:
+            self._last_agg_id[symbol] = head
+        self._resync_buffers.pop(symbol, None)
+        self._degraded.discard(symbol)
+        self._backfill_failures.pop(symbol, None)
+        self._resync_total_failures.pop(symbol, None)
+        self._backfill_not_before.pop(symbol, None)
+        self._gap_start_mono.pop(symbol, None)
+        handle = self._retry_timers.pop(symbol, None)
+        if handle is not None:
+            handle.cancel()
+        await self._emit({
+            "control": "resync_gap_unrecovered",
+            "symbol": symbol,
+            "watermark_agg_id": watermark,
+            "observed_head_agg_id": head,
+            "attempts": total_failures,
+            "error_type": record["error_type"],
+            **({"reason_code": reason} if reason is not None else {}),
+        })
+
     def _launch_backfill(self, symbol: str) -> None:
         task = asyncio.ensure_future(self._backfill_symbol(symbol))
         self._backfill_running.add(symbol)
@@ -1207,6 +1332,7 @@ class BinanceWSClient:
 
             # Success: clear the retry budget and the gap marker, then report.
             self._backfill_failures.pop(symbol, None)
+            self._resync_total_failures.pop(symbol, None)
             self._backfill_not_before.pop(symbol, None)
             self._gap_start_mono.pop(symbol, None)
             handle = self._retry_timers.pop(symbol, None)
@@ -1250,8 +1376,15 @@ class BinanceWSClient:
             self._resync_buffers.pop(symbol, None)
             failures = self._backfill_failures.get(symbol, 0) + 1
             self._backfill_failures[symbol] = failures
+            total_failures = self._resync_total_failures.get(symbol, 0) + 1
+            self._resync_total_failures[symbol] = total_failures
             self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
-            if failures >= self._BACKFILL_MAX_FAILURES:
+            if self._escalation_due(symbol, total_failures):
+                # Total cap reached: declare the gap unrecovered and
+                # resume from live ticks only, instead of granting
+                # another budget cycle with no exit.
+                await self._escalate_unrecovered_gap(symbol, e, total_failures)
+            elif failures >= self._BACKFILL_MAX_FAILURES:
                 log.error(
                     "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
                     symbol, failures, type(e).__name__, self._BACKFILL_EXHAUSTED_COOLDOWN,
