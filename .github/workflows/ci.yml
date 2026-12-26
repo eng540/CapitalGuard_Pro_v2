@@ -103,20 +103,14 @@ jobs:
   fresh-postgres-migration:
     name: Fresh PostgreSQL migration
     runs-on: ubuntu-latest
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
-        env:
-          POSTGRES_USER: capitalguard
-          POSTGRES_PASSWORD: capitalguard
-          POSTGRES_DB: capitalguard_fresh
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U capitalguard -d capitalguard_fresh"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    timeout-minutes: 25
+    # No `services:` block on purpose (calibration 2026-12-26): GitHub
+    # pulls service images before any step runs, one source, one
+    # attempt, so a mirror rate-limit fails the job at "Initialize
+    # containers" before a single test executes -- six such falls in
+    # one day. The explicit step below pulls the same postgres:16
+    # through scripts/ci_pull_image.sh (retries across mirrors) and
+    # starts the same container the service block declared.
     env:
       DATABASE_URL: postgresql+psycopg://capitalguard:capitalguard@localhost:5432/capitalguard_fresh
       API_KEY: test_api_key
@@ -125,6 +119,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Start PostgreSQL 16 (retrying mirror pull, same image the service block used)
+        run: |
+          bash scripts/ci_pull_image.sh postgres:16
+          docker run -d --name cg-fresh-pg -p 5432:5432 \
+            -e POSTGRES_USER=capitalguard -e POSTGRES_PASSWORD=capitalguard \
+            -e POSTGRES_DB=capitalguard_fresh postgres:16
+          for _ in $(seq 1 30); do
+            if docker exec cg-fresh-pg pg_isready -U capitalguard -d capitalguard_fresh; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::fresh-postgres condition=postgres-ready"
+          docker logs cg-fresh-pg --tail 50 || true
+          exit 1
       - name: Setup Python
         uses: actions/setup-python@v5
         with:
@@ -172,20 +179,10 @@ jobs:
     # Calibration 2026-12-26: step timeouts below sum to a bounded job;
     # the job itself is capped so a hang anywhere fails named, not forever.
     timeout-minutes: 55
-    services:
-      postgres:
-        image: public.ecr.aws/docker/library/postgres:16  # Docker Hub anonymous pulls are rate-limited (429/auth) on shared runners; ECR Public hosts the official docker/library mirror
-        env:
-          POSTGRES_USER: postgres
-          POSTGRES_HOST_AUTH_METHOD: trust
-          POSTGRES_DB: cg_test_ci
-        ports:
-          - 5432:5432
-        options: >-
-          --health-cmd "pg_isready -U postgres -d cg_test_ci"
-          --health-interval 10s
-          --health-timeout 5s
-          --health-retries 5
+    # Same calibration as fresh-postgres-migration above: no
+    # `services:` block, because its image pull is single-source and
+    # unretryable; the explicit step below starts the same postgres:16
+    # container after a retrying mirror pull.
     env:
       CG_TEST_PG_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci
       DATABASE_URL: sqlite:///./ci.db
@@ -196,6 +193,19 @@ jobs:
     steps:
       - name: Checkout
         uses: actions/checkout@v4
+      - name: Start PostgreSQL 16 (retrying mirror pull, same image the service block used)
+        run: |
+          bash scripts/ci_pull_image.sh postgres:16
+          docker run -d --name cg-pg-integration -p 5432:5432 \
+            -e POSTGRES_USER=postgres -e POSTGRES_HOST_AUTH_METHOD=trust \
+            -e POSTGRES_DB=cg_test_ci postgres:16
+          for _ in $(seq 1 30); do
+            if docker exec cg-pg-integration pg_isready -U postgres -d cg_test_ci; then exit 0; fi
+            sleep 2
+          done
+          echo "::error::postgres-integration condition=postgres-ready"
+          docker logs cg-pg-integration --tail 50 || true
+          exit 1
       - name: Setup Python
         uses: actions/setup-python@v5
         with:

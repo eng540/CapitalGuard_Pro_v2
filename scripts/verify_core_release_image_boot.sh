@@ -60,18 +60,17 @@ cleanup() { docker rm -f "$app" "$pg" "$redis" >/dev/null 2>&1 || true; docker n
 trap cleanup EXIT
 check_eq clean-worktree "" "$(git status --porcelain)"
 # Docker Hub anonymous pulls are rate-limited (429/auth) on shared
-# runners -- the fresh-PostgreSQL job already uses the ECR Public
-# docker/library mirror for exactly this reason. Pre-pull the base
-# image from the Google mirror the ai-service image uses and tag it
-# under the Dockerfile's own name, so the production Dockerfile is
-# unchanged and the build does not depend on a Hub pull; if the
-# mirror is unreachable the build falls back to pulling as before.
-if docker pull mirror.gcr.io/library/python:3.11.9-slim-bookworm >/dev/null 2>&1; then
-  docker tag mirror.gcr.io/library/python:3.11.9-slim-bookworm python:3.11.9-slim-bookworm
-  echo "ok condition=base-image-mirror"
-else
-  echo "note condition=base-image-mirror-unavailable falling back to docker build pull"
-fi
+# runners, and each unauthenticated mirror is too: a single-source
+# pre-pull still fell repeatedly on 2026-12-26 (image boot exit 125,
+# unnamed). Pre-pull the base image through the shared retrying
+# multi-mirror helper and tag it under the Dockerfile's own name, so
+# the production Dockerfile is unchanged and the build pulls nothing.
+# The helper tries Docker Hub last with retries, which strictly
+# covers the old fall-back-to-build-pull path; if every mirror fails
+# the condition is named here instead of surfacing as a bare build
+# or docker-run exit code.
+bash scripts/ci_pull_image.sh python:3.11.9-slim-bookworm \
+  || fail base-image-pull "python:3.11.9-slim-bookworm from any mirror" "all mirrors failed"
 docker build --label "org.opencontainers.image.revision=$head" -t "$tag" -f Dockerfile .
 check_eq image-revision-label "$head" \
   "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
@@ -88,8 +87,15 @@ fi
 docker network create --internal "$net" >/dev/null
 check_eq internal-network true "$(docker network inspect "$net" --format '{{.Internal}}')"
 # No alternate/default external network is attached and no port is published.
-docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "public.ecr.aws/docker/library/postgres:$pg_major" >/dev/null
-docker run -d --name "$redis" --network "$net" --network-alias redis public.ecr.aws/docker/library/redis:7-alpine >/dev/null
+# Same retrying multi-mirror pull for the two fixture images: a bare
+# `docker run` pull from one mirror is what produced the unnamed
+# exit 125 falls.
+bash scripts/ci_pull_image.sh "postgres:$pg_major" \
+  || fail postgres-image-pull "postgres:$pg_major from any mirror" "all mirrors failed"
+bash scripts/ci_pull_image.sh redis:7-alpine \
+  || fail redis-image-pull "redis:7-alpine from any mirror" "all mirrors failed"
+docker run -d --name "$pg" --network "$net" --network-alias db -e POSTGRES_HOST_AUTH_METHOD=trust -e POSTGRES_DB=cg_image_boot "postgres:$pg_major" >/dev/null
+docker run -d --name "$redis" --network "$net" --network-alias redis redis:7-alpine >/dev/null
 pg_ready=""
 for _ in $(seq 1 30); do
   if docker exec "$pg" pg_isready -h 127.0.0.1 -U postgres -d cg_image_boot >/dev/null 2>&1; then pg_ready=1; break; fi

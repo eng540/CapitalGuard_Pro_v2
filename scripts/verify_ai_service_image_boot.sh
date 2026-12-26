@@ -6,6 +6,12 @@ set -euo pipefail
 image="capitalguard-ai-service-smoke:${GITHUB_RUN_ID:-local}"
 container="capitalguard-ai-service-smoke-${GITHUB_RUN_ID:-local}-${GITHUB_RUN_ATTEMPT:-1}"
 trap 'docker rm -f "$container"' EXIT
+# The ai-service Dockerfile bases on mirror.gcr.io alone; pre-pull the
+# same base through the retrying multi-mirror helper and tag it under
+# the Dockerfile's own name so the build itself pulls nothing and a
+# single mirror's rate-limit cannot fail the gate unnamed.
+bash scripts/ci_pull_image.sh python:3.11.9-slim-bookworm \
+  mirror.gcr.io/library/python:3.11.9-slim-bookworm
 docker build -f ai_service/Dockerfile -t "$image" ai_service
 docker run -d --name "$container" --network none -e AI_ROUTER_ENABLED=0 "$image"
 for _ in {1..35}; do
