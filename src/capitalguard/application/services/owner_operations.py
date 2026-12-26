@@ -582,8 +582,17 @@ def _pack_lines(lines, *, budget: int = 2800) -> list[list[str]]:
 
 
 def _title_face(title) -> str:
+    # Cap the RENDERED (escaped) length: a title of bare "&" characters
+    # would otherwise expand five-fold past any page budget.
     text = str(title)
-    return escape(text[:100] + ("…" if len(text) > 100 else ""))
+    rendered, truncated = "", len(text) > 100
+    for char in text[:100]:
+        piece = escape(char)
+        if len(rendered) + len(piece) > 120:
+            truncated = True
+            break
+        rendered += piece
+    return rendered + ("…" if truncated else "")
 
 
 def _latest_stream_price_line(latest_quote, now: datetime) -> str:
@@ -611,7 +620,9 @@ def _latest_stream_price_line(latest_quote, now: datetime) -> str:
         # retained tick must not break the ops face, but is never silent.
         log.warning("ops last stream price format fallback for %s: %s",
                     symbol, type(exc).__name__)
-    return (f"آخر سعر بث: {escape(str(symbol))} {price_text} · "
+    if len(price_text) > 40:
+        price_text = price_text[:40] + "…"
+    return (f"آخر سعر بث: {escape(str(symbol)[:40])} {price_text} · "
             f"المصدر: {price_source_label(getattr(quote, 'source', None), getattr(quote, 'market', None))} · "
             f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن · قبل {age} ثانية.")
 
@@ -627,15 +638,36 @@ _FEED_REASON_AR = {
 }
 
 
-def _feed_names(names, *, cap: int = 10) -> str:
-    """Escaped symbol names, capped so the owner message stays bounded."""
+def _feed_names(names, *, cap: int = 4, char_budget: int = 120) -> str:
+    """Escaped symbol names, bounded by count AND rendered characters.
+
+    Ten 20-character symbols per market across every subscription list
+    overflowed Telegram's 4096 limit (reviewer case, 2026-12-26), so a
+    count cap alone is not a bound: names are shown until either cap
+    is hit and the remainder is declared as «وN أخرى», never dropped
+    silently."""
     cleaned = [str(n) for n in (names or []) if _FEED_NAME_RE.match(str(n))]
     if not cleaned:
         return "لا شيء"
-    shown = "، ".join(escape(n) for n in cleaned[:cap])
-    if len(cleaned) > cap:
-        shown += f" و{len(cleaned) - cap} أخرى"
-    return shown
+    shown: list[str] = []
+    size = 0
+    for name in cleaned:
+        if len(shown) >= cap:
+            break
+        piece = escape(name)
+        extra = len(piece) + (2 if shown else 0)
+        remaining = len(cleaned) - len(shown) - 1
+        reserve = len(f" و{remaining} أخرى") if remaining else 0
+        if shown and size + extra + reserve > char_budget:
+            break
+        shown.append(piece)
+        size += extra
+    if not shown:
+        return f"{len(cleaned)} أخرى"
+    text = "، ".join(shown)
+    if len(cleaned) > len(shown):
+        text += f" و{len(cleaned) - len(shown)} أخرى"
+    return text
 
 
 def _feed_time(value) -> str:
@@ -665,7 +697,9 @@ def _feed_error_face(record) -> str:
     return " · ".join(parts)
 
 
-def feed_diagnosis_lines(feed) -> list:
+def feed_diagnosis_lines(feed, *, name_cap: int = 4,
+                         name_budget: int = 120,
+                         max_clients: int = 4) -> list:
     """Arabic owner lines naming the feed failure layer, or declaring
     each missing source unavailable. Owner face only: symbol names
     and error types live here, never on the public /ready."""
@@ -676,12 +710,12 @@ def feed_diagnosis_lines(feed) -> list:
     watched = feed.get("watched_keys") or []
     triggers = feed.get("active_trigger_count")
     trigger_face = triggers if type(triggers) is int else "غير متاح"
-    lines.append(f"الرموز المراقبة: {len(watched)} ({_feed_names(watched)}) · "
+    lines.append(f"الرموز المراقبة: {len(watched)} ({_feed_names(watched, cap=name_cap, char_budget=name_budget)}) · "
                  f"محفزات نشطة: {trigger_face}.")
     degraded = feed.get("degraded_symbols") or []
     if degraded:
         lines.append(f"الرموز المتدهورة: {len(degraded)} "
-                     f"({_feed_names(degraded)})؛ التقييم معلّق لها حتى "
+                     f"({_feed_names(degraded, cap=name_cap, char_budget=name_budget)})؛ التقييم معلّق لها حتى "
                      "اكتمال المزامنة.")
     else:
         lines.append("الرموز المتدهورة: لا شيء.")
@@ -712,7 +746,11 @@ def feed_diagnosis_lines(feed) -> list:
     if any(str(k).endswith(":Spot") for k in watched) and "Spot" not in markets:
         lines.append("رموز Spot مراقبة بلا عميل بث Spot مربوط "
                      "(بث Spot غير مفعّل أو غير متاح في هذه العملية).")
-    for client in clients:
+    # Bounded client count too: extra clients are declared by number,
+    # never allowed to push the owner message past Telegram's limit.
+    shown_clients = list(clients)[:max_clients]
+    hidden_clients = len(clients) - len(shown_clients)
+    for client in shown_clients:
         if not isinstance(client, Mapping):
             lines.append("عميل بث: حالته غير متاحة.")
             continue
@@ -738,7 +776,7 @@ def feed_diagnosis_lines(feed) -> list:
         if not desired:
             proof_face = "لا رموز مرغوبة أصلاً (مجموعة الاشتراك فارغة)"
         elif pending:
-            proof_face = f"غير مثبت لـ {_feed_names(pending)}"
+            proof_face = f"غير مثبت لـ {_feed_names(pending, cap=name_cap, char_budget=name_budget)}"
         elif set(verified) >= set(desired):
             proof_face = "مثبت كاملاً برد المنصة أو بتيك حي"
         else:
@@ -749,22 +787,40 @@ def feed_diagnosis_lines(feed) -> list:
             code_face = (f"رمز المنصة {venue_code}"
                          if type(venue_code) is int else "رمز المنصة غير متاح")
             proof_face += (f"؛ آخر رفض اشتراك: {code_face} لـ "
-                           f"{_feed_names(rejection.get('symbols'))} · "
+                           f"{_feed_names(rejection.get('symbols'), cap=name_cap, char_budget=name_budget)} · "
                            f"{_feed_time(rejection.get('at'))}")
         lines.append(
             f"اشتراك {market_face}: مرغوبة {len(desired)} "
-            f"({_feed_names(desired)}) · مثبتة {len(verified)} "
-            f"({_feed_names(verified)}) · معلقة {len(pending)}؛ "
+            f"({_feed_names(desired, cap=name_cap, char_budget=name_budget)}) · مثبتة {len(verified)} "
+            f"({_feed_names(verified, cap=name_cap, char_budget=name_budget)}) · معلقة {len(pending)}؛ "
             f"إثبات الاشتراك: {proof_face}.")
         last_backfill = client.get("last_backfill")
         running = client.get("backfill_running") or []
         failures = client.get("backfill_failures") or {}
         failure_face = ""
         if isinstance(failures, Mapping) and failures:
-            failure_face = " · إخفاقات متتالية: " + "، ".join(
-                f"{escape(str(sym))} ×{count}"
-                for sym, count in list(failures.items())[:10]
-                if _FEED_NAME_RE.match(str(sym)) and type(count) is int)
+            entries = [f"{escape(str(sym))} ×{count}"
+                       for sym, count in failures.items()
+                       if _FEED_NAME_RE.match(str(sym))
+                       and type(count) is int]
+            shown_entries, entry_size = [], 0
+            for entry in entries:
+                if len(shown_entries) >= name_cap:
+                    break
+                extra = len(entry) + (2 if shown_entries else 0)
+                remaining = len(entries) - len(shown_entries) - 1
+                reserve = len(f" و{remaining} أخرى") if remaining else 0
+                if shown_entries and entry_size + extra + reserve > name_budget:
+                    break
+                shown_entries.append(entry)
+                entry_size += extra
+            if shown_entries:
+                failure_face = (" · إخفاقات متتالية: "
+                                + "، ".join(shown_entries))
+                if len(entries) > len(shown_entries):
+                    failure_face += f" و{len(entries) - len(shown_entries)} أخرى"
+            elif entries:
+                failure_face = f" · إخفاقات متتالية: {len(entries)} أخرى"
         if isinstance(last_backfill, Mapping):
             outcome = last_backfill.get("outcome")
             outcome_face = {"success": "نجاح", "failure": "فشل"}.get(
@@ -776,13 +832,17 @@ def feed_diagnosis_lines(feed) -> list:
             lines.append(
                 f"آخر ملء REST ({market_face}): {outcome_face} لـ {symbol_face}"
                 f"{detail} · {_feed_time(last_backfill.get('at'))}"
-                + (f" · جارٍ الآن لـ {_feed_names(running)}" if running else "")
+                + (f" · جارٍ الآن لـ {_feed_names(running, cap=name_cap, char_budget=name_budget)}" if running else "")
                 + f"{failure_face}.")
         else:
             lines.append(
                 f"آخر ملء REST ({market_face}): لا ملء مسجل في هذه العملية"
-                + (f" · جارٍ الآن لـ {_feed_names(running)}" if running else "")
+                + (f" · جارٍ الآن لـ {_feed_names(running, cap=name_cap, char_budget=name_budget)}" if running else "")
                 + f"{failure_face}.")
+    if hidden_clients:
+        lines.append(f"عملاء بث آخرون: {hidden_clients} "
+                     "(لا تُعرض تفاصيلهم هنا منعاً لتجاوز حد تيليجرام؛ "
+                     "عددهم معلن).")
     return lines
 
 
@@ -804,22 +864,14 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
             parts.append(f"فشل قابل لإعادة المحاولة {row['failed_retryable']}")
         parts.append(f"إحالات متعايشة {row['coexisting_references']}")
         channel_lines.append(" · ".join(parts))
-    feed_lines = feed_diagnosis_lines(feed_diagnosis)
-    # Keep the whole owner message inside Telegram's bound: the feed
-    # diagnosis shares the page budget instead of overflowing it.
-    feed_size = sum(len(line) + 1 for line in feed_lines)
-    packed = _pack_lines(
-        channel_lines, budget=min(2800, max(1000, 3300 - feed_size)))
-    pages = len(packed)
-    page = min(max(1, page), pages)
-    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
     usage = provider_usage_summary(session)
     scope = usage["scope_batches"]
     if scope == 0:
-        lines.append(f"قياس المزود: {usage['unavailable_reason']}.")
+        provider_line = f"قياس المزود: {usage['unavailable_reason']}."
     elif usage["complete"]:
-        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {usage['provider_calls']} استدعاء · "
-                     f"{usage['provider_tokens']} رمز · الكلفة {usage['cost']} {usage['currency'] or ''}.".replace(" .", "."))
+        currency = escape(str(usage["currency"] or "")[:12])
+        provider_line = (f"قياس المزود في أحدث {scope} دفعة تدقيق: {usage['provider_calls']} استدعاء · "
+                         f"{usage['provider_tokens']} رمز · الكلفة {usage['cost']} {currency}.".replace(" .", "."))
     else:
         partial_bits = []
         labels = {"provider_calls": "استدعاء", "provider_tokens": "رمز", "provider_cost": "كلفة"}
@@ -827,14 +879,45 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
             partial_bits.append(f"{labels[field]} مقاس جزئياً {info['sum']} في "
                                 f"{info['measured_batches']} من {scope} دفعة")
         for currency, info in usage.get("partial_cost_by_currency", {}).items():
-            partial_bits.append(f"كلفة مقاسة جزئياً {info['sum']} {currency} في "
+            partial_bits.append(f"كلفة مقاسة جزئياً {info['sum']} "
+                                f"{escape(str(currency)[:12])} في "
                                 f"{info['measured_batches']} من {scope} دفعة")
+        if len(partial_bits) > 4:
+            hidden = len(partial_bits) - 4
+            partial_bits = partial_bits[:4] + [f"و{hidden} قياساً جزئياً آخر"]
         detail = " · ".join(partial_bits) if partial_bits else "لا قياس مكتمل"
-        lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
-                     f"لا مجموع كامل ({usage['unavailable_reason']}).")
-    lines.append(_latest_stream_price_line(latest_quote, now))
-    lines.extend(feed_lines)
-    lines.append(f"آخر قراءة {_aden(now)}.")
+        provider_line = (f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
+                         f"لا مجموع كامل ({usage['unavailable_reason']}).")
+    # Whole-face bound (Telegram 4096): the channel page budget is what
+    # remains after the measured fixed tail — never a floor that lets
+    # the feed block overflow the message (reviewer case 2026-12-26:
+    # ten 20-char symbols per market reached 4,164 before the last
+    # error line).  3750 leaves room for the appended handler-failure
+    # line (capped at 240) and the periodic-summary wrapper.  If the
+    # tail still crowds the page, the feed lists compact further with
+    # declared remainders instead of truncating the diagnosis layers.
+    text_budget = 3750
+    feed_lines = []
+    tail: list[str] = []
+    channel_budget = 0
+    for name_cap, name_budget, max_clients in (
+            (4, 120, 4), (2, 64, 2), (1, 44, 2), (0, 0, 1)):
+        feed_lines = feed_diagnosis_lines(
+            feed_diagnosis, name_cap=name_cap, name_budget=name_budget,
+            max_clients=max_clients)
+        tail = [provider_line, _latest_stream_price_line(latest_quote, now),
+                *feed_lines, f"آخر قراءة {_aden(now)}."]
+        tail_size = sum(len(line) + 1 for line in tail)
+        # Reserve: header, next-page line, joining newlines.
+        channel_budget = text_budget - tail_size - 150
+        if channel_budget >= 320:
+            break
+    packed = _pack_lines(
+        channel_lines, budget=min(2800, max(260, channel_budget)))
+    pages = len(packed)
+    page = min(max(1, page), pages)
+    lines = [f"<b>حالة التشغيل والإسقاط</b> — صفحة {page} من {pages}"] + packed[page - 1]
+    lines.extend(tail)
     if page < pages:
         lines.append(f"الصفحة التالية: /ops_status {page + 1}")
     return "\n".join(lines)

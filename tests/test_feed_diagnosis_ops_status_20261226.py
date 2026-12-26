@@ -298,3 +298,87 @@ def test_owner_operations_text_carries_feed_diagnosis(db_session):
     assert "إثبات الاشتراك: غير مثبت" in text
     assert SECRET not in text
     assert len(text) < 4096
+
+# --- whole-face Telegram bound: reviewer case 2026-12-26 -------------------
+# Ten symbols of 20 characters per market, every subscription list full:
+# the unbounded face reached 4,164 chars before the last error line.
+
+def _reviewer_feed():
+    def syms(prefix):
+        return [f"{prefix}{i:02d}" + "X" * 15 for i in range(10)]
+
+    fut, spot = syms("FUT"), syms("SPT")
+    assert all(len(s) == 20 for s in fut + spot)
+    at = datetime(2026, 12, 26, 15, 0, tzinfo=timezone.utc)
+
+    def client(market, symbols):
+        return {
+            "market": market, "connected": False, "connected_at": at,
+            "last_ws_error": {"error_type": "ClientConnectorError",
+                              "http_status": 451, "at": at},
+            "desired_symbols": symbols, "verified_symbols": symbols,
+            "pending_subscribe": symbols,
+            "last_subscription_rejection": {
+                "venue_code": -1121, "symbols": symbols, "at": at},
+            "last_backfill": {
+                "outcome": "failure", "symbol": symbols[0],
+                "error_type": "ClientResponseError", "http_status": 451,
+                "reason_code": "CONTINUITY", "at": at},
+            "backfill_running": symbols,
+            "backfill_failures": {s: 3 for s in symbols},
+        }
+
+    return {
+        "watched_keys": [s + ":Futures" for s in fut]
+                        + [s + ":Spot" for s in spot],
+        "active_trigger_count": 20, "degraded_symbols": fut + spot,
+        "feed_blind": True, "uptime_seconds": 600.0,
+        "last_tick_age_seconds": None,
+        "streamer": {"clients": [client("Futures", fut),
+                                 client("Spot", spot)]},
+    }
+
+
+def test_reviewer_case_ten_20char_symbols_per_market_stays_under_4096(
+        db_session):
+    from capitalguard.infrastructure.db.models import Channel, User
+    from capitalguard.infrastructure.observability.handler_failure import (
+        last_handler_failure_line,
+    )
+    owner = User(telegram_user_id=31337, user_type="ANALYST", is_active=True)
+    db_session.add(owner); db_session.flush()
+    for i in range(40):
+        db_session.add(Channel(
+            analyst_id=owner.id, telegram_channel_id=-5000 - i,
+            title=("قناة طويلة & " * 12) + str(i), is_active=True))
+    db_session.flush()
+    feed = _reviewer_feed()
+    page = 1
+    while True:
+        text = ops.owner_operations_text(
+            db_session,
+            now=datetime(2026, 12, 26, 16, 0, tzinfo=timezone.utc),
+            page=page, feed_diagnosis=feed)
+        # Whole face as sent: /ops_status appends the handler line.
+        whole = text + "\n" + last_handler_failure_line()
+        assert len(whole) < 4096, f"page {page}: {len(whole)} chars"
+        # Diagnosis layers survive the bound, remainders declared.
+        assert "الرموز المراقبة: 20" in text
+        assert "الرموز المتدهورة: 20" in text
+        assert "عمى البث: نعم" in text
+        assert "بث Futures: اتصال WS غير متصل" in text
+        assert "بث Spot: اتصال WS غير متصل" in text
+        assert "اشتراك Futures: مرغوبة 10" in text
+        assert "إثبات الاشتراك: غير مثبت" in text
+        assert "آخر رفض اشتراك: رمز المنصة -1121" in text
+        assert "آخر ملء REST (Futures): فشل" in text
+        assert "آخر ملء REST (Spot): فشل" in text
+        assert "رمز HTTP 451" in text
+        assert "انقطاع استمرارية التسلسل" in text
+        assert "أخرى" in text  # capped lists declare their remainder
+        assert SECRET not in text
+        if f"/ops_status {page + 1}" not in text:
+            break
+        page += 1
+        assert page < 20
+    assert page > 1  # channels paged, not dropped

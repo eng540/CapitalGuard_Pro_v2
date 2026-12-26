@@ -58,5 +58,9 @@ def last_handler_failure_line() -> str:
         return "آخر خطأ غير متوقع: لا شيء مسجل منذ إقلاع العملية."
     # Asia/Aden is UTC+3 year-round; a fixed offset avoids a tzdata dependency.
     stamp = last["at"].astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S")
-    location = f" عند {last['location']}" if last.get("location") else ""
-    return f"آخر خطأ غير متوقع: {last['error_type']}{location} — {stamp} بتوقيت عدن."
+    # Bounded: this line is appended to /ops_status, whose whole face
+    # must stay under Telegram's 4096 limit.
+    error_type = str(last["error_type"])[:60]
+    raw_location = str(last.get("location") or "")[:120]
+    location = f" عند {raw_location}" if raw_location else ""
+    return f"آخر خطأ غير متوقع: {error_type}{location} — {stamp} بتوقيت عدن."
