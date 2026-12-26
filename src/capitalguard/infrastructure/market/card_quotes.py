@@ -10,6 +10,25 @@ from .market_venue import FUTURES, SPOT, canonical_market
 CARD_QUOTE_MAX_AGE = 10
 
 
+def price_source_label(source, market) -> str:
+    """Name the recorded price venue, or declare it unrecorded.
+
+    Only a source the record actually carries is named (Binance Spot and
+    Binance USD-M are separate paths); an absent or unknown source is
+    declared «المصدر غير مسجل», never guessed from the market alone and
+    never echoed as a raw internal code.
+    """
+    venue = canonical_market(market)
+    name = str(source or '').strip().upper()
+    if venue not in (SPOT, FUTURES):
+        return 'المصدر غير مسجل'
+    if name.startswith('BINANCE'):
+        return 'Binance Spot' if venue == SPOT else 'Binance USD-M Futures'
+    if name.startswith('COINGECKO'):
+        return 'CoinGecko (تجميعي)'
+    return 'المصدر غير مسجل'
+
+
 @dataclass(frozen=True)
 class CardObservedQuote:
     symbol: str
@@ -57,6 +76,17 @@ class StreamCardQuotes:
             self._quotes.move_to_end(key)
             if len(self._quotes) > self.MAX_KEYS:
                 self._quotes.popitem(last=False)
+
+    def latest(self) -> CardObservedQuote | None:
+        """Newest retained tick across symbols, whatever its age.
+
+        Display quotes expire in seconds; the retained last tick is the
+        stream-liveness evidence the owner status names with its time, so
+        a stalled stream reads as an old timestamp, never as fresh.
+        """
+        with self._lock:
+            quotes = list(self._quotes.values())
+        return max(quotes, key=lambda q: q.observed_at) if quotes else None
 
     def get(self, symbol: str, market: str | None) -> CardObservedQuote | None:
         market = canonical_market(market)

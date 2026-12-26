@@ -74,6 +74,7 @@ def test_stop_market_pending():
 ━━━━━━━━━━━━━━
 
 │ 🎯 Entry: 100,000
+│ 💼 Planned 100% · Unfunded 0% declared
 │ 🕒 Valid until: 09:04 UTC, 24 Dec
 
 │ 🚀 TP1: 110,000   · Close 50%
@@ -94,6 +95,7 @@ def test_limit_pending_active_partial():
 ━━━━━━━━━━━━━━
 
 │ 🎯 Entry: 100,000
+│ 💼 Single entry · share not stated in record
 │ 🕒 Valid until cancelled by analyst
 
 │ 🚀 TP1: 110,000   · Close 50%
@@ -131,6 +133,7 @@ def test_closed_take_profit():
 
 │ 🎯 Entry: 100,000
 │ 🛑 SL: 95,000
+│ 💼 Single entry · share not stated in record
 
 │ ✅ TP1: 110,000   · Close 50%
 │ ✅ TP2: 120,000  · Close 50%

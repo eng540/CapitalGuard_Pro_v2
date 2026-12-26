@@ -586,8 +586,36 @@ def _title_face(title) -> str:
     return escape(text[:100] + ("…" if len(text) > 100 else ""))
 
 
+def _latest_stream_price_line(latest_quote, now: datetime) -> str:
+    """Last stream tick with symbol/source/Aden time, or declared absence.
+
+    The retained in-memory tick is the liveness evidence: its age is
+    stated, so a stalled stream can never read as a fresh price.
+    """
+    quote = latest_quote
+    observed = getattr(quote, 'observed_at', None)
+    price = getattr(quote, 'price', None)
+    symbol = getattr(quote, 'symbol', None)
+    if quote is None or not isinstance(observed, datetime) \
+            or observed.utcoffset() is None or price is None or not symbol:
+        return "آخر سعر بث: غير متاح في ذاكرة البث الآن؛ لا دليل سعر طازج."
+    from capitalguard.infrastructure.market.card_quotes import price_source_label
+    aden = observed.astimezone(timezone.utc) + timedelta(hours=3)
+    age = max(0, int((now - observed).total_seconds()))
+    price_text = f"{price:,.2f}" if isinstance(price, (int, float)) else str(price)
+    try:
+        from decimal import Decimal
+        price_text = f"{Decimal(str(price)):,.2f}".rstrip('0').rstrip('.')
+    except Exception:
+        pass
+    return (f"آخر سعر بث: {escape(str(symbol))} {price_text} · "
+            f"المصدر: {price_source_label(getattr(quote, 'source', None), getattr(quote, 'market', None))} · "
+            f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن · قبل {age} ثانية.")
+
+
 def owner_operations_text(session, *, now: Optional[datetime] = None,
-                          page: int = 1, per_page: int = 20) -> str:
+                          page: int = 1, per_page: int = 20,
+                          latest_quote=None) -> str:
     now = now or datetime.now(timezone.utc)
     all_rows = channel_projection_rows(session)
     channel_lines = []
@@ -626,6 +654,7 @@ def owner_operations_text(session, *, now: Optional[datetime] = None,
         detail = " · ".join(partial_bits) if partial_bits else "لا قياس مكتمل"
         lines.append(f"قياس المزود في أحدث {scope} دفعة تدقيق: {detail}؛ "
                      f"لا مجموع كامل ({usage['unavailable_reason']}).")
+    lines.append(_latest_stream_price_line(latest_quote, now))
     lines.append(f"آخر قراءة {_aden(now)}.")
     if page < pages:
         lines.append(f"الصفحة التالية: /ops_status {page + 1}")

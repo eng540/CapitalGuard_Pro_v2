@@ -92,7 +92,7 @@ async def test_save_validation_error_known_static_text_still_shown(monkeypatch):
     ts = types.SimpleNamespace(_validate_recommendation_data=bad)
     data = CallbackBuilder.create(CallbackNamespace.FORWARD_PARSE, CallbackAction.CONFIRM)
     sent = await _review(monkeypatch, data, ts)
-    assert "LONG SL must be &lt; Entry." in sent[-1]["text"]
+    assert "ضع وقف LONG تحت سعر الدخول." in sent[-1]["text"]
 
 
 @pytest.mark.asyncio
@@ -295,7 +295,7 @@ async def test_correction_invalid_input_card_does_not_echo_hostile_validator_tex
 async def test_correction_invalid_input_real_path_is_static_and_does_not_echo(monkeypatch):
     sent = await _correct(monkeypatch, "entry", "<b>SECRET</b>&")
     t = sent[-1]["text"]
-    assert "Invalid price format" in t and "SECRET" not in t
+    assert "أدخل سعراً رقمياً أكبر من صفر." in t and "SECRET" not in t
 
 
 @pytest.mark.asyncio
@@ -570,7 +570,7 @@ async def test_prices_handler_plain_reply_uses_allowlist(monkeypatch, raised, ex
 
 def test_prices_error_pattern_and_types():
     from capitalguard.application.services.creation_service import RecommendationValidationError as R
-    assert ch._safe_prices_error(R("Target 2 price invalid (must be > 0).")).startswith("Target 2")
+    assert ch._safe_prices_error(R("Target 2 price invalid (must be > 0).")) == "أدخل سعراً أكبر من صفر لكل هدف."
     assert ch._safe_prices_error(R("Target <b> price invalid (must be > 0).")) == ch._GENERIC_PRICES_ERROR
     assert ch._safe_prices_error(R("Target 2 price invalid (must be > 0).", "x")) == ch._GENERIC_PRICES_ERROR
 

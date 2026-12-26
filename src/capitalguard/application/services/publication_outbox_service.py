@@ -1692,17 +1692,55 @@ class PublicationOutboxService:
             logger.error("PublicationOutbox alarm has no recipient delivery_id=%s kind=%s", delivery.id, kind)
             return []
         where = f"{asset} {side}" if asset and side else 'التوصية'
+        # Name the destination and the detailed reason from the outbox
+        # record itself; where the record carries neither, declare that
+        # instead of a bare «وجهته». Internal ids/codes stay internal.
+        destination = 'الوجهة غير مسجلة في سجل التسليم'
+        dest_id = delivery.telegram_channel_id
+        try:
+            if isinstance(dest_id, int) and dest_id < 0:
+                from capitalguard.infrastructure.db.models import Channel
+                title = (session.query(Channel.title)
+                         .filter(Channel.telegram_channel_id == dest_id).first())
+                if title and title[0]:
+                    destination = f'قناة «{title[0]}»'
+            elif isinstance(dest_id, int) and dest_id > 0:
+                known = (session.query(User.id)
+                         .filter(User.telegram_user_id == dest_id).first())
+                if known:
+                    destination = 'محادثة خاصة مع مستلم مسجل'
+        except Exception:
+            logger.warning("PublicationOutbox alarm destination lookup failed delivery_id=%s",
+                           delivery.id)
+        operation_ar = {
+            'CREATE': 'نشر البطاقة', 'UPDATE': 'تحديث البطاقة',
+            'REPLY': 'إشعار حدث', 'CLOSE': 'إشعار إغلاق',
+            'FOLLOWER_NOTICE': 'إشعار متابع', 'REPLACE': 'البطاقة البديلة',
+        }.get(delivery.operation, 'إشعار')
+        attempts = delivery.attempts if type(delivery.attempts) is int else None
+        attempts_text = f' بعد {attempts} محاولات مسجلة' if attempts else ''
+        reason = str(reason_ar or '').strip()
+        if not reason:
+            reason = {
+                'STALE_PROCESSING': 'توقفت معالجة التسليم قبل اكتمالها',
+                'TELEGRAM_FORBIDDEN': 'رفض تيليغرام التسليم إلى الوجهة',
+                'EDIT_BOUND_REPLACED': 'تجاوز تحديث البطاقة حد المحاولات فاستُبدلت',
+            }.get(str(delivery.last_error or '').strip(),
+                  'السبب التفصيلي غير مسجل في سجل التسليم')
         if kind == 'containment':
             text = (f"⚠️ احتواء معلن: نُشرت بطاقة بديلة صحيحة لتوصية {where}، "
                     f"وتعذّر تحييد البطاقة الأصلية العالقة فبقيت ظاهرة ومعلنة هنا. "
-                    f"السبب: {reason_ar}. الخطوة: احذف الأصلية يدوياً من القناة؛ البديلة والسجل هما الحاضر.")
+                    f"الوجهة: {destination}. العملية: {operation_ar}{attempts_text}. "
+                    f"السبب: {reason}. الخطوة: احذف الأصلية يدوياً من القناة؛ البديلة والسجل هما الحاضر.")
         elif kind == 'unconfirmed':
-            text = (f"⚠️ إسقاط غير مثبت: لم يتأكد وصول إشعار حدث {where} إلى وجهته، "
+            text = (f"⚠️ إسقاط غير مثبت: لم يتأكد وصول {operation_ar} {where} إلى وجهته، "
                     f"ولم يُعاد نشره حتى لا يتكرر. البطاقة والسجل محدّثان، والإشعار وحده غير مثبت. "
-                    f"السبب: {reason_ar}. الخطوة: راجع سجل التوصية وحالة التسليم.")
+                    f"الوجهة: {destination}{attempts_text}. "
+                    f"السبب: {reason}. الخطوة: راجع سجل التوصية وحالة التسليم.")
         else:
-            text = (f"⚠️ استُنفدت محاولات تسليم إشعار {where} ولم يصل إلى وجهته. "
-                    f"السبب: {reason_ar}. البطاقة والسجل محدّثان. "
+            text = (f"⚠️ استُنفدت محاولات تسليم {operation_ar} {where} ولم يصل إلى وجهته. "
+                    f"الوجهة: {destination}{attempts_text}. "
+                    f"السبب: {reason}. البطاقة والسجل محدّثان. "
                     f"الخطوة: راجع حالة التسليم في السجل ثم أعد الإرسال من مسار الحالة.")
         alarms = []
         for chat_id in sorted(recipients):

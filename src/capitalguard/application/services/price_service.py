@@ -340,8 +340,9 @@ class PriceService:
         if not symbol or venue is None:
             return None
         normalized = self._normalize_symbol(symbol)
-        observed_at = datetime.now(timezone.utc).isoformat()
         price = await self.get_cached_price(normalized, venue, allow_coingecko=False)
+        # Read time is stamped after the fetch it labels, never before it.
+        observed_at = datetime.now(timezone.utc).isoformat()
         if price is not None:
             return {"symbol": normalized, "market": str(venue).upper(), "price": price,
                     "source": "Binance", "observed_at": observed_at, "aggregate": False}
