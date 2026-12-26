@@ -840,8 +840,21 @@ def _drill_rows(session):
 
 
 def cleanup_drill(session) -> int:
-    """Remove injected drill rows; alarm record rows are never deleted."""
+    """Remove injected drill rows; alarm record rows are never deleted.
+
+    Rows addressed to the synthetic drill destination are removed too:
+    a delivery derived from a drill row before the outbox learned to
+    refuse drill sources (live 2026-12-26: a REPLACE row to
+    DRILL_CHANNEL_ID) is drill residue, not a real delivery, and must
+    not survive cleanup as a fake failure. Alarm records go to the
+    owner, never to the drill destination, so they stay."""
+    from capitalguard.infrastructure.db.models import PublicationDelivery
     rows = _drill_rows(session)
+    seen = {row.id for row in rows}
+    rows += [row for row in (session.query(PublicationDelivery)
+                             .filter(PublicationDelivery.telegram_channel_id
+                                     == DRILL_CHANNEL_ID).all())
+             if row.id not in seen]
     for row in rows:
         session.delete(row)
     session.flush()
