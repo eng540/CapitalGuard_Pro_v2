@@ -1090,7 +1090,7 @@ async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str
                                 market: Optional[str] = None) -> Optional[dict]:
     """MARKET/ZONE entry without a number: post-time candle price, borrowed from the historical
     path's reader (display only; creation re-fetches the live price for MARKET at publish).
-    ``market`` is the market explicitly stated in the text: its candle alone is requested,
+    ``market`` is the AI reading's market: its candle alone is requested,
     never another market's; absent, the historical FUTURES-then-SPOT order stands."""
     try:
         from capitalguard.interfaces.telegram.historical_forwarding_handler import market_entry_price_waiting
@@ -1108,7 +1108,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
     from capitalguard.application.services.signal_text_facts import (
-        close_stop, draft_order_type_mentioned, entry_zone, explicit_market_and_order_type,
+        close_stop, draft_order_type_mentioned, entry_zone,
         explicit_market_reader_input, stated_leverage, typed_draft_reader_text,
     )
     pipe_text = typed_draft_reader_text(raw_text)
@@ -1126,8 +1126,16 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     from capitalguard.application.services.stop_close_evidence import stop_line_close_frames
 
     data = dict(decision.data or {})
-    # Only source-proven selectors can drive the draft, even if the reader suggests others.
-    data["market"], stated_order_type = explicit_market_and_order_type(raw_text)
+    # Owner correction (AI alone interprets; local interpreters abolished):
+    # market and order_type are the AI reading's own fields, normalised in
+    # form only. The deterministic explicit-selector detector no longer
+    # writes, replaces or nulls them; the engine below only refuses a
+    # proven logical conflict (e.g. SHORT/leverage on Spot) and applies
+    # the owner's clue inference when the reading left a field unstated.
+    data["market"] = {"SPOT": "Spot", "FUTURES": "Futures"}.get(
+        str(data.get("market") or "").strip().upper())
+    _order = re.sub(r"[ _-]+", "_", str(data.get("order_type") or "").strip().upper())
+    reading_order_type = _order if _order in {"LIMIT", "MARKET", "STOP_MARKET", "BREAKOUT"} else None
     if not data.get("leverage"):
         # A leverage the author stated in words is source evidence; a reader
         # that dropped it must not erase it (it also proves Futures).
@@ -1144,10 +1152,13 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
         # Scalar projection of a structured plan is its first written leg;
         # the terms themselves stay authoritative and unflattened.
         preview["entry"] = preview["entry_terms"][0].get("price")
-    preview["order_type"] = stated_order_type
+    preview["order_type"] = reading_order_type
     scalar_entry = _canonical_number(preview.get("entry"))
     _typed_levels = bool(preview.get('entry_terms') or preview.get('entry_high'))
-    if (stated_order_type is None and not draft_order_type_mentioned(raw_text)
+    # draft_order_type_mentioned is a do-not-guess guard only: it never
+    # writes a value, it keeps an order type the reading left unresolved
+    # (conflicting/malformed selector in the text) from being guessed LIMIT.
+    if (reading_order_type is None and not draft_order_type_mentioned(raw_text)
             and isinstance(scalar_entry, Decimal) and scalar_entry.is_finite() and scalar_entry > 0
             and not preview.get('entry_unread')
             and str(preview.get('entry_kind') or '').upper() != 'MARKET'
@@ -1163,7 +1174,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
                                               market=data.get("market"))
         if resolved and resolved.get("price"):
             # Keep the whole provenance {price, source, asset, market, at}, not the
-            # price alone: the candle's market (the text's stated market when it names
+            # price alone: the candle's market (the reading's market when it names
             # one, else Futures tried before Spot) must be named on the card, and a price
             # contradicting the reading is refused as an entry while the reading
             # itself is preserved for correction — as the historical path does.

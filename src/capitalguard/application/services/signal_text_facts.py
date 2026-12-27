@@ -383,7 +383,17 @@ def stated_leverage(text: str) -> Optional[str]:
 
 
 def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[str]]:
-    """Read explicit selectors in multiline and pipe-delimited analyst drafts."""
+    """Explicit selectors in multiline and pipe-delimited analyst drafts.
+
+    Retained ONLY as the narrow template gate for
+    ``explicit_market_reader_input`` (formatting the author's explicit
+    MARKET template for the one AI reader, which still decides the
+    reading). Owner correction 2026-12-27: this detector has NO
+    authority over the market/order_type fields — it must never write,
+    replace or null the AI reading's market or order type, and no
+    caller may install its result into a draft, preview or candle
+    request. The engine refuses only a proven logical conflict
+    (e.g. SHORT/leverage on Spot)."""
     markets, orders = set(), set()
     # Headline selector: the first non-empty line names a side and a market in
     # the author's own words (e.g. "BTCUSDT شراء LONG العقود الآجلة Futures").
@@ -415,7 +425,9 @@ def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[s
 
 
 def draft_order_type_mentioned(text: str) -> bool:
-    """Keep conflicting or malformed explicit order types unresolved instead of guessing LIMIT."""
+    """Do-not-guess guard only (never writes a value): keep an order type the
+    AI reading left unresolved — conflicting/malformed selector in the text —
+    unresolved instead of guessing LIMIT from the numeric entry."""
     for raw in text.splitlines():
         for segment in [raw.strip(), *_selector_segments(raw.strip()), *[part.strip() for part in raw.split('|')]]:
             if _ORDER_LABEL.fullmatch(segment) or _HEADER.fullmatch(segment) or _ORDER_TOKEN.fullmatch(segment):

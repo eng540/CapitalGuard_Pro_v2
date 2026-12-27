@@ -2,7 +2,10 @@
 
 Live on the bot: "BTCUSDT شراء LONG العقود الآجلة Futures" previewed with
 market "—" and asked to choose; "بيع SHORT رافعة 10x" previewed leverage "—".
-The author's stated words are source evidence and must survive the reader.
+Owner correction 2026-12-27: the AI reading is the record for market (the
+deterministic selector no longer installs or nulls it); a stated leverage
+the reader dropped is still filled as source evidence and proves Futures
+by the owner's clue rule when the reading left the market unstated.
 """
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -65,7 +68,9 @@ async def test_preview_keeps_stated_market_and_leverage(monkeypatch, header):
         'asset': 'BTCUSDT', 'side': 'LONG', 'entry': '88000', 'stop_loss': '86800',
         'targets': [{'price': '90000', 'close_percent': 50.0},
                     {'price': '92000', 'close_percent': 50.0}],
-        'market': None, 'leverage': None,
+        # The AI read the stated Futures in the first header; in the leverage
+        # header it left market/leverage unstated and the clue rules apply.
+        'market': 'FUTURES' if 'Futures' in header else None, 'leverage': None,
     }))
     monkeypatch.setattr(tsh, 'read_signal_text', reader)
     text = header + '\nالدخول: 88000\nوقف الخسارة: 86800\nالهدف 1 TP1: 90000 (50%)\nالهدف 2 TP2: 92000 (50%)'

@@ -1,4 +1,11 @@
-"""The typed analyst preview takes market and order type from explicit source fields."""
+"""Market/order type in the typed preview are the AI reading's fields.
+
+Owner correction 2026-12-27: the deterministic explicit-selector detector
+(unit-tested below only as the reader-input template gate) no longer writes,
+replaces or nulls market/order_type; the AI alone interprets and its
+reading is the record, with clue inference only for fields it left unstated
+and engine refusal only for a proven logical conflict.
+"""
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
 
@@ -44,11 +51,14 @@ def test_explicit_fields_only(text, expected):
     ('BTCUSDT LONG Spot MARKET', ('Spot', 'MARKET')),
     ('BTCUSDT LONG Spot MARKET\nOrder: LIMIT', ('Spot', None)),
 ])
-async def test_creation_preview_uses_source_not_reader_defaults(monkeypatch, header, expected):
+async def test_creation_preview_uses_the_ai_reading(monkeypatch, header, expected):
+    # A correct AI reading of each header; the preview must carry it exactly
+    # (the conflicting-selector header leaves order_type unresolved: the
+    # reading returned none and the do-not-guess guard blocks LIMIT).
     reader = AsyncMock(return_value=SimpleNamespace(stage='READ', data={
         'asset': 'BTCUSDT', 'side': 'LONG', 'entry': '44260', 'stop_loss': '44040',
         'targets': [{'price': '44320', 'close_percent': 50.0}],
-        'market': 'Futures', 'order_type': 'MARKET',
+        'market': expected[0], 'order_type': expected[1] if expected[1] != 'LIMIT' else None,
     }))
     monkeypatch.setattr(tsh, 'read_signal_text', reader)
     text = header + '\nEntry: 44260\nStop: 44040\nTargets: 44320@50'
@@ -126,6 +136,7 @@ async def test_explicit_simple_market_without_entry_supplies_reader_intent_witho
         if text != canonical:
             return None
         return SimpleNamespace(stage='READ', data={'asset':'BTCUSDT','side':'LONG','entry_kind':'MARKET',
+            'market':'FUTURES','order_type':'MARKET',
             'stop_loss':'44000','targets':[{'price':'49000','close_percent':100}]})
     monkeypatch.setattr(tsh, 'read_signal_text', reader)
     preview = await tsh.build_preview_from_text(raw, 7, 8, None)
@@ -148,12 +159,14 @@ def test_market_reader_input_never_rewrites_priced_conflicting_or_freeform_text(
 
 
 @pytest.mark.asyncio
-async def test_compact_market_header_populates_market_without_forcing_market_order(monkeypatch):
+async def test_compact_market_header_reading_stands_and_numeric_entry_is_limit(monkeypatch):
     raw = 'BTCUSDT LONG Futures\nEntry: 46000\nStop: 44000\nTP1: 49000@100%'
     monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=SimpleNamespace(stage='READ', data={
         'asset':'BTCUSDT','side':'LONG','entry':'46000','stop_loss':'44000',
-        'targets':[{'price':'49000','close_percent':100}],'order_type':'MARKET',
+        'targets':[{'price':'49000','close_percent':100}],'market':'FUTURES',
     })))
     view = await tsh.build_preview_from_text(raw, 7, 8, None)
+    # Market as read; order_type unstated by the reading, so the written
+    # numeric entry is LIMIT by the owner's clue rule.
     assert (view['market'], view['order_type']) == ('Futures', 'LIMIT')
     assert 'LIMIT' in tsh.render_preview_card(view) and 'اقتُرح' not in tsh.render_preview_card(view)

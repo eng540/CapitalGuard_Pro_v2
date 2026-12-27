@@ -213,6 +213,12 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
               "السوق الفوري": "SPOT", "فوري": "SPOT", "سبوت": "SPOT"}.get(raw_market, raw_market)
     if market in {"SPOT", "FUTURES"}:
         out["market"] = market
+    # The reading's own order_type travels with it (form normalised only):
+    # dropping it left a deterministic text selector as the only source of
+    # STOP_MARKET/BREAKOUT, which the owner correction abolishes.
+    _order = re.sub(r"[ _-]+", "_", str(raw.get("order_type") or "").strip().upper())
+    if _order in {"LIMIT", "MARKET", "STOP_MARKET", "BREAKOUT"}:
+        out["order_type"] = _order
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)

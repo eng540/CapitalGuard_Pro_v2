@@ -143,7 +143,9 @@ def harness(monkeypatch, db_session, role):
     }[name])
     reader = AsyncMock(return_value=SimpleNamespace(stage=True, data={
         "asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "95",
-        "targets": [{"price": "110", "close_percent": 100}], "market": "Futures", "order_type": "MARKET",
+        # Owner correction 2026-12-27: market/order_type are the AI
+        # reading's fields; a correct reading of PASTE is Futures/LIMIT.
+        "targets": [{"price": "110", "close_percent": 100}], "market": "Futures", "order_type": "LIMIT",
     }))
     monkeypatch.setattr(text_signal, "read_signal_text", reader)
 

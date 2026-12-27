@@ -1,0 +1,141 @@
+"""AI reading alone owns market/order_type (owner correction 2026-12-27).
+
+The deterministic explicit-selector detector no longer writes, replaces or
+nulls the AI reading's market/order_type in the present-text preview, and
+the entry candle is requested in the reading's market. The engine only
+refuses a proven logical conflict (SHORT/leverage on Spot) and applies
+clue inference to fields the reading left unstated.
+
+Prices are realistic: BTCUSDT ~49,800 on Binance Spot at 18:02 Aden
+2026-12-27, so stop 49,000 / targets 50,000-50,500 are live-market levels.
+"""
+from types import SimpleNamespace
+from unittest.mock import AsyncMock
+
+import pytest
+
+from capitalguard.application.services.historical_ai_routing import _hydrate
+from capitalguard.interfaces.telegram import text_signal_handler as tsh
+
+OWNER_TEXT = (
+    'BTCUSDT\n'
+    '📈 LONG\n'
+    '🪙 السوق Spot.\n'
+    'Entry دخول فوري\n'
+    'TP1 50000 Close 50%\n'
+    'TP2 50500 Close 50%\n'
+    'SL 49,000'
+)
+TARGETS = [{'price': '50000', 'close_percent': 50.0},
+           {'price': '50500', 'close_percent': 50.0}]
+
+
+def _reader(monkeypatch, **overrides):
+    data = {'asset': 'BTCUSDT', 'side': 'LONG', 'entry_kind': 'MARKET',
+            'market': 'SPOT', 'stop_loss': '49000', 'targets': TARGETS}
+    data.update(overrides)
+    monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(
+        return_value=SimpleNamespace(stage='READ', data=data)))
+    candle = AsyncMock(return_value={
+        'price': '49800', 'source': 'test-candle', 'asset': 'BTCUSDT',
+        'market': 'SPOT', 'at': '2026-12-27T18:02:00+03:00'})
+    monkeypatch.setattr(tsh, '_resolve_market_entry', candle)
+    return candle
+
+
+@pytest.mark.asyncio
+async def test_owner_text_literal_is_spot_market_without_blocker(monkeypatch):
+    candle = _reader(monkeypatch)
+    preview = await tsh.build_preview_from_text(OWNER_TEXT, 9100777, 1, None)
+    assert (preview['market'], preview['order_type']) == ('Spot', 'MARKET')
+    assert str(preview['entry']) == '49800'
+    assert tsh.preview_blockers(preview) == []
+    # The candle is requested in the reading's market, Spot only.
+    assert candle.await_args.kwargs['market'] == 'Spot'
+
+
+@pytest.mark.asyncio
+async def test_owner_text_with_ai_order_type_market_stays_spot_market(monkeypatch):
+    _reader(monkeypatch, order_type='MARKET')
+    preview = await tsh.build_preview_from_text(OWNER_TEXT, 9100777, 1, None)
+    assert (preview['market'], preview['order_type']) == ('Spot', 'MARKET')
+    assert tsh.preview_blockers(preview) == []
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('market_line', [
+    'أرى أن السوق Spot مناسب الآن',          # prose mention
+    'السوق Spot\nMarket: Futures',          # conflicting selectors
+    'BTCUSDT LONG not Futures',              # negation
+    'ننتظر السوق',                            # no selector at all
+])
+async def test_ai_spot_reading_is_never_nulled_by_the_detector(monkeypatch, market_line):
+    _reader(monkeypatch)
+    text = OWNER_TEXT.replace('🪙 السوق Spot.', market_line)
+    preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
+    assert preview['market'] == 'Spot'
+    assert preview['order_type'] == 'MARKET'
+    assert 'اختر السوق (Futures أو Spot)' not in tsh.preview_blockers(preview)
+
+
+@pytest.mark.asyncio
+async def test_ai_market_and_order_type_are_never_replaced_by_selectors(monkeypatch):
+    # Text selectors say Spot/LIMIT; the AI reading says Futures/STOP_MARKET.
+    # The reading is the record (human correction is the documented path).
+    _reader(monkeypatch, market='FUTURES', order_type='STOP_MARKET',
+            entry_kind='LIMIT', entry='50100')
+    text = ('BTCUSDT LONG\nMarket: Spot\nOrder: LIMIT\nEntry: 50100\n'
+            'TP1 51000 Close 50%\nTP2 51500 Close 50%\nSL 49,000')
+    preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
+    assert (preview['market'], preview['order_type']) == ('Futures', 'STOP_MARKET')
+
+
+@pytest.mark.asyncio
+async def test_short_on_spot_is_refused_by_the_engine_not_rewritten(monkeypatch):
+    _reader(monkeypatch, side='SHORT', entry_kind='LIMIT', entry='49800',
+            order_type='LIMIT', stop_loss='50500',
+            targets=[{'price': '49000', 'close_percent': 50.0},
+                     {'price': '48500', 'close_percent': 50.0}])
+    text = ('BTCUSDT SHORT\n🪙 السوق Spot.\nEntry: 49800\n'
+            'TP1 49000 Close 50%\nTP2 48500 Close 50%\nSL 50,500')
+    preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
+    assert preview['market'] == 'Spot'  # refused, never rewritten to Futures
+    blockers = tsh.preview_blockers(preview)
+    assert any('سبوت يدعم الاتجاه LONG فقط' in b for b in blockers)
+
+
+@pytest.mark.asyncio
+@pytest.mark.parametrize('text', [
+    # Prose, negation and conflict: the AI left the market unstated, so the
+    # engine invents none and the preview asks the analyst to choose.
+    'BTCUSDT LONG\nأرى أن السوق Spot مناسب الآن\nEntry: 49800\nTP1 50000 Close 50%\nTP2 50500 Close 50%\nSL 49,000',
+    'BTCUSDT LONG not Futures\nEntry: 49800\nTP1 50000 Close 50%\nTP2 50500 Close 50%\nSL 49,000',
+    'BTCUSDT LONG\nالسوق Spot\nMarket: Futures\nEntry: 49800\nTP1 50000 Close 50%\nTP2 50500 Close 50%\nSL 49,000',
+])
+async def test_unstated_ai_market_stays_unstated(monkeypatch, text):
+    _reader(monkeypatch, market=None, entry_kind='LIMIT', entry='49800')
+    preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
+    assert preview['market'] is None
+    assert 'اختر السوق (Futures أو Spot)' in tsh.preview_blockers(preview)
+
+
+@pytest.mark.asyncio
+async def test_conflicting_order_selector_left_unresolved_is_not_guessed(monkeypatch):
+    _reader(monkeypatch, entry_kind='LIMIT', entry='49800')
+    text = ('BTCUSDT LONG\n🪙 السوق Spot.\nOrder: LIMIT\nOrder: MARKET\n'
+            'Entry: 49800\nTP1 50000 Close 50%\nTP2 50500 Close 50%\nSL 49,000')
+    preview = await tsh.build_preview_from_text(text, 9100777, 1, None)
+    assert preview['market'] == 'Spot'
+    assert preview['order_type'] is None
+    assert any('اختر نوع الطلب' in b for b in tsh.preview_blockers(preview))
+
+
+def test_hydrate_carries_ai_market_and_order_type():
+    raw = {'asset': 'BTCUSDT', 'side': 'LONG', 'entry': '49800',
+           'stop_loss': '49000', 'market': 'SPOT', 'order_type': 'stop market',
+           'targets': [{'price': '50000', 'close_percent': 50}]}
+    out = _hydrate(raw)
+    assert out['market'] == 'SPOT'
+    assert out['order_type'] == 'STOP_MARKET'
+    # A malformed enum is refused as a value, never reinterpreted.
+    assert 'order_type' not in _hydrate({**raw, 'order_type': 'whenever'})

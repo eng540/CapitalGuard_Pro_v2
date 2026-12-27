@@ -2,9 +2,11 @@
 
 Owner text 2026-12-27: "🪙 السوق Spot." was not recognised, so the explicit
 selector replaced the reader's correct Spot with None and the preview asked
-to choose a market. The label line is source evidence exactly like the colon
-form; prose, negation and conflicts stay rejected, and the reader's market
-is still never accepted without source evidence.
+to choose a market. Owner correction the same day: the AI alone interprets
+and its reading is the record — the deterministic selector no longer writes,
+replaces or nulls market/order_type (it remains only the reader-input
+template gate, unit-tested below). Prose/negation/conflict are the AI's to
+read; the engine only refuses a proven logical conflict.
 """
 from types import SimpleNamespace
 from unittest.mock import AsyncMock
@@ -95,9 +97,11 @@ async def test_owner_text_preview_is_spot_market_without_market_blocker(monkeypa
 
 
 @pytest.mark.asyncio
-async def test_reader_market_without_source_label_is_still_not_accepted(monkeypatch):
+async def test_reader_market_in_prose_is_the_record_not_nulled(monkeypatch):
+    # The AI read Spot from prose: its reading stands; no selector nulls it.
     _reader(monkeypatch)
     prose = OWNER_TEXT.replace('🪙 السوق Spot.', 'أرى أن السوق Spot مناسب الآن')
     preview = await tsh.build_preview_from_text(prose, 9100777, 1, None)
-    assert preview['market'] is None
-    assert 'اختر السوق (Futures أو Spot)' in tsh.preview_blockers(preview)
+    assert preview['market'] == 'Spot'
+    assert preview['order_type'] == 'MARKET'
+    assert 'اختر السوق (Futures أو Spot)' not in tsh.preview_blockers(preview)

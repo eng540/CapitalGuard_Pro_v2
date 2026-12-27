@@ -152,7 +152,10 @@ async def test_number_only_entry_text_keeps_limit_through_staged_draft_and_core_
     service.price_service.get_cached_price=AsyncMock(return_value=Decimal('105'))
     monkeypatch.setattr(tsh,'read_signal_text',AsyncMock(return_value=SimpleNamespace(stage=True,data={
         'asset':'BTCUSDT','side':'LONG','entry':'104','stop_loss':'99','targets':[{'price':'110','close_percent':100}],
-        'order_type':'MARKET', # Reader guesses do not override the message or chosen order type.
+        # Owner correction 2026-12-27: the AI reading is the record for
+        # market/order_type; a correct reading of this text is Futures with
+        # the order type unstated, so the numeric entry is LIMIT by clue.
+        'market':'FUTURES',
     })))
     view=await tsh.build_preview_from_text('BTCUSDT LONG\nMarket: Futures\nEntry: 104\nStop: 99\nTP1: 110@100', actor.id, 11, datetime.now(timezone.utc))
     assert view['order_type']=='LIMIT' and 'LIMIT' in tsh.render_preview_card(view) and 'اقتُرح' not in tsh.render_preview_card(view)
