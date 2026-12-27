@@ -178,6 +178,15 @@ export default function TmaBridge({ children }: { children?: React.ReactNode }) 
         setChecked({ launch, revision, stage: "verification", failed: true });
         return;
       }
+      // Freshness is re-evaluated at the moment of the login call, after
+      // every wait above (the exchange queue, the account-cache clear, and
+      // the auth.me session check): a launch that was inside its window
+      // when first read may have crossed it while a slow or failing check
+      // was held, and its raw initData must never be sent past the window.
+      if (isTelegramLaunchExpired(launch)) {
+        setChecked({ launch, revision, stage: "verification", failed: true });
+        return;
+      }
       let session;
       try {
         session = await actions.current.login({ initData: launch });
