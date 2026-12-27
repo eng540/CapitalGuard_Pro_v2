@@ -69,7 +69,14 @@ class StreamCardQuotes:
         raw_price = packet.get('price')
         if isinstance(raw_price, bool):
             return
-        if isinstance(raw_price, (int, float)):
+        if isinstance(raw_price, int):
+            # An int is always finite; math.isfinite() would overflow on
+            # a huge one (10**400) and abort tick processing, where the
+            # previous Decimal(str(...)) path accepted it. Positivity is
+            # the only check, exactly as before.
+            if raw_price <= 0:
+                return
+        elif isinstance(raw_price, float):
             if not (math.isfinite(raw_price) and raw_price > 0):
                 return
         elif isinstance(raw_price, Decimal):
@@ -82,7 +89,13 @@ class StreamCardQuotes:
                 return
             if not (price.is_finite() and price > 0):
                 return
-        age = time.time() - stamp / 1000
+        try:
+            age = time.time() - stamp / 1000
+        except OverflowError:
+            # A huge stamp (10**400) overflowed the same division in the
+            # previous implementation and the packet was ignored; keep
+            # ignoring it instead of aborting the tick.
+            return
         if not (0 <= age < CARD_QUOTE_MAX_AGE):
             return
         with self._lock:

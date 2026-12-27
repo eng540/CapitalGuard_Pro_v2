@@ -120,6 +120,34 @@ def test_card_quotes_rejects_stale_invalid_and_older():
     assert quotes.get("BTCUSDT", "Futures") is None
 
 
+def test_card_quotes_malformed_values_ignored_never_raise():
+    # Reviewer blocker: math.isfinite(10**400) and (10**400)/1000 raise
+    # OverflowError; observe() runs before the tick row is queued, so a
+    # malformed packet must be ignored silently, never abort the tick.
+    quotes = StreamCardQuotes()
+    for price in (float("nan"), float("inf"), float("-inf"),
+                  Decimal("NaN"), Decimal("Infinity"), Decimal("-Infinity"),
+                  True, 0, -10**400):
+        quotes.observe("Futures", _quote_packet(price))
+    for stamp in (10**400, -(10**400)):
+        quotes.observe("Futures", _quote_packet(100.5, venue_ts=stamp))
+    assert quotes.get("BTCUSDT", "Futures") is None
+    assert quotes.latest() is None
+    # Tick processing continues normally after malformed packets.
+    quotes.observe("Futures", _quote_packet(100.5))
+    assert quotes.get("BTCUSDT", "Futures").price == Decimal("100.5")
+
+
+def test_card_quotes_huge_finite_price_keeps_previous_acceptance():
+    # The pre-optimisation Decimal(str(price)) path accepted a huge
+    # finite price; guarding the overflow must not change acceptance.
+    quotes = StreamCardQuotes()
+    quotes.observe("Futures", _quote_packet(10**400))
+    assert quotes.get("BTCUSDT", "Futures").price == Decimal(10**400)
+    quotes.observe("Spot", _quote_packet(Decimal("1E+400")))
+    assert quotes.get("BTCUSDT", "Spot").price == Decimal("1E+400")
+
+
 # --- strategy engine hook payload + prefilter equivalence ----------------
 
 def test_engine_state_hook_payload_only_when_registered():
@@ -198,3 +226,122 @@ def test_notice_intent_index_migration_is_postgres_guarded():
     assert module.down_revision == "20261223e_outputs_e_read_at"
     source = path.read_text()
     assert "postgresql" in source and "private_notice_intent" in source
+
+
+def _load_migration():
+    import importlib.util
+    from pathlib import Path
+    path = (Path(__file__).resolve().parents[1]
+            / "alembic/versions/20261227_cpu_pending_notice_intent_indexes.py")
+    spec = importlib.util.spec_from_file_location("cpu_idx_migration", path)
+    module = importlib.util.module_from_spec(spec)
+    spec.loader.exec_module(module)
+    return module
+
+
+class _FakeMigrationOp:
+    """Records executed DDL and whether it ran inside autocommit_block.
+
+    validity maps index name -> True (valid) / False (invalid leftover);
+    a missing name means the index does not exist yet.
+    """
+
+    def __init__(self, dialect_name="postgresql", validity=None):
+        self.validity = validity or {}
+        self.executed = []          # (sql, inside_autocommit)
+        self.validity_queries = []
+        self._in_autocommit = False
+        outer = self
+
+        class _Bind:
+            dialect = SimpleNamespace(name=dialect_name)
+
+            def execute(self, statement, params=None):
+                outer.validity_queries.append((str(statement), params))
+                name = (params or {}).get("name")
+                row = (outer.validity[name],) if name in outer.validity else None
+                return SimpleNamespace(first=lambda: row)
+
+        class _Context:
+            def autocommit_block(self):
+                import contextlib
+
+                @contextlib.contextmanager
+                def block():
+                    outer._in_autocommit = True
+                    try:
+                        yield
+                    finally:
+                        outer._in_autocommit = False
+
+                return block()
+
+        self._bind = _Bind()
+        self._context = _Context()
+
+    def get_bind(self):
+        return self._bind
+
+    def get_context(self):
+        return self._context
+
+    def execute(self, sql):
+        self.executed.append((str(sql), self._in_autocommit))
+
+
+def test_notice_intent_migration_builds_concurrently_outside_transaction(monkeypatch):
+    module = _load_migration()
+    fake = _FakeMigrationOp()
+    monkeypatch.setattr(module, "op", fake)
+    module.upgrade()
+    assert len(fake.executed) == 2
+    for sql, in_autocommit in fake.executed:
+        assert in_autocommit, "index DDL must run in the autocommit block"
+        assert sql.startswith("CREATE INDEX CONCURRENTLY IF NOT EXISTS ")
+        assert "private_notice_intent" in sql and "'pending'" in sql
+    assert "ix_rec_events_pending_notice_intent" in fake.executed[0][0]
+    assert "ON recommendation_events (id DESC)" in fake.executed[0][0]
+    assert "ix_trade_events_pending_notice_intent" in fake.executed[1][0]
+    assert "ON user_trade_events (id DESC)" in fake.executed[1][0]
+    assert "event_type = 'PRIVATE_NOTICE_INTENT'" in fake.executed[1][0]
+    # Validity of both indexes was checked in pg_index before building.
+    assert [p["name"] for _s, p in fake.validity_queries] == [
+        "ix_rec_events_pending_notice_intent",
+        "ix_trade_events_pending_notice_intent",
+    ]
+    assert all("pg_index" in s and "indisvalid" in s
+               for s, _p in fake.validity_queries)
+
+
+def test_notice_intent_migration_recovers_invalid_and_keeps_valid(monkeypatch):
+    module = _load_migration()
+    fake = _FakeMigrationOp(validity={
+        "ix_rec_events_pending_notice_intent": False,   # failed build leftover
+        "ix_trade_events_pending_notice_intent": True,  # already built
+    })
+    monkeypatch.setattr(module, "op", fake)
+    module.upgrade()
+    # Invalid leftover dropped concurrently then rebuilt; valid kept.
+    assert [sql.split()[0] for sql, _a in fake.executed] == ["DROP", "CREATE"]
+    assert fake.executed[0][0] == (
+        "DROP INDEX CONCURRENTLY IF EXISTS ix_rec_events_pending_notice_intent")
+    assert "ix_rec_events_pending_notice_intent" in fake.executed[1][0]
+    assert all(in_autocommit for _sql, in_autocommit in fake.executed)
+
+
+def test_notice_intent_migration_downgrade_and_sqlite_noop(monkeypatch):
+    module = _load_migration()
+    fake = _FakeMigrationOp()
+    monkeypatch.setattr(module, "op", fake)
+    module.downgrade()
+    assert [sql for sql, _a in fake.executed] == [
+        "DROP INDEX CONCURRENTLY IF EXISTS ix_trade_events_pending_notice_intent",
+        "DROP INDEX CONCURRENTLY IF EXISTS ix_rec_events_pending_notice_intent",
+    ]
+    assert all(in_autocommit for _sql, in_autocommit in fake.executed)
+
+    sqlite_fake = _FakeMigrationOp(dialect_name="sqlite")
+    monkeypatch.setattr(module, "op", sqlite_fake)
+    module.upgrade()
+    module.downgrade()
+    assert sqlite_fake.executed == [] and sqlite_fake.validity_queries == []
