@@ -21,6 +21,39 @@ declare global {
 export function getTelegramWebApp() { return typeof window === "undefined" ? undefined : window.Telegram?.WebApp; }
 export function getTelegramInitData() { return getTelegramWebApp()?.initData ?? ""; }
 
+// Mirrors the Pages server freshness window (server/telegram-auth.ts): a
+// launch older than this can never pass a new login exchange, so the client
+// must not re-send it. Reading auth_date here decides only whether a login
+// attempt is futile; it proves nothing about identity.
+export const TELEGRAM_LAUNCH_FRESH_SECONDS = 5 * 60;
+
+export function telegramLaunchAgeSeconds(launch: string, nowMs = Date.now()): number | null {
+  const raw = new URLSearchParams(launch).get("auth_date");
+  if (!raw) return null;
+  const authDate = Number(raw);
+  if (!Number.isSafeInteger(authDate) || authDate <= 0) return null;
+  return Math.floor(nowMs / 1000) - authDate;
+}
+
+export function isTelegramLaunchExpired(launch: string, nowMs = Date.now()): boolean {
+  const age = telegramLaunchAgeSeconds(launch, nowMs);
+  return age !== null && age > TELEGRAM_LAUNCH_FRESH_SECONDS;
+}
+
+// The unsigned user id inside initData, used only as a consistency check
+// against a session the server already proved (login result or the
+// launch-bound cookie behind auth.me). It is never identity proof by itself.
+export function telegramLaunchClaimedOpenId(launch: string): string | null {
+  const raw = new URLSearchParams(launch).get("user");
+  if (!raw) return null;
+  try {
+    const id = (JSON.parse(raw) as { id?: unknown }).id;
+    return typeof id === "number" && Number.isSafeInteger(id) && id > 0 ? `telegram:${id}` : null;
+  } catch {
+    return null;
+  }
+}
+
 export function applyTelegramViewport(app: TelegramWebApp) {
   const root = document.documentElement;
   const inset = app.contentSafeAreaInset ?? app.safeAreaInset ?? {};

@@ -26,7 +26,7 @@ function ActiveRecord() {
 }
 
 beforeEach(() => vi.resetAllMocks());
-afterEach(() => { cleanup(); vi.useRealTimers(); delete window.Telegram; });
+afterEach(() => { cleanup(); vi.useRealTimers(); vi.restoreAllMocks(); delete window.Telegram; });
 
 describe("Telegram launch status", () => {
   it.each([undefined, "", "  "])("does not open a workspace or offer retry without launch data (%s)", initData => {
@@ -61,7 +61,7 @@ describe("Telegram launch status", () => {
     expect(screen.queryByText(/private-/)).toBeNull();
     sendLogin.mockResolvedValueOnce(account(202));
     refreshAccount.mockResolvedValueOnce(account(202));
-    fireEvent.click(screen.getByRole("button", { name: new RegExp(failure) }));
+    fireEvent.click(screen.getByRole("button", { name: /أعد المحاولة/ }));
     await screen.findByText("private-telegram:202");
     expect(screen.queryByText("private-telegram:101")).toBeNull();
     view.unmount();
@@ -73,7 +73,7 @@ describe("Telegram launch status", () => {
     sendLogin.mockResolvedValueOnce({openId:"telegram:202"});
     refreshAccount.mockResolvedValueOnce({openId:"telegram:101"});
     viewBridge(undefined, <ActiveRecord/>);
-    await screen.findByRole("button", { name: new RegExp(failure) });
+    await screen.findByRole("button", { name: /أعد المحاولة/ });
     expect(screen.queryByText(/private-/)).toBeNull();
   });
 });
@@ -151,7 +151,121 @@ it("separates verifier refusal from the follow-up session and role check", async
   expect(refreshAccount).not.toHaveBeenCalled();
   sendLogin.mockResolvedValueOnce({openId:"telegram:41002", role:"analyst"});
   refreshAccount.mockResolvedValueOnce({openId:"telegram:41001", role:"admin"});
-  fireEvent.click(screen.getByRole("button", {name: new RegExp(failure)}));
+  fireEvent.click(screen.getByRole("button", {name: /أعد المحاولة/}));
   expect(await screen.findByText("failed:session")).toBeTruthy();
   expect(screen.queryByText(/internal-fixture-refusal/)).toBeNull();
+});
+
+const launchFor = (id: number, ageSeconds: number) =>
+  `user=${encodeURIComponent(JSON.stringify({ id, first_name: "Fixture" }))}&auth_date=${Math.floor(Date.now() / 1000) - ageSeconds}&hash=fixturehash`;
+const reopenGuidance = /أعد فتح التطبيق من زر CapitalGuard داخل محادثتك الخاصة مع البوت في تيليجرام/;
+
+describe("re-entry with an aged launch", () => {
+  it("keeps a verified session on focus and pageshow after the freshness window, checking auth.me only", async () => {
+    const account = { openId: "telegram:101" };
+    const client = new QueryClient();
+    const privateQueryKey = [["capitalguard", "core", "traderSnapshot"], { type: "query" }];
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 10) } };
+    sendLogin.mockResolvedValueOnce(account);
+    refreshAccount.mockResolvedValueOnce(null);
+    refreshAccount.mockResolvedValueOnce(account);
+    viewBridge(client, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    client.setQueryData(privateQueryKey, { items: ["private-A-cache"] });
+    const later = Date.now() + 11 * 60_000;
+    vi.spyOn(Date, "now").mockReturnValue(later);
+    refreshAccount.mockResolvedValueOnce(account);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(screen.getByText("private-telegram:101")).toBeTruthy();
+    await waitFor(() => expect(refreshAccount).toHaveBeenCalledTimes(3));
+    expect(sendLogin).toHaveBeenCalledOnce();
+    expect(screen.getByText("private-telegram:101")).toBeTruthy();
+    expect(client.getQueryData(privateQueryKey)).toEqual({ items: ["private-A-cache"] });
+    refreshAccount.mockResolvedValueOnce(account);
+    act(() => { window.dispatchEvent(new Event("pageshow")); });
+    await waitFor(() => expect(refreshAccount).toHaveBeenCalledTimes(4));
+    expect(sendLogin).toHaveBeenCalledOnce();
+    expect(screen.getByText("private-telegram:101")).toBeTruthy();
+  });
+
+  it("keeps a verified session when the re-entry session check fails in transport", async () => {
+    const account = { openId: "telegram:101" };
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 10) } };
+    sendLogin.mockResolvedValueOnce(account);
+    refreshAccount.mockResolvedValueOnce(null);
+    refreshAccount.mockResolvedValueOnce(account);
+    viewBridge(undefined, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+    refreshAccount.mockRejectedValueOnce(new Error("fixture transport failure"));
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(refreshAccount).toHaveBeenCalledTimes(3));
+    expect(screen.getByText("private-telegram:101")).toBeTruthy();
+    expect(sendLogin).toHaveBeenCalledOnce();
+  });
+
+  it("closes a verified session explicitly when auth.me proves it is gone, without re-sending the expired launch", async () => {
+    const account = { openId: "telegram:101" };
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 10) } };
+    sendLogin.mockResolvedValueOnce(account);
+    refreshAccount.mockResolvedValueOnce(null);
+    refreshAccount.mockResolvedValueOnce(account);
+    viewBridge(undefined, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    vi.spyOn(Date, "now").mockReturnValue(Date.now() + 11 * 60_000);
+    refreshAccount.mockResolvedValueOnce(null);
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    expect(await screen.findByText(reopenGuidance)).toBeTruthy();
+    expect(screen.queryByText(/private-/)).toBeNull();
+    expect(screen.queryByRole("button", { name: /أعد المحاولة/ })).toBeNull();
+    expect(sendLogin).toHaveBeenCalledOnce();
+  });
+
+  it("refuses a first expired launch with reopen guidance and never sends it to login, even on refocus", async () => {
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 301) } };
+    refreshAccount.mockResolvedValue(null);
+    viewBridge(undefined, <ActiveRecord />);
+    expect(await screen.findByText(reopenGuidance)).toBeTruthy();
+    expect(screen.getByText(new RegExp(failure))).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /أعد المحاولة/ })).toBeNull();
+    expect(screen.queryByText(/private-/)).toBeNull();
+    expect(sendLogin).not.toHaveBeenCalled();
+    expect(refreshAccount).toHaveBeenCalledOnce();
+    act(() => { window.dispatchEvent(new Event("focus")); });
+    await waitFor(() => expect(refreshAccount).toHaveBeenCalledTimes(2));
+    expect(sendLogin).not.toHaveBeenCalled();
+    expect(screen.getByText(reopenGuidance)).toBeTruthy();
+  });
+
+  it("admits an expired launch only through its existing launch-bound session for the same actor", async () => {
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 3600) } };
+    refreshAccount.mockResolvedValueOnce({ openId: "telegram:101" });
+    viewBridge(undefined, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    expect(sendLogin).not.toHaveBeenCalled();
+  });
+
+  it("never admits another actor's session behind an expired launch", async () => {
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 3600) } };
+    refreshAccount.mockResolvedValueOnce({ openId: "telegram:202" });
+    viewBridge(undefined, <ActiveRecord />);
+    expect(await screen.findByText(reopenGuidance)).toBeTruthy();
+    expect(screen.queryByText(/private-/)).toBeNull();
+    expect(sendLogin).not.toHaveBeenCalled();
+  });
+
+  it("does not re-send the same launch to login after a reload while its session stands", async () => {
+    const account = { openId: "telegram:101" };
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 10) } };
+    sendLogin.mockResolvedValueOnce(account);
+    refreshAccount.mockResolvedValueOnce(null);
+    refreshAccount.mockResolvedValueOnce(account);
+    const first = viewBridge(undefined, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    first.unmount();
+    refreshAccount.mockResolvedValueOnce(account);
+    viewBridge(undefined, <ActiveRecord />);
+    await screen.findByText("private-telegram:101");
+    expect(sendLogin).toHaveBeenCalledOnce();
+  });
 });
