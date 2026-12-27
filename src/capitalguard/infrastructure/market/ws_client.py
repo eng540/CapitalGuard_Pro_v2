@@ -26,6 +26,7 @@ import asyncio
 import json
 import logging
 import math
+import random
 import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -167,6 +168,29 @@ class BinanceWSClient:
     # is treated as lost: the next update/sweep resends it instead of
     # leaving the symbol pending forever behind a half-dead socket.
     _ACK_STALE_SECONDS = 30.0
+    # Connection setup bounds (2026-12-27 live outage: a socket that
+    # opened but never finished setup, or a finally-emit queued
+    # behind a full price queue, could park the listen loop with no
+    # ceiling at all while /ready stayed green). Every stage of
+    # bringing a socket up -- handshake, subscription-lock wait,
+    # SUBSCRIBE send, plan-kline sync -- and the connection-lost
+    # emit on the way down is explicitly bounded; a stage that
+    # exceeds its bound fails the attempt and the reconnect backoff
+    # below owns the retry. open/close timeouts are passed
+    # explicitly instead of inheriting the library default silently.
+    _WS_OPEN_TIMEOUT = 10.0
+    _WS_CLOSE_TIMEOUT = 10.0
+    _SETUP_TIMEOUT = 5.0
+    _EMIT_TIMEOUT = 5.0
+    # Reconnect backoff: first retry after the historical 5s, then
+    # doubling to a 60s ceiling, with up to +25% jitter inside the
+    # ceiling so the Futures and Spot loops do not retry in lockstep
+    # against a dead egress. The consecutive-failure counter resets
+    # once a socket completes setup and reaches recv: a drop after a
+    # healthy connection is attempt 1 of a new episode, never a
+    # continuation of an old one.
+    _RECONNECT_BASE_SECONDS = 5.0
+    _RECONNECT_MAX_SECONDS = 60.0
 
     def __init__(self, rest_get: Optional[Callable] = None):
         self.ws = None
@@ -281,6 +305,20 @@ class BinanceWSClient:
         # of an invented recovery.
         self._diag_last_unrecovered_gap: Optional[Dict[str, Any]] = None
         self._diag_last_subscription_rejection: Optional[Dict[str, Any]] = None
+        # Reconnect episode state: consecutive failed attempts (for
+        # the backoff and the log/diagnosis counter) and the
+        # monotonic start of the current disconnect episode. The
+        # disconnect stamp is what lets readiness judge a proven
+        # 60s outage instead of 60s since somebody happened to look:
+        # it is set when an episode begins (construction/start, or a
+        # socket loss), kept across failed retries of the same
+        # episode, and cleared only when a socket completes setup
+        # and reaches recv -- a handshake whose setup then hangs or
+        # fails is still the same outage, and clearing the stamp
+        # there would restart readiness's 60s confirmation on
+        # every retry of a setup-failure loop, forever.
+        self._reconnect_attempts: int = 0
+        self._disconnected_since_mono: Optional[float] = time.monotonic()
 
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
@@ -310,6 +348,8 @@ class BinanceWSClient:
         """Start the persistent background listener."""
         self.handler = handler
         self._running = True
+        if not self._connected:
+            self._disconnected_since_mono = time.monotonic()
         self._listen_task = asyncio.create_task(self._listen_loop())
         log.info("BinanceWSClient: background listener started.")
 
@@ -389,9 +429,34 @@ class BinanceWSClient:
             facts["close_code"] = close_code
         return facts
 
-    def _record_ws_error(self, exc: BaseException) -> None:
-        self._diag_last_ws_error = {
-            **self._error_facts(exc), "at": datetime.now(timezone.utc)}
+    def _record_ws_error(self, exc: BaseException,
+                         phase: Optional[str] = None) -> None:
+        record = {**self._error_facts(exc),
+                  "at": datetime.now(timezone.utc)}
+        if phase in ("handshake", "subscribe", "recv"):
+            # Which stage of bringing/keeping the socket up failed:
+            # a handshake timeout and a setup hang are different
+            # layers and must not read as one unnamed drop.
+            record["phase"] = phase
+        self._diag_last_ws_error = record
+
+    @property
+    def disconnected_since_mono(self) -> Optional[float]:
+        """Monotonic start of the current disconnect episode, or
+        None while a socket is up (setup completed). Readiness
+        confirms blindness from this proven duration, not from when
+        an observer first happened to look."""
+        if getattr(self, "_connected", False):
+            return None
+        return getattr(self, "_disconnected_since_mono", None)
+
+    @classmethod
+    def _reconnect_delay(cls, attempt: int) -> float:
+        """Backoff before retry ``attempt`` (1-based): 5s doubling
+        to the 60s ceiling, +0-25% jitter inside the ceiling."""
+        base = cls._RECONNECT_BASE_SECONDS * (2 ** max(0, attempt - 1))
+        return min(cls._RECONNECT_MAX_SECONDS,
+                   base * (1.0 + random.uniform(0.0, 0.25)))
 
     def _record_backfill_result(self, symbol: str, outcome: str,
                                 exc: Optional[BaseException] = None) -> None:
@@ -417,6 +482,12 @@ class BinanceWSClient:
             "market": self.MARKET,
             "connected": bool(self.connected),
             "connected_at": getattr(self, "_diag_connected_at", None),
+            "reconnect_attempts": int(
+                getattr(self, "_reconnect_attempts", 0) or 0),
+            "disconnected_seconds": (
+                round(time.monotonic() - since, 1)
+                if (since := self.disconnected_since_mono) is not None
+                else None),
             "last_ws_error": _copy(getattr(self, "_diag_last_ws_error", None)),
             "desired_symbols": sorted(s.upper() for s in self.current_symbols),
             "verified_symbols": sorted(s.upper() for s in self._verified_subscribe),
@@ -849,30 +920,65 @@ class BinanceWSClient:
     async def _listen_loop(self) -> None:
         """Persistent listen loop with automatic reconnect and gap backfill."""
         while self._running:
+            # Failure phase of THIS attempt, named in the log and the
+            # diagnosis record: handshake (socket never opened),
+            # subscribe (opened, setup did not complete), recv (was
+            # live). Without it a setup hang and a dead egress read
+            # as the same unnamed drop.
+            phase = "handshake"
+            delay = self._RECONNECT_BASE_SECONDS
             try:
                 log.info("BinanceWSClient: connecting to Binance UM Futures WS...")
                 async with websockets.connect(
                     self.BASE,
                     ping_interval=20,
                     ping_timeout=20,
+                    open_timeout=self._WS_OPEN_TIMEOUT,
+                    close_timeout=self._WS_CLOSE_TIMEOUT,
                     max_queue=self._WS_MAX_QUEUE,
                 ) as ws:
-                    async with self._subscription_lock:
-                        # A fresh socket has no subscriptions, regardless of the
-                        # desired set kept across reconnects for gap recovery.
-                        replay = self.current_symbols if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT else (
-                            self.current_symbols & self._plan_watch_symbols)
-                        if replay:
-                            # Pending clears only when Binance's result
-                            # reply (or a live tick) proves acceptance
-                            # on this fresh socket -- not on the send.
-                            self._pending_subscribe |= replay
-                            await self._send_agg_request(ws, "SUBSCRIBE", replay)
-                        self._pending_unsubscribe.clear()
-                        await self._sync_plan_kline(ws, fresh=True)
-                        self.ws = ws
-                        self._connected = True
-                        self._diag_connected_at = datetime.now(timezone.utc)
+                    # Handshake completed: connected_at means the
+                    # socket opened, not that setup later finished --
+                    # stamping it after setup hid exactly the stage
+                    # that hung in the 2026-12-27 outage. The
+                    # disconnect episode does NOT end here: it ends
+                    # when setup completes below, so a setup-failure
+                    # retry loop keeps its original proven start.
+                    self._diag_connected_at = datetime.now(timezone.utc)
+                    phase = "subscribe"
+
+                    async def _setup() -> None:
+                        async with self._subscription_lock:
+                            # A fresh socket has no subscriptions, regardless of the
+                            # desired set kept across reconnects for gap recovery.
+                            replay = self.current_symbols if self._REPLAY_SUBSCRIPTIONS_ON_CONNECT else (
+                                self.current_symbols & self._plan_watch_symbols)
+                            if replay:
+                                # Pending clears only when Binance's result
+                                # reply (or a live tick) proves acceptance
+                                # on this fresh socket -- not on the send.
+                                self._pending_subscribe |= replay
+                                await self._send_agg_request(ws, "SUBSCRIBE", replay)
+                            self._pending_unsubscribe.clear()
+                            await self._sync_plan_kline(ws, fresh=True)
+                            self.ws = ws
+                            self._connected = True
+
+                    # One ceiling over the whole setup window: the
+                    # subscription-lock wait, the SUBSCRIBE send and
+                    # the plan-kline sync each used to be able to
+                    # park this loop forever on a half-dead socket.
+                    await asyncio.wait_for(
+                        _setup(), timeout=self._SETUP_TIMEOUT)
+                    phase = "recv"
+                    # Setup completed on a live socket: the failure
+                    # episode is over, so a later drop is attempt 1
+                    # of a new episode with the base delay, and the
+                    # disconnect stamp clears here -- not at the
+                    # handshake, which a failing setup would abuse
+                    # to restart the outage clock every retry.
+                    self._reconnect_attempts = 0
+                    self._disconnected_since_mono = None
                     log.info("BinanceWSClient: connected (UM Futures aggTrade).")
 
                     # Reconnect: any symbol with a known watermark has a gap
@@ -941,17 +1047,39 @@ class BinanceWSClient:
                         await self._route_tick(tick)
 
             except websockets.exceptions.ConnectionClosed as e:
-                self._record_ws_error(e)
-                log.warning("BinanceWSClient: connection dropped (%s). Reconnecting in 5s...", type(e).__name__)
+                self._reconnect_attempts += 1
+                delay = self._reconnect_delay(self._reconnect_attempts)
+                self._record_ws_error(e, phase=phase)
+                log.warning(
+                    "BinanceWSClient: connection dropped (%s, phase=%s, "
+                    "close_code=%s, attempt=%d). Reconnecting in %.1fs...",
+                    type(e).__name__, phase,
+                    self._error_facts(e).get("close_code"),
+                    self._reconnect_attempts, delay)
             except asyncio.CancelledError:
                 log.info("BinanceWSClient: listen loop cancelled.")
                 break
             except Exception as e:
-                self._record_ws_error(e)
-                log.error("BinanceWSClient: unexpected error (%s). Restarting in 5s...", type(e).__name__)
+                self._reconnect_attempts += 1
+                delay = self._reconnect_delay(self._reconnect_attempts)
+                self._record_ws_error(e, phase=phase)
+                log.error(
+                    "BinanceWSClient: unexpected error (%s, phase=%s, "
+                    "close_code=%s, attempt=%d). Restarting in %.1fs...",
+                    type(e).__name__, phase,
+                    self._error_facts(e).get("close_code"),
+                    self._reconnect_attempts, delay)
             finally:
                 self._connected = False
                 self.ws = None
+                if getattr(self, "_disconnected_since_mono", None) is None:
+                    # A socket that was up is now down: the disconnect
+                    # episode starts at this loss. Failed retries of
+                    # the same episode keep the original stamp (only
+                    # completed setup clears it), so the proven
+                    # outage duration only grows until a socket
+                    # actually completes setup again.
+                    self._disconnected_since_mono = time.monotonic()
                 # The dead socket held every subscription: all desired
                 # symbols are pending again until a replay re-proves
                 # acceptance on the next socket, and every waiter on
@@ -967,8 +1095,34 @@ class BinanceWSClient:
                 if self._plan_retry is not None:
                     self._plan_retry.cancel()
                     self._plan_retry = None
+                # One ceiling over ALL the notices, not per symbol:
+                # this emit queues behind the price queue, and a
+                # full queue must not park the reconnect loop in its
+                # own finally for symbols x timeout. A timed-out or
+                # skipped notice is logged, never silently
+                # swallowed, and the next socket's plan sync
+                # re-proves state.
+                emit_deadline = time.monotonic() + self._EMIT_TIMEOUT
                 for symbol in watched_plan_symbols:
-                    await self._emit({"control": "plan_connection_lost", "symbol": symbol.upper(), "market": self.MARKET})
+                    remaining = emit_deadline - time.monotonic()
+                    if remaining <= 0:
+                        log.warning(
+                            "BinanceWSClient: plan_connection_lost emit "
+                            "for %s skipped past the %.1fs ceiling; "
+                            "continuing reconnect.",
+                            symbol.upper(), self._EMIT_TIMEOUT)
+                        continue
+                    try:
+                        await asyncio.wait_for(
+                            self._emit({"control": "plan_connection_lost",
+                                        "symbol": symbol.upper(),
+                                        "market": self.MARKET}),
+                            timeout=remaining)
+                    except (asyncio.TimeoutError, TimeoutError):
+                        log.warning(
+                            "BinanceWSClient: plan_connection_lost emit "
+                            "for %s exceeded %.1fs; continuing reconnect.",
+                            symbol.upper(), self._EMIT_TIMEOUT)
                 # The gap starts at disconnect time for every subscribed symbol
                 # with a watermark; triggers created after this moment are
                 # outside the replay horizon.
@@ -979,7 +1133,7 @@ class BinanceWSClient:
                         self._gap_start_mono.setdefault(key, now)
 
             if self._running:
-                await asyncio.sleep(5)
+                await asyncio.sleep(delay)
 
     # ─────────────────────────────────────────────────────────────
     # Parsing (aggTrade)

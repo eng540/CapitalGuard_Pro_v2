@@ -629,21 +629,27 @@ def _stuck_receipt_count() -> int | None:
 _BOOT_MONO = time.monotonic()
 FEED_BLIND_GRACE_SECONDS = 180.0
 FEED_BLIND_CONFIRM_SECONDS = 60.0
+# Newest routed tick older than this (with active triggers) is a
+# stale feed; mirrors AlertService._FEED_STALE_TICK_SECONDS, pinned
+# together by test so the two definitions cannot drift silently.
+FEED_STALE_TICK_SECONDS = 120.0
 _BLIND_FIRST_SEEN: list = [None]
 _BLIND_FIRST_SEEN_SPOT: list = [None]
 
 
 def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = None, state: Optional[list] = None) -> bool:
-    """True when the index holds active triggers but no symbol has produced a tick, after the startup grace
-    (counted from the alert service start when known) AND the condition has held for FEED_BLIND_CONFIRM_SECONDS
-    since its first observation. That first-observation clock is shared with the owner /ops_status face:
-    a real AlertService owns it (observe_feed_blind) and both surfaces observe through it, so a first-ever
-    /ready call ten minutes into a tickless process starts the same 60s window the owner face sees --
-    neither confirms from trigger age alone, and both confirm together once the window completes.
-    The public /ready shape is unchanged. A feed that silently watches nothing must turn /ready red
-    (it did once: 0 symbols for 13 minutes). Known limit: triggers only on very thin symbols with no
-    trade for that long can read blind; a quiet market is debounced, not excluded. Service-wide only;
-    never per symbol."""
+    """True when the index holds active triggers but the judged market's feed is not live: its WS socket
+    disconnected, its newest routed tick older than FEED_STALE_TICK_SECONDS, or no tick ever -- each
+    confirmed for FEED_BLIND_CONFIRM_SECONDS (from the proven disconnect/silence start where one exists,
+    else from first observation after the startup grace) so a transient drop never turns /ready red.
+    That confirmation clock is shared with the owner /ops_status face: a real AlertService owns it
+    (observe_feed_blind) and both surfaces observe through it, so neither confirms from trigger age
+    alone and both confirm together once the window completes. The public /ready shape is unchanged.
+    A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes;
+    again 2026-12-27: Futures socket down ~24 minutes with a 329s-old tick and /ready green, because
+    any historical tick used to satisfy this check forever). Known limit: triggers only on very thin
+    symbols with no trade for that long can read blind; a quiet market is debounced, not excluded.
+    Service-wide only; never per symbol."""
     _st = _BLIND_FIRST_SEEN if state is None else state
     if alert_service is None:
         _st[0] = None
@@ -668,9 +674,24 @@ def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = 
                 _st[0] = first_seen
                 return result["blind"]
         # A stand-in without the shared observer contract falls
-        # through to the original first-seen logic below.
+        # through to the first-seen logic below, judging the same
+        # three shapes (disconnected / stale tick / no tick).
     now = time.monotonic()
-    if symbol_ages:
+    ages = [float(age) for age in (symbol_ages or {}).values()
+            if isinstance(age, (int, float))
+            and not isinstance(age, bool)
+            and float("-inf") < age < float("inf")]
+    newest_age = min(ages) if ages else None
+    streamer = getattr(alert_service, "streamer", None)
+    try:
+        client = getattr(
+            streamer, "spot_client" if market == "Spot" else "client",
+            None) if streamer is not None else None
+        disconnected = getattr(client, "connected", None) is False
+    except Exception:
+        client, disconnected = None, False
+    if not disconnected and newest_age is not None \
+            and newest_age <= FEED_STALE_TICK_SECONDS:
         _st[0] = None
         return False
     started = getattr(alert_service, "_started_mono", None)
@@ -685,7 +706,28 @@ def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = 
     except Exception as _exc:
         _log_swallowed(log, "main:feed_blind_check", _exc, level=logging.WARNING)
         return False
-    if _st[0] is None:
+    # Proven-duration shapes confirm from their own start (the
+    # disconnect stamp, or when the newest tick crossed the stale
+    # bound -- earliest of both, so a stampless disconnect never
+    # masks proven tick silence); no-tick keeps the
+    # first-observation clock.
+    proven_candidates = []
+    if disconnected:
+        stamp = getattr(client, "disconnected_since_mono", None)
+        if isinstance(stamp, (int, float)) \
+                and not isinstance(stamp, bool) \
+                and float("-inf") < stamp < float("inf"):
+            proven_candidates.append(float(stamp))
+    if newest_age is not None and newest_age > FEED_STALE_TICK_SECONDS:
+        proven_candidates.append(
+            now - newest_age + FEED_STALE_TICK_SECONDS)
+    proven_start = min(proven_candidates) if proven_candidates else None
+    if proven_start is not None:
+        proven_start = max(proven_start,
+                           base + FEED_BLIND_GRACE_SECONDS)
+        _st[0] = proven_start if _st[0] is None \
+            else min(_st[0], proven_start)
+    elif _st[0] is None:
         _st[0] = now
     return now - _st[0] >= FEED_BLIND_CONFIRM_SECONDS
 

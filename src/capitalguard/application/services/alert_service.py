@@ -656,6 +656,15 @@ class AlertService:
     # pins the two definitions together so they cannot drift silently.
     _FEED_BLIND_GRACE_SECONDS = 180.0
     _FEED_BLIND_CONFIRM_SECONDS = 60.0
+    # A routed tick older than this (newest tick of the judged
+    # market, with active triggers) is a stale feed, not a healthy
+    # one: aggTrade ticks on a live socket arrive continuously for
+    # any symbol that trades at all, and a half-dead socket that
+    # ping has not killed yet must not read green forever. The 60s
+    # confirmation runs from when the tick crossed this bound, so
+    # blindness confirms at 180s of proven silence. Mirrors
+    # interfaces.api.main FEED_STALE_TICK_SECONDS (pinned by test).
+    _FEED_STALE_TICK_SECONDS = 120.0
 
     def _oldest_active_trigger_stamp(self) -> Optional[float]:
         """Monotonic load stamp of the oldest ACTIVE trigger, or None.
@@ -690,6 +699,36 @@ class AlertService:
             return float(value)
         return None
 
+    def _feed_disconnected(
+            self, market: Optional[str]) -> tuple[bool, Optional[float]]:
+        """(socket down, disconnect-episode start mono or None).
+
+        Reads the venue client of the judged market (the aggregate
+        view judges the Futures client, exactly as the aggregate
+        tick ages do when the Spot feed is off). An absent streamer
+        or client is unknown, never a claimed disconnect: the
+        no-tick/stale-tick evidence below still judges on its own.
+        A client that reports disconnected without an episode stamp
+        (a stand-in) is down with an unproven duration, so its
+        confirmation runs from first observation like no-tick."""
+        streamer = getattr(self, "streamer", None)
+        if streamer is None:
+            return False, None
+        try:
+            client = getattr(
+                streamer,
+                "spot_client" if market == "Spot" else "client", None)
+            if client is None \
+                    or getattr(client, "connected", None) is not False:
+                return False, None
+            return True, self._valid_mono(
+                getattr(client, "disconnected_since_mono", None))
+        except Exception:
+            # A broken streamer read is unknown, never a claimed
+            # disconnect and never a crashed observation: the
+            # tick-age evidence still judges on its own.
+            return False, None
+
     def observe_feed_blind(
             self, market: Optional[str], symbol_ages: Dict[str, Any], *,
             fallback_started_mono: Optional[float] = None,
@@ -699,22 +738,37 @@ class AlertService:
         This is the single confirmation state behind both /ready
         (interfaces.api.main._alert_feed_blind delegates here for a
         real AlertService) and the owner /ops_status face
-        (feed_diagnostics below). After the startup grace, the first
-        observation -- on EITHER surface -- of active triggers with
-        no routed tick starts the 60s confirmation window; blindness
-        is confirmed only once that window completes with the
-        condition still holding at a later observation. A tick, an
-        empty trigger index, or re-entering the grace clears the
-        window. Trigger age never back-dates the window: a process
-        up ten minutes with a trigger since startup is an early
-        warning at its first observation, exactly as /ready has
-        always judged it, and both faces confirm together 60s later.
+        (feed_diagnostics below). With active triggers, blindness
+        has three proven shapes, each confirmed after 60s so a
+        transient drop never turns /ready red:
+
+        - ``disconnected``: the market's WS socket is down. The
+          confirmation runs from the disconnect episode's own
+          stamp, so an outage nobody observed for 24 minutes (live
+          2026-12-27: Futures down, /ready green) confirms at the
+          first observation after it, while a drop that recovers
+          inside 60s never confirms.
+        - ``stale_tick``: the newest routed tick of the market is
+          older than _FEED_STALE_TICK_SECONDS. Confirmation runs
+          from when that tick crossed the bound (180s of proven
+          silence in total); a fresh tick clears it.
+        - ``no_tick``: no routed tick ever for the market. As
+          before, after the startup grace the first observation --
+          on EITHER surface -- starts the 60s window; trigger age
+          never back-dates it, and both faces confirm together.
+
+        A live socket with a fresh tick, an empty trigger index, or
+        re-entering the grace clears the window. Recovery to green
+        additionally still passes through the existing degraded-
+        symbol/resync gate in /ready: reconnect alone does not
+        clear a symbol whose resync has not completed.
 
         ``market`` is None for the aggregate view (Spot feed off),
         or "Futures"/"Spot" for the per-market views /ready uses
         when the Spot feed is on. Returns plain data: ``blind``
         (True only when confirmed), ``state`` (confirmed /
-        early_warning / undecided / no), ``first_seen`` and
+        early_warning / undecided / no), ``reason`` (the shape
+        above, or None), ``first_seen`` and
         ``confirm_remaining_seconds``.
         """
         observed_at = time.monotonic() if now is None else float(now)
@@ -730,18 +784,61 @@ class AlertService:
                 first_seen_by_market.get(market))
 
             def verdict(state: str, seen: Optional[float],
-                        remaining: Optional[float] = None
+                        remaining: Optional[float] = None,
+                        reason: Optional[str] = None
                         ) -> Dict[str, Any]:
                 first_seen_by_market[market] = seen
                 return {
                     "blind": state == "confirmed",
                     "state": state,
+                    "reason": reason,
                     "first_seen": seen,
                     "confirm_remaining_seconds": remaining,
                 }
 
-            if symbol_ages or self.active_trigger_count(market) <= 0:
+            if self.active_trigger_count(market) <= 0:
                 return verdict("no", None)
+            ages = [float(age) for age in (symbol_ages or {}).values()
+                    if isinstance(age, (int, float))
+                    and not isinstance(age, bool)
+                    and float("-inf") < age < float("inf")]
+            newest_age = min(ages) if ages else None
+            disconnected, disconnected_since = \
+                self._feed_disconnected(market)
+            # proven_start: when the condition provably began, for
+            # shapes that carry their own duration evidence. None
+            # means the shared first-observation clock governs.
+            # Earliest proven start across both duration evidences:
+            # a disconnect without an episode stamp must not mask a
+            # stale tick whose silence is already proven, and a
+            # stale feed that then disconnects keeps its clock.
+            proven_candidates = []
+            if disconnected and disconnected_since is not None:
+                proven_candidates.append(disconnected_since)
+            if newest_age is not None \
+                    and newest_age > self._FEED_STALE_TICK_SECONDS:
+                proven_candidates.append(
+                    observed_at - newest_age
+                    + self._FEED_STALE_TICK_SECONDS)
+            proven_start = (min(proven_candidates)
+                            if proven_candidates else None)
+            if disconnected:
+                reason = "disconnected"
+            elif newest_age is None:
+                reason = "no_tick"
+            elif newest_age > self._FEED_STALE_TICK_SECONDS:
+                reason = "stale_tick"
+            else:
+                # Live socket (or unknown) and a fresh tick: healthy
+                # whatever tick history the process carries.
+                return verdict("no", None)
+            if proven_start is not None:
+                # The episode/silence start is evidence, not an
+                # observation: keep the earliest proven start across
+                # observations (a stale feed that then disconnects
+                # keeps its original clock), never a later one.
+                first_seen = (proven_start if first_seen is None
+                              else min(first_seen, proven_start))
             base = self._valid_mono(getattr(self, "_started_mono", None))
             if base is None:
                 base = self._valid_mono(fallback_started_mono)
@@ -764,9 +861,9 @@ class AlertService:
             remaining = (first_seen + self._FEED_BLIND_CONFIRM_SECONDS
                          - observed_at)
             if remaining <= 0:
-                return verdict("confirmed", first_seen)
+                return verdict("confirmed", first_seen, reason=reason)
             return verdict("early_warning", first_seen,
-                           round(remaining, 1))
+                           round(remaining, 1), reason=reason)
 
     def feed_diagnostics(self) -> Dict[str, Any]:
         """Owner-only feed diagnosis snapshot (plain copied data).
@@ -780,15 +877,17 @@ class AlertService:
         mutates no trigger, feed or record.
 
         Blindness is judged on the SAME clock as /ready
-        (observe_feed_blind): after the startup grace, the first
-        observation on either surface of active triggers with no
-        routed tick starts a 60s confirmation window, and only a
-        later observation with the condition still holding confirms
-        it. A ten-minute-old tickless process whose trigger has
-        been present since startup is therefore an early warning at
-        its first observation -- never confirmed from trigger age
-        alone -- and this face and /ready confirm together once
-        the shared window completes. With the Spot feed on, the
+        (observe_feed_blind): with active triggers, a disconnected
+        socket, a stale newest tick, or no routed tick ever each
+        confirm after 60s (from the proven episode/silence start
+        where one exists, else from the first shared observation
+        after the startup grace). A ten-minute-old tickless process
+        whose trigger has been present since startup is therefore
+        an early warning at its first observation -- never
+        confirmed from trigger age alone -- and this face and
+        /ready confirm together once the shared window completes.
+        ``feed_blind_reasons`` names each blind/pending market's
+        shape. With the Spot feed on, the
         per-market views /ready uses are observed and combined
         (any confirmed market confirms; otherwise any pending
         window is the early warning); with it off, the aggregate
@@ -839,6 +938,10 @@ class AlertService:
         ]
         blind_markets: List[str] = []
         pending_markets: List[str] = []
+        # Why each named market is blind/pending (disconnected /
+        # stale_tick / no_tick), so the owner face never describes a
+        # dropped socket or an old tick as "no tick ever".
+        blind_reasons: Dict[str, str] = {}
         tick_age_by_market: Dict[str, Optional[float]] = {}
         for (market, _ages), observation in zip(views, observations):
             names = [market] if market is not None else watched_markets
@@ -849,6 +952,11 @@ class AlertService:
                 pending_markets.extend(
                     name for name in names
                     if name not in pending_markets)
+            if observation["state"] in ("confirmed", "early_warning") \
+                    and observation.get("reason"):
+                for name in names:
+                    blind_reasons.setdefault(
+                        name, observation["reason"])
             for name in names:
                 market_ages = [
                     age for key, age in symbol_ages.items()
@@ -884,6 +992,7 @@ class AlertService:
             "feed_blind_state": blind_state,
             "feed_blind_markets": blind_markets,
             "feed_blind_pending_markets": pending_markets,
+            "feed_blind_reasons": blind_reasons,
             "last_tick_age_seconds_by_market": tick_age_by_market,
             "oldest_trigger_age_seconds": (
                 round(oldest_trigger_age, 1)

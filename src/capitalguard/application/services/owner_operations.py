@@ -724,6 +724,11 @@ def _feed_error_face(record) -> str:
     reason = _FEED_REASON_AR.get(str(record.get("reason_code") or ""))
     if reason:
         parts.append(reason)
+    phase = {"handshake": "مرحلة المصافحة",
+             "subscribe": "مرحلة إعداد الاشتراك",
+             "recv": "مرحلة الاستقبال"}.get(str(record.get("phase") or ""))
+    if phase:
+        parts.append(phase)
     return " · ".join(parts)
 
 
@@ -766,15 +771,36 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
         return names
 
     def _blind_trigger_clause(names) -> str:
-        # The no-tick claim is always scoped to the named market(s)
-        # (or, for a snapshot without names, to the triggers
-        # themselves) so it can never contradict the other
-        # market's live tick shown in the same reading.
-        if len(names) == 1:
-            return f"محفزات {names[0]} نشطة بلا أي تيك موجه لها"
-        if len(names) > 1:
-            return "محفزات نشطة فيهما بلا أي تيك موجه لهما"
-        return "محفزات نشطة بلا أي تيك موجه لها"
+        # The claim is always scoped to the named market(s) (or,
+        # for a snapshot without names, to the triggers themselves)
+        # and to the proven shape -- a disconnected socket or a
+        # stale tick is never described as "no tick ever" -- so it
+        # can never contradict the other market's live tick shown
+        # in the same reading.
+        reasons = feed.get("feed_blind_reasons")
+        reasons = reasons if isinstance(reasons, Mapping) else {}
+        scoped = [(name, reasons.get(name)) for name in names] \
+            or [(None, next(iter(reasons.values()), None))]
+        clauses = []
+        for name, reason in scoped:
+            subject = f"محفزات {name} نشطة" if name else "محفزات نشطة"
+            if reason == "disconnected":
+                clauses.append(
+                    f"{subject} وبث {name} منقطع" if name
+                    else f"{subject} والبث منقطع")
+            elif reason == "stale_tick":
+                clauses.append(
+                    f"{subject} وآخر تيك موجه لـ{name} قديم" if name
+                    else f"{subject} وآخر تيك موجه قديم")
+            elif len(names) > 1 and name == names[0] \
+                    and all(r in (None, "no_tick")
+                            for _n, r in scoped):
+                clauses.append(
+                    "محفزات نشطة فيهما بلا أي تيك موجه لهما")
+                break
+            else:
+                clauses.append(f"{subject} بلا أي تيك موجه لها")
+        return "؛ ".join(clauses)
 
     blind_markets = _blind_market_names(feed.get("feed_blind_markets"))
     pending_markets = _blind_market_names(
@@ -789,9 +815,9 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
             f" في {' و'.join(blind_markets)}: " if blind_markets else ": ")
         lines.append("عمى البث: نعم — عمى مؤكد" + confirmed_scope
                      + _blind_trigger_clause(blind_markets) + " "
-                     "في هذه العملية بعد مهلة البدء واكتمال تأكيد "
-                     "60 ثانية من أول ملاحظة مشتركة للحالة بين /ready "
-                     f"ووجه المالك{pending_face} ({uptime_face}).")
+                     "بعد مهلة البدء واكتمال تأكيد 60 ثانية للحالة "
+                     f"بين /ready ووجه المالك{pending_face} "
+                     f"({uptime_face}).")
     elif blind_state == "early_warning":
         remaining = feed.get("feed_blind_confirm_remaining_seconds")
         remaining_face = (
@@ -802,9 +828,8 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
             f"في {' و'.join(pending_markets)} " if pending_markets else "")
         lines.append(f"عمى البث: إنذار مبكر {pending_scope}— ليس عمى "
                      f"مؤكداً بعد: {_blind_trigger_clause(pending_markets)}، ولم "
-                     "يكتمل تأكيد 60 ثانية من أول ملاحظة مشتركة "
-                     "للحالة بين /ready ووجه المالك؛ "
-                     f"{remaining_face} ({uptime_face}).")
+                     "يكتمل تأكيد 60 ثانية للحالة بين /ready "
+                     f"ووجه المالك؛ {remaining_face} ({uptime_face}).")
     elif blind is False:
         lines.append(f"عمى البث: لا ({uptime_face}).")
     else:
@@ -861,6 +886,14 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                        f"{_feed_time(client.get('connected_at'))}")
         else:
             ws_face = "غير متصل؛ لا اتصال ناجح مسجل في هذه العملية"
+        if not client.get("connected"):
+            attempts = client.get("reconnect_attempts")
+            down = client.get("disconnected_seconds")
+            if type(attempts) is int and attempts > 0:
+                ws_face += f"؛ محاولات إعادة اتصال فاشلة متتالية {attempts}"
+            if isinstance(down, (int, float)) \
+                    and not isinstance(down, bool):
+                ws_face += f"؛ منقطع منذ {_seconds_face(down)} ثانية"
         last_ws_error = client.get("last_ws_error")
         if isinstance(last_ws_error, Mapping):
             ws_face += (f"؛ آخر خطأ اتصال: {_feed_error_face(last_ws_error)} · "
