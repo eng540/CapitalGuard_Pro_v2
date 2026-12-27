@@ -461,14 +461,18 @@ class LifecycleService:
             entries.extend(latest.values())
         return entries or None
 
-    def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
+    async def _refresh_alert_index_after_commit(self, snapshot: Any) -> None:
         for entry in (snapshot or []):
             try:
                 self.alert_service.apply_committed_stop(*entry)
             except Exception as _e:
                 logger.error("Stop patch after commit failed (%s)", type(_e).__name__)
             try:
-                verdict = self.alert_service.reconcile_stop_from_db(entry[0], entry[1])
+                # reconcile_stop_from_db is a synchronous DB read (up to
+                # three rounds): never run it on the caller's event loop
+                # (alert loop on tick writes, main loop on edits).
+                verdict = await asyncio.to_thread(
+                    self.alert_service.reconcile_stop_from_db, entry[0], entry[1])
                 if verdict in ("read_failed", "unsettled"):
                     logger.error("Stop reconcile after commit: %s; relying on the scheduled rebuild.", verdict)
             except Exception as _e:
@@ -513,7 +517,7 @@ class LifecycleService:
             if rebuild_alerts and self.alert_service:
                 # The edit is already COMMITTED here. Index refresh is best effort and must never turn into a
                 # failure/rollback of the commit; the in-place stop patch does not depend on the background loop.
-                self._refresh_alert_index_after_commit(snapshot)
+                await self._refresh_alert_index_after_commit(snapshot)
 
             if card_update and isinstance(obj, Recommendation):
                 entity = self.repo._to_entity(obj)
@@ -6007,7 +6011,7 @@ class LifecycleService:
                     if remove_trigger:
                         await self.alert_service.remove_single_trigger("user_trade", identity[0])
                     if rebuild:
-                        self._refresh_alert_index_after_commit(snapshot)
+                        await self._refresh_alert_index_after_commit(snapshot)
                 except Exception as exc:
                     logger.warning("UserTrade post-commit alert update failed (%s)", type(exc).__name__)
             await self._flush_follower_notices(session)

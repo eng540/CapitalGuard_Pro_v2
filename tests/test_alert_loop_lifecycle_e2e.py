@@ -66,10 +66,19 @@ class _Env:
         self.rebuild_tasks = []
         self.honour = honour_rebuild
 
+        # Production schedule_rebuild_index is thread-safe
+        # (run_coroutine_threadsafe onto the alert loop) and lifecycle
+        # writers now run in a worker thread, so the stub must honour
+        # the same contract: schedule onto the test loop from any thread.
+        _test_loop = asyncio.get_running_loop()
+
         def _schedule():
             self.rebuilds_requested += 1
             if self.honour:
-                self.rebuild_tasks.append(asyncio.ensure_future(self.svc.build_triggers_index()))
+                def _create():
+                    self.rebuild_tasks.append(
+                        asyncio.ensure_future(self.svc.build_triggers_index()))
+                _test_loop.call_soon_threadsafe(_create)
             return True
         self.real_scheduler = real_scheduler
         if not real_scheduler:

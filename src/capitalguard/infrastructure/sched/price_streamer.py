@@ -287,26 +287,34 @@ class PriceStreamer:
         """
         symbols: Set[str] = set()
         try:
-            with session_scope() as session:
-                recs = session.query(Recommendation).filter(
-                    Recommendation.status.in_([
-                        RecommendationStatusEnum.ACTIVE,
-                        RecommendationStatusEnum.PENDING,
-                    ])
-                ).all()
-                trades = session.query(UserTrade).filter(
-                    UserTrade.status.in_([
-                        UserTradeStatusEnum.WATCHLIST,
-                        UserTradeStatusEnum.PENDING_ACTIVATION,
-                        UserTradeStatusEnum.ACTIVATED,
-                    ])
-                ).all()
+            # Synchronous DB read in a worker thread: this runs on the
+            # alert loop at startup, and a slow/blocked remote DB must
+            # not park tick routing behind it. Only plain data crosses
+            # back to the loop.
+            def _read_initial():
+                with session_scope() as session:
+                    recs = session.query(Recommendation).filter(
+                        Recommendation.status.in_([
+                            RecommendationStatusEnum.ACTIVE,
+                            RecommendationStatusEnum.PENDING,
+                        ])
+                    ).all()
+                    trades = session.query(UserTrade).filter(
+                        UserTrade.status.in_([
+                            UserTradeStatusEnum.WATCHLIST,
+                            UserTradeStatusEnum.PENDING_ACTIVATION,
+                            UserTradeStatusEnum.ACTIVATED,
+                        ])
+                    ).all()
 
-                from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
-                initial_plans = [plan for row in recs if (plan := live_plan_trigger(row)) is not None]
-                ordinary_recs = [(getattr(row, 'asset', None), getattr(row, 'market', None)) for row in recs
-                                 if getattr(row, 'native_order_kind', None) != 'PLAN']
-                trade_symbols = [row.asset for row in trades if row.asset and getattr(row, 'entry_plan_terms', None) is None]
+                    from capitalguard.application.services.native_stage_b_recovery import live_plan_trigger
+                    initial_plans = [plan for row in recs if (plan := live_plan_trigger(row)) is not None]
+                    ordinary_recs = [(getattr(row, 'asset', None), getattr(row, 'market', None)) for row in recs
+                                     if getattr(row, 'native_order_kind', None) != 'PLAN']
+                    trade_symbols = [row.asset for row in trades if row.asset and getattr(row, 'entry_plan_terms', None) is None]
+                return initial_plans, ordinary_recs, trade_symbols
+
+            initial_plans, ordinary_recs, trade_symbols = await asyncio.to_thread(_read_initial)
 
             # Determine capacity before issuing a new trade subscription solely for a PLAN.
             spot_symbols = set(await self._sync_plan_streams(initial_plans))

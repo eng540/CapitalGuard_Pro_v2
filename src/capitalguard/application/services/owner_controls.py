@@ -659,9 +659,16 @@ def _cli(argv=None) -> int:
     # the configured one; otherwise an engine with the same proven
     # connect_args/pool settings, never a bare divergent create_engine.
     from capitalguard.config import settings as _settings
-    from capitalguard.infrastructure.db.base import connect_args_for, engine as _shared_engine
-    _engine = _shared_engine if url == _settings.DATABASE_URL else create_engine(
-        url, connect_args=connect_args_for(url), pool_pre_ping=True, pool_recycle=1800)
+    from capitalguard.infrastructure.db.base import (
+        POOL_TIMEOUT_SECONDS, connect_args_for, engine as _shared_engine,
+        register_transaction_timeouts)
+    if url == _settings.DATABASE_URL:
+        _engine = _shared_engine
+    else:
+        _engine = create_engine(
+            url, connect_args=connect_args_for(url), pool_pre_ping=True,
+            pool_recycle=1800, pool_timeout=POOL_TIMEOUT_SECONDS)
+        register_transaction_timeouts(_engine)
     session = sessionmaker(bind=_engine)()
     try:
         if args.rollback_check:

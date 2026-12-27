@@ -1679,6 +1679,27 @@ class AlertService:
             self._trailing_gap(key, reason, bounds=bounds)
         return refreshed
 
+    @staticmethod
+    async def _run_off_loop(coro_factory):
+        """Run one DB-touching lifecycle coroutine in a worker thread.
+
+        The lifecycle writers are async in shape but synchronous in their
+        database work (session_scope + query/commit on the calling
+        thread). Awaited directly on this loop, one slow/blocked remote
+        DB wait parks the router, every other symbol worker and the
+        Binance socket reader behind it (proven 2026-12-27: no tick
+        routed for 146s while the loop thread waited in psycopg).
+        Running the coroutine to completion in a worker thread with its
+        own loop — the pattern native_stage_b_spot_sequence already
+        uses for lifecycle writes — keeps the per-symbol FIFO contract
+        (the worker still awaits completion before the next tick) while
+        the shared loop keeps routing. Context variables are copied by
+        asyncio.to_thread, so _TICK_COMMITS notes from the writer still
+        land in this tick's bag. The factory is called inside the
+        thread so the coroutine is created on the loop that runs it.
+        """
+        return await asyncio.to_thread(lambda: asyncio.run(coro_factory()))
+
     async def _trailing_check(self, key, check):
         queue = self._symbol_queues[key]
         queue.trailing_check_in_progress = True
@@ -2051,9 +2072,22 @@ class AlertService:
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        acts = await self._evaluate_core_triggers(
-                            trig, high_price, low_price, close_price, **crossing_kw,
-                            **({'trailing_fence': fence} if handoff else {}))
+                        # Ordinary/user-trade evaluation writes through the
+                        # lifecycle's synchronous DB sessions: run it in a
+                        # worker thread so a blocked remote DB cannot park
+                        # this shared loop. Native triggers stay on the
+                        # loop (their evidence owner is mutated by the
+                        # streamer on this loop); their DB segments are
+                        # offloaded inside _evaluate_core_triggers.
+                        if trig.get("native_order_kind") is not None:
+                            acts = await self._evaluate_core_triggers(
+                                trig, high_price, low_price, close_price, **crossing_kw,
+                                **({'trailing_fence': fence} if handoff else {}))
+                        else:
+                            acts = await self._run_off_loop(
+                                lambda trig=trig: self._evaluate_core_triggers(
+                                    trig, high_price, low_price, close_price, **crossing_kw,
+                                    **({'trailing_fence': fence} if handoff else {})))
                         if acts:
                             core_actions.extend(acts)
                     except TrailingRecoveryStale:
@@ -2189,17 +2223,20 @@ class AlertService:
                 continue
             close_ids.add(close_action.rec_id)
             try:
-                await self.lifecycle_service.close_recommendation_async(
-                    rec_id=close_action.rec_id,
-                    user_id=self._find_user_id_for_rec(
-                        close_action.rec_id, triggers_for_key
-                    ),
-                    exit_price=close_action.price,
-                    reason=getattr(close_action, "reason", "CLOSE"),
-                    rebuild_alerts=False,
-                    **({"trailing_fence": trailing_fence} if trailing_fence is not None else {}),
-                    **({"venue_crossing": close_action.venue_crossing} if close_action.venue_crossing is not None else {}),
-                )
+                # Lifecycle DB work runs in a worker thread (see
+                # _run_off_loop); engine state stays on this loop.
+                await self._run_off_loop(lambda close_action=close_action:
+                    self.lifecycle_service.close_recommendation_async(
+                        rec_id=close_action.rec_id,
+                        user_id=self._find_user_id_for_rec(
+                            close_action.rec_id, triggers_for_key
+                        ),
+                        exit_price=close_action.price,
+                        reason=getattr(close_action, "reason", "CLOSE"),
+                        rebuild_alerts=False,
+                        **({"trailing_fence": trailing_fence} if trailing_fence is not None else {}),
+                        **({"venue_crossing": close_action.venue_crossing} if close_action.venue_crossing is not None else {}),
+                    ))
             except Exception as _e:
                 if trailing_fence is not None:
                     raise
@@ -2214,19 +2251,20 @@ class AlertService:
         for act in all_actions:
             try:
                 if isinstance(act, MoveSLAction):
-                    await self.lifecycle_service.update_sl_for_user_async(
-                        rec_id=act.rec_id,
-                        user_id=self._find_user_id_for_rec(
-                            act.rec_id, triggers_for_key
-                        ),
-                        new_sl=act.new_sl,
-                        engine_mode=(act.metadata or {}).get("mode"),
-                        **({'trailing_point': trailing_point, 'trailing_state': trailing_states.get(act.rec_id),
-                            'trailing_expected_version': triggers_for_key[0].get('trailing_version')}
-                           if trailing_point is not None and trailing_states and len(triggers_for_key) == 1
-                           and 'trailing_version' in triggers_for_key[0] and (act.metadata or {}).get('mode') == 'TRAILING' else {}),
-                        **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
-                    )
+                    await self._run_off_loop(lambda act=act:
+                        self.lifecycle_service.update_sl_for_user_async(
+                            rec_id=act.rec_id,
+                            user_id=self._find_user_id_for_rec(
+                                act.rec_id, triggers_for_key
+                            ),
+                            new_sl=act.new_sl,
+                            engine_mode=(act.metadata or {}).get("mode"),
+                            **({'trailing_point': trailing_point, 'trailing_state': trailing_states.get(act.rec_id),
+                                'trailing_expected_version': triggers_for_key[0].get('trailing_version')}
+                               if trailing_point is not None and trailing_states and len(triggers_for_key) == 1
+                               and 'trailing_version' in triggers_for_key[0] and (act.metadata or {}).get('mode') == 'TRAILING' else {}),
+                            **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
+                        ))
                 elif isinstance(act, AlertAction):
                     if hasattr(self.lifecycle_service, "send_alert_async"):
                         try:
@@ -2482,6 +2520,28 @@ class AlertService:
             self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
 
     async def remove_single_trigger(self, item_type: str, item_id: int) -> None:
+        # Lifecycle writers now run in worker threads (and always could run
+        # on the main loop): _triggers_lock belongs to the background loop,
+        # and an asyncio.Lock waiter created on a foreign loop is not woken
+        # thread-safely when the background loop releases it. Hop to the
+        # owning loop and still await the removal, preserving semantics.
+        bg_loop = getattr(self, "_bg_loop", None)
+        if bg_loop is not None and bg_loop.is_running():
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not bg_loop:
+                try:
+                    await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                        self._remove_single_trigger_on_loop(item_type, item_id), bg_loop))
+                except Exception as _e:
+                    log.error("remove_single_trigger failed for %s:%s (%s)",
+                              item_type, item_id, type(_e).__name__)
+                return
+        await self._remove_single_trigger_on_loop(item_type, item_id)
+
+    async def _remove_single_trigger_on_loop(self, item_type: str, item_id: int) -> None:
         try:
             if self._triggers_lock is not None:
                 async with self._triggers_lock:
@@ -3090,11 +3150,13 @@ class AlertService:
                         # Settle the stored result before any native
                         # dispatch or stop/target judgement on this
                         # tick; the locked callback re-proves it.
-                        await self.lifecycle_service.process_tp_hit_event(
+                        # DB write off this loop even on the native path
+                        # (plan_candle_ready reaches here on the loop).
+                        await self._run_off_loop(lambda: self.lifecycle_service.process_tp_hit_event(
                             item_id, stuck[0], stuck[1],
                             _stuck_recovery=True,
                             **({'trailing_fence': trailing_fence}
-                               if trailing_fence is not None else {}))
+                               if trailing_fence is not None else {})))
                         self._mark_mutated(trigger)
                         return actions
                 if trigger.get("native_order_kind") is not None:
@@ -3112,17 +3174,25 @@ class AlertService:
                         runtime_plan = is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:')
                         held_reason = getattr(owner, 'held_reason', None)
                         if runtime_plan and held_reason:
-                            with session_scope() as session:
-                                self.lifecycle_service.record_plan_evidence_hold(
-                                    session, item_id, revision, held_reason)
+                            # Pure DB segment: worker thread, never this loop.
+                            def _record_hold():
+                                with session_scope() as session:
+                                    self.lifecycle_service.record_plan_evidence_hold(
+                                        session, item_id, revision, held_reason)
+                            await asyncio.to_thread(_record_hold)
                             return actions
                         if runtime_plan and not owner.due_for_write(item_id, time.monotonic()):
                             return actions
                         evidence = (await owner.recover_slice(item_id, revision) if runtime_plan
                                     else await owner.recover(item_id, revision))
                         if runtime_plan and evidence is None:
-                            with session_scope() as session:
-                                binding = self.lifecycle_service.bind_live_plan_fence(session, item_id, revision, owner)
+                            # Pure DB segment: worker thread, never this loop;
+                            # the watermark is adopted below, after commit.
+                            def _bind_fence():
+                                with session_scope() as session:
+                                    return self.lifecycle_service.bind_live_plan_fence(
+                                        session, item_id, revision, owner)
+                            binding = await asyncio.to_thread(_bind_fence)
                             if binding is not None:  # Only adopt the watermark after the transaction commits.
                                 owner.adopt_live_fence(item_id, revision, *binding)
                             return actions
@@ -3136,19 +3206,25 @@ class AlertService:
                             else:
                                 evidence_item_id, stored, window, points = evidence
                                 options = {}
-                            completed = False
-                            verified_tail = None
-                            with session_scope() as session:
-                                applied = await self.lifecycle_service.stage_native_stage_b(
-                                    session, item_id, revision=revision, evidence_item_id=evidence_item_id,
-                                    stored=stored, window=window, points=points, **options)
-                                if runtime_plan:
-                                    plan_row = self.repo.get(session, item_id)
-                                    completed = bool(plan_row and plan_row.status == RecommendationStatusEnum.CLOSED)
-                                    committed_marker = plan_row.native_entry_progress if plan_row else None
-                                    if (isinstance(committed_marker, dict)
-                                            and committed_marker.get('checkpoint') == self.lifecycle_service._native_stage_b_point_record(points[-1])):
-                                        verified_tail = points[-1]
+                            # DB segment in a worker thread (points are an
+                            # immutable snapshot; owner acknowledgement
+                            # stays on this loop after the commit).
+                            async def _stage():
+                                completed = False
+                                verified_tail = None
+                                with session_scope() as session:
+                                    applied = await self.lifecycle_service.stage_native_stage_b(
+                                        session, item_id, revision=revision, evidence_item_id=evidence_item_id,
+                                        stored=stored, window=window, points=points, **options)
+                                    if runtime_plan:
+                                        plan_row = self.repo.get(session, item_id)
+                                        completed = bool(plan_row and plan_row.status == RecommendationStatusEnum.CLOSED)
+                                        committed_marker = plan_row.native_entry_progress if plan_row else None
+                                        if (isinstance(committed_marker, dict)
+                                                and committed_marker.get('checkpoint') == self.lifecycle_service._native_stage_b_point_record(points[-1])):
+                                            verified_tail = points[-1]
+                                return applied, completed, verified_tail
+                            applied, completed, verified_tail = await self._run_off_loop(_stage)
                             if verified_tail is not None:
                                 owner.acknowledge_slice(item_id, stored, verified_tail)
                             if completed:
