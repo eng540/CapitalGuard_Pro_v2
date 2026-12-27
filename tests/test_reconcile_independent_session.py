@@ -34,19 +34,32 @@ pytestmark = pytest.mark.asyncio
 CHANNEL = -1001234567890
 
 
+def _delete_all_rows(db_engine):
+    with db_engine.begin() as conn:
+        for table in reversed(Base.metadata.sorted_tables):
+            conn.execute(table.delete())
+
+
 @pytest.fixture()
 def registry(db_engine, monkeypatch):
     factory = sessionmaker(bind=db_engine, expire_on_commit=False)
     reg = scoped_session(factory, scopefunc=uow._session_scope_key)
     monkeypatch.setattr(uow, "SessionScoped", reg)
     monkeypatch.setattr(uow, "_session_factory", factory)
+    # Start empty, not only end empty: the session-scoped DB is shared by the
+    # whole pytest process and pytest-randomly shuffles order, so a due
+    # PublicationDelivery (or pending notice intent) committed by an earlier
+    # test that never cleaned up is picked up by this test's global
+    # process_due_once() scan (CI #8293: assert 1 == 0 in
+    # test_channel_reply_failure_logs_durable_safe_state, green on the same
+    # tree in #8292). No close_all_sessions() here: setup is mid-test for
+    # any fixture created before this one.
+    _delete_all_rows(db_engine)
     yield reg
     _close_all_scopes(reg)
     reg.remove()
     # These tests COMMIT on the session-scoped test DB; leave it empty for tests that assume a clean database.
-    with db_engine.begin() as conn:
-        for table in reversed(Base.metadata.sorted_tables):
-            conn.execute(table.delete())
+    _delete_all_rows(db_engine)
 
 
 def _close_all_scopes(reg):
