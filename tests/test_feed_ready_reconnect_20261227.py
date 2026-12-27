@@ -16,7 +16,11 @@ and attempts/backoff/phase/close_code are recorded.
 """
 import asyncio
 import logging
+import os
+import subprocess
+import sys
 import time
+from pathlib import Path
 from types import SimpleNamespace
 from unittest.mock import MagicMock
 
@@ -576,3 +580,23 @@ def test_finally_emit_ceiling_is_total_not_per_symbol(
     assert ok
     assert elapsed < 0.55, elapsed
     assert "skipped past" in caplog.text
+
+
+def test_ws_client_import_binds_websockets_exceptions_in_fresh_process():
+    # CI #8298: websockets 12.0 does not bind its exceptions
+    # submodule on a plain `import websockets`, so the listen
+    # loop's `except websockets.exceptions.ConnectionClosed`
+    # raised AttributeError whenever no earlier import in the
+    # process had loaded the submodule -- order-sensitive in CI
+    # and fatal to the loop in production (an AttributeError
+    # while matching an except clause bypasses the generic
+    # handler too). Only a fresh interpreter proves ws_client
+    # binds it itself; in this process it may already be loaded.
+    src = Path(ws_mod.__file__).resolve().parents[3]
+    env = dict(os.environ, PYTHONPATH=str(src))
+    proc = subprocess.run(
+        [sys.executable, "-c",
+         "from capitalguard.infrastructure.market import ws_client;"
+         "assert ws_client.websockets.exceptions.ConnectionClosed"],
+        env=env, capture_output=True, text=True, timeout=60)
+    assert proc.returncode == 0, proc.stderr

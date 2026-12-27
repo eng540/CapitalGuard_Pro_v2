@@ -34,6 +34,13 @@ from decimal import Decimal, InvalidOperation
 from typing import Any, Callable, Dict, List, Optional, Set
 
 import websockets
+# websockets 12.0 does not bind the exceptions submodule on a plain
+# `import websockets`; the listen loop's except clauses name
+# websockets.exceptions.ConnectionClosed, and an AttributeError while
+# matching an except clause bypasses even the generic handler, so
+# the submodule import must be explicit here, never left to whatever
+# else the process happened to import first (CI #8298).
+import websockets.exceptions  # noqa: F401
 
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
