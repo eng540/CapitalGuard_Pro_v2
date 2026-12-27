@@ -102,6 +102,10 @@ async def test_timed_coverage_and_expiry_use_venue_timestamp_not_read_time(monke
         def now(cls, tz=None):
             return clock[0]
     monkeypatch.setattr(card_quotes,'datetime',Clock)
+    # card_quotes ages ticks arithmetically against time.time() (no
+    # per-tick datetime construction), so the same fake clock drives
+    # that seam; the venue timestamp still governs expiry.
+    monkeypatch.setattr(card_quotes,'time',SimpleNamespace(time=lambda: clock[0].timestamp()))
     monkeypatch.setattr(webapp,'datetime',Clock)
     quotes = StreamCardQuotes()
     fresh = {'replay':False,'venue_ts':int(base.timestamp()*1000),'price':'104'}
@@ -160,6 +164,7 @@ async def test_futures_rest_supports_unwatched_symbol_without_rebasing_age_or_sp
     monkeypatch.setenv('MARKET_DATA_PROVIDER','binance')
     monkeypatch.setattr(webapp,'datetime',Clock)
     monkeypatch.setattr(card_quotes,'datetime',Clock)
+    monkeypatch.setattr(card_quotes,'time',SimpleNamespace(time=lambda: clock[0].timestamp()))
     monkeypatch.setattr(prices,'price_cache',prices.InMemoryCache(ttl_seconds=10))
     responses = {'BTCUSDT': {'symbol':'BTCUSDT','price':'104','time':int(base.timestamp()*1000)}}
     async def ticker(url, *, params, timeout):

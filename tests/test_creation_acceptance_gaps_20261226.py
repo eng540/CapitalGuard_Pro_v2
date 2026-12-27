@@ -275,22 +275,32 @@ def test_delivery_alarm_declares_unrecorded_destination_and_reason(db_session):
 
 # --- 5) /ops_status shows the latest stream price ----------------------------
 
-def test_stream_quotes_latest_retains_last_tick_beyond_display_age():
+def test_stream_quotes_latest_retains_last_tick_beyond_display_age(monkeypatch):
+    from capitalguard.infrastructure.market import card_quotes
     quotes = StreamCardQuotes()
     now = datetime.now(timezone.utc)
+    # Drive the module clock (time.time(), the seam observe/get age
+    # against) so the retained tick can be aged through the public
+    # contract alone, without injecting internal storage.
+    clock = [now]
+    monkeypatch.setattr(card_quotes, "time",
+                        NS(time=lambda: clock[0].timestamp()))
+    stamp = int(now.timestamp() * 1000)
     quotes.observe("Futures", {"symbol": "BTCUSDT", "price": "49163.4",
-                               "venue_ts": int(now.timestamp() * 1000),
+                               "venue_ts": stamp,
                                "replay": False})
     latest = quotes.latest()
     assert latest is not None and latest.symbol == "BTCUSDT"
     assert latest.price == Decimal("49163.4") and latest.source == "BINANCE_WS"
-    # Age the retained quote: display get() refuses it, latest() still proves
-    # when the stream last ticked.
-    old = CardObservedQuote("BTCUSDT", "FUTURES", "BINANCE_WS",
-                            Decimal("49133.40"), now - timedelta(minutes=9))
-    quotes._quotes[("BTCUSDT", "Futures")] = old
+    assert quotes.get("BTCUSDT", "Futures") is not None
+    # Age the retained tick past display age: get() refuses it, latest()
+    # still proves when the stream last ticked, with the same tick.
+    clock[0] = now + timedelta(minutes=9)
     assert quotes.get("BTCUSDT", "Futures") is None
-    assert quotes.latest().observed_at == old.observed_at
+    aged = quotes.latest()
+    assert aged is not None and aged.symbol == "BTCUSDT"
+    assert aged.price == Decimal("49163.4") and aged.source == "BINANCE_WS"
+    assert aged.observed_at == datetime.fromtimestamp(stamp / 1000, timezone.utc)
 
 
 def test_ops_status_shows_latest_price_source_time_or_declares_absence(db_session):
