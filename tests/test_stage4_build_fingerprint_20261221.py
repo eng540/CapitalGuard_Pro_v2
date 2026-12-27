@@ -6,6 +6,7 @@ test; this file only pins that their receipts declare rows/digest/fingerprint
 fields, it does not create any production backup.
 """
 import importlib.util
+import time
 from pathlib import Path
 from unittest.mock import MagicMock
 
@@ -17,6 +18,7 @@ from fastapi.testclient import TestClient  # noqa: E402
 from capitalguard.infrastructure.observability.build_identity import (  # noqa: E402
     declared_build_identity,
 )
+from capitalguard.interfaces.api import main as api_main  # noqa: E402
 from capitalguard.interfaces.api.main import app  # noqa: E402
 
 COMMIT = "a" * 40
@@ -38,9 +40,23 @@ def ready_state(monkeypatch):
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = 1.0
     alert.degraded_symbols.return_value = []
-    alert.symbol_tick_ages.return_value = {}
+    # Pin every readiness input this fixture claims to make ready, as the
+    # neighbouring /ready fixtures do. Empty tick ages arm the feed-blind
+    # check (MagicMock trigger count reads as 1), so a leaked
+    # _BLIND_FIRST_SEEN in a process older than the 180s grace turned
+    # /ready into a 503 whose fingerprint sits under detail.* -- the
+    # CI #8282 KeyError. A leaked ALERT_SPOT_FEED_ENABLED (held-count
+    # MagicMocks read as unverifiable coverage) or a degraded
+    # ai-service probe cache flips readiness the same way.
+    alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 1.0}
     alert.scalar_spot_trigger_count.return_value = 0
     alert.other_spot_trigger_count.return_value = 0
+    monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
+    monkeypatch.setattr(api_main, "_AI_SERVICE_CACHE", {
+        "status": "unconfigured",
+        "at": time.monotonic(),
+        "running_since": None,
+    })
     for attr, value in {
         "ready": True,
         "ptb_app": MagicMock(),
