@@ -10,12 +10,33 @@ import pytest
 
 from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
 from capitalguard.infrastructure.db.models import (
-    OrderTypeEnum, PublicationDelivery, PublicationDeliveryStatus as St, PublishedMessage,
+    Base, OrderTypeEnum, PublicationDelivery, PublicationDeliveryStatus as St, PublishedMessage,
     Recommendation, RecommendationStatusEnum,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository
 
 MOD = "capitalguard.application.services.publication_outbox_service.session_scope"
+
+
+@pytest.fixture()
+def db_session(db_session):
+    # Start empty, not only end empty (the conftest rollback): the
+    # session-scoped DB is shared by the whole pytest process and
+    # pytest-randomly shuffles order, so rows committed by an earlier test
+    # that never cleaned up leak into these tests (CI #8304: a leaked due
+    # delivery made process_due_once() return 1 where 0 was asserted, and a
+    # leaked users row id=1 made the four f44 tests fail with UNIQUE
+    # constraint failed: users.id; reproduced exactly by committing such
+    # rows before the tests). Every db_session test here is exposed the
+    # same way (fixed analyst_id=1, fixed channel/message/idempotency keys,
+    # global due scan, per-recommendation notice dedupe), so all of them
+    # start from an empty DB. The deletes live inside the test transaction:
+    # the conftest rollback remains the teardown cleaning.
+    for table in reversed(Base.metadata.sorted_tables):
+        db_session.execute(table.delete())
+    db_session.flush()
+    db_session.expire_all()
+    yield db_session
 
 
 def _rec(session, shadow=False):
