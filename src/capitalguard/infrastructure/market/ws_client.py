@@ -1050,11 +1050,11 @@ class BinanceWSClient:
                 self._reconnect_attempts += 1
                 delay = self._reconnect_delay(self._reconnect_attempts)
                 self._record_ws_error(e, phase=phase)
+                close_code = self._error_facts(e).get("close_code")
                 log.warning(
                     "BinanceWSClient: connection dropped (%s, phase=%s, "
                     "close_code=%s, attempt=%d). Reconnecting in %.1fs...",
-                    type(e).__name__, phase,
-                    self._error_facts(e).get("close_code"),
+                    type(e).__name__, phase, close_code,
                     self._reconnect_attempts, delay)
             except asyncio.CancelledError:
                 log.info("BinanceWSClient: listen loop cancelled.")
@@ -1063,11 +1063,11 @@ class BinanceWSClient:
                 self._reconnect_attempts += 1
                 delay = self._reconnect_delay(self._reconnect_attempts)
                 self._record_ws_error(e, phase=phase)
+                close_code = self._error_facts(e).get("close_code")
                 log.error(
                     "BinanceWSClient: unexpected error (%s, phase=%s, "
                     "close_code=%s, attempt=%d). Restarting in %.1fs...",
-                    type(e).__name__, phase,
-                    self._error_facts(e).get("close_code"),
+                    type(e).__name__, phase, close_code,
                     self._reconnect_attempts, delay)
             finally:
                 self._connected = False
