@@ -124,11 +124,13 @@ def test_per_recommendation_view_carries_cached_values_and_evaluated_candle_and_
 def test_tick_finished_is_not_set_while_the_tick_is_still_being_dispatched():
     svc = _svc()
     svc._apply_new_index({KEY: [_trig(sl="1668.834")]})
-    gate = asyncio.Event()
+    # Close dispatch runs in a worker thread with its own loop now:
+    # an asyncio.Event set on this loop would never wake that waiter.
+    gate = threading.Event()
 
     class _Slow(_Life):
         async def close_recommendation_async(self, **kw):
-            await gate.wait()
+            await asyncio.to_thread(gate.wait)
 
     svc.lifecycle_service = _Slow()
 

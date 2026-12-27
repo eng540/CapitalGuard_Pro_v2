@@ -292,3 +292,190 @@ async def test_blocked_native_stuck_settlement_does_not_block_heartbeat():
         await asyncio.wait_for(evaluate, 5)
         beat.cancel()
         await asyncio.gather(beat, return_exceptions=True)
+
+
+# ── Shared state between worker threads and the alert loop (HOLD lift) ──
+# Ordinary evaluation runs in worker threads now. These tests pin the
+# shared-state contract, not only that a tick does not block the loop:
+# first-evaluation / entry-reference / mutated-keys are atomic across
+# threads, engine re-seed is ordered against evaluation and rebuild,
+# and per-symbol FIFO still holds while another symbol proceeds.
+
+async def test_eval_state_atomic_across_worker_threads():
+    svc = _svc(MagicMock())
+    n = 16
+    barrier = threading.Barrier(n)
+    firsts, refs = [], []
+
+    def probe(i):
+        barrier.wait(5)
+        firsts.append(svc._first_evaluation("recommendation", 7))
+        refs.append(svc._observed_reference(
+            "recommendation", 7, Decimal(100 + i)))
+        svc._mark_mutated({"asset": f"SYM{i}", "market": "Futures"})
+
+    threads = [threading.Thread(target=probe, args=(i,)) for i in range(n)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(5)
+    assert firsts.count(True) == 1, "exactly one first evaluation"
+    assert len(set(refs)) == 1, "one stored entry reference for all callers"
+    assert svc._mutated_keys == {f"SYM{i}:Futures" for i in range(n)}
+
+
+async def test_reseed_from_worker_thread_runs_on_bg_loop_and_completes():
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    engine = StrategyEngine(lifecycle_service=None)
+    svc = AlertService(MagicMock(), MagicMock(), MagicMock(), engine)
+    seeded_on = []
+    real_init = engine.initialize_state_for_recommendation
+
+    def recording_init(data):
+        seeded_on.append(threading.get_ident())
+        return real_init(data)
+
+    engine.initialize_state_for_recommendation = recording_init
+    svc.build_trigger_data_from_orm = lambda rec: {
+        "id": 7, "entry": Decimal("100"),
+        "entry_activation_price": Decimal("105"), "status": "ACTIVE",
+    }
+    bg_loop = asyncio.new_event_loop()
+    bg_thread = threading.Thread(target=bg_loop.run_forever, daemon=True)
+    bg_thread.start()
+    try:
+        svc._bg_loop = bg_loop
+        # Activation writer shape: a worker thread with its own loop.
+        await svc._run_off_loop(
+            lambda: _reseed_coro(svc))
+        assert seeded_on == [bg_thread.ident], (
+            "engine state write must be confined to the owning loop")
+        assert engine._state[7].highest == Decimal("105")
+    finally:
+        bg_loop.call_soon_threadsafe(bg_loop.stop)
+        bg_thread.join(5)
+        bg_loop.close()
+
+
+async def _reseed_coro(svc):
+    svc.reseed_engine_state_for_recommendation(SimpleNamespace(id=7))
+
+
+async def test_engine_state_concurrent_reseed_evaluate_rebuild():
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    engine = StrategyEngine(lifecycle_service=None)
+    rec = {"id": 7, "entry": Decimal("100"), "stop_loss": Decimal("90"),
+           "side": "LONG", "status": "ACTIVE", "profit_stop_active": True,
+           "profit_stop_mode": "TRAILING",
+           "profit_stop_trailing_value": Decimal("2"),
+           "profit_stop_trailing_unit": "percentage"}
+    errors = []
+
+    def reseed():
+        try:
+            for i in range(200):
+                engine.initialize_state_for_recommendation(
+                    {**rec, "entry_activation_price": Decimal(100 + i % 5)})
+        except Exception as exc:  # noqa: BLE001 - collected and asserted
+            errors.append(exc)
+
+    def rebuild():
+        try:
+            for _ in range(200):
+                with engine.locked_state():
+                    engine.clear_all_states()
+                    engine.initialize_state_for_recommendation(rec)
+                engine.snapshot_item(7)
+                engine.serialize_state()
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    async def evaluate_many():
+        for _ in range(200):
+            await engine.evaluate_batch(
+                [rec], {"high": "110", "low": "109", "close": "110", "ts": 1})
+
+    threads = [threading.Thread(target=reseed),
+               threading.Thread(target=rebuild)]
+    for t in threads:
+        t.start()
+    await evaluate_many()
+    for t in threads:
+        t.join(10)
+    assert errors == []
+    # After all writers join, a final re-seed is the state that stands.
+    engine.initialize_state_for_recommendation(
+        {**rec, "entry_activation_price": Decimal("105")})
+    assert engine._state[7].highest == Decimal("105")
+
+
+async def test_same_symbol_fifo_while_other_symbol_proceeds():
+    # Tick 1 for BTC blocks inside its lifecycle writer; tick 2 for BTC
+    # must not start evaluation until tick 1 completes (per-symbol FIFO),
+    # while an ETH tick proceeds meanwhile.
+    order = []
+    started = threading.Event()
+    release = threading.Event()
+
+    class Lifecycle:
+        async def process_tp_hit_event(self, item_id, target_index, price, **kw):
+            order.append(("start", item_id))
+            if item_id == 7:
+                started.set()
+                assert release.wait(5), "test release never came"
+            order.append(("end", item_id))
+            return True
+
+    svc = _svc(Lifecycle())
+    svc.active_triggers = {
+        "BTCUSDT:Futures": [{
+            "id": 7, "item_type": "recommendation", "asset": "BTCUSDT",
+            "market": "Futures", "status": RecommendationStatusEnum.ACTIVE,
+            "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("90"),
+            "targets": [{"price": Decimal("110"), "close_percent": 50}],
+            "processed_events": set(), "native_order_kind": None, "user_id": 1,
+        }],
+        "ETHUSDT:Futures": [{
+            "id": 8, "item_type": "recommendation", "asset": "ETHUSDT",
+            "market": "Futures", "status": RecommendationStatusEnum.ACTIVE,
+            "side": "LONG", "entry": Decimal("100"), "stop_loss": Decimal("90"),
+            "targets": [{"price": Decimal("110"), "close_percent": 50}],
+            "processed_events": set(), "native_order_kind": None, "user_id": 1,
+        }],
+    }
+    svc.price_queue = asyncio.Queue()
+    router = asyncio.create_task(svc._route_ticks())
+    try:
+        tick = {"symbol": "BTCUSDT", "market": "Futures",
+                "low": "109", "high": "111", "close": "110"}
+        await svc.price_queue.put(tick)
+        for _ in range(200):
+            if started.is_set():
+                break
+            await asyncio.sleep(0.01)
+        assert started.is_set()
+        await svc.price_queue.put(dict(tick))  # second BTC tick, queued
+        await svc.price_queue.put({"symbol": "ETHUSDT", "market": "Futures",
+                                   "low": "109", "high": "111", "close": "110"})
+        await asyncio.wait_for(svc.price_queue.join(), 2)
+        eth_queue = svc._symbol_queues.get("ETHUSDT:Futures")
+        if eth_queue is not None:
+            await asyncio.wait_for(eth_queue.join(), 2)
+        await asyncio.sleep(0.2)
+        # ETH completed; second BTC evaluation has not started.
+        assert order == [("start", 7), ("start", 8), ("end", 8)], order
+        release.set()
+        btc_queue = svc._symbol_queues.get("BTCUSDT:Futures")
+        if btc_queue is not None:
+            await asyncio.wait_for(btc_queue.join(), 5)
+        assert order == [("start", 7), ("start", 8), ("end", 8),
+                         ("end", 7), ("start", 7), ("end", 7)], order
+    finally:
+        release.set()
+        router.cancel()
+        for task in list(svc._symbol_workers.values()):
+            task.cancel()
+        await asyncio.gather(router, *svc._symbol_workers.values(),
+                             return_exceptions=True)

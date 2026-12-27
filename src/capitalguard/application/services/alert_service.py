@@ -305,6 +305,14 @@ class AlertService:
         # between commit/schedule and read start for idle classification below.
         self._rebuild_pending: int = 0
         self._mutated_keys: set = set()  # symbol keys whose lifecycle changed in the current tick (inline index refresh)
+        # Ordinary/user-trade evaluation now runs in worker threads (one
+        # per symbol, concurrently), while index refresh and strategy
+        # evaluation stay on the alert loop. Every piece of evaluation
+        # state shared between those threads is guarded by this lock;
+        # it is only held for set/dict operations, never across DB work.
+        self._eval_state_lock = threading.Lock()
+        self._first_eval_done: set = set()
+        self._entry_references: Dict[Any, Any] = {}
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -2166,6 +2174,17 @@ class AlertService:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         queue.task_done()
 
+    # Guards lazy creation of the eval-state lock for instances built
+    # without __init__ (tests); production instances create it in __init__.
+    _eval_state_init_lock = threading.Lock()
+
+    def _eval_lock(self) -> threading.Lock:
+        lock = self.__dict__.get("_eval_state_lock")
+        if lock is None:
+            with AlertService._eval_state_init_lock:
+                lock = self.__dict__.setdefault("_eval_state_lock", threading.Lock())
+        return lock
+
     def note_committed_mutation(self, asset: Any, market: Any) -> None:
         """Called by the lifecycle right after a COMMIT. Inside a worker tick it records the symbol key, so the worker
         refreshes the index even if a later step of the handler (card update, notification) raises. Never raises.
@@ -2173,7 +2192,8 @@ class AlertService:
         try:
             bag = _TICK_COMMITS.get()
             if bag is not None:
-                bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{index_market(market)}")
+                with self._eval_lock():
+                    bag.add(f"{str(getattr(asset, 'value', asset)).upper()}:{index_market(market)}")
         except Exception as _e:
             log.error("note_committed_mutation failed (%s)", type(_e).__name__)
 
@@ -2182,7 +2202,8 @@ class AlertService:
         symbol key so the worker refreshes the index before it evaluates the next queued tick."""
         try:
             key = f"{str(trigger.get('asset')).upper()}:{index_market(trigger.get('market', 'Futures'))}"
-            self._mutated_keys.add(key)
+            with self._eval_lock():
+                self.__dict__.setdefault("_mutated_keys", set()).add(key)
         except Exception as _e:
             log.error("mark_mutated failed (%s)", type(_e).__name__)
 
@@ -2192,12 +2213,17 @@ class AlertService:
         for this symbol before the worker takes the next tick. Single attempt: on failure the scheduled retrying rebuild and
         the periodic sync stay the fallbacks. Other symbols' workers are not blocked."""
         bag = _TICK_COMMITS.get()
-        committed = bool(bag) and key in bag
-        if bag is not None:
-            bag.discard(key)
-        if key not in self._mutated_keys and not committed:
-            return
-        self._mutated_keys.discard(key)
+        # Check-and-discard atomically against worker threads still
+        # marking other symbols (and, for a late mark of this symbol,
+        # the scheduled rebuild remains the fallback, as before).
+        with self._eval_lock():
+            committed = bool(bag) and key in bag
+            if bag is not None:
+                bag.discard(key)
+            mutated = self.__dict__.setdefault("_mutated_keys", set())
+            if key not in mutated and not committed:
+                return
+            mutated.discard(key)
         try:
             await self.build_triggers_index_preserving_state()
         except Exception as _e:
@@ -2469,15 +2495,56 @@ class AlertService:
 
         The state may have been seeded while the recommendation was PENDING, before the
         activation price was known. H2: the basis for highest/lowest after activation is the
-        recorded activation price, not the raw entry."""
+        recorded activation price, not the raw entry.
+
+        Activation now runs in a worker thread, while strategy evaluation
+        and index rebuilds mutate engine state on the alert loop. The
+        trigger data is built here (it reads the caller's ORM session,
+        which belongs to this thread); only the engine-state write hops
+        to the owning loop and is awaited, so the re-seed is ordered
+        against evaluation/rebuild and cannot be lost between a rebuild's
+        clear and re-seed. The hop waits only for in-memory work on the
+        loop, never for DB. With no running background loop (startup,
+        tests) or already on it, the write is inline under the engine's
+        own thread lock."""
         try:
             data = self.build_trigger_data_from_orm(rec)
-            if data:
-                self.strategy_engine.initialize_state_for_recommendation(data)
+            if not data:
+                return
+            bg_loop = getattr(self, "_bg_loop", None)
+            if bg_loop is not None and bg_loop.is_running():
+                try:
+                    current = asyncio.get_running_loop()
+                except RuntimeError:
+                    current = None
+                if current is not bg_loop:
+                    async def _reseed_on_loop():
+                        self.strategy_engine.initialize_state_for_recommendation(data)
+                    asyncio.run_coroutine_threadsafe(_reseed_on_loop(), bg_loop).result()
+                    return
+            self.strategy_engine.initialize_state_for_recommendation(data)
         except Exception as _e:
             log.error("reseed_engine_state_for_recommendation failed for rec %s (%s)", getattr(rec, "id", None), type(_e).__name__)
 
     async def add_trigger_data(self, item_data: Dict[str, Any], *, required: bool = False) -> None:
+        # Same ownership rule as remove_single_trigger: the index and
+        # engine state are mutated on the background loop, and
+        # _triggers_lock belongs to it. Creation callers run on the main
+        # loop; hop and still await completion (required errors keep
+        # propagating to the caller).
+        bg_loop = getattr(self, "_bg_loop", None)
+        if bg_loop is not None and bg_loop.is_running() and item_data:
+            try:
+                current = asyncio.get_running_loop()
+            except RuntimeError:
+                current = None
+            if current is not bg_loop:
+                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                    AlertService._add_trigger_data_on_loop(self, item_data, required=required), bg_loop))
+                return
+        await AlertService._add_trigger_data_on_loop(self, item_data, required=required)
+
+    async def _add_trigger_data_on_loop(self, item_data: Dict[str, Any], *, required: bool = False) -> None:
         if not item_data:
             if required:
                 raise ValueError("Missing native trigger data")
@@ -2877,36 +2944,44 @@ class AlertService:
         if preserve_engine_state:
             # Inline per-tick refresh: keep the running engine state (highest/lowest, profit zone, trailing stop) of items
             # that are still indexed; initialise only new items; drop only items that left the index.
-            _state = getattr(self.strategy_engine, "_state", None)
-            if isinstance(_state, dict):
-                live = {t.get("id") for v in new_index.values() for t in v
-                        if t.get("item_type") in {"recommendation", "user_trade"}}
-                for gone in [i for i in list(_state) if i not in live]:
+            # One engine-lock hold across prune + seed, and no direct
+            # _state reads: a worker-thread re-seed cannot land between
+            # the membership check and the seed and be lost/overwritten.
+            live = {t.get("id") for v in new_index.values() for t in v
+                    if t.get("item_type") in {"recommendation", "user_trade"}}
+            with self.strategy_engine.locked_state():
+                seeded = self.strategy_engine.state_ids()
+                for gone in [i for i in seeded if i not in live]:
                     self.strategy_engine.clear_state(gone)
                 for triggers in new_index.values():
                     for t in triggers:
-                        if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in _state:
+                        if t.get("item_type") in {"recommendation", "user_trade"} and t.get("id") not in seeded:
                             self.strategy_engine.initialize_state_for_recommendation(t)
-                return
+                            seeded.add(t.get("id"))
+            return
         # A full refresh may use a snapshot read before a concurrent stop edit,
         # or see this worker's own commit before its fence has advanced. Neither
         # snapshot retires the fence. Keep the memory private to recovery; the
         # worker checks the committed version before the next live evaluation,
         # and the existing writers lock/check it again before effects.
-        restored = {rec_id: self.strategy_engine.snapshot_item(rec_id) for rec_id in self._trailing_restore_active}
-        self.strategy_engine.clear_all_states()
-        recovered = set()
-        for triggers in new_index.values():
-            for t in triggers:
-                if t.get("item_type") in {"recommendation", "user_trade"}:
-                    if restored.get(t.get('id')) is not None and self._is_scalar_trailing(t):
-                        recovered.add(t['id'])
-                    else:
-                        self.strategy_engine.initialize_state_for_recommendation(t)
-        # Recommendation and user-trade ids are separate DB namespaces. A later
-        # seed from a user trade must not replace the recovered recommendation.
-        for rec_id in recovered:
-            self.strategy_engine.restore_item(rec_id, restored[rec_id])
+        # One engine-lock hold across snapshot + clear + re-seed +
+        # restore: a worker-thread re-seed lands wholly before or wholly
+        # after the rebuild, never between clear and re-seed.
+        with self.strategy_engine.locked_state():
+            restored = {rec_id: self.strategy_engine.snapshot_item(rec_id) for rec_id in self._trailing_restore_active}
+            self.strategy_engine.clear_all_states()
+            recovered = set()
+            for triggers in new_index.values():
+                for t in triggers:
+                    if t.get("item_type") in {"recommendation", "user_trade"}:
+                        if restored.get(t.get('id')) is not None and self._is_scalar_trailing(t):
+                            recovered.add(t['id'])
+                        else:
+                            self.strategy_engine.initialize_state_for_recommendation(t)
+            # Recommendation and user-trade ids are separate DB namespaces. A later
+            # seed from a user trade must not replace the recovered recommendation.
+            for rec_id in recovered:
+                self.strategy_engine.restore_item(rec_id, restored[rec_id])
 
     async def _run_index_sync(self, interval_seconds: int = 600) -> None:
         """شبكة أمان — كل 10 دقائق فقط."""
@@ -2950,27 +3025,35 @@ class AlertService:
         return None
 
     def _first_evaluation(self, item_type: str, item_id: Any) -> bool:
-        """True the first time this process evaluates a trigger (after a restart a late activation is flagged)."""
-        done = self.__dict__.setdefault("_first_eval_done", set())
+        """True the first time this process evaluates a trigger (after a restart a late activation is flagged).
+
+        Worker threads for different symbols evaluate concurrently now:
+        check-and-add is atomic under the eval-state lock, so exactly one
+        caller ever sees True for an item."""
         key = (item_type, item_id)
-        if key in done:
-            return False
-        done.add(key)
-        return True
+        with self._eval_lock():
+            done = self.__dict__.setdefault("_first_eval_done", set())
+            if key in done:
+                return False
+            done.add(key)
+            return True
 
     def _observed_reference(self, item_type, item_id, price):
         """First live price observed for a pending item becomes its approach
         reference: a wrong-side LIMIT then activates only when price travels
         back to the entry, never on a tick merely beyond it. Later ticks keep
         the original reference (the side price approached from)."""
-        refs = self.__dict__.setdefault("_entry_references", {})
+        # First-write-wins must be atomic across worker threads: every
+        # concurrent caller returns the one stored reference.
         key = (item_type, item_id)
-        if key not in refs and price is not None:
-            try:
-                refs[key] = Decimal(str(price))
-            except (InvalidOperation, ValueError) as _exc:
-                _log_swallowed(log, "alert_service:observed_reference", _exc, level=logging.DEBUG)
-        return refs.get(key)
+        with self._eval_lock():
+            refs = self.__dict__.setdefault("_entry_references", {})
+            if key not in refs and price is not None:
+                try:
+                    refs[key] = Decimal(str(price))
+                except (InvalidOperation, ValueError) as _exc:
+                    _log_swallowed(log, "alert_service:observed_reference", _exc, level=logging.DEBUG)
+            return refs.get(key)
 
     @staticmethod
     def _paper_stop_fill(side: Optional[str], stop: Any, observed: Optional[Decimal]) -> Any:
@@ -3186,12 +3269,20 @@ class AlertService:
                         evidence = (await owner.recover_slice(item_id, revision) if runtime_plan
                                     else await owner.recover(item_id, revision))
                         if runtime_plan and evidence is None:
-                            # Pure DB segment: worker thread, never this loop;
-                            # the watermark is adopted below, after commit.
+                            # Capture the live fence HERE, on the loop that
+                            # owns the evidence owner's point dict (the
+                            # streamer mutates it on this loop); the worker
+                            # thread must not read it concurrently. The DB
+                            # segment then runs off-loop with the captured
+                            # point; the watermark is adopted below, after
+                            # commit.
+                            _live_fence = getattr(owner, "live_fence", None)
+                            fence_point = _live_fence() if callable(_live_fence) else None
                             def _bind_fence():
                                 with session_scope() as session:
                                     return self.lifecycle_service.bind_live_plan_fence(
-                                        session, item_id, revision, owner)
+                                        session, item_id, revision, owner,
+                                        fence_point=fence_point)
                             binding = await asyncio.to_thread(_bind_fence)
                             if binding is not None:  # Only adopt the watermark after the transaction commits.
                                 owner.adopt_live_fence(item_id, revision, *binding)

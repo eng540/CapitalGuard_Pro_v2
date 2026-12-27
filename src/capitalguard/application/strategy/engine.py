@@ -21,6 +21,8 @@ from __future__ import annotations
 
 import asyncio
 import logging
+import threading
+from contextlib import contextmanager
 import time
 import json
 from capitalguard.domain.scalar_crossing import ScalarCrossing
@@ -115,7 +117,12 @@ class StrategyEngine:
     """
     StrategyEngine (v4):
     - Pure evaluator: returns Actions and does not perform side-effects.
-    - Thread-safe for asyncio usage via per-rec asyncio.Lock.
+    - Per-rec asyncio.Lock serializes evaluations on the owning loop;
+      a thread RLock guards every _state/_locks/_hooks access, because
+      lifecycle writers now run in worker threads and may re-seed state
+      while the alert loop evaluates or rebuilds the index. The thread
+      lock is only ever held for in-memory state work (never DB/IO), so
+      it cannot re-block the alert loop behind a database wait.
     """
 
     def __init__(
@@ -137,6 +144,7 @@ class StrategyEngine:
         self._state: Dict[int, _EngineStateItem] = {}
         self._locks: Dict[int, asyncio.Lock] = {}
         self._hooks: Dict[str, List[Callable[..., Any]]] = {}
+        self._state_lock = threading.RLock()
         self.storage = storage
         self.metrics = metrics
         self.config = config or {}
@@ -146,13 +154,14 @@ class StrategyEngine:
     # --- Hook management ---
     def register_hook(self, name: str, fn: Callable[..., Any]) -> None:
         """Register callback hooks: 'on_action_generated', 'on_state_changed'"""
-        if name not in self._hooks:
-            self._hooks[name] = []
-        self._hooks[name].append(fn)
+        with self._state_lock:
+            self._hooks.setdefault(name, []).append(fn)
         logger.debug("Registered hook %s -> %s", name, fn)
 
     def _emit_hook(self, name: str, *args, **kwargs):
-        for fn in self._hooks.get(name, []):
+        with self._state_lock:
+            hooks = list(self._hooks.get(name, []))
+        for fn in hooks:
             try:
                 fn(*args, **kwargs)
             except Exception as e:
@@ -160,39 +169,61 @@ class StrategyEngine:
 
     # --- Lock helpers ---
     def _get_lock(self, rec_id: int) -> asyncio.Lock:
-        if rec_id not in self._locks:
-            self._locks[rec_id] = asyncio.Lock()
-        return self._locks[rec_id]
+        with self._state_lock:
+            if rec_id not in self._locks:
+                self._locks[rec_id] = asyncio.Lock()
+            return self._locks[rec_id]
+
+    @contextmanager
+    def locked_state(self):
+        """Hold the state thread lock across a composite rebuild.
+
+        Index rebuilds clear/prune then re-seed many items; without one
+        hold, a worker-thread re-seed landing between the clear and the
+        re-seed would be silently lost. Re-entrant: the public state
+        operations below take the same RLock.
+        """
+        with self._state_lock:
+            yield
+
+    def state_ids(self) -> set:
+        with self._state_lock:
+            return set(self._state)
 
     # --- State serialization ---
     def serialize_state(self) -> Dict[str, Any]:
         """Return a JSON-serializable dict representing the engine state."""
-        return {
-            "engine_version": self.engine_version,
-            "items": {str(rec_id): item.to_serializable() for rec_id, item in self._state.items()}
-        }
+        with self._state_lock:
+            return {
+                "engine_version": self.engine_version,
+                "items": {str(rec_id): item.to_serializable() for rec_id, item in self._state.items()}
+            }
 
     def snapshot_item(self, rec_id: int) -> Optional[Dict[str, Any]]:
-        item = self._state.get(rec_id)
-        return item.to_serializable() if item is not None else None
+        with self._state_lock:
+            item = self._state.get(rec_id)
+            return item.to_serializable() if item is not None else None
 
     def restore_item(self, rec_id: int, snapshot: Dict[str, Any]) -> None:
         item = _EngineStateItem.from_serializable(snapshot)
         if item.rec_id != rec_id:
             raise ValueError('strategy checkpoint identity mismatch')
-        self._state[rec_id] = item
+        with self._state_lock:
+            self._state[rec_id] = item
 
     def restore_state(self, blob: Dict[str, Any]) -> None:
         """Restore engine state from serialized blob (as returned by serialize_state)."""
         items = blob.get("items", {})
-        self._state.clear()
-        for rec_id_str, item_data in items.items():
-            try:
-                obj = _EngineStateItem.from_serializable(item_data)
-                self._state[int(rec_id_str)] = obj
-            except Exception as _e:
-                logger.error("Failed to restore state for rec %s (%s)", rec_id_str, type(_e).__name__)
-        logger.info("State restored: %d items", len(self._state))
+        with self._state_lock:
+            self._state.clear()
+            for rec_id_str, item_data in items.items():
+                try:
+                    obj = _EngineStateItem.from_serializable(item_data)
+                    self._state[int(rec_id_str)] = obj
+                except Exception as _e:
+                    logger.error("Failed to restore state for rec %s (%s)", rec_id_str, type(_e).__name__)
+            count = len(self._state)
+        logger.info("State restored: %d items", count)
 
     async def persist_state(self, key: str) -> None:
         """Persist current serialized state via storage if provided."""
@@ -226,32 +257,41 @@ class StrategyEngine:
         eff = effective_entry(rec_dict)
         entry = eff if eff is not None else rec_dict.get("entry", "0")
         ts = rec_dict.get("created_at") or int(time.time())
-        self._state[rec_id] = _EngineStateItem(rec_id, Decimal(str(entry)), ts=ts)
+        item = _EngineStateItem(rec_id, Decimal(str(entry)), ts=ts)
+        with self._state_lock:
+            self._state[rec_id] = item
+            snapshot = item.to_serializable()
         logger.debug("Initialized state for rec #%d", rec_id)
-        self._emit_hook("on_state_changed", rec_id, self._state[rec_id].to_serializable())
+        self._emit_hook("on_state_changed", rec_id, snapshot)
 
     def clear_state(self, rec_id: int) -> None:
-        if rec_id in self._state:
-            self._state.pop(rec_id, None)
+        with self._state_lock:
+            existed = self._state.pop(rec_id, None) is not None
+        if existed:
             logger.debug("Cleared state for rec #%d", rec_id)
             self._emit_hook("on_state_changed", rec_id, None)
 
     def clear_all_states(self) -> None:
-        self._state.clear()
+        with self._state_lock:
+            self._state.clear()
         logger.debug("Cleared all engine states")
         self._emit_hook("on_state_changed", None, None)
 
     def rebuild_index(self, recs: Iterable[Dict[str, Any]]) -> None:
         """Rebuilds internal state from an iterable of recommendation dicts."""
-        self._state.clear()
-        for rec in recs:
-            try:
-                status = _status_text(rec.get("status"))
-                if status in {"ACTIVE", "ACTIVATED"}:
-                    self.initialize_state_for_recommendation(rec)
-            except Exception as _e:
-                logger.error("Failed to initialize state for rec in rebuild: %s (%s)", rec.get("id"), type(_e).__name__)
-        logger.info("Rebuild index completed. states=%d", len(self._state))
+        # One hold across clear + re-seed: a concurrent worker re-seed
+        # either lands wholly before or wholly after the rebuild.
+        with self._state_lock:
+            self._state.clear()
+            for rec in recs:
+                try:
+                    status = _status_text(rec.get("status"))
+                    if status in {"ACTIVE", "ACTIVATED"}:
+                        self.initialize_state_for_recommendation(rec)
+                except Exception as _e:
+                    logger.error("Failed to initialize state for rec in rebuild: %s (%s)", rec.get("id"), type(_e).__name__)
+            count = len(self._state)
+        logger.info("Rebuild index completed. states=%d", count)
 
     # --- Evaluation API ---
     async def evaluate_batch(self, recs: Iterable[Dict[str, Any]], tick: Dict[str, Any]) -> List[Action]:
@@ -277,7 +317,11 @@ class StrategyEngine:
             # Use per-rec lock to prevent races when evaluate_batch is used concurrently
             lock = self._get_lock(rec_id)
             async with lock:
-                new_actions = self._evaluate_single_locked(rec, high, low, close, ts)
+                # Pure in-memory evaluation; the thread lock makes the
+                # state-item mutation atomic against a worker-thread
+                # re-seed/clear of the same item.
+                with self._state_lock:
+                    new_actions = self._evaluate_single_locked(rec, high, low, close, ts)
                 if new_actions:
                     actions.extend(new_actions)
                     for act in new_actions:
@@ -302,7 +346,8 @@ class StrategyEngine:
         close = Decimal(str(tick.get("close", "0")))
         ts = int(tick.get("ts", int(time.time())))
         async with lock:
-            actions = self._evaluate_single_locked(rec, high, low, close, ts)
+            with self._state_lock:
+                actions = self._evaluate_single_locked(rec, high, low, close, ts)
             for act in actions:
                 self._emit_hook("on_action_generated", act)
                 if self.metrics:

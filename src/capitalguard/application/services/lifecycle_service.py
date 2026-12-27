@@ -321,6 +321,9 @@ def _expected_plan_weighted(data, entry_basis, side, exits, funded_share):
     return expected
 
 
+_FENCE_NOT_CAPTURED = object()  # bind_live_plan_fence: read owner.live_fence() here (legacy inline callers)
+
+
 class LifecycleService:
     def __init__(
         self,
@@ -4090,7 +4093,7 @@ class LifecycleService:
                              'supersede_scope': f'analyst:{rec.id}'})
         return True
 
-    def bind_live_plan_fence(self, session, item_id, revision, owner):
+    def bind_live_plan_fence(self, session, item_id, revision, owner, fence_point=_FENCE_NOT_CAPTURED):
         """Cut on the authenticated venue sequence after the source observed a committed approval."""
         from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
         from capitalguard.domain.entry_plan import EntryPlan
@@ -4117,7 +4120,10 @@ class LifecycleService:
         if not any(ev.event_type == 'CREATED_PENDING' and (ev.event_data or {}).get('revision') == revision
                    and (ev.event_data or {}).get('reviewed_entry_plan') is True for ev in (rec.events or [])):
             return None
-        point = owner.live_fence()
+        # The alert path captures the point on the loop that owns the
+        # evidence owner's dict before offloading this DB segment to a
+        # worker thread; only legacy inline callers read it here.
+        point = owner.live_fence() if fence_point is _FENCE_NOT_CAPTURED else fence_point
         if point is None:
             return None
         from datetime import timedelta

@@ -45,14 +45,35 @@ def _is_postgres(session: Session) -> bool:
         return False
 
 
-def _short_lock_wait(session: Session) -> None:
-    if _is_postgres(session):
-        session.execute(text(f"SET LOCAL lock_timeout = {int(SHADOW_LOCK_WAIT_MS)}"))
+_LOCK_TIMEOUT_VALUE = re.compile(r"^\d+(?:ms|s|min|h|d)?$")
 
 
-def _restore_lock_wait(session: Session) -> None:
-    if _is_postgres(session):
-        session.execute(text("RESET lock_timeout"))
+def _short_lock_wait(session: Session) -> str | None:
+    """Narrow lock_timeout for the shadow-row wait; return the previous
+    transaction-local value so it can be restored exactly.
+
+    RESET lock_timeout would restore the session DEFAULT (0 = no limit),
+    silently discarding the bounded lock_timeout the transaction began
+    with (10s) and letting a later lock wait run to statement_timeout."""
+    if not _is_postgres(session):
+        return None
+    previous = session.execute(text("SHOW lock_timeout")).scalar()
+    session.execute(text(f"SET LOCAL lock_timeout = {int(SHADOW_LOCK_WAIT_MS)}"))
+    return str(previous) if previous is not None else None
+
+
+def _restore_lock_wait(session: Session, previous: str | None = None) -> None:
+    if not _is_postgres(session):
+        return
+    if previous is not None and _LOCK_TIMEOUT_VALUE.match(previous.strip()):
+        session.execute(text(f"SET LOCAL lock_timeout = '{previous.strip()}'"))
+    else:
+        # Previous value unprovable (SHOW returned nothing usable):
+        # restore the bounded transaction default this codebase sets at
+        # transaction begin, never RESET to the unlimited default.
+        from capitalguard.infrastructure.db.base import LOCK_TIMEOUT_MS
+
+        session.execute(text(f"SET LOCAL lock_timeout = {int(LOCK_TIMEOUT_MS)}"))
 
 @dataclass(frozen=True)
 class DiscoveredSource:
@@ -121,7 +142,13 @@ class FrictionlessIngestionService:
         # loop with this synchronous session: a second forward waiting for the row lock that the first (suspended on an
         # await, transaction still open) holds would freeze the whole loop forever. Wait at most a few seconds, then fail
         # (the handler's retry path runs it again) instead of blocking the loop.
-        _short_lock_wait(session)
+        _previous_lock_wait = _short_lock_wait(session)
+        try:
+            return self._discover_shadow(session, channel_id, title, username, discovered_by_user_id)
+        finally:
+            _restore_lock_wait(session, _previous_lock_wait)
+
+    def _discover_shadow(self, session, channel_id, title, username, discovered_by_user_id):
         shadow = session.execute(
             select(HistoricalShadowChannel).where(
                 HistoricalShadowChannel.telegram_channel_id == channel_id
@@ -150,7 +177,6 @@ class FrictionlessIngestionService:
             shadow.last_seen_at = now
         shadow.sample_count = int(shadow.sample_count or 0) + 1
         session.flush()
-        _restore_lock_wait(session)
         return DiscoveredSource(
             channel_id,
             shadow.title or title,
