@@ -235,27 +235,56 @@ describe("Cloudflare Pages host", () => {
 describe("legacy public-record proxy guards", () => {
   const legacyEnv: PagesEnv = { ...env, CAPITALGUARD_WEB_LEGACY_ORIGIN: "https://legacy.fixture" };
 
-  it("forwards a normal page, preserves path+query, and strips set-cookie", async () => {
+  it("serves methodology natively on Pages, without legacy proxy or archive surface", async () => {
+    const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    for (const candidate of [env, legacyEnv]) {
+      const response = await pages(new Request(`${ORIGIN}/methodology?lang=ar`, {
+        headers: { cookie: "arbitrary=private" },
+      }), candidate);
+      const html = await response.text();
+      expect(response.status).toBe(200);
+      expect(response.headers.get("content-type")).toContain("text/html");
+      expect(response.headers.get("cache-control")).toContain("s-maxage=3600");
+      expect(response.headers.get("content-security-policy")).toContain("script-src 'none'");
+      expect(response.headers.get("set-cookie")).toBeNull();
+      expect(html).toContain('lang="ar" dir="rtl"');
+      expect(html).toContain("ما الذي يثبته السجل؟");
+      expect(html).toContain("لا يدخل في المقام أو في R");
+      expect(html).not.toContain("/archive");
+      expect(html).not.toContain("arbitrary=private");
+      expect(html).not.toContain("<script");
+    }
+    expect(send).not.toHaveBeenCalled();
+    const head = await pages(new Request(`${ORIGIN}/methodology`, { method: "HEAD" }), env);
+    expect(head.status).toBe(200);
+    expect(await head.text()).toBe("");
+    const post = await pages(new Request(`${ORIGIN}/methodology`, { method: "POST" }), env);
+    expect(post.status).toBe(405);
+    expect(post.headers.get("allow")).toBe("GET, HEAD");
+  });
+
+  it("forwards a normal legacy page, preserves path+query, and strips set-cookie", async () => {
     const seen: string[] = [];
     const send = (async (input: string | URL | Request) => {
       seen.push(String(input));
-      return new Response("<html>methodology</html>", {
+      return new Response("<html>privacy</html>", {
         headers: { "Content-Type": "text/html", "Set-Cookie": "session=secret" },
       });
     }) as typeof fetch;
     const pages = createPagesHandler(createWebResourceLimits(), send);
-    const response = await pages(new Request(`${ORIGIN}/methodology?lang=ar`), legacyEnv);
+    const response = await pages(new Request(`${ORIGIN}/privacy?lang=ar`), legacyEnv);
     expect(response.status).toBe(200);
-    expect(await response.text()).toContain("methodology");
+    expect(await response.text()).toContain("privacy");
     expect(response.headers.get("set-cookie")).toBeNull();
-    expect(seen).toEqual(["https://legacy.fixture/methodology?lang=ar"]);
+    expect(seen).toEqual(["https://legacy.fixture/privacy?lang=ar"]);
   });
 
   it("answers the neutral 404 without a legacy origin and never calls upstream", async () => {
     delete process.env.CAPITALGUARD_WEB_LEGACY_ORIGIN;
     const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
     const pages = createPagesHandler(createWebResourceLimits(), send);
-    const response = await pages(new Request(`${ORIGIN}/methodology`), env);
+    const response = await pages(new Request(`${ORIGIN}/archive/2026`), env);
     expect(response.status).toBe(404);
     expect(send).not.toHaveBeenCalled();
   });

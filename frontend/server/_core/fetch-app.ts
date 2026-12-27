@@ -10,6 +10,7 @@ import {
   webResourceLimits,
 } from "./resource-limits";
 import { isKnownSpaRoute, PERMISSIONS_POLICY, staticCacheControl, WEB_CONTENT_SECURITY_POLICY } from "./security-headers";
+import { METHODOLOGY_CSP, methodologyPageHtml } from "./methodology-page";
 
 /**
  * Cloudflare Pages (Workers fetch API) host for the same Web application
@@ -254,13 +255,31 @@ async function handleMiniApp(
   }
 }
 
-const LEGACY_PUBLIC_PATHS = [/^\/methodology$/, /^\/privacy$/, /^\/archive(\/.*)?$/, /^\/evidence\/.*$/];
+const LEGACY_PUBLIC_PATHS = [/^\/privacy$/, /^\/archive(\/.*)?$/, /^\/evidence\/.*$/];
 
-/** Public-record pages render from Web-host files/flags on the Express
- * host. Until those renderers are ported, Pages forwards them unchanged
- * to the still-running legacy Web origin when one is configured, so no
- * working page is lost in the move; without it they answer the same
- * neutral 404 the flag-off Express host gives. */
+/** The methodology page renders natively on Pages from the same source
+ * the Express host uses, without the deferred archive surface: no
+ * archive link, reference, or navigation entry is served here. */
+function handleMethodology(request: Request): Response {
+  const headers = {
+    "Content-Type": "text/html; charset=utf-8",
+    "Cache-Control": "public, max-age=300, s-maxage=3600",
+    "Content-Security-Policy": METHODOLOGY_CSP,
+    "Referrer-Policy": "no-referrer",
+    "X-Content-Type-Options": "nosniff",
+  };
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response(null, { status: 405, headers: { ...headers, Allow: "GET, HEAD", "Cache-Control": "no-store" } });
+  }
+  const html = methodologyPageHtml({ archive: false });
+  return new Response(request.method === "HEAD" ? null : html, { status: 200, headers });
+}
+
+/** The remaining public-record pages render from Web-host files/flags on
+ * the Express host. Until those renderers are ported, Pages forwards
+ * them unchanged to the still-running legacy Web origin when one is
+ * configured, so no working page is lost in the move; without it they
+ * answer the same neutral 404 the flag-off Express host gives. */
 async function handleLegacyPublic(
   request: Request, limits: WebResourceLimits, send: typeof fetch,
 ): Promise<Response> {
@@ -371,6 +390,8 @@ export function createPagesHandler(
       response = await handleTrpc(request, limits);
     } else if (pathname in MINI_APP_ROUTES) {
       response = await handleMiniApp(request, pathname, limits, send);
+    } else if (pathname === "/methodology") {
+      response = handleMethodology(request);
     } else if (LEGACY_PUBLIC_PATHS.some(pattern => pattern.test(pathname))) {
       response = await handleLegacyPublic(request, limits, send);
     } else {

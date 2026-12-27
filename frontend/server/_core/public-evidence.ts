@@ -4,8 +4,8 @@ import { open } from "node:fs/promises";
 import { isAbsolute, join } from "node:path";
 import type { Express, Request, Response } from "express";
 import { evidenceControlStyles, evidenceField, evidenceResult, evidenceSubmit } from "./public-evidence-controls";
+import { evidencePage, methodologyPageHtml } from "./methodology-page";
 
-const styles = `:root{color-scheme:dark;background:#071020;color:#ecf2fc;font:16px/1.75 system-ui,sans-serif}*{box-sizing:border-box}body{margin:0}a{color:#a8f1fd}a:focus-visible,button:focus-visible,input:focus-visible{outline:3px solid #a8f1fd;outline-offset:4px}header,main,footer{max-width:67rem;margin:auto;padding:1rem 1.25rem}header{display:flex;align-items:center;gap:1.5rem;flex-wrap:wrap;border-bottom:1px solid #2f3f56}header a:first-child{color:#fff;font-weight:700;text-decoration:none;letter-spacing:.04em}nav{display:flex;gap:1rem;flex-wrap:wrap}.hero{padding:3rem 0 2rem;max-width:49rem}.tag{color:#a8f1fd;font-weight:700}h1{font-size:clamp(2.1rem,6vw,4rem);line-height:1.18;margin:.25rem 0 1.1rem}h2{font-size:1.28rem;margin:.2rem 0 .7rem}.muted{color:#b6c6dd}.grid{display:grid;grid-template-columns:repeat(auto-fit,minmax(min(100%,16rem),1fr));gap:1rem}article,form,.status{background:#101d30;border:1px solid #324660;border-radius:1rem;padding:1.2rem}form{max-width:45rem}label{display:block;margin:.8rem 0 .4rem}input{display:block;width:100%;background:#071020;color:#ecf2fc;border:1px solid #70869f;border-radius:.45rem;padding:.65rem;font:inherit}button{padding:.65rem 1.15rem;margin-top:.95rem;background:#a8f1fd;border:0;border-radius:.55rem;color:#071020;font:inherit;font-weight:750;cursor:pointer}output{display:block;overflow-wrap:anywhere;margin-top:1rem}code,bdi{overflow-wrap:anywhere}footer{margin-top:2.5rem;color:#b6c6dd;border-top:1px solid #2f3f56}::selection{background:#a8f1fd;color:#071020}`;
 const verifier = `const form=document.querySelector('#verify');const out=document.querySelector('#result');
 const artifact=document.querySelector('#artifact');const reference=document.querySelector('#expected');
 let comparison=0;
@@ -25,14 +25,6 @@ out.replaceChildren(document.createTextNode(hash===expected?'مطابقة باي
 }catch{if(isCurrent())announce('unavailable','تعذّر حساب البصمة في هذا المتصفح. افتح الصفحة عبر HTTPS، أو احسب SHA-256 بأداة محلية مستقلة.');}});`;
 const verifierHash = createHash("sha256").update(verifier).digest("base64");
 
-const methodology = `<section class="hero"><p class="tag">منهجية القياس · CapitalGuard</p><h1>ما الذي يثبته السجل؟</h1><p class="muted">نوضح كيف نقرأ توصية منشورة وكيف نميّز نتيجة سوق عن إعلان المصدر أو قرار إداري. لا تحتاج إلى حساب لقراءة هذه الصفحة.</p></section>
-<section class="grid" aria-label="قواعد القياس">
-<article><h2>المصدر والسوق</h2><p>نسمي السوق ومصدر السعر في بطاقة القياس. تُقرأ صفقات <bdi>Binance Spot</bdi> و<bdi>Binance USD-M</bdi> على مسارين منفصلين؛ لا يحل سعر أحدهما محل الآخر، ولا يعامل سعر المؤشر أو سعر العلامة كآخر صفقة.</p></article>
-<article><h2>الوقت والدليل</h2><p>وقت صفقة السوق، ووقت حفظ الحدث، ووقت إشعاره أوقات مختلفة. قرب السعر ليس إصابة، والإصابة المرصودة لا تثبت تنفيذ أمر في حساب. إذا لم يُثبت العبور، نذكر أن دليله غير متاح.</p></article>
-<article><h2>المقام والاستبعادات</h2><p>نسبة الفوز تُعرض مع عدد الحالات المغلقة ذات النتيجة المقاسة وفي نافذتها. نسمي ما استُبعد وسببه، ونبقي الخسائر المؤهلة والتعادل في السجل. الإغلاق الإداري بلا نتيجة سوق لا يدخل في المقام أو في R.</p></article>
-<article><h2>الحصص والنتائج</h2><p>النتائج الجزئية تظهر بحصصها. يُوزن عائد السعر بالحصص المثبتة، ولا تُنسب نتيجة للباقي من دون دليل. العائد السعري ليس عائد رأس مال ولا يتضمن الرسوم أو تنفيذ صفقة ما لم يُذكر خلاف ذلك بدليل مستقل.</p></article>
-<article><h2>النطاق العام</h2><p>تُعرض المواد المأذون بنشرها فقط. غياب الدليل أو التغطية ليس صفراً، والملف الخاص لا يصبح عاماً لأنه يحمل معرّفاً.</p></article>
-<article><h2>بصمة الأرشيف</h2><p>تطابق البصمة يعني أن البايتات لم تتغير قياساً إلى المرجع المستقل الذي اخترته. لا يثبت وحده اكتمال السجل، أو صحة الادعاءات، أو زمن نشره.</p><a href="/archive/verify">افتح أداة التحقق</a></article></section>`;
 const methodologyArchive = (day?: string, hash?: string) => `<section aria-labelledby="methodology-archive" class="status" style="margin-top:1rem"><h2 id="methodology-archive">مرجع بصمة الأرشيف المنشور</h2>${day && hash
   ? `<p>يوم الأرشيف: <bdi>${day}</bdi> (UTC). بصمة <bdi>SHA-256</bdi> من سجل النشر المنفصل عن الملف: <bdi dir="ltr" style="display:block;margin-top:.45rem;text-align:left;font: .8rem/1.5 monospace;word-break:break-all">${hash}</bdi></p><p>اللقطة غير موقّعة وغير مثبتة خارجياً. تطابق البصمة يثبت مطابقة بايتات الملف لهذا المرجع فقط.</p><a href="/archive/${day}">تفاصيل هذه اللقطة</a> · <a href="/archive/verify?day=${day}">تحقق محلياً من البصمة</a>`
   : `<p>غير متاح: لا يتوفر مرجع لقطة منشورة يمكن التحقق منه الآن. لا يدل ذلك على عينة فارغة أو نتيجة صفرية.</p><a href="/archive/verify">قارن ملفاً بمرجع مستقل</a>`}</section>`;
@@ -40,9 +32,6 @@ const archive = `<section class="hero"><p class="tag">الأرشيف · تحقق
 <form id="verify" class="cg-evidence-form">${evidenceField({id:"artifact",type:"file"}, "ملف الأرشيف (حتى 8 ميبيبايت)")}${evidenceField({id:"expected",type:"digest"}, "بصمة SHA-256 من المرجع المستقل")}${evidenceSubmit("قارن البصمة")}${evidenceResult()}</form>
 <noscript><p>إذا لم يكن JavaScript متاحاً، احسب بصمة الملف بأداة SHA-256 محلية وقارنها بالمرجع المستقل.</p></noscript>`;
 
-function page(title: string, description: string, content: string, script = "") {
-  return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="${description}"><title>${title} | CapitalGuard</title><style>${styles}${script ? evidenceControlStyles : ""}</style></head><body><header><a href="/">CapitalGuard</a><nav aria-label="دليل الأدلة"><a href="/methodology">المنهجية</a><a href="/archive/verify">تحقق البصمة</a></nav></header><main>${content}</main><footer>CapitalGuard · قياس الأدلة، لا تنفيذ صفقات.</footer>${script ? `<script>${script}</script>` : ""}</body></html>`;
-}
 
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const SHA256 = /^[a-f0-9]{64}$/;
@@ -105,11 +94,11 @@ function htmlResponse(res: Response, html: string, opts: {script?: boolean; publ
 
 function missingSnapshot(res: Response) {
   res.set({"X-Robots-Tag":"noindex", "Cache-Control":"no-store"}).status(404).type("html")
-    .send(page("لقطة غير متاحة", "لا توجد لقطة منشورة في المسار المطلوب.", '<section class="hero"><h1>هذه اللقطة غير متاحة</h1><p>لا تتوفر لقطة منشورة في هذا المسار.</p><a href="/archive/verify">تحقق من ملف لديك</a></section>'));
+    .send(evidencePage("لقطة غير متاحة", "لا توجد لقطة منشورة في المسار المطلوب.", '<section class="hero"><h1>هذه اللقطة غير متاحة</h1><p>لا تتوفر لقطة منشورة في هذا المسار.</p><a href="/archive/verify">تحقق من ملف لديك</a></section>'));
 }
 
 const referenceLinks = (day: string, hash: string) => `<p class="status">لقطة يوم <bdi>${day}</bdi> (UTC)، غير موقّعة وغير مثبتة خارجياً. <a href="/archive/${day}/snapshot.json">تنزيل الملف المعياري JSON</a><br>بصمة SHA-256 من سجل النشر المنفصل عن الملف: <bdi>${hash}</bdi></p>`;
-const verifyHtml = (body: string) => page("التحقق من بصمة الأرشيف", "تحقق محلي من بصمة ملف SHA-256 مقابل مرجع مستقل دون حساب أو رفع.", body, verifier);
+const verifyHtml = (body: string) => evidencePage("التحقق من بصمة الأرشيف", "تحقق محلي من بصمة ملف SHA-256 مقابل مرجع مستقل دون حساب أو رفع.", body, {script: verifier, extraStyles: evidenceControlStyles});
 
 // The archive is default-denied, with no live query or user session. Only frozen bytes individually
 // approved in a separate release record can be served, and the digest field is never read from them.
@@ -123,8 +112,8 @@ export function registerPublicEvidence(app: Express, env = process.env, privacyA
     const snapshot = latest ? await read(latest) : null;
     const reference = snapshot ? methodologyArchive(latest, snapshot.hash) : methodologyArchive();
     const privacy = privacyAvailable ? '<p><a href="/privacy">سياسة الخصوصية</a></p>' : "";
-    return htmlResponse(res, page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.",
-      methodology + reference + privacy), {published: !!latest});
+    return htmlResponse(res, methodologyPageHtml({archive: true, referenceHtml: reference, privacyHtml: privacy}),
+      {published: !!latest});
   });
   app.get('/archive/verify', async (req, res) => {
     const params = query(req);
@@ -153,7 +142,7 @@ export function registerPublicEvidence(app: Express, env = process.env, privacyA
         "Content-Disposition":`attachment; filename="capitalguard-archive-${day}.json"`})
         .type('application/json').status(200).send(snapshot.bytes);
     }
-    return htmlResponse(res, page(`أرشيف ${day}`, 'لقطة يومية غير موقّعة، دون ادعاء تثبيت خارجي.',
+    return htmlResponse(res, evidencePage(`أرشيف ${day}`, 'لقطة يومية غير موقّعة، دون ادعاء تثبيت خارجي.',
       `<section class="hero"><h1>لقطة الأرشيف اليومية</h1></section>${referenceLinks(day, snapshot.hash)}<p>يحدد البيان حدود نطاق النشر والمقام والاستبعادات. لا يثبت التطابق منشأً أو توقيعاً أو اكتمالاً خارج النطاق.</p><p><a href="/archive/verify?day=${day}">تحقق محلياً من الملف بعد تنزيله</a></p>`), {published:true});
   });
   app.use('/archive', (_req, res) => missingSnapshot(res));
