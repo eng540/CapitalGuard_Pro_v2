@@ -34,13 +34,33 @@ def _load_verifier():
 
 @pytest.fixture
 def ready_state(monkeypatch):
+    # A genuinely healthy feed, isolated from suite order: a bare MagicMock
+    # has no ticks and int(active_trigger_count()) == 1, so once the process
+    # outlives the feed-blind grace and an earlier /ready observation ages
+    # past its confirm window, /ready correctly answers 503 (fingerprint
+    # inside detail) and this test KeyErrors on the summary shape. That leak
+    # is pre-existing (identical on 77efaab9); pin the healthy state and the
+    # module clocks/caches instead of weakening the assertions.
+    from capitalguard.interfaces.api import main as api_main
+
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN", [None])
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN_SPOT", [None])
+    import time as _time
+
+    monkeypatch.setattr(api_main, "_AI_SERVICE_CACHE",
+                        {"status": "unconfigured", "at": _time.monotonic(), "running_since": None})
+    monkeypatch.delenv("AI_SERVICE_URL", raising=False)
     alert = MagicMock()
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = 1.0
     alert.degraded_symbols.return_value = []
-    alert.symbol_tick_ages.return_value = {}
+    alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 1.0, "BTCUSDT:Spot": 1.0}
     alert.scalar_spot_trigger_count.return_value = 0
     alert.other_spot_trigger_count.return_value = 0
+    alert.active_trigger_count.return_value = 0
+    alert.observe_feed_blind.return_value = {"blind": False, "first_seen": None}
+    alert.streamer.client.connected = True
+    alert.streamer.spot_client.connected = True
     for attr, value in {
         "ready": True,
         "ptb_app": MagicMock(),

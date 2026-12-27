@@ -44,6 +44,7 @@ Rules, in order of importance:
    stop_close: ONLY when the message says the stop works on a candle CLOSE ("daily close below", "close on the 4H", "إغلاق يومي", "مشروط بإغلاق 1D"), return {"value": "1d", "4h", "2h", "1h", "30m", "15m" (the timeframe written, as number+m/h/d), "evidence": the exact words, which must contain both the close word and the timeframe}. A plain stop price, with no close condition written, is {"value": null, "evidence": ""}. Never infer it.
 6. side: set side.source to STATED only if the message contains a direction word (long, short, buy, sell, بيع, شراء). Otherwise, when entries/stop/targets make the direction unambiguous, give it with source INFERRED_FROM_PRICES and leave evidence empty; else null with source NONE. A message with "Spot" and a stop below the entry is LONG; the word "Spot" alone is not a direction.
 7. market: SPOT or FUTURES only if the message says so (spot, futures, perp); otherwise null. Never guess it from the asset or leverage.
+7b. order_type: LIMIT, MARKET, STOP_MARKET or BREAKOUT only if the message names it (limit, market/at market/دخول فوري, stop market, breakout/اختراق), with its exact words as evidence; otherwise null. A priced entry alone is not a stated order type, and "spot"/"futures" alone is not one either.
 8. asset: the base symbol as the message writes it (e.g. "ONDO", "ETH"); add USDT as quote only if the message says the pair; otherwise return the symbol alone.
 9. leverage: {"value": the exact leverage text as written ("20x", "3/5x"), "evidence": the words}, else {"value": null, "evidence": ""}. Never compute it or choose an end of a range.
 10. message_kind (the unified types): SIGNAL (a trade plan to enter, complete or partial), ANALYSIS (commentary with no tradable plan, numbers or not), UPDATE (a change to an earlier trade), CLOSED_REPORT (a finished-trade report with no new usable plan), TEST, SHOWCASE, TARGET_HIT (a target-hit claim about an earlier trade, not a new plan).
@@ -56,7 +57,7 @@ Return exactly this JSON and nothing else:
  "stop_loss":{"value":"0.2902","evidence":"Stoploss - 0.2902"},
  "targets":[{"price":"0.343","price_to":null,"pct":40,"evidence":"TP1: 0.343 (4.0%) 📦40%"}],
  "stop_close":{"value":null,"evidence":""},
- "market":{"value":null,"evidence":""},"leverage":{"value":"5x","evidence":"Lev - 5x"},"unpriced_entries":false}
+ "market":{"value":null,"evidence":""},"order_type":{"value":null,"evidence":""},"leverage":{"value":"5x","evidence":"Lev - 5x"},"unpriced_entries":false}
 """
 
 

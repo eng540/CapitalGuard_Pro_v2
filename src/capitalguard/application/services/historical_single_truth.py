@@ -32,6 +32,7 @@ REASON_AR = {
     "SIDE_MISSING": "الاتجاه غير مذكور في الرسالة",
     "SIDE_INFERRED": "الاتجاه مستنتج من ترتيب الأسعار ولم يُذكر صراحة في الرسالة؛ غير قابل للتفعيل",
     "MARKET_NOT_STATED": "السوق (سبوت/فيوتشر) غير مذكور في الرسالة",
+    "ORDER_TYPE_NOT_STATED": "نوع الطلب غير مذكور في الرسالة",
     "GEOMETRY": "ترتيب الدخول والوقف والأهداف لا يطابق الاتجاه",
     "TARGET_ORDER": "ترتيب الأهداف غير متدرج",
     "DUPLICATE_ENTRY": "مستويا دخول بالسعر نفسه",
@@ -108,6 +109,8 @@ def _data(reading: S.Reading) -> dict[str, Any]:
                             "side_source": reading.side_source, "reading_source": "single_truth"}
     if reading.market:
         data["market"] = reading.market
+    if getattr(reading, "order_type", None):
+        data["order_type"] = reading.order_type
     if reading.leverage:
         data["leverage"] = reading.leverage
     _levels = entry_levels_from_entries(
@@ -140,6 +143,7 @@ def _reading_json(r: Optional[S.Reading]) -> Optional[dict]:
             "stop_loss": _plain_num(d.get("stop_loss")),
             "targets": [_plain_num(t["price"]) for t in d.get("targets", [])],
             "target_levels": [{"price": _plain_num(t["price"]), "price_to": _plain_num(t.get("price_to")), "pct": _plain_num(t.get("pct"))} for t in r.targets], "market": d.get("market"),
+            "order_type": d.get("order_type"),
             "entry_high": (_plain_num(r.entries[0]["price_to"]) if r.entries and r.entries[0].get("price_to") is not None else None),
             **({"entry_levels": d["entry_levels"]} if d.get("entry_levels") else {}),
             **({"entry_weights_conflicting": True} if d.get("entry_weights_conflicting") else {}),
@@ -258,7 +262,7 @@ def review_reasons_ar(record: Any) -> list:
     # stored field name itself is internal vocabulary and stays off the card.
     field_ar = {"asset": "الأصل", "side": "الاتجاه", "entry": "الدخول", "entry_high": "أعلى نطاق الدخول",
                 "stop_loss": "وقف الخسارة", "targets": "الأهداف", "leverage": "الرافعة", "market": "السوق",
-                "stop_close": "شرط الوقف"}
+                "order_type": "نوع الطلب", "stop_close": "شرط الوقف"}
     lines, seen = [], set()
     for r in record.get("reasons") or []:
         code, fld = str(r.get("code")), str(r.get("field"))

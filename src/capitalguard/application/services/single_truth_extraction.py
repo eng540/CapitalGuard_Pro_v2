@@ -92,6 +92,8 @@ class Reading:
     targets: list = field(default_factory=list)
     market: Optional[str] = None
     market_evidence: str = ""
+    order_type: Optional[str] = None  # LIMIT | MARKET | STOP_MARKET | BREAKOUT, only as the AI read it
+    order_type_evidence: str = ""
     leverage: Optional[int] = None
     leverage_raw: Optional[str] = None  # as written ("20x", "3/5x"); a range is never reduced to one end
     leverage_evidence: str = ""
@@ -238,6 +240,20 @@ def _parse_reading(reply: Any) -> Reading:
     market_value = str(market.get("value") or "").upper() or None
     if market_value not in (None, "SPOT", "FUTURES"):
         raise ValueError("market.value must be SPOT, FUTURES or null")
+    # order_type is the AI reading's own field (owner correction 2026-12-27):
+    # {value, evidence} like market, a bare string tolerated in form only.
+    _order_raw = reply.get("order_type")
+    if isinstance(_order_raw, dict):
+        order_value, order_evidence = _order_raw.get("value"), str(_order_raw.get("evidence") or "")
+    elif _order_raw in (None, ""):
+        order_value, order_evidence = None, ""
+    elif isinstance(_order_raw, str):
+        order_value, order_evidence = _order_raw, ""
+    else:
+        raise ValueError("order_type must be an object, a string or null")
+    order_value = re.sub(r"[ _-]+", "_", str(order_value or "").strip().upper()) or None
+    if order_value not in (None, "LIMIT", "MARKET", "STOP_MARKET", "BREAKOUT"):
+        raise ValueError("order_type.value must be LIMIT, MARKET, STOP_MARKET, BREAKOUT or null")
     entry_kind = str(reply.get("entry_kind") or "").upper() or None
     if entry_kind not in (None, "LADDER", "ZONE", "SINGLE"):
         raise ValueError("entry_kind must be LADDER, ZONE, SINGLE or null")
@@ -259,7 +275,8 @@ def _parse_reading(reply: Any) -> Reading:
         side=side_value, side_source=source, side_evidence=str(side.get("evidence") or ""),
         entries=_levels(reply.get("entries"), "entries"), stop_loss=_dec(stop.get("value")),
         stop_evidence=str(stop.get("evidence") or ""), targets=_levels(reply.get("targets"), "targets"),
-        market=market_value, market_evidence=str(market.get("evidence") or ""), entry_kind=entry_kind, stop_close=sc_value,
+        market=market_value, market_evidence=str(market.get("evidence") or ""),
+        order_type=order_value, order_type_evidence=order_evidence, entry_kind=entry_kind, stop_close=sc_value,
         leverage=int(lv) if lv is not None else None, leverage_raw=leverage_raw,
         leverage_evidence=str(lev.get("evidence") or ""), claim_kind=claim_kind,
         signal_count=signal_count, raw=reply)
@@ -437,6 +454,20 @@ def verify(text: str, r: Reading) -> list:
                 out.append(Failure("SIDE_EVIDENCE_MISMATCH", "side", "your side does not match the direction word in your evidence"))
     if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm(r.market_evidence)) or not _MARKET.search(t)):
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
+    if r.order_type:
+        # Evidence-bound like market: the quoted words must be in the message
+        # and name this order type; the checker never substitutes another.
+        _order_words = {
+            "LIMIT": (r"\blimit\b", "محدد"),
+            "MARKET": (r"\bmarket\b", "فوري"),
+            "STOP_MARKET": (r"\bstop[ _-]?market\b", "ستوب ماركت"),
+            "BREAKOUT": (r"\bbreak[ _-]?out\b", "اختراق"),
+        }[r.order_type]
+        _ev = _norm(r.order_type_evidence)
+        if not _evidence_in_text(t, r.order_type_evidence) or not any(
+                re.search(w, _ev) for w in _order_words):
+            out.append(Failure("ORDER_TYPE_NOT_STATED", "order_type",
+                               "an order type is accepted only when the message names it; quote its exact words or return it null"))
     if r.leverage is not None and not (_evidence_in_text(t, r.leverage_evidence) and Decimal(r.leverage) in _candidates(r.leverage_evidence)):
         out.append(Failure("LEVERAGE_DROPPED", "leverage", "no usable evidence; leverage is dropped", blocking=False))
     if r.leverage is not None and r.leverage > MAX_STATED_LEVERAGE:

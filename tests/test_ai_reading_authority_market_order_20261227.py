@@ -139,3 +139,36 @@ def test_hydrate_carries_ai_market_and_order_type():
     assert out['order_type'] == 'STOP_MARKET'
     # A malformed enum is refused as a value, never reinterpreted.
     assert 'order_type' not in _hydrate({**raw, 'order_type': 'whenever'})
+
+
+def test_single_truth_reading_carries_ai_order_type_with_evidence():
+    # The single-truth reader is the present-text route for a typed draft:
+    # its schema must carry the AI's order_type (BREAKOUT here), evidence-
+    # bound, into the routing data — dropping it left the deterministic
+    # selector as the only source (CI #8294 paper-breakout failures).
+    from capitalguard.application.services import historical_single_truth as hs
+    from capitalguard.application.services import single_truth_extraction as S
+
+    text = 'BTCUSDT LONG Spot BREAKOUT\nEntry: 49800\nStop: 49000\nTP1: 50000@50%\nTP2: 50500@50%'
+    reply = {
+        'message_kind': 'SIGNAL',
+        'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
+        'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
+        'entry_kind': 'SINGLE', 'entries': [{'price': '49800', 'evidence': 'Entry: 49800'}],
+        'stop_loss': {'value': '49000', 'evidence': 'Stop: 49000'},
+        'targets': [{'price': '50000', 'pct': 50, 'evidence': 'TP1: 50000@50%'},
+                    {'price': '50500', 'pct': 50, 'evidence': 'TP2: 50500@50%'}],
+        'market': {'value': 'SPOT', 'evidence': 'Spot'},
+        'order_type': {'value': 'BREAKOUT', 'evidence': 'BREAKOUT'},
+    }
+    reading = S.parse_reading(reply)
+    assert reading.order_type == 'BREAKOUT'
+    assert S.verify(text, reading) == []
+    assert hs._data(reading)['order_type'] == 'BREAKOUT'
+    assert hs._reading_json(reading)['order_type'] == 'BREAKOUT'
+    # An order type the message does not name is refused by evidence, and a
+    # malformed enum is refused as a value — never reinterpreted locally.
+    bad = S.parse_reading({**reply, 'order_type': {'value': 'LIMIT', 'evidence': 'LIMIT'}})
+    assert [f.code for f in S.verify(text, bad)] == ['ORDER_TYPE_NOT_STATED']
+    with pytest.raises(ValueError):
+        S.parse_reading({**reply, 'order_type': {'value': 'whenever', 'evidence': 'BREAKOUT'}})

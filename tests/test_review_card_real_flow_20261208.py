@@ -251,6 +251,7 @@ def test_labeled_market_text_uses_real_private_role_path_and_signed_review_witho
         if text != canonical:
             return None
         return SimpleNamespace(stage='READ', data={'asset':'BTCUSDT','side':'LONG','entry_kind':'MARKET',
+            'market':'FUTURES','order_type':'MARKET',
             'stop_loss':'44000', 'targets':[{'price':'49000','close_percent':100}]})
 
     reader = AsyncMock(side_effect=upstream)

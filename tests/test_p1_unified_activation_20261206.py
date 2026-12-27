@@ -389,6 +389,7 @@ async def test_paper_breakout_review_never_delivers_to_active_channels(registry,
             'targets': [{'price': '110', 'pct': 50, 'evidence': 'TP1: 110@50%'},
                         {'price': '120', 'pct': 50, 'evidence': 'TP2: 120@50%'}],
             'market': {'value': 'SPOT', 'evidence': 'Spot'},
+            'order_type': {'value': 'BREAKOUT', 'evidence': 'BREAKOUT'},
         }
         provider = AsyncMock(return_value=reply)
         monkeypatch.setenv('AI_SERVICE_URL', 'https://reader.example.invalid')

@@ -232,6 +232,7 @@ async def test_private_authoring_routes_reach_one_review_then_persist(mode, raw,
         await telegram.prices_handler(update, context)
     elif mode == 'text_signal':
         result = SimpleNamespace(stage=True, data=dict(asset='BTCUSDT', side='LONG', entry=100,
+                                 market='SPOT', order_type='LIMIT',
                                  stop_loss=95, targets=[dict(price=110, close_percent=100)]))
         monkeypatch.setattr(tsh, 'read_signal_text', AsyncMock(return_value=result))
         await unwrap(telegram.received_signal_text)(update, context, db_session=db, db_user=analyst)
