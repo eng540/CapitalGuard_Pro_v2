@@ -16,11 +16,11 @@ from capitalguard.infrastructure.db.models import (
 from capitalguard.infrastructure.db.repository import UserRepository
 
 
-def _message(receiver_id: int, source_id: str = "-100777001", message_id: int = 44):
+def _message(receiver_id: int, *, forwarding_user_id: int, source_id: str = "-100777001", message_id: int = 44):
     return ForwardedMessageInput(
         receiver_chat_id=receiver_id,
         receiver_message_id=receiver_id + message_id,
-        forwarding_user_id=1,
+        forwarding_user_id=forwarding_user_id,
         source_chat_id=source_id,
         source_message_id=message_id,
         source_origin_type="CHANNEL",
@@ -56,7 +56,7 @@ def test_frictionless_discovers_shadow_and_reuses_auto_batch(db_session):
     receipt = service.stage_direct_message(
         db_session,
         batch_id=batch.id,
-        message=_message(reviewer.telegram_user_id),
+        message=_message(reviewer.telegram_user_id, forwarding_user_id=reviewer.id),
     )
     same_source = service.discover_source(
         db_session,
@@ -74,7 +74,7 @@ def test_frictionless_discovers_shadow_and_reuses_auto_batch(db_session):
     second = service.stage_direct_message(
         db_session,
         batch_id=reused.id,
-        message=_message(reviewer.telegram_user_id, message_id=45),
+        message=_message(reviewer.telegram_user_id, forwarding_user_id=reviewer.id, message_id=45),
     )
     preview = service.preview(db_session, batch_id=reused.id)
 
@@ -127,7 +127,7 @@ def test_frictionless_attaches_existing_canonical_channel_without_creating_shado
     receipt = service.stage_direct_message(
         db_session,
         batch_id=batch.id,
-        message=_message(reviewer.telegram_user_id, source_id="-100777002", message_id=45),
+        message=_message(reviewer.telegram_user_id, forwarding_user_id=reviewer.id, source_id="-100777002", message_id=45),
     )
 
     assert source.canonical_catalog_id == catalog.id
