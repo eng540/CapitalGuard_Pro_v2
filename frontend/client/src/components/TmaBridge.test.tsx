@@ -254,6 +254,29 @@ describe("re-entry with an aged launch", () => {
     expect(sendLogin).not.toHaveBeenCalled();
   });
 
+  it.each([
+    { outcome: "auth.me returns null", settle: (release: (user: null) => void) => release(null) },
+    { outcome: "auth.me fails in transport", settle: (_release: (user: null) => void, refuse: (error: Error) => void) => refuse(new Error("fixture transport failure")) },
+  ])("never sends initData to login when the launch crosses the freshness window while $outcome is held", async ({ settle }) => {
+    const start = Date.now();
+    const now = vi.spyOn(Date, "now").mockReturnValue(start);
+    window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 299) } };
+    let release!: (user: null) => void;
+    let refuse!: (error: Error) => void;
+    refreshAccount.mockImplementationOnce(() => new Promise((resolve, reject) => { release = resolve; refuse = reject; }));
+    viewBridge(undefined, <ActiveRecord />);
+    await waitFor(() => expect(refreshAccount).toHaveBeenCalledOnce());
+    // The launch was inside the window when freshness was first read; it
+    // crosses past 300 seconds while the session check is still held.
+    now.mockReturnValue(start + 2_000);
+    await act(async () => settle(release, refuse));
+    expect(await screen.findByText(reopenGuidance)).toBeTruthy();
+    expect(screen.getByText(new RegExp(failure))).toBeTruthy();
+    expect(screen.queryByRole("button", { name: /أعد المحاولة/ })).toBeNull();
+    expect(screen.queryByText(/private-/)).toBeNull();
+    expect(sendLogin).not.toHaveBeenCalled();
+  });
+
   it("does not re-send the same launch to login after a reload while its session stands", async () => {
     const account = { openId: "telegram:101" };
     window.Telegram = { WebApp: { ...sdk, initData: launchFor(101, 10) } };
