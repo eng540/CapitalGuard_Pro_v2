@@ -409,7 +409,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("رقم ملتبس الترقيم: الفاصلة تجميع آلاف فقط بصيغة مثل 47,000؛ "
                         "اكتب الكسر العشري بنقطة مثل 0.47 ثم أكّد. لم يُقرأ الرقم بمعنى آخر.")
     if preview.get("entry_market_conflict"):
-        blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
+        blockers.append("سعر السوق الحالي يناقض مستويات النص المكتوبة: "
+                        f"{preview['entry_market_conflict']} — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
     if preview.get("shares_choice") == "manual" and not manual_shares_complete(preview) \
@@ -1085,12 +1086,16 @@ def _readable(decision) -> bool:
     return any(data.get(k) not in (None, "", []) for k in ("asset", "side", "entry", "stop_loss", "targets"))
 
 
-async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str]) -> Optional[dict]:
+async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str],
+                                market: Optional[str] = None) -> Optional[dict]:
     """MARKET/ZONE entry without a number: post-time candle price, borrowed from the historical
-    path's reader (display only; creation re-fetches the live price for MARKET at publish)."""
+    path's reader (display only; creation re-fetches the live price for MARKET at publish).
+    ``market`` is the market explicitly stated in the text: its candle alone is requested,
+    never another market's; absent, the historical FUTURES-then-SPOT order stands."""
     try:
         from capitalguard.interfaces.telegram.historical_forwarding_handler import market_entry_price_waiting
-        found = await market_entry_price_waiting(raw_text, message_date, symbols=[asset] if asset else None)
+        found = await market_entry_price_waiting(raw_text, message_date, symbols=[asset] if asset else None,
+                                                 market=market)
         if found and asset and str(found.get("asset", "")).upper() != str(asset).upper():
             return None
         return found
@@ -1154,11 +1159,12 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     _apply_clue_inference(preview)
     if (preview.get("order_type") != "MARKET" or "order_type" in (preview.get("inferred") or {})) \
             and preview.get("entry") in (None, "") and str(preview.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
-        resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"))
+        resolved = await _resolve_market_entry(raw_text, message_date, preview.get("asset"),
+                                              market=data.get("market"))
         if resolved and resolved.get("price"):
             # Keep the whole provenance {price, source, asset, market, at}, not the
-            # price alone: the candle's market (Futures tried before Spot, before
-            # the analyst chooses a market) must be named on the card, and a price
+            # price alone: the candle's market (the text's stated market when it names
+            # one, else Futures tried before Spot) must be named on the card, and a price
             # contradicting the reading is refused as an entry while the reading
             # itself is preserved for correction — as the historical path does.
             preview["entry_market_source"] = {

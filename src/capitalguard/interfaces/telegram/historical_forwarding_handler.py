@@ -1544,17 +1544,24 @@ def current_price_entry_review_text(data) -> str:
     )
 
 
-async def market_entry_price(raw_text, post_time, symbols=None):
+async def market_entry_price(raw_text, post_time, symbols=None, market=None):
     """The market entry for a post whose entry is the current price: the open of the decision candle (first candle at or
-    after the post time), FUTURES first then SPOT (the replay's series order). None when no candle can be found."""
+    after the post time). A market explicitly stated in the text (``market``) is the only candle market
+    requested — another market's candle is never silently substituted for it. With no stated market the
+    historical order stands unchanged: FUTURES first then SPOT (the replay's series order).
+    None when no candle can be found."""
     if post_time is None:
         return None
+    stated = (str(market).strip().upper() or None) if market is not None else None
+    if stated is not None and stated not in ("FUTURES", "SPOT"):
+        return None
+    markets = (stated,) if stated else ("FUTURES", "SPOT")
     import asyncio
     from datetime import timedelta
     from capitalguard.infrastructure.market.historical_ohlcv_provider import BinanceHistoricalOhlcvProvider
     provider = BinanceHistoricalOhlcvProvider()
     for symbol in (symbols or market_entry_mod.candidate_symbols(raw_text)):
-        for market in ("FUTURES", "SPOT"):
+        for market in markets:
             try:
                 candles, _endpoint, _coverage = await asyncio.to_thread(
                     provider.fetch_with_coverage, asset=symbol, market=market, interval="1m",
@@ -1569,12 +1576,13 @@ async def market_entry_price(raw_text, post_time, symbols=None):
     return None
 
 
-async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, symbols=None):
+async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, symbols=None, market=None):
     """A fresh post has no decision candle yet (it opens up to a minute after the post). Wait for it, a few bounded tries,
-    only when the post is recent; an old post is looked up once."""
+    only when the post is recent; an old post is looked up once. ``market`` (explicitly stated in the
+    text) restricts every try to that candle market; absent, the historical order is unchanged."""
     import asyncio
     from datetime import datetime, timezone
-    found = await market_entry_price(raw_text, post_time, symbols=symbols)
+    found = await market_entry_price(raw_text, post_time, symbols=symbols, market=market)
     if found or post_time is None:
         return found
     pt = post_time if post_time.tzinfo else post_time.replace(tzinfo=timezone.utc)
@@ -1582,7 +1590,7 @@ async def market_entry_price_waiting(raw_text, post_time, attempts=4, pause=20, 
         if (datetime.now(timezone.utc) - pt).total_seconds() > 300:
             break
         await asyncio.sleep(pause)
-        found = await market_entry_price(raw_text, post_time, symbols=symbols)
+        found = await market_entry_price(raw_text, post_time, symbols=symbols, market=market)
         if found:
             return found
     return None
@@ -1749,7 +1757,11 @@ async def direct_historical_forward_handler(
                     # The model decides (register D04, removal plan 59996907): entry at the current price with no number.
                     # No text regex: the reading says MARKET/ZONE, and only then is the post-time candle price fetched.
                     _asset = str(_d.get("asset") or "").upper()
-                    _found = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset] if _asset else None)
+                    # A market explicitly stated in the source text is the only candle market
+                    # requested; the reader's market alone never restricts (or substitutes) it.
+                    from capitalguard.application.services.signal_text_facts import explicit_market_and_order_type
+                    _stated_market, _ = explicit_market_and_order_type(forwarded_input.raw_text or "")
+                    _found = await (market_entry_price_waiting if not (forwarded_input.metadata or {}).get("media") else market_entry_price)(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset] if _asset else None, market=_stated_market)
                     if _found and str(_found["asset"]).upper() == _asset:
                         _market_entry = _found
                         if str(_d.get("entry_kind") or "").upper() == "ZONE" and _d.get("entry_high") not in (None, ""):
@@ -1922,7 +1934,9 @@ async def direct_historical_forward_handler(
                     _asset += "USDT"
                 _me = None
                 if _asset:
-                    _me = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset])
+                    from capitalguard.application.services.signal_text_facts import explicit_market_and_order_type
+                    _stated_market, _ = explicit_market_and_order_type(forwarded_input.raw_text or "")
+                    _me = await market_entry_price(forwarded_input.raw_text, forwarded_input.source_message_timestamp, symbols=[_asset], market=_stated_market)
                 if _me:
                     if str(_img0.get("entry_kind") or "").upper() == "ZONE" and _img.get("entry_high") not in (None, ""):
                         _me["zone_to"] = str(_img["entry_high"])

@@ -78,12 +78,12 @@ def test_waiting_helper_retries_only_for_a_recent_post(monkeypatch):
     from datetime import datetime, timezone
     calls = []
 
-    async def fake(text, post_time, symbols=None):
-        calls.append(1)
+    async def fake(text, post_time, symbols=None, market=None):
+        calls.append(market)
         return ENTRY if len(calls) == 3 else None
     monkeypatch.setattr(h, "market_entry_price", fake)
     recent = datetime.now(timezone.utc)
-    assert asyncio.run(h.market_entry_price_waiting(TEXT, recent, attempts=4, pause=0)) == ENTRY and len(calls) == 3
+    assert asyncio.run(h.market_entry_price_waiting(TEXT, recent, attempts=4, pause=0, market='Spot')) == ENTRY and calls == ['Spot'] * 3
     calls.clear()
     old = recent - timedelta(days=2)
     assert asyncio.run(h.market_entry_price_waiting(TEXT, old, attempts=4, pause=0)) is None and len(calls) == 1

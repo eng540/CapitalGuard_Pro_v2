@@ -36,7 +36,7 @@ def _build(monkeypatch, candle, *, side="SHORT", stop=3100, targets=(2900, 2800,
     async def read(raw, uid):
         return SimpleNamespace(stage=True, data=dict(data))
 
-    async def candle_fn(raw, date, asset):
+    async def candle_fn(raw, date, asset, market=None):
         return dict(candle) if candle else None
 
     monkeypatch.setattr(tsh, "read_signal_text", read)
@@ -60,8 +60,11 @@ def test_contradictory_candle_price_is_never_the_entry_and_reading_is_preserved(
     # Clean main card: values and result only; provenance stays in the record.
     for fragment in ("ETHUSDT", "Futures", "2900", "لم يُسجَّل دخول"):
         assert fragment in card, fragment
-    for fragment in ("سوق الشمعة", "مصدر سعر", "مستنتج", "قرينة", "1479.1"):
+    for fragment in ("سوق الشمعة", "مصدر سعر", "مستنتج", "قرينة"):
         assert fragment not in card, fragment
+    # The specific conflict reason is shown in the blocker (2026-12-27: a
+    # generic blocker hid why), naming the checked price it refused.
+    assert "ليست دون السعر الحالي 1479.1" in card
     # SHORT proves Futures (Spot here is long-only): inferred, announced, and
     # the card never asks the analyst to choose a market the clue already proves.
     assert p["market"] == "Futures" and "market" in p["inferred"]

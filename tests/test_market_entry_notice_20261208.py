@@ -16,7 +16,7 @@ def _decision(entry, kind="MARKET"):
 
 def _build(monkeypatch, entry, kind="MARKET", candle="2950"):  # consistent with SHORT stop 3100 / target 2900
     async def read(raw, uid): return _decision(entry, kind)
-    async def candle_fn(raw, date, asset):
+    async def candle_fn(raw, date, asset, market=None):
         return {"price": candle, "source": "POST_TIME_CANDLE", "asset": asset,
                 "market": "FUTURES", "at": "2026-12-21T17:19:00+00:00",
                 "candle_at": "2026-12-21T17:19:00+00:00"} if candle else None

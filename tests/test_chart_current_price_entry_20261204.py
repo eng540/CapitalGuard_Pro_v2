@@ -16,7 +16,7 @@ async def _no_signal(text):
 
 
 def _patch_price(monkeypatch, value):
-    async def fake(raw_text, post_time, symbols=None):
+    async def fake(raw_text, post_time, symbols=None, market=None):
         fake.calls.append((raw_text, post_time, symbols))
         return value
     fake.calls = []
