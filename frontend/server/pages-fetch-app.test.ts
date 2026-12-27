@@ -235,6 +235,16 @@ describe("Cloudflare Pages host", () => {
 describe("legacy public-record proxy guards", () => {
   const legacyEnv: PagesEnv = { ...env, CAPITALGUARD_WEB_LEGACY_ORIGIN: "https://legacy.fixture" };
 
+  it("serves methodology itself without a legacy origin or upstream call", async () => {
+    delete process.env.CAPITALGUARD_WEB_LEGACY_ORIGIN;
+    const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
+    const pages = createPagesHandler(createWebResourceLimits(), send);
+    const response = await pages(new Request(`${ORIGIN}/methodology`), env);
+    expect(response.status).toBe(200);
+    expect(await response.text()).toContain("منهجية القياس");
+    expect(send).not.toHaveBeenCalled();
+  });
+
   it("forwards a normal page, preserves path+query, and strips set-cookie", async () => {
     const seen: string[] = [];
     const send = (async (input: string | URL | Request) => {
@@ -244,18 +254,18 @@ describe("legacy public-record proxy guards", () => {
       });
     }) as typeof fetch;
     const pages = createPagesHandler(createWebResourceLimits(), send);
-    const response = await pages(new Request(`${ORIGIN}/methodology?lang=ar`), legacyEnv);
+    const response = await pages(new Request(`${ORIGIN}/privacy?lang=ar`), legacyEnv);
     expect(response.status).toBe(200);
     expect(await response.text()).toContain("methodology");
     expect(response.headers.get("set-cookie")).toBeNull();
-    expect(seen).toEqual(["https://legacy.fixture/methodology?lang=ar"]);
+    expect(seen).toEqual(["https://legacy.fixture/privacy?lang=ar"]);
   });
 
   it("answers the neutral 404 without a legacy origin and never calls upstream", async () => {
     delete process.env.CAPITALGUARD_WEB_LEGACY_ORIGIN;
     const send = vi.fn(async () => new Response("x")) as unknown as typeof fetch;
     const pages = createPagesHandler(createWebResourceLimits(), send);
-    const response = await pages(new Request(`${ORIGIN}/methodology`), env);
+    const response = await pages(new Request(`${ORIGIN}/privacy`), env);
     expect(response.status).toBe(404);
     expect(send).not.toHaveBeenCalled();
   });

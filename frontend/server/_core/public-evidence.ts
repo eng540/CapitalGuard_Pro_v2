@@ -44,6 +44,12 @@ function page(title: string, description: string, content: string, script = "") 
   return `<!doctype html><html lang="ar" dir="rtl"><head><meta charset="utf-8"><meta name="viewport" content="width=device-width, initial-scale=1"><meta name="description" content="${description}"><title>${title} | CapitalGuard</title><style>${styles}${script ? evidenceControlStyles : ""}</style></head><body><header><a href="/">CapitalGuard</a><nav aria-label="دليل الأدلة"><a href="/methodology">المنهجية</a><a href="/archive/verify">تحقق البصمة</a></nav></header><main>${content}</main><footer>CapitalGuard · قياس الأدلة، لا تنفيذ صفقات.</footer>${script ? `<script>${script}</script>` : ""}</body></html>`;
 }
 
+/** Methodology alone, without archive snapshot: served by Pages host so the
+ * page opens even with no legacy origin; archive stays post-launch. */
+export function methodologyPageHtml(): string {
+  return page("منهجية القياس", "سوق السعر، توقيت العبور، المقام والاستبعادات وكيف نقرأ نتائج التوصيات.", methodology);
+}
+
 const MAX_SNAPSHOT_BYTES = 8 * 1024 * 1024;
 const SHA256 = /^[a-f0-9]{64}$/;
 const UTC_DAY = /^\d{4}-\d{2}-\d{2}$/;

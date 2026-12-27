@@ -9,6 +9,7 @@ import {
   ORDINARY_JSON_BYTES, RATE_MESSAGE, readBoundedBody, type WebResourceLimits,
   webResourceLimits,
 } from "./resource-limits";
+import { methodologyPageHtml } from "./public-evidence";
 import { isKnownSpaRoute, PERMISSIONS_POLICY, staticCacheControl, WEB_CONTENT_SECURITY_POLICY } from "./security-headers";
 
 /**
@@ -254,13 +255,28 @@ async function handleMiniApp(
   }
 }
 
-const LEGACY_PUBLIC_PATHS = [/^\/methodology$/, /^\/privacy$/, /^\/archive(\/.*)?$/, /^\/evidence\/.*$/];
+const LEGACY_PUBLIC_PATHS = [/^\/privacy$/, /^\/archive(\/.*)?$/, /^\/evidence\/.*$/];
 
 /** Public-record pages render from Web-host files/flags on the Express
  * host. Until those renderers are ported, Pages forwards them unchanged
  * to the still-running legacy Web origin when one is configured, so no
  * working page is lost in the move; without it they answer the same
  * neutral 404 the flag-off Express host gives. */
+function handleMethodology(request: Request): Response {
+  if (request.method !== "GET" && request.method !== "HEAD") {
+    return new Response("Not Found", { status: 404, headers: { "Cache-Control": "no-store" } });
+  }
+  return new Response(request.method === "HEAD" ? null : methodologyPageHtml(), {
+    status: 200,
+    headers: {
+      "Content-Type": "text/html; charset=utf-8",
+      "Cache-Control": "public, max-age=300, s-maxage=3600",
+      "Content-Security-Policy": "default-src 'none'; style-src 'unsafe-inline'; base-uri 'none'; frame-ancestors 'none'",
+      "Referrer-Policy": "no-referrer", "X-Content-Type-Options": "nosniff",
+    },
+  });
+}
+
 async function handleLegacyPublic(
   request: Request, limits: WebResourceLimits, send: typeof fetch,
 ): Promise<Response> {
@@ -371,6 +387,8 @@ export function createPagesHandler(
       response = await handleTrpc(request, limits);
     } else if (pathname in MINI_APP_ROUTES) {
       response = await handleMiniApp(request, pathname, limits, send);
+    } else if (pathname === "/methodology") {
+      response = handleMethodology(request);
     } else if (LEGACY_PUBLIC_PATHS.some(pattern => pattern.test(pathname))) {
       response = await handleLegacyPublic(request, limits, send);
     } else {
