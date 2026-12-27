@@ -158,10 +158,19 @@ class AdvancedCacheSystem:
         self.stats.misses += 1
         return None
 
-    async def set(self, key: str, value: Any, ttl: int = 60) -> None:
-        # L1
+    def l2_configured(self) -> bool:
+        """True when a Redis L2 write would actually be attempted."""
+        return REDIS_AVAILABLE and bool(self._resolve_url())
+
+    def set_l1(self, key: str, value: Any, ttl: int = 60) -> None:
+        """Synchronous L1-only write: identical L1 state to set() when no
+        Redis is configured, without coroutine/task machinery per key."""
         self.l1_cache[key] = value
         self.l1_ttl[key] = time.time() + ttl
+
+    async def set(self, key: str, value: Any, ttl: int = 60) -> None:
+        # L1
+        self.set_l1(key, value, ttl)
         # L2
         r = self._get_redis()
         if r:

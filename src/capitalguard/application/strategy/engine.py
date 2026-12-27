@@ -42,6 +42,12 @@ logger = logging.getLogger(__name__)
 DECIMAL_CONTEXT = Context(prec=28, rounding="ROUND_HALF_EVEN")
 getcontext().prec = DECIMAL_CONTEXT.prec
 
+def _as_decimal(value: Any) -> Decimal:
+    """Decimal via str, reusing an existing Decimal (tick/index values
+    already arrive as Decimal; rebuilding per tick is pure waste)."""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
 def _status_text(value: Any) -> str:
     """Status as upper-case text. The trigger index carries the ORM enum member, and str() of a plain
     Enum is 'RecommendationStatus.ACTIVE', which never matched 'ACTIVE': the engine skipped every trade."""
@@ -151,6 +157,14 @@ class StrategyEngine:
         self._hooks[name].append(fn)
         logger.debug("Registered hook %s -> %s", name, fn)
 
+    def _emit_state_changed(self, rec_id, state) -> None:
+        # No hook is registered anywhere in production; building the
+        # serializable snapshot per tick for zero listeners is pure waste.
+        # With a listener the payload is exactly as before.
+        if self._hooks.get("on_state_changed"):
+            self._emit_hook("on_state_changed", rec_id,
+                            state.to_serializable() if state is not None else None)
+
     def _emit_hook(self, name: str, *args, **kwargs):
         for fn in self._hooks.get(name, []):
             try:
@@ -226,20 +240,20 @@ class StrategyEngine:
         eff = effective_entry(rec_dict)
         entry = eff if eff is not None else rec_dict.get("entry", "0")
         ts = rec_dict.get("created_at") or int(time.time())
-        self._state[rec_id] = _EngineStateItem(rec_id, Decimal(str(entry)), ts=ts)
+        self._state[rec_id] = _EngineStateItem(rec_id, _as_decimal(entry), ts=ts)
         logger.debug("Initialized state for rec #%d", rec_id)
-        self._emit_hook("on_state_changed", rec_id, self._state[rec_id].to_serializable())
+        self._emit_state_changed(rec_id, self._state[rec_id])
 
     def clear_state(self, rec_id: int) -> None:
         if rec_id in self._state:
             self._state.pop(rec_id, None)
             logger.debug("Cleared state for rec #%d", rec_id)
-            self._emit_hook("on_state_changed", rec_id, None)
+            self._emit_state_changed(rec_id, None)
 
     def clear_all_states(self) -> None:
         self._state.clear()
         logger.debug("Cleared all engine states")
-        self._emit_hook("on_state_changed", None, None)
+        self._emit_state_changed(None, None)
 
     def rebuild_index(self, recs: Iterable[Dict[str, Any]]) -> None:
         """Rebuilds internal state from an iterable of recommendation dicts."""
@@ -261,9 +275,9 @@ class StrategyEngine:
         Returns list of Actions.
         """
         # Normalize tick
-        high = Decimal(str(tick.get("high", "0")))
-        low = Decimal(str(tick.get("low", "0")))
-        close = Decimal(str(tick.get("close", "0")))
+        high = _as_decimal(tick.get("high", "0"))
+        low = _as_decimal(tick.get("low", "0"))
+        close = _as_decimal(tick.get("close", "0"))
         ts = int(tick.get("ts", int(time.time())))
 
         actions: List[Action] = []
@@ -297,9 +311,9 @@ class StrategyEngine:
         """
         rec_id = int(rec["id"])
         lock = self._get_lock(rec_id)
-        high = Decimal(str(tick.get("high", "0")))
-        low = Decimal(str(tick.get("low", "0")))
-        close = Decimal(str(tick.get("close", "0")))
+        high = _as_decimal(tick.get("high", "0"))
+        low = _as_decimal(tick.get("low", "0"))
+        close = _as_decimal(tick.get("close", "0"))
         ts = int(tick.get("ts", int(time.time())))
         async with lock:
             actions = self._evaluate_single_locked(rec, high, low, close, ts)
@@ -347,7 +361,7 @@ class StrategyEngine:
                 state.lowest = Decimal(low)
 
         # Emit state change hook
-        self._emit_hook("on_state_changed", rec_id, state.to_serializable())
+        self._emit_state_changed(rec_id, state)
 
         # Strategy dispatch
         if mode == "FIXED":
@@ -360,7 +374,7 @@ class StrategyEngine:
                 # update last_trailing_sl on successful potential move to avoid repeated identical moves
                 if isinstance(act, MoveSLAction):
                     state.last_trailing_sl = act.new_sl
-                    self._emit_hook("on_state_changed", rec_id, state.to_serializable())
+                    self._emit_state_changed(rec_id, state)
         elif mode == "BREAK_EVEN":
             act = self._handle_break_even(rec, state)
             if act: actions.append(act)
@@ -375,7 +389,7 @@ class StrategyEngine:
         profit_price_raw = rec.get("profit_stop_price")
         if profit_price_raw is None:
             return None
-        profit_price = Decimal(str(profit_price_raw))
+        profit_price = _as_decimal(profit_price_raw)
         rec_id = int(rec["id"])
         side = str(rec.get("side", "LONG")).upper()
 
@@ -384,7 +398,7 @@ class StrategyEngine:
             if (side == "LONG" and high >= profit_price) or (side == "SHORT" and low <= profit_price):
                 state.in_profit_zone = True
                 logger.info("Rec #%d entered profit zone at %s (FIXED)", rec_id, str(profit_price))
-                self._emit_hook("on_state_changed", rec_id, state.to_serializable())
+                self._emit_state_changed(rec_id, state)
                 return None
 
         # If in zone, trigger close on retracement to or beyond profit_price
@@ -404,8 +418,8 @@ class StrategyEngine:
         current_sl_raw = rec.get("stop_loss")
         if current_sl_raw is None:
             return None
-        current_sl = Decimal(str(current_sl_raw))
-        trailing_value = Decimal(str(trailing_raw))
+        current_sl = _as_decimal(current_sl_raw)
+        trailing_value = _as_decimal(trailing_raw)
 
         side = str(rec.get("side", "LONG")).upper()
         rec_id = int(rec["id"])
@@ -465,11 +479,11 @@ class StrategyEngine:
         entry_raw = effective_entry(rec)
         if entry_raw is None:
             return None
-        entry = Decimal(str(entry_raw))
+        entry = _as_decimal(entry_raw)
         current_sl_raw = rec.get("stop_loss")
         if current_sl_raw is None:
             return None
-        current_sl = Decimal(str(current_sl_raw))
+        current_sl = _as_decimal(current_sl_raw)
 
         # Condition: reached profit threshold
         pct_cfg = rec.get("break_even_after_profit_pct")

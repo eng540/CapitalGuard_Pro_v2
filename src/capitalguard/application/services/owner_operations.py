@@ -339,7 +339,10 @@ def enqueue_incidents(session, incidents, *, now: Optional[datetime] = None,
     now = now or datetime.now(timezone.utc)
     admin_id = admin_id or _admin_id()
     result = {}
-    if not admin_id:
+    if not admin_id or not incidents:
+        # Nothing to enqueue: previously this still loaded every
+        # DELIVERY_ALERT row ever written, once a minute, to build
+        # known_keys for an empty incident list.
         return result
     alarms = (session.query(PublicationDelivery)
               .filter(PublicationDelivery.operation == "DELIVERY_ALERT",
@@ -1402,18 +1405,22 @@ def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = 
     rows = live_rows
     session.flush()
     titles = {}
-    try:
-        from capitalguard.infrastructure.db.models import Channel
-        titles = {c.telegram_channel_id: c.title for c in session.query(Channel).all()}
-    except Exception as exc:
-        log.warning("owner ops channel titles read failed: %s", type(exc).__name__)
-        titles = {}
-    # Direct-path alarms already durable for these deliveries.
     direct_alarmed = set()
-    for (payload,) in (session.query(PublicationDelivery.payload_json)
-                       .filter(PublicationDelivery.operation == "DELIVERY_ALERT").all()):
-        if isinstance(payload, Mapping) and payload.get("alarm_for_delivery_id"):
-            direct_alarmed.add(payload["alarm_for_delivery_id"])
+    if rows:
+        # Titles and direct-path alarms are only consulted for live rows;
+        # at idle both scans (all channels; every DELIVERY_ALERT payload
+        # ever written) ran once a minute for an empty row set.
+        try:
+            from capitalguard.infrastructure.db.models import Channel
+            titles = {c.telegram_channel_id: c.title for c in session.query(Channel).all()}
+        except Exception as exc:
+            log.warning("owner ops channel titles read failed: %s", type(exc).__name__)
+            titles = {}
+        # Direct-path alarms already durable for these deliveries.
+        for (payload,) in (session.query(PublicationDelivery.payload_json)
+                           .filter(PublicationDelivery.operation == "DELIVERY_ALERT").all()):
+            if isinstance(payload, Mapping) and payload.get("alarm_for_delivery_id"):
+                direct_alarmed.add(payload["alarm_for_delivery_id"])
     incidents: list[Incident] = []
     for row in rows:
         if row.id in direct_alarmed:

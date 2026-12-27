@@ -23,7 +23,4 @@ pytest-randomly>=5.1,<6
 pydantic-settings==2.3.4
 supervisor==4.2.5
 redis==5.0.7
-# ✅ NEW: Added spaCy for NER fallback in parsing
-spacy>=3.8.15,<3.9
-# Remember to run: python -m spacy download en_core_web_sm
 # --- END of requirements.txt ---

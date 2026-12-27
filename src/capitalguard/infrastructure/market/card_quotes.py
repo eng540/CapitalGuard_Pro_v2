@@ -1,4 +1,6 @@
 """Bounded, process-local display snapshots of already received Binance ticks."""
+import math
+import time
 from collections import OrderedDict
 from dataclasses import dataclass
 from datetime import datetime, timezone
@@ -59,23 +61,46 @@ class StreamCardQuotes:
         stamp = packet.get('venue_ts')
         if packet.get('replay') is not False or packet.get('window') or type(stamp) is not int:
             return
-        try:
-            price = Decimal(str(packet.get('price')))
-            observed_at = datetime.fromtimestamp(stamp / 1000, timezone.utc)
-        except (InvalidOperation, OverflowError, OSError, ValueError):
+        # observe() runs for every aggTrade tick while get()/latest() are
+        # rare display reads, so only the raw (price, stamp_ms) pair is
+        # stored; Decimal/datetime construction is deferred to read time
+        # with identical values. Validity/age checks are the same checks,
+        # evaluated arithmetically instead of via Decimal/datetime objects.
+        raw_price = packet.get('price')
+        if isinstance(raw_price, bool):
             return
-        age = (datetime.now(timezone.utc) - observed_at).total_seconds()
-        if not (price.is_finite() and price > 0 and 0 <= age < CARD_QUOTE_MAX_AGE):
+        if isinstance(raw_price, (int, float)):
+            if not (math.isfinite(raw_price) and raw_price > 0):
+                return
+        elif isinstance(raw_price, Decimal):
+            if not (raw_price.is_finite() and raw_price > 0):
+                return
+        else:
+            try:
+                price = Decimal(str(raw_price))
+            except (InvalidOperation, ValueError):
+                return
+            if not (price.is_finite() and price > 0):
+                return
+        age = time.time() - stamp / 1000
+        if not (0 <= age < CARD_QUOTE_MAX_AGE):
             return
-        quote = CardObservedQuote(symbol, market, 'BINANCE_WS', price, observed_at)
         with self._lock:
             previous = self._quotes.get(key)
-            if previous is not None and previous.observed_at > observed_at:
+            if previous is not None and previous[1] > stamp:
                 return
-            self._quotes[key] = quote
+            self._quotes[key] = (raw_price, stamp)
             self._quotes.move_to_end(key)
             if len(self._quotes) > self.MAX_KEYS:
                 self._quotes.popitem(last=False)
+
+    @staticmethod
+    def _materialize(symbol: str, market: str, raw_price, stamp: int) -> CardObservedQuote:
+        return CardObservedQuote(
+            symbol, market, 'BINANCE_WS',
+            Decimal(str(raw_price)),
+            datetime.fromtimestamp(stamp / 1000, timezone.utc),
+        )
 
     def latest(self) -> CardObservedQuote | None:
         """Newest retained tick across symbols, whatever its age.
@@ -85,15 +110,21 @@ class StreamCardQuotes:
         a stalled stream reads as an old timestamp, never as fresh.
         """
         with self._lock:
-            quotes = list(self._quotes.values())
-        return max(quotes, key=lambda q: q.observed_at) if quotes else None
+            items = list(self._quotes.items())
+        if not items:
+            return None
+        (symbol, market), (raw_price, stamp) = max(items, key=lambda item: item[1][1])
+        return self._materialize(symbol, market, raw_price, stamp)
 
     def get(self, symbol: str, market: str | None) -> CardObservedQuote | None:
         market = canonical_market(market)
         if market not in (SPOT, FUTURES):
             return None
         with self._lock:
-            quote = self._quotes.get((symbol, market))
-        if quote is None or not (0 <= (datetime.now(timezone.utc) - quote.observed_at).total_seconds() < CARD_QUOTE_MAX_AGE):
+            stored = self._quotes.get((symbol, market))
+        if stored is None:
             return None
-        return quote
+        raw_price, stamp = stored
+        if not (0 <= time.time() - stamp / 1000 < CARD_QUOTE_MAX_AGE):
+            return None
+        return self._materialize(symbol, market, raw_price, stamp)

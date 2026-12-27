@@ -19,7 +19,7 @@ from typing import Dict, List, Optional
 
 from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
 from sqlalchemy import func
-from sqlalchemy.orm import Session
+from sqlalchemy.orm import Session, noload
 
 from capitalguard.application.display_presentation import (
     arabic_status_label, direction_label_ar, display_ref_or_unavailable,
@@ -63,7 +63,7 @@ def due_pending_by_analyst(session: Session, now: datetime, interval: timedelta)
         .subquery()
     )
     rows = (
-        session.query(Recommendation, last_notice.c.last)
+        session.query(Recommendation, last_notice.c.last).options(noload(Recommendation.events))
         .outerjoin(last_notice, last_notice.c.rid == Recommendation.id)
         .filter(Recommendation.status == RecommendationStatusEnum.PENDING,
                 Recommendation.native_acceptance_revision.is_(None)
@@ -140,7 +140,7 @@ def expire_due_pending(session: Session, now: datetime, notifier=None) -> int:
     Expiry is a recorded pre-entry end (EXPIRED event, no entry, no result);
     the channel card update and one-line reply go through the durable outbox.
     """
-    due = (session.query(Recommendation)
+    due = (session.query(Recommendation).options(noload(Recommendation.events))
            .filter(Recommendation.status == RecommendationStatusEnum.PENDING,
                    Recommendation.valid_until.isnot(None),
                    Recommendation.valid_until <= now)
@@ -209,7 +209,7 @@ def warn_watch_expiring(session, now, notifier=None) -> int:
     from capitalguard.application.services.publication_outbox_service import PublicationOutboxService
     from capitalguard.infrastructure.db.repository import RecommendationRepository
     horizon = now + timedelta(days=WATCH_EXPIRY_WARNING_DAYS)
-    rows = (session.query(UserTrade, Recommendation)
+    rows = (session.query(UserTrade, Recommendation).options(noload(UserTrade.events), noload(Recommendation.events))
             .join(Recommendation, Recommendation.id == UserTrade.source_recommendation_id)
             .filter(UserTrade.tracking_kind == "WATCH",
                     UserTrade.status == UserTradeStatusEnum.WATCHLIST,
@@ -316,7 +316,7 @@ def due_tracked_by_owner(session: Session, now: datetime, interval: timedelta) -
         .subquery()
     )
     rows = (
-        session.query(UserTrade, last_notice.c.last)
+        session.query(UserTrade, last_notice.c.last).options(noload(UserTrade.events))
         .outerjoin(last_notice, last_notice.c.tid == UserTrade.id)
         .filter(
             (UserTrade.tracking_kind == "WATCH")
@@ -435,7 +435,7 @@ def pending_for_analyst(session: Session, analyst_user_id: int) -> List[Recommen
     """Every PENDING recommendation owned by this analyst, oldest first. Ownership filter is
     the privacy rule: an analyst never sees another analyst's recommendations."""
     return (
-        session.query(Recommendation)
+        session.query(Recommendation).options(noload(Recommendation.events))
         .filter(
             Recommendation.status == RecommendationStatusEnum.PENDING,
             Recommendation.analyst_id == analyst_user_id,

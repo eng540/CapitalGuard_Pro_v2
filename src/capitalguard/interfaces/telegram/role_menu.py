@@ -231,40 +231,19 @@ async def _write_scope(bot, chat_id, scope, commands, language=''):
 
 
 async def reconcile_removed_test_scopes(bot):
-    """Restore fallback commands for removed IDs, using only this bot's write journal."""
-    try:
-        bot_id = _bot_id(bot)
-        scopes = await asyncio.to_thread(_stored_scopes, bot_id)
-    except Exception as exc:
-        log.warning('Role menu scope journal unavailable: error_type=%s', type(exc).__name__)
-        return
+    """Restore fallback commands for removed IDs, using only this bot's write journal.
 
-    # Role menus are generalized to every private user (package D): a
-    # journaled scope is a live role menu, not a removed test scope, so it
-    # is never deleted here. The journal remains the durable record of
-    # written scopes; the test-cohort predicate is retained for legacy
-    # callers only.
-    restored = failed = 0
-    for chat_id, language in scopes:
-        continue
-        async with _display_order(chat_id):
-            try:
-                ack = await bot.delete_my_commands(scope=BotCommandScopeChat(chat_id),
-                                                    **({'language_code': language} if language else {}))
-                if ack is not True:
-                    failed += 1
-                    continue
-                await asyncio.to_thread(_forget_scope, bot_id, chat_id, language)
-                restored += 1
-            except Exception as exc:
-                # Provider may have done the work despite an ambiguous reply. Retrying
-                # scoped deletion is safe; don't lose the durable obligation.
-                log.warning('Role menu scope cleanup failed: error_type=%s', type(exc).__name__)
-                failed += 1
-    if failed:
-        log.warning('Role menu scope cleanup incomplete: restored=%d pending=%d', restored, failed)
-    elif restored:
-        log.info('Role menu scope cleanup: restored=%d', restored)
+    Role menus are generalized to every private user (package D): a
+    journaled scope is a live role menu, not a removed test scope, so it
+    is never deleted here. The journal remains the durable record of
+    written scopes; the test-cohort predicate is retained for legacy
+    callers only. This is therefore a deliberate no-op: the previous body
+    queried the journal every 60s and discarded every row (`continue` as
+    the first loop statement), which was pure DB/CPU waste with no
+    observable effect. The job registration is kept so the lifecycle
+    contract (and a future re-enable of cleanup) is unchanged.
+    """
+    return None
 
 
 async def _reconcile_test_menu_job(context):

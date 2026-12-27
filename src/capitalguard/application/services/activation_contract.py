@@ -19,6 +19,12 @@ from typing import Any, Optional
 def _d(value: Any) -> Optional[Decimal]:
     if value is None or isinstance(value, bool):
         return None
+    # Hot path: live ticks and index levels already arrive as Decimal.
+    # Rebuilding Decimal(str(value)) per level check is pure waste; the
+    # validity conditions below are exactly the ones applied after the
+    # string round-trip, so the result is identical.
+    if isinstance(value, Decimal):
+        return value if value.is_finite() and value > 0 else None
     try:
         out = Decimal(str(value).replace(",", ""))
     except (InvalidOperation, ValueError):
@@ -27,6 +33,8 @@ def _d(value: Any) -> Optional[Decimal]:
 
 
 def _side(side: Any) -> Optional[str]:
+    if side == "LONG" or side == "SHORT":
+        return side
     s = str(getattr(side, "value", side) or "").strip().upper()
     return s if s in {"LONG", "SHORT"} else None
 

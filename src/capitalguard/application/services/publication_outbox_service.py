@@ -1902,11 +1902,15 @@ class PublicationOutboxService:
                          if not _ordered_spot_payload(row.payload_json)
                          and _precedes(row, delivery)]
             if in_flight:
-                delivery.payload_json = {
-                    **payload,
-                    'previous_live_pending_delivery_id':
-                        max(in_flight, key=_notice_order_key).id}
-                session.commit()
+                pending_id = max(in_flight, key=_notice_order_key).id
+                if payload.get('previous_live_pending_delivery_id') != pending_id:
+                    delivery.payload_json = {
+                        **payload,
+                        'previous_live_pending_delivery_id': pending_id}
+                    session.commit()
+                # Unchanged predecessor: rewriting the same payload and
+                # committing every 15s sweep until the lease expires was
+                # a write with no state change.
                 return
             latest = self._latest_sent_live_notice(
                 session, delivery.recommendation_id, delivery.telegram_channel_id,
@@ -3324,7 +3328,8 @@ class PublicationOutboxService:
             # intent with its event; enqueue it before collecting due work
             # so this same pass can deliver it.
             self.recover_private_notice_intents(session)
-            stuck = session.query(PublicationDelivery).filter(
+            stuck = session.query(PublicationDelivery.id,
+                                  PublicationDelivery.payload_json).filter(
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
                 PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                                 PublicationDeliveryStatus.RETRY.value)),
@@ -3364,7 +3369,8 @@ class PublicationOutboxService:
                     if row.status != PublicationDeliveryStatus.FAILED.value:
                         row.status = PublicationDeliveryStatus.FAILED.value
                         row.last_error = 'EDIT_BOUND_REPLACED'
-            sent_live = session.query(PublicationDelivery).filter(
+            sent_live = session.query(PublicationDelivery.id,
+                                      PublicationDelivery.payload_json).filter(
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
                 PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
             ).order_by(PublicationDelivery.id.desc()).limit(50).all()

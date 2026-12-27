@@ -21,7 +21,7 @@
 #   لكن نُبقي على التثبيت من apt لأنه المستخدم الفعلي.
 #
 # ✅ THE FIX (DF-W3 — WARNING):
-#   start-period=30s قليل لـ Railway cold start مع spacy + Redis init.
+#   start-period=30s قليل لـ Railway cold start مع Redis init.
 #   الإصلاح: start-period=60s
 #
 # ✅ THE FIX (DF-W4 — WARNING):
@@ -64,8 +64,7 @@ WORKDIR /app
 # نُثبِّت الـ dependencies أولاً للاستفادة من Docker layer caching
 COPY requirements.txt /app/requirements.txt
 RUN python -m pip install --upgrade pip \
- && pip install --no-cache-dir -r /app/requirements.txt \
- && python -m spacy download en_core_web_sm
+ && pip install --no-cache-dir -r /app/requirements.txt
 
 # ── نسخ كود التطبيق ──────────────────────────────────────────────
 COPY src        /app/src
@@ -97,7 +96,7 @@ USER appuser
 EXPOSE 8000
 
 # ✅ DF-W3 FIX: start-period=60s لاستيعاب Railway cold start
-# (spacy model loading + Redis connection + DB migrations)
+# (Redis connection + DB migrations)
 HEALTHCHECK --interval=30s --timeout=10s --start-period=60s --retries=3 \
   CMD curl -fsS http://127.0.0.1:${PORT:-8000}/health || exit 1
 

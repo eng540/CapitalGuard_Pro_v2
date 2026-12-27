@@ -27,6 +27,8 @@ class ProtectionPolicy:
             value = record.get(name, default)
             if value is None:
                 return None
+            if isinstance(value, Decimal):
+                return value
             try:
                 return Decimal(str(value))
             except (InvalidOperation, TypeError, ValueError) as exc:

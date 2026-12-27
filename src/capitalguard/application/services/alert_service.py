@@ -78,6 +78,7 @@ if False:
 
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.domain.scalar_crossing import ScalarCrossing
+from capitalguard.application.services.activation_contract import entry_touched, level_touched
 
 log = logging.getLogger(__name__)
 
@@ -130,6 +131,16 @@ PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
 PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
 
+def _as_decimal(value: Any) -> Decimal:
+    """Decimal(value) via str, reusing an existing Decimal unchanged.
+
+    Index levels and worker prices already arrive as Decimal; rebuilding
+    them from their string form on every tick/level check is pure waste.
+    Non-Decimal values take the exact previous conversion, including its
+    exceptions."""
+    return value if isinstance(value, Decimal) else Decimal(str(value))
+
+
 def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
     if isinstance(value, Decimal):
         return value if value.is_finite() else default
@@ -162,7 +173,6 @@ def price_condition_met(side, low_price, high_price, target_price, condition_typ
     Without a reference, legacy callers keep the limit-side predicate; the
     pending-evaluation path below always supplies its reference/first-eval
     guard, so no live activation relies on the legacy form."""
-    from capitalguard.application.services.activation_contract import entry_touched, level_touched
     cond = (condition_type or "").upper()
     if cond == "ENTRY":
         if reference_price is not None:
@@ -1241,7 +1251,6 @@ class AlertService:
                 # never dual-written into the other venue's key.
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
                 try:
-                    from capitalguard.infrastructure.price_cache import core_cache
                     close_raw = (
                         payload.get("close") if isinstance(payload, dict)
                         else (payload[4] if len(payload) > 4 else payload[3])
@@ -1297,6 +1306,14 @@ class AlertService:
                 if not self._price_cache_pending:
                     continue
                 batch, self._price_cache_pending = self._price_cache_pending, {}
+                _l2_configured = getattr(core_cache, "l2_configured", None)
+                if callable(_l2_configured) and not _l2_configured():
+                    # Memory-only cache: the write cannot block, so the
+                    # per-key wait_for task/timer (4x/s/symbol) is pure
+                    # overhead. Same L1 values and TTL as set().
+                    for key, value in batch.items():
+                        core_cache.set_l1(key, value, ttl=10)
+                    continue
                 for key, value in batch.items():
                     try:
                         await asyncio.wait_for(core_cache.set(key, value, ttl=10), PRICE_CACHE_WRITE_TIMEOUT_S)
@@ -1677,7 +1694,6 @@ class AlertService:
                     waiting_without_fence = fence is None
                     payload = await queue.get()
                     waiting_without_fence = False
-                    point = TrailingPoint.from_payload(payload, key)
                     is_first_live = not isinstance(payload, dict) or not (payload.get('control') or payload.get('replay'))
                     if fence is not None and not (isinstance(payload, dict) and payload.get('control')):
                         if is_first_live:
@@ -1690,6 +1706,7 @@ class AlertService:
                                 continue
                     if key in self._trailing_startup_pending and is_first_live:
                         self._trailing_startup_pending.discard(key)
+                        point = TrailingPoint.from_payload(payload, key)
                         reason, fence, tape = (await self._trailing_check(key, self._prepare_trailing_restart(key, point)) if point is not None
                                                else ('SOURCE_POINT_UNPROVEN', None, []))
                         if reason == 'DB_UNVERIFIED' or self._paused_symbol(key) is not None:
@@ -1799,10 +1816,26 @@ class AlertService:
                     done()
                     continue
 
+                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
+                if not is_replay and key in self._worker_degraded:
+                    # Ordered gating: a non-replay tick behind a resync_start is
+                    # suspended until this worker consumes the resync_done.
+                    # Checked before price conversion so suspended ticks cost
+                    # no conversion work that would only be thrown away.
+                    done()
+                    continue
+
                 try:
-                    low_price   = Decimal(str(low_raw))
-                    high_price  = Decimal(str(high_raw))
-                    close_price = Decimal(str(close_raw)) if close_raw is not None else None
+                    if (type(low_raw) is type(high_raw) and low_raw == high_raw
+                            and (close_raw is None
+                                 or (type(close_raw) is type(low_raw) and close_raw == low_raw))):
+                        # Point tick (live aggTrade): one conversion, reused.
+                        low_price = high_price = _as_decimal(low_raw)
+                        close_price = low_price if close_raw is not None else None
+                    else:
+                        low_price   = _as_decimal(low_raw)
+                        high_price  = _as_decimal(high_raw)
+                        close_price = _as_decimal(close_raw) if close_raw is not None else None
                 except Exception:
                     done()
                     continue
@@ -1824,14 +1857,6 @@ class AlertService:
                 # entries for the horizon id-set only — never stale copies — so
                 # an activation or edit committed during the gap is honoured,
                 # while triggers created during the gap stay outside.
-                is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
-
-                if not is_replay and key in self._worker_degraded:
-                    # Ordered gating: a non-replay tick behind a resync_start is
-                    # suspended until this worker consumes the resync_done.
-                    done()
-                    continue
-
                 async with self._triggers_lock:
                     current = list(self.active_triggers.get(key, []))
                 if replaying or handoff:
@@ -2139,8 +2164,15 @@ class AlertService:
         actions are applied through recommendation-only lifecycle methods, so only
         recommendation triggers are evaluated here. UserTrade protection stays
         unevaluated until B8/D7 defines its own action path (F-54)."""
+        # Same eligibility the engine itself applies first in
+        # _evaluate_single_locked (ACTIVE/ACTIVATED + profit_stop_active);
+        # filtering here only skips lock acquisition and tick conversion
+        # for triggers the engine would return [] for untouched.
         rec_triggers = [t for t in triggers_for_key
-                        if t.get("item_type") == "recommendation" and t.get("native_order_kind") is None]
+                        if t.get("item_type") == "recommendation" and t.get("native_order_kind") is None
+                        and t.get("profit_stop_active")
+                        and str(getattr(t.get("status"), "value", t.get("status")) or "").upper()
+                        in {"ACTIVE", "ACTIVATED"}]
         strategy_actions: List[BaseAction] = []
         if rec_triggers:
             try:
@@ -2740,9 +2772,20 @@ class AlertService:
             self.strategy_engine.restore_item(rec_id, restored[rec_id])
 
     async def _run_index_sync(self, interval_seconds: int = 600) -> None:
-        """شبكة أمان — كل 10 دقائق فقط."""
+        """شبكة أمان — كل 10 دقائق فقط.
+
+        The deadline is anchored to the last successful index build (any
+        path: mutation refresh, startup), so a rebuild that just happened
+        is not repeated by this loop moments later. The staleness bound is
+        unchanged: a build is due interval_seconds after the previous one,
+        and a failed attempt retries on the same cadence from the attempt.
+        """
+        last_attempt: Optional[float] = None
         while True:
-            await asyncio.sleep(interval_seconds)
+            anchor = max(getattr(self, "_index_built_at", None) or 0.0, last_attempt or 0.0)
+            wait = interval_seconds - (time.monotonic() - anchor) if anchor else interval_seconds
+            await asyncio.sleep(max(0.0, wait))
+            last_attempt = time.monotonic()
             try:
                 await self.build_triggers_index()
             except Exception as _e:
@@ -2844,7 +2887,7 @@ class AlertService:
         def targets():
             for index, target in enumerate(trigger.get("targets") or (), 1):
                 if f"TP{index}_HIT" not in done:
-                    price = Decimal(str(target.get("price")))
+                    price = _as_decimal(target.get("price"))
                     if touches(price, "TP"):
                         yield "TARGET", price, index, False
 
@@ -2929,10 +2972,17 @@ class AlertService:
         raw_open = trigger.get("open_size_percent")
         if not targets or raw_open is None:
             return None
-        try:
-            open_size = Decimal(str(raw_open))
-        except (InvalidOperation, ValueError, TypeError, AttributeError):
-            return None
+        # Only an exact zero can be stuck; a non-zero numeric remainder
+        # (the common case, every tick) needs no Decimal conversion.
+        if isinstance(raw_open, (int, float, Decimal)) and not isinstance(raw_open, bool):
+            if raw_open != 0:
+                return None
+            open_size = Decimal(0)
+        else:
+            try:
+                open_size = Decimal(str(raw_open))
+            except (InvalidOperation, ValueError, TypeError, AttributeError):
+                return None
         done = trigger.get("processed_events", set())
         if not (open_size == 0 and f"TP{len(targets)}_HIT" in done
                 and "FINAL_CLOSE" not in done):
@@ -3098,7 +3148,7 @@ class AlertService:
                             for _i, _t in enumerate(_tps, 1):
                                 if f"WATCH_TP{_i}_HIT" in processed_events:
                                     continue
-                                _price = Decimal(str(_t.get("price")))
+                                _price = _as_decimal(_t.get("price"))
                                 if not self._is_price_condition_met(side, low_price, high_price, _price, "TP"):
                                     break
                                 if _i == len(_tps):
@@ -3140,7 +3190,7 @@ class AlertService:
                     for i, target in enumerate(trigger.get("targets", []) or [], 1):
                         if f"TP{i}_HIT" in processed_events:
                             continue
-                        tp_price = Decimal(str(target.get("price")))
+                        tp_price = _as_decimal(target.get("price"))
                         if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
                             await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
                             self._mark_mutated(trigger)
