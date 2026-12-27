@@ -315,6 +315,65 @@ def _evidence_in_text(text_n: str, evidence: str) -> bool:
     return bool(ev) and ev in text_n
 
 
+# Order-type mentions, longest named phrase first. A compound name consumes
+# its words: the MARKET inside STOP MARKET (or TAKE PROFIT MARKET) names
+# that compound, never a plain MARKET, and the LIMIT inside STOP LIMIT
+# names no supported type at all. Unsupported compounds are listed so
+# their words cannot be borrowed as evidence for a supported type.
+_ORDER_MENTIONS = tuple(
+    (name, re.compile(r"(?<!\w)(?:" + pattern + r")(?!\w)"))
+    for name, pattern in (
+        ("TRAILING_STOP_MARKET", r"trailing[ _-]?stop[ _-]?market"),
+        ("TRAILING_STOP_LIMIT", r"trailing[ _-]?stop[ _-]?limit"),
+        ("TAKE_PROFIT_MARKET", r"take[ _-]?profit[ _-]?market"),
+        ("TAKE_PROFIT_LIMIT", r"take[ _-]?profit[ _-]?limit"),
+        ("STOP_MARKET", r"stop[ _-]?market|(?:ستوب|وقف)\s+(?:ماركت|فوري)"),
+        ("STOP_LIMIT", r"stop[ _-]?limit|(?:ستوب|وقف)\s+محدد"),
+        ("BREAKOUT", r"break[ _-]?out|اختراق"),
+        ("LIMIT", r"limit|محدد"),
+        ("MARKET", r"market|فوري"),
+    )
+)
+
+
+def _order_mentions(s: str) -> list:
+    """[(type, start, end)] non-overlapping, earliest first; at one start the
+    longest named phrase wins, so compounds shadow the words inside them."""
+    out, pos = [], 0
+    while pos < len(s):
+        best = None
+        for name, pattern in _ORDER_MENTIONS:
+            m = pattern.search(s, pos)
+            if m and (best is None or m.start() < best[1]
+                      or (m.start() == best[1] and m.end() > best[2])):
+                best = (name, m.start(), m.end())
+        if best is None:
+            break
+        out.append(best)
+        pos = best[2]
+    return out
+
+
+def _order_evidence_names(text_n: str, claimed: str, evidence: str) -> bool:
+    """The quoted evidence itself names exactly the claimed order type, and
+    some occurrence of it in the message is that same mention there — not
+    the tail of a longer named type (STOP MARKET quoted as MARKET)."""
+    ev = _norm(evidence)
+    if not ev or ev not in text_n:
+        return False
+    if {name for name, _, _ in _order_mentions(ev)} != {claimed}:
+        return False
+    mentions = _order_mentions(text_n)
+    start = text_n.find(ev)
+    while start != -1:
+        end = start + len(ev)
+        inside = [name for name, a, b in mentions if a < end and start < b]
+        if inside and set(inside) == {claimed}:
+            return True
+        start = text_n.find(ev, start + 1)
+    return False
+
+
 def _text_number_roles(text_n: str) -> tuple:
     """(plain, multiples): every number in the message, split by role. A number carries the gain sign
     when it is written '2x', 'x2' or '2\u00d7' (folded to x by _norm); percentages and labels are not numbers."""
@@ -456,16 +515,10 @@ def verify(text: str, r: Reading) -> list:
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
     if r.order_type:
         # Evidence-bound like market: the quoted words must be in the message
-        # and name this order type; the checker never substitutes another.
-        _order_words = {
-            "LIMIT": (r"\blimit\b", "محدد"),
-            "MARKET": (r"\bmarket\b", "فوري"),
-            "STOP_MARKET": (r"\bstop[ _-]?market\b", "ستوب ماركت"),
-            "BREAKOUT": (r"\bbreak[ _-]?out\b", "اختراق"),
-        }[r.order_type]
-        _ev = _norm(r.order_type_evidence)
-        if not _evidence_in_text(t, r.order_type_evidence) or not any(
-                re.search(w, _ev) for w in _order_words):
+        # and name this order type itself — not a longer named type that
+        # merely contains its word (STOP MARKET is not MARKET evidence);
+        # the checker never substitutes another.
+        if not _order_evidence_names(t, r.order_type, r.order_type_evidence):
             out.append(Failure("ORDER_TYPE_NOT_STATED", "order_type",
                                "an order type is accepted only when the message names it; quote its exact words or return it null"))
     if r.leverage is not None and not (_evidence_in_text(t, r.leverage_evidence) and Decimal(r.leverage) in _candidates(r.leverage_evidence)):

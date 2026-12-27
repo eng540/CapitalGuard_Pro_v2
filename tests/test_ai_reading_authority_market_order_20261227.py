@@ -172,3 +172,66 @@ def test_single_truth_reading_carries_ai_order_type_with_evidence():
     assert [f.code for f in S.verify(text, bad)] == ['ORDER_TYPE_NOT_STATED']
     with pytest.raises(ValueError):
         S.parse_reading({**reply, 'order_type': {'value': 'whenever', 'evidence': 'BREAKOUT'}})
+
+
+def _verify_order(phrase, claimed, evidence):
+    from capitalguard.application.services import single_truth_extraction as S
+
+    text = (f'BTCUSDT LONG Spot {phrase}\nEntry: 49800\nStop: 49000\n'
+            'TP1: 50000@50%\nTP2: 50500@50%')
+    reply = {
+        'message_kind': 'SIGNAL',
+        'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
+        'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
+        'entry_kind': 'SINGLE', 'entries': [{'price': '49800', 'evidence': 'Entry: 49800'}],
+        'stop_loss': {'value': '49000', 'evidence': 'Stop: 49000'},
+        'targets': [{'price': '50000', 'pct': 50, 'evidence': 'TP1: 50000@50%'},
+                    {'price': '50500', 'pct': 50, 'evidence': 'TP2: 50500@50%'}],
+        'market': {'value': 'SPOT', 'evidence': 'Spot'},
+        'order_type': {'value': claimed, 'evidence': evidence},
+    }
+    return [f.code for f in S.verify(text, S.parse_reading(reply))]
+
+
+@pytest.mark.parametrize('phrase,claimed,evidence', [
+    # The evidence word is only the tail of a longer named order type in
+    # the message: it names that compound, never the claimed type.
+    ('STOP MARKET', 'MARKET', 'MARKET'),               # reviewer HOLD case
+    ('STOP-MARKET', 'MARKET', 'MARKET'),
+    ('STOP_LIMIT', 'LIMIT', 'LIMIT'),
+    ('STOP LIMIT', 'LIMIT', 'LIMIT'),
+    ('TAKE PROFIT MARKET', 'MARKET', 'MARKET'),
+    ('TAKE PROFIT LIMIT', 'LIMIT', 'LIMIT'),
+    ('TRAILING STOP MARKET', 'STOP_MARKET', 'STOP MARKET'),
+    ('TRAILING STOP LIMIT', 'LIMIT', 'LIMIT'),
+    ('ستوب فوري', 'MARKET', 'فوري'),
+    ('ستوب محدد', 'LIMIT', 'محدد'),
+    ('unlimited', 'LIMIT', 'LIMIT'),
+    ('supermarket', 'MARKET', 'MARKET'),
+    # The quoted evidence itself names a different type than claimed.
+    ('STOP MARKET', 'MARKET', 'STOP MARKET'),
+    ('STOP LIMIT', 'LIMIT', 'STOP LIMIT'),
+    ('TRAILING STOP MARKET', 'STOP_MARKET', 'TRAILING STOP MARKET'),
+    ('STOP MARKET BREAKOUT', 'BREAKOUT', 'STOP MARKET'),
+    ('LIMIT MARKET', 'LIMIT', 'LIMIT MARKET'),
+])
+def test_order_evidence_must_name_the_claimed_type_itself(phrase, claimed, evidence):
+    assert _verify_order(phrase, claimed, evidence) == ['ORDER_TYPE_NOT_STATED']
+
+
+@pytest.mark.parametrize('phrase,claimed,evidence', [
+    ('LIMIT', 'LIMIT', 'LIMIT'),
+    ('MARKET', 'MARKET', 'MARKET'),
+    ('STOP MARKET', 'STOP_MARKET', 'STOP MARKET'),
+    ('BREAK OUT', 'BREAKOUT', 'BREAK OUT'),
+    ('BREAKOUT', 'BREAKOUT', 'BREAKOUT'),
+    ('أمر محدد', 'LIMIT', 'محدد'),
+    ('دخول فوري', 'MARKET', 'فوري'),                  # owner literal wording
+    ('ستوب ماركت', 'STOP_MARKET', 'ستوب ماركت'),
+    ('اختراق', 'BREAKOUT', 'اختراق'),
+    # A standalone mention beside a compound still names the claimed type.
+    ('MARKET entry, stop market later', 'MARKET', 'MARKET'),
+    ('LIMIT entry, stop limit later', 'LIMIT', 'LIMIT'),
+])
+def test_order_evidence_naming_the_claimed_type_passes(phrase, claimed, evidence):
+    assert _verify_order(phrase, claimed, evidence) == []

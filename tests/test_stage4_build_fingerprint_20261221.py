@@ -50,6 +50,11 @@ def ready_state(monkeypatch):
     monkeypatch.setattr(api_main, "_AI_SERVICE_CACHE",
                         {"status": "unconfigured", "at": _time.monotonic(), "running_since": None})
     monkeypatch.delenv("AI_SERVICE_URL", raising=False)
+    # A leaked ALERT_SPOT_FEED_ENABLED arms the held-count coverage reads;
+    # clear it and pin both held counts to a verified zero, as the
+    # neighbouring /ready fixtures do, so suite order cannot flip /ready
+    # to 503 (fingerprint under detail) through unverifiable MagicMocks.
+    monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
     alert = MagicMock()
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = 1.0
@@ -57,6 +62,8 @@ def ready_state(monkeypatch):
     alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 1.0, "BTCUSDT:Spot": 1.0}
     alert.scalar_spot_trigger_count.return_value = 0
     alert.other_spot_trigger_count.return_value = 0
+    alert.scalar_spot_reconciliation_held_count.return_value = 0
+    alert.other_spot_cutover_held_count.return_value = 0
     alert.active_trigger_count.return_value = 0
     alert.observe_feed_blind.return_value = {"blind": False, "first_seen": None}
     alert.streamer.client.connected = True
