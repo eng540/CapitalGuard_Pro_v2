@@ -217,6 +217,18 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
 
 # Explicit fields in the analyst's typed creation path, not mentions in prose.
 _MARKET_LABEL = re.compile(r"(?:market|السوق|سوق)\s*[:：]\s*(.+)", re.I)
+# A standalone market label line needs no colon: "🪙 السوق Spot." / "السوق فوري" /
+# "Market Spot" state the market as plainly as the colon form. The whole line
+# must be the label and its value (an optional same-kind bilingual pair, as in
+# the colon form), with only emoji/punctuation around them: prose that merely
+# mentions a market, a negation, or a trailing word never matches.
+_SPOT_VALUE = r"(?:spot|سبوت|الفوري|فوري)"
+_FUTURES_VALUE = r"(?:futures|فيوتشر|العقود\s+الآجلة|عقود\s+آجلة)"
+_MARKET_LABEL_LINE = re.compile(
+    rf"[^\w]*(?:market|السوق|سوق)[^\w]+"
+    rf"(?:(?P<spot>{_SPOT_VALUE})(?:[^\w]+{_SPOT_VALUE})?"
+    rf"|(?P<futures>{_FUTURES_VALUE})(?:[^\w]+{_FUTURES_VALUE})?)"
+    rf"[^\w]*", re.I)
 _ORDER_LABEL = re.compile(r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：]\s*(.+)", re.I)
 _MARKET_TOKEN = re.compile(r"spot|futures|سبوت|فوري|فيوتشر", re.I)
 _ORDER_TOKEN = re.compile(r"stop[ _-]+market|limit|market|breakout|ستوب +ماركت|محدّد|محدد", re.I)
@@ -294,7 +306,8 @@ def _selector_segments(line: str):
     parts = [field.strip() for field in _PIPE.split(line)]
     if len(parts) == 1:
         return parts
-    if _HEADER.fullmatch(parts[0]) or _MARKET_LABEL.fullmatch(parts[0]) or _ORDER_LABEL.fullmatch(parts[0]):
+    if (_HEADER.fullmatch(parts[0]) or _MARKET_LABEL.fullmatch(parts[0])
+            or _MARKET_LABEL_LINE.fullmatch(parts[0]) or _ORDER_LABEL.fullmatch(parts[0])):
         head, tail = parts[:1], parts[1:]
     elif len(parts) >= 3 and (market := _DISPLAY_HEADER.fullmatch(parts[0])) and (
             _SIDE_TOKEN.fullmatch(parts[1]) and _ORDER_TOKEN.fullmatch(parts[2])):
@@ -302,7 +315,9 @@ def _selector_segments(line: str):
         head, tail = [market['market'], parts[2]], parts[3:]
     else:
         return [line]  # do not turn loose words in prose into selectors
-    return [*head, *(field for field in tail if _MARKET_LABEL.fullmatch(field) or _ORDER_LABEL.fullmatch(field))]
+    return [*head, *(field for field in tail
+                     if _MARKET_LABEL.fullmatch(field) or _MARKET_LABEL_LINE.fullmatch(field)
+                     or _ORDER_LABEL.fullmatch(field))]
 
 
 _FUTURES_WORD = re.compile(r"(?<![\w])(?:futures|فيوتشر|العقود\s+الآجلة|عقود\s+آجلة)(?![\w])", re.I)
@@ -381,10 +396,13 @@ def explicit_market_and_order_type(text: str) -> tuple[Optional[str], Optional[s
     for line in (segment for line in text.splitlines() for segment in _selector_segments(line.strip())):
         header = _HEADER.fullmatch(line)
         market_label, order_label = _MARKET_LABEL.fullmatch(line), _ORDER_LABEL.fullmatch(line)
+        market_line = _MARKET_LABEL_LINE.fullmatch(line)
         compact = _SIMPLE_AUTHOR_MARKET_HEADER.fullmatch(line)
         m = header['market'] if header else compact['market'] if compact else market_label[1] if market_label else line
         o = header['order'] if header else order_label[1] if order_label else line
-        if _MARKET_TOKEN.fullmatch(m):
+        if market_line:
+            markets.add('Spot' if market_line['spot'] else 'Futures')
+        elif _MARKET_TOKEN.fullmatch(m):
             markets.add('Spot' if m.lower() in {'spot', 'سبوت', 'فوري'} else 'Futures')
         elif market_label and not re.match(r"(?:not|ليس|لا)\b", market_label[1].strip(), re.I):
             # A labelled value may pair Arabic and English ("العقود الآجلة Futures").
