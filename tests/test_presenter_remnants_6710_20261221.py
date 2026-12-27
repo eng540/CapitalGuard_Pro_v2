@@ -244,6 +244,14 @@ def test_notifier_close_details_only_when_no_analysis_link_bound():
     notifier.native_spot_card_quote_reader = None
     notifier._send_text = AsyncMock(return_value=(-100, 18))
     notifier._edit_text = AsyncMock(return_value=True)
+    # Presenter-only test: identity allocation is not under test here, and the
+    # real _channel_face_identity(ensure=True) opens its own session_scope()
+    # and COMMITS a channel_catalog row for -100 into the shared session-scoped
+    # test DB, outside db_session savepoint isolation. That leaked row broke
+    # order-dependent absolute-count assertions elsewhere under
+    # pytest-randomly (CI #8274: test_channel_catalog_is_canonical_and_stable
+    # found 3 rows). Stub it like the transport above.
+    notifier._channel_face_identity = lambda *args, **kwargs: {}
     rec = _closed_channel_rec()
     # Edit path, linked (scalar delivery bound): concise card.
     assert asyncio.run(notifier.edit_recommendation_card_by_ids(
