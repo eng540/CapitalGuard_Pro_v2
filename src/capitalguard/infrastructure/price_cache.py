@@ -138,6 +138,7 @@ class AdvancedCacheSystem:
                 return self.l1_cache[key]
             else:
                 del self.l1_cache[key]
+                self.l1_ttl.pop(key, None)
 
         # L2: Redis (loop-safe)
         r = self._get_redis()
@@ -148,8 +149,7 @@ class AdvancedCacheSystem:
                     self.stats.l2_hits += 1
                     decoded = json.loads(data)
                     # populate L1
-                    self.l1_cache[key] = decoded
-                    self.l1_ttl[key] = time.time() + 10
+                    self._l1_store(key, decoded, 10)
                     return decoded
             except Exception as e:
                 self._redis_down_until = time.monotonic() + 60.0
@@ -158,10 +158,26 @@ class AdvancedCacheSystem:
         self.stats.misses += 1
         return None
 
+    _L1_MAX = 8192
+
+    def _l1_store(self, key: str, value: Any, ttl: float) -> None:
+        # Bounded L1: expired keys were only dropped when re-read, so
+        # keys never asked again accumulated for the process life.
+        now = time.time()
+        self.l1_cache[key] = value
+        self.l1_ttl[key] = now + ttl
+        if len(self.l1_cache) > self._L1_MAX:
+            for gone in [k for k, exp in self.l1_ttl.items() if exp <= now]:
+                self.l1_cache.pop(gone, None)
+                self.l1_ttl.pop(gone, None)
+            while len(self.l1_cache) > self._L1_MAX:
+                oldest = min(self.l1_ttl, key=self.l1_ttl.get)
+                self.l1_cache.pop(oldest, None)
+                self.l1_ttl.pop(oldest, None)
+
     async def set(self, key: str, value: Any, ttl: int = 60) -> None:
         # L1
-        self.l1_cache[key] = value
-        self.l1_ttl[key] = time.time() + ttl
+        self._l1_store(key, value, ttl)
         # L2
         r = self._get_redis()
         if r:

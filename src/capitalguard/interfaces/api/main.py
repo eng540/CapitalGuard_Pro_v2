@@ -211,6 +211,16 @@ async def error_handler(update: object, context: ContextTypes.DEFAULT_TYPE) -> N
 
 @app.on_event("startup")
 async def on_startup():
+    # Bounded thread pools (see alert loop): default sizing follows
+    # host cpu_count, not the container CPU quota.
+    try:
+        from concurrent.futures import ThreadPoolExecutor
+        asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(
+            max_workers=8, thread_name_prefix="core-io"))
+        import anyio
+        anyio.to_thread.current_default_thread_limiter().total_tokens = 8
+    except Exception as _exc:
+        log.warning("Thread pool bound not applied (%s)", type(_exc).__name__)
     app.state.runtime_status = "starting"
     app.state.ready = False
     app.state.degraded_tasks.clear()

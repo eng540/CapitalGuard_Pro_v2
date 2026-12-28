@@ -37,6 +37,7 @@ import asyncio
 import contextvars
 from dataclasses import replace
 from collections import deque
+from concurrent.futures import ThreadPoolExecutor
 import threading
 import uuid
 from typing import List, Dict, Any, Optional, Union
@@ -1138,6 +1139,12 @@ class AlertService:
                 loop = asyncio.new_event_loop()
                 self._bg_loop = loop
                 asyncio.set_event_loop(loop)
+                # Bounded worker pool: the default executor sizes by
+                # host cpu_count (not the 0.3 vCPU quota), so blocked
+                # DB writes could mint dozens of threads against a
+                # 5+10 connection pool. Eight queue instead.
+                loop.set_default_executor(ThreadPoolExecutor(
+                    max_workers=8, thread_name_prefix="alert-db"))
 
                 # ── Tier 1: Router Queue ───────────────────────────────────
                 self.price_queue = asyncio.Queue(maxsize=ROUTER_QUEUE_SIZE)
@@ -1493,7 +1500,15 @@ class AlertService:
             # is backfilled and replayed instead of silently continuing.
             symbol = self._scope_of_key(key)
             self._pending_resync_completion.pop(symbol, None)
+            already_degraded = symbol in self._degraded_symbols
             self._degraded_symbols.add(symbol)
+            if already_degraded:
+                # Saturation episode already declared and resync already
+                # requested: count silently instead of a critical log +
+                # resync request per dropped tick at the exact moment
+                # of overload.
+                self._saturated_drops = getattr(self, "_saturated_drops", 0) + 1
+                raise
             try:
                 agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
                 _plain, _mkt = (key.split(":", 1) + [None])[:2]
@@ -2096,22 +2111,18 @@ class AlertService:
                 core_actions: List[BaseAction] = []
                 for trig in triggers_for_key:
                     try:
-                        # Ordinary/user-trade evaluation writes through the
-                        # lifecycle's synchronous DB sessions: run it in a
-                        # worker thread so a blocked remote DB cannot park
-                        # this shared loop. Native triggers stay on the
-                        # loop (their evidence owner is mutated by the
-                        # streamer on this loop); their DB segments are
-                        # offloaded inside _evaluate_core_triggers.
-                        if trig.get("native_order_kind") is not None:
-                            acts = await self._evaluate_core_triggers(
-                                trig, high_price, low_price, close_price, **crossing_kw,
-                                **({'trailing_fence': fence} if handoff else {}))
-                        else:
-                            acts = await self._run_off_loop(
-                                lambda trig=trig: self._evaluate_core_triggers(
-                                    trig, high_price, low_price, close_price, **crossing_kw,
-                                    **({'trailing_fence': fence} if handoff else {})))
+                        # Evaluation itself is a pure price decision and
+                        # stays on this loop; _evaluate_core_triggers
+                        # offloads only an actual lifecycle DB write to a
+                        # worker thread, so a blocked remote DB cannot
+                        # park this shared loop and a tick that touches
+                        # no level pays no thread/loop creation. Native
+                        # triggers likewise stay on the loop (their
+                        # evidence owner is mutated by the streamer
+                        # here); their DB segments are offloaded inside.
+                        acts = await self._evaluate_core_triggers(
+                            trig, high_price, low_price, close_price, **crossing_kw,
+                            **({'trailing_fence': fence} if handoff else {}))
                         if acts:
                             core_actions.extend(acts)
                     except TrailingRecoveryStale:
@@ -2353,6 +2364,9 @@ class AlertService:
         # callback run on the same loop as the router.
         self._symbol_queues.pop(key)
         self._symbol_workers.pop(key, None)
+        with self._diag_lock:
+            self._worker_stats.pop(key, None)
+            self._symbol_last_tick.pop(key, None)
         with self._diag_lock:
             self._workers_cleaned += 1
         log.debug("AlertService: worker cleaned up for %s", key)
@@ -3053,6 +3067,16 @@ class AlertService:
             live_ids = {(t.get("item_type"), t.get("id")) for v in new_index.values() for t in v}
             for gone in [k for k in self._stop_edits if k not in live_ids]:
                 self._stop_edits.pop(gone, None)
+            # First-evaluation marks and entry references are per-item
+            # process memory with the same lifetime as the index entry:
+            # prune items that left, or both grow for the process life.
+            # A closed item never re-enters under the same id, so no
+            # late-activation or approach-reference meaning is lost.
+            with self._eval_lock():
+                self.__dict__.setdefault("_first_eval_done", set()).intersection_update(live_ids)
+                refs = self.__dict__.setdefault("_entry_references", {})
+                for gone in [k for k in refs if k not in live_ids]:
+                    refs.pop(gone, None)
             # The streamer's safety sweep reads the dict it was handed at start; keep it pointing at the live index.
             _set_ref = getattr(self.streamer, "set_active_triggers_ref", None) if getattr(self, "streamer", None) else None
             if callable(_set_ref):
@@ -3347,6 +3371,129 @@ class AlertService:
             price = Decimal(0)
         return len(targets), (price if price.is_finite() and price > 0 else Decimal(0))
 
+    def _plan_core_effects(self, trigger, high_price, low_price, close_price,
+                           *, first_eval, venue_crossing):
+        """Ordered lifecycle effects for one recommendation tick, decided
+        without writing. Each entry is (kind, price, index, late); STOP
+        carries its CloseAction price and writes nothing itself."""
+        status = trigger.get("status")
+        if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
+            trigger = {**trigger, "reference_price": self._observed_reference(
+                trigger.get("item_type", "recommendation"), trigger.get("id"),
+                close_price if close_price is not None else high_price)}
+        return list(self.recommendation_window_effects(
+            trigger, high_price, low_price, close_price, first_eval=first_eval))
+
+    def _plan_user_trade_effects(self, trigger, high_price, low_price, close_price):
+        """Ordered lifecycle effects for one user-trade tick, decided
+        without writing. Kinds mirror the lifecycle calls they replace."""
+        status = trigger.get("status")
+        side = trigger.get("side")
+        processed_events = trigger.get("processed_events", set())
+        if status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
+            entry_price = trigger.get("entry")
+            sl_price = trigger.get("stop_loss")
+            published_at = trigger.get("original_published_at")
+            if published_at and datetime.now(timezone.utc) < published_at:
+                return []
+            if trigger.get("tracking_kind") == "WATCH":
+                if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
+                    return [("WATCH_TERMINAL", sl_price, "STOP_TOUCHED", None)]
+                plan = []
+                targets = trigger.get("targets") or []
+                for i, target in enumerate(targets, 1):
+                    if f"WATCH_TP{i}_HIT" in processed_events:
+                        continue
+                    price = Decimal(str(target.get("price")))
+                    if not self._is_price_condition_met(side, low_price, high_price, price, "TP"):
+                        break
+                    if i == len(targets):
+                        plan.append(("WATCH_TERMINAL", price, "TARGET_REACHED",
+                                     {"tracking": "FULL", "targets_total": len(targets)}))
+                    else:
+                        plan.append(("WATCH_TARGET", price, i, None))
+                return plan
+            if "INVALIDATED" not in processed_events and self._is_price_condition_met(
+                    side, low_price, high_price, sl_price, "SL"):
+                return [("UT_INVALIDATE", sl_price, None, None)]
+            if "ACTIVATED" not in processed_events and price_condition_met(
+                    side, low_price, high_price, entry_price, "ENTRY",
+                    reference_price=trigger.get("reference_price") or self._observed_reference(
+                        trigger.get("item_type", "user_trade"), trigger.get("id"),
+                        close_price if close_price is not None else high_price),
+                    order_type=trigger.get("order_type") or "LIMIT"):
+                return [("UT_ACTIVATE", None, None, None)]
+            return []
+        if status == UserTradeStatusEnum.ACTIVATED:
+            stuck = self._stuck_final_target(trigger)
+            if stuck is not None:
+                return [("UT_STUCK", stuck[1], stuck[0], None)]
+            plan = []
+            sl_price = trigger.get("stop_loss")
+            if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
+                if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
+                    return [("UT_SL", self._paper_stop_fill(
+                        side, sl_price,
+                        close_price if trigger.get("close_fill_ok", False) else None), None, None)]
+            for i, target in enumerate(trigger.get("targets", []) or [], 1):
+                if f"TP{i}_HIT" in processed_events:
+                    continue
+                price = Decimal(str(target.get("price")))
+                if self._is_price_condition_met(side, low_price, high_price, price, "TP"):
+                    plan.append(("UT_TP", price, i, None))
+            return plan
+        return []
+
+    async def _execute_core_effects(self, trigger, plan, *, trailing_fence=None,
+                                    venue_crossing=None):
+        """Apply a planned effect list in order. Runs off the alert loop:
+        every entry except STOP is a synchronous-DB lifecycle write."""
+        actions: List[BaseAction] = []
+        item_id = trigger.get("id")
+        evidence_kw = {"venue_crossing": venue_crossing} if venue_crossing is not None else {}
+        for kind, price, index, late in plan:
+            if kind == "STOP":
+                actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT",
+                                           venue_crossing=venue_crossing))
+                return actions
+            if kind == "ACTIVATE":
+                if price is None:
+                    await self.lifecycle_service.process_activation_event(item_id, **evidence_kw)
+                else:
+                    await self.lifecycle_service.process_activation_event(
+                        item_id, activation_price=price, late=late, **evidence_kw)
+            elif kind == "INVALIDATE":
+                await self.lifecycle_service.process_invalidation_event(item_id)
+            elif kind == "TARGET":
+                applied = await self.lifecycle_service.process_tp_hit_event(
+                    item_id, index, price, **evidence_kw,
+                    **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
+                    **({'expected_terms': trigger['scalar_target_terms'].candidate(index)}
+                       if 'scalar_target_terms' in trigger else {}))
+                if applied is False:
+                    self._mark_mutated(trigger)
+                    return actions
+            elif kind == "WATCH_TERMINAL":
+                await self.lifecycle_service.process_watch_terminal_event(
+                    item_id, index, price, **({"detail": late} if late else {}))
+            elif kind == "WATCH_TARGET":
+                await self.lifecycle_service.process_watch_target_event(item_id, index, price)
+            elif kind == "UT_INVALIDATE":
+                await self.lifecycle_service.process_user_trade_invalidation_event(item_id, price)
+            elif kind == "UT_ACTIVATE":
+                await self.lifecycle_service.process_user_trade_activation_event(item_id)
+            elif kind == "UT_STUCK":
+                await self.lifecycle_service.process_user_trade_tp_hit_event(
+                    item_id, index, price, _stuck_recovery=True)
+            elif kind == "UT_SL":
+                await self.lifecycle_service.process_user_trade_sl_hit_event(item_id, price)
+                self._mark_mutated(trigger)
+                return actions
+            elif kind == "UT_TP":
+                await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, index, price)
+            self._mark_mutated(trigger)
+        return actions
+
     async def _evaluate_core_triggers(
         self,
         trigger: Dict[str, Any],
@@ -3462,103 +3609,34 @@ class AlertService:
                             if applied:
                                 self._mark_mutated(trigger)
                     return actions
-                if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
-                    trigger = {**trigger, "reference_price": self._observed_reference(
-                        item_type, item_id, close_price if close_price is not None else high_price)}
-                for kind, price, index, late in self.recommendation_window_effects(
-                    trigger, high_price, low_price, close_price, first_eval=first_eval,
-                ):
-                    evidence_kw = {"venue_crossing": venue_crossing} if venue_crossing is not None else {}
-                    if kind == "ACTIVATE":
-                        if price is None:
-                            await self.lifecycle_service.process_activation_event(item_id, **evidence_kw)
-                        else:
-                            await self.lifecycle_service.process_activation_event(item_id, activation_price=price, late=late, **evidence_kw)
-                    elif kind == "INVALIDATE":
-                        await self.lifecycle_service.process_invalidation_event(item_id)
-                    elif kind == "TARGET":
-                        applied = await self.lifecycle_service.process_tp_hit_event(
-                            item_id, index, price, **evidence_kw,
-                            **({'trailing_fence': trailing_fence} if trailing_fence is not None else {}),
-                            **({'expected_terms': trigger['scalar_target_terms'].candidate(index)}
-                               if 'scalar_target_terms' in trigger else {}))
-                        if applied is False:
-                            # Do not use this same stale snapshot for later targets in the window.
-                            self._mark_mutated(trigger)  # ask the existing worker to refresh the index
-                            return actions
-                    elif kind == "STOP":
-                        actions.append(CloseAction(rec_id=item_id, price=price, reason="SL_HIT", venue_crossing=venue_crossing))
-                        return actions
-                    self._mark_mutated(trigger)
+                # Pure decision first, on this loop: a tick that touches
+                # no level must not pay a worker thread + fresh event
+                # loop (measured ~550us vs ~0.1us direct, per tick per
+                # trigger, on a 0.3 vCPU host). Only a planned lifecycle
+                # DB write is offloaded, preserving order and the
+                # mark-mutated-after-write contract.
+                plan = self._plan_core_effects(
+                    trigger, high_price, low_price, close_price,
+                    first_eval=first_eval, venue_crossing=venue_crossing)
+                if plan and any(kind != "STOP" for kind, *_ in plan):
+                    actions.extend(await self._run_off_loop(
+                        lambda: self._execute_core_effects(
+                            trigger, plan, trailing_fence=trailing_fence,
+                            venue_crossing=venue_crossing)))
+                elif plan:
+                    actions.extend(await self._execute_core_effects(
+                        trigger, plan, trailing_fence=trailing_fence,
+                        venue_crossing=venue_crossing))
+                return actions
 
-            elif item_type == "user_trade":
-                if status in (UserTradeStatusEnum.WATCHLIST, UserTradeStatusEnum.PENDING_ACTIVATION):
-                    entry_price  = trigger.get("entry")
-                    sl_price     = trigger.get("stop_loss")
-                    published_at = trigger.get("original_published_at")
-                    if published_at and datetime.now(timezone.utc) < published_at:
-                        return actions
-
-                    if trigger.get("tracking_kind") == "WATCH":
-                        # M3: a WATCH item is never invalidated, closed or activated (lifecycle refuses those too); it ends
-                        # CANCELLED by exactly one of: expiry by age, a stop touch, the LAST target touch. A stop wins a
-                        # same-candle tie with a target (the order inside a candle is unknown). P3 (the switch is removed:
-                        # this is the one behaviour): every target touch before the last is its own WATCH_TP{i}_HIT event.
-                        # Ascending order, so one wide candle that crosses several targets records them all before the ending.
-                        if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_watch_terminal_event(item_id, "STOP_TOUCHED", sl_price)
-                            self._mark_mutated(trigger)
-                        else:
-                            _tps = trigger.get("targets") or []
-                            for _i, _t in enumerate(_tps, 1):
-                                if f"WATCH_TP{_i}_HIT" in processed_events:
-                                    continue
-                                _price = Decimal(str(_t.get("price")))
-                                if not self._is_price_condition_met(side, low_price, high_price, _price, "TP"):
-                                    break
-                                if _i == len(_tps):
-                                    await self.lifecycle_service.process_watch_terminal_event(
-                                        item_id, "TARGET_REACHED", _price, detail={"tracking": "FULL", "targets_total": len(_tps)})
-                                else:
-                                    await self.lifecycle_service.process_watch_target_event(item_id, _i, _price)
-                                self._mark_mutated(trigger)
-                    elif "INVALIDATED" not in processed_events and self._is_price_condition_met(
-                        side, low_price, high_price, sl_price, "SL"
-                    ):
-                        await self.lifecycle_service.process_user_trade_invalidation_event(item_id, sl_price)
-                        self._mark_mutated(trigger)
-                    elif "ACTIVATED" not in processed_events and price_condition_met(
-                        side, low_price, high_price, entry_price, "ENTRY",
-                        reference_price=trigger.get("reference_price") or self._observed_reference(
-                            item_type, item_id, close_price if close_price is not None else high_price),
-                        order_type=trigger.get("order_type") or "LIMIT",
-                    ):
-                        await self.lifecycle_service.process_user_trade_activation_event(item_id)
-                        self._mark_mutated(trigger)
-
-                elif status == UserTradeStatusEnum.ACTIVATED:
-                    stuck = self._stuck_final_target(trigger)
-                    if stuck is not None:
-                        await self.lifecycle_service.process_user_trade_tp_hit_event(
-                            item_id, stuck[0], stuck[1],
-                            _stuck_recovery=True)
-                        self._mark_mutated(trigger)
-                        return actions
-                    sl_price = trigger.get("stop_loss")
-                    if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
-                        if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                            await self.lifecycle_service.process_user_trade_sl_hit_event(
-                                item_id, self._paper_stop_fill(side, sl_price, close_price if trigger.get("close_fill_ok", False) else None))
-                            self._mark_mutated(trigger)
-                            return actions
-
-                    for i, target in enumerate(trigger.get("targets", []) or [], 1):
-                        if f"TP{i}_HIT" in processed_events:
-                            continue
-                        tp_price = Decimal(str(target.get("price")))
-                        if self._is_price_condition_met(side, low_price, high_price, tp_price, "TP"):
-                            await self.lifecycle_service.process_user_trade_tp_hit_event(item_id, i, tp_price)
-                            self._mark_mutated(trigger)
+            if item_type == "user_trade":
+                plan = self._plan_user_trade_effects(
+                    trigger, high_price, low_price, close_price)
+                if plan:
+                    actions.extend(await self._run_off_loop(
+                        lambda: self._execute_core_effects(
+                            trigger, plan, trailing_fence=trailing_fence)))
+                return actions
 
         except TrailingRecoveryStale:
             raise

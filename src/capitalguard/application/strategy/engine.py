@@ -267,6 +267,12 @@ class StrategyEngine:
     def clear_state(self, rec_id: int) -> None:
         with self._state_lock:
             existed = self._state.pop(rec_id, None) is not None
+            # Per-rec locks share the state's lifetime; without this the
+            # dict grows for every id ever evaluated. A lock currently
+            # held stays registered so no second lock can race it.
+            lock = self._locks.get(rec_id)
+            if lock is not None and not lock.locked():
+                self._locks.pop(rec_id, None)
         if existed:
             logger.debug("Cleared state for rec #%d", rec_id)
             self._emit_hook("on_state_changed", rec_id, None)
@@ -274,6 +280,7 @@ class StrategyEngine:
     def clear_all_states(self) -> None:
         with self._state_lock:
             self._state.clear()
+            self._locks = {i: lk for i, lk in self._locks.items() if lk.locked()}
         logger.debug("Cleared all engine states")
         self._emit_hook("on_state_changed", None, None)
 
@@ -313,6 +320,11 @@ class StrategyEngine:
                 rec_id = int(rec["id"])
             except Exception as _exc:
                 _log_swallowed(logger, "engine:252", _exc, level=logging.WARNING)
+                continue
+            # Ineligible items (not active, or no profit stop) can
+            # produce no action: never mint a per-rec lock for them.
+            if _status_text(rec.get("status")) not in {"ACTIVE", "ACTIVATED"} \
+                    or not rec.get("profit_stop_active", False):
                 continue
             # Use per-rec lock to prevent races when evaluate_batch is used concurrently
             lock = self._get_lock(rec_id)

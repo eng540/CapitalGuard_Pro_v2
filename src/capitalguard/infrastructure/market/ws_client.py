@@ -398,6 +398,13 @@ class BinanceWSClient:
             except Exception as _exc:
                 _log_swallowed(log, "ws_client:stop_close", _exc, level=logging.WARNING)
             self.ws = None
+        rest_client = getattr(self, "_rest_client", None)
+        if rest_client is not None:
+            self._rest_client = None
+            try:
+                await rest_client.aclose()
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:stop_rest", _exc, level=logging.DEBUG)
         log.info("BinanceWSClient: stopped.")
 
     def is_degraded(self, symbol: str) -> bool:
@@ -1760,7 +1767,20 @@ class BinanceWSClient:
             f"{self.AGGTRADES_REST}?symbol={symbol}"
             f"&fromId={from_id}&limit={limit}"
         )
-        async with httpx.AsyncClient(timeout=self._REQUEST_TIMEOUT) as client:
+        # One keep-alive client per venue client, not TCP+TLS per page
+        # (a collapsed gap can page thousands of times), and at most
+        # two concurrent page fetches across symbols so a reconnect
+        # resync storm cannot saturate the loop/egress. Per-symbol
+        # order is untouched: each symbol still pages sequentially.
+        client = getattr(self, "_rest_client", None)
+        if client is None or client.is_closed:
+            client = self._rest_client = httpx.AsyncClient(
+                timeout=self._REQUEST_TIMEOUT,
+                limits=httpx.Limits(max_connections=4, max_keepalive_connections=2))
+        gate = getattr(self, "_rest_fetch_gate", None)
+        if gate is None:
+            gate = self._rest_fetch_gate = asyncio.Semaphore(2)
+        async with gate:
             response = await client.get(url)
             self._note_rest_response(response)
             response.raise_for_status()
