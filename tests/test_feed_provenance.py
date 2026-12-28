@@ -5,6 +5,7 @@ rates or peak capacity. The 10s deployed-host observation is evidence of schema
 and reachability, never a sizing bound.
 """
 import asyncio
+import threading
 from decimal import Decimal
 from types import SimpleNamespace
 from unittest.mock import AsyncMock, MagicMock
@@ -430,7 +431,10 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
     monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
     key = "BTCUSDT:Futures"
-    entered, release = asyncio.Event(), asyncio.Event()
+    # Ordinary evaluation runs off-loop in a worker thread (its own loop),
+    # so the gate must be thread-safe: an asyncio.Event set from the test
+    # loop does not wake a waiter registered on the worker loop.
+    entered, release = threading.Event(), threading.Event()
     evaluated = []
     svc.streamer = SimpleNamespace(replay_snapshot={})
     svc.active_triggers = {key: [_trig(i) for i in (1, 2, 3)]}
@@ -439,7 +443,7 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
     async def evaluate(trigger, *args, **kwargs):
         if not entered.is_set():
             entered.set()
-            await release.wait()
+            await asyncio.to_thread(release.wait)
         evaluated.append((trigger["id"], args[0], svc.degraded_symbols()))
         return []
 
@@ -454,7 +458,7 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
 
     try:
         await _run_router(svc, [live], drain_workers=False)
-        await asyncio.wait_for(entered.wait(), 2)
+        assert await asyncio.to_thread(entered.wait, 2)
         # A chain-checked straggler can arrive after completion and before the
         # next start. It stays out-of-band even while both episodes are queued.
         await _run_router(svc, [first, replay(11, 91), done, replay(12, 93),
@@ -506,18 +510,18 @@ async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkey
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
-    entered, release = asyncio.Event(), asyncio.Event()
+    entered, release = threading.Event(), threading.Event()
 
     async def evaluate(*args, **kwargs):
         entered.set()
-        await release.wait()
+        await asyncio.to_thread(release.wait)
         return []
 
     svc._evaluate_core_triggers.side_effect = evaluate
     live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     try:
         await _run_router(svc, [live], drain_workers=False)
-        await asyncio.wait_for(entered.wait(), 2)
+        assert await asyncio.to_thread(entered.wait, 2)
         queue = svc._symbol_queues[key]
         task = svc._symbol_workers[key]
         # A second ordinary tick reaches the queue before either control.
@@ -600,18 +604,22 @@ async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evalua
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
-    started = asyncio.Event()
+    started, release, finished = threading.Event(), threading.Event(), threading.Event()
     stop = MagicMock()
     svc._bg_loop = SimpleNamespace(is_running=lambda: True, stop=stop)
 
     async def evaluate(*args, **kwargs):
         started.set()
-        await asyncio.Future()  # evaluation started; its durable outcome is unproven
+        try:
+            # Evaluation started; its durable outcome is unproven while held.
+            await asyncio.to_thread(release.wait)
+        finally:
+            finished.set()
 
     svc._evaluate_core_triggers.side_effect = evaluate
     live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     await _run_router(svc, [live], drain_workers=False)
-    await asyncio.wait_for(started.wait(), 2)
+    assert await asyncio.to_thread(started.wait, 2)
     controls = [{**live, "control": "resync_start"}]
     if completion_already_routed:
         controls.append({**live, "control": "resync_done"})
@@ -625,6 +633,9 @@ async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evalua
     assert svc._evaluate_core_triggers.await_count == 1
     assert svc.degraded_symbols() == ["BTCUSDT"]
     assert svc._pending_resync_completion == ({"BTCUSDT": {key}} if completion_already_routed else {})
+    # Let the off-loop evaluation thread finish so teardown does not wait on it.
+    release.set()
+    assert await asyncio.to_thread(finished.wait, 2)
 
 
 async def test_replay_evaluates_current_index_entries_for_horizon_ids(monkeypatch):

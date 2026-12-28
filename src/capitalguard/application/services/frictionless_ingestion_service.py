@@ -65,6 +65,12 @@ def _short_lock_wait(session: Session) -> str | None:
 def _restore_lock_wait(session: Session, previous: str | None = None) -> None:
     if not _is_postgres(session):
         return
+    if not getattr(session, "is_active", True):
+        # The shadow flush failed (e.g. lock timeout) and the transaction
+        # is aborted: SET LOCAL would raise PendingRollbackError and mask
+        # the original error the caller must see. Nothing to restore --
+        # the transaction-local value is discarded with the rollback.
+        return
     if previous is not None and _LOCK_TIMEOUT_VALUE.match(previous.strip()):
         session.execute(text(f"SET LOCAL lock_timeout = '{previous.strip()}'"))
     else:

@@ -129,6 +129,22 @@ SYMBOL_QUEUE_SIZE = 1000
 PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
 PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
+# Bound for every hop that waits on the background (owning) loop from a
+# foreign thread/loop: re-seed, add-trigger and remove-trigger. The work
+# on the owning loop is in-memory only, so a healthy loop answers in
+# milliseconds; 10s is generous headroom, not a wait anyone should see.
+# Without a bound, a loop that stops after the is_running() check parks
+# the caller forever -- for activation that caller holds an open DB
+# session and the recommendation row lock (process_activation_event
+# re-seeds before commit). On timeout the hop is abandoned: cancelling
+# a run_coroutine_threadsafe future does not stop its queued coroutine
+# from running when the loop recovers (verified on CPython 3.12), so
+# each hopped coroutine also checks an abandon flag before mutating --
+# a late execution must not reset engine state after progress, nor
+# resurrect a removed trigger. The failure is explicit, and an index rebuild is
+# scheduled so the state is re-derived from the DB once the loop runs.
+OWNER_LOOP_HOP_TIMEOUT_S = 10.0
+
 
 def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
     if isinstance(value, Decimal):
@@ -2518,15 +2534,80 @@ class AlertService:
                 except RuntimeError:
                     current = None
                 if current is not bg_loop:
+                    _abandoned = threading.Event()
+
                     async def _reseed_on_loop():
+                        if _abandoned.is_set():
+                            return
                         self.strategy_engine.initialize_state_for_recommendation(data)
-                    asyncio.run_coroutine_threadsafe(_reseed_on_loop(), bg_loop).result()
+                    _future = asyncio.run_coroutine_threadsafe(_reseed_on_loop(), bg_loop)
+                    try:
+                        _future.result(timeout=OWNER_LOOP_HOP_TIMEOUT_S)
+                    except TimeoutError:
+                        # The owning loop stopped (or stalled) after the
+                        # is_running() check. Never park this thread: it
+                        # may hold an open session and row lock. Cancel
+                        # so the re-seed cannot land late, fail loudly,
+                        # and let a rebuild re-derive state from the DB.
+                        _abandoned.set()
+                        _future.cancel()
+                        log.error(
+                            "reseed_engine_state_for_recommendation timed out after %ss "
+                            "waiting for the background loop (rec %s); scheduling index rebuild",
+                            OWNER_LOOP_HOP_TIMEOUT_S, getattr(rec, "id", None))
+                        self.schedule_rebuild_index()
                     return
             self.strategy_engine.initialize_state_for_recommendation(data)
         except Exception as _e:
             log.error("reseed_engine_state_for_recommendation failed for rec %s (%s)", getattr(rec, "id", None), type(_e).__name__)
 
-    async def add_trigger_data(self, item_data: Dict[str, Any], *, required: bool = False) -> None:
+    def _schedule_rebuild_after_commit(self, session) -> None:
+        """Schedule the fallback rebuild only once the caller's row is visible.
+
+        Creation callers may still hold an uncommitted session (the UoW
+        commits after the handler returns); a rebuild scheduled at once
+        can run before that commit, miss the new row, and leave it
+        untracked until the periodic sync. With a session in a
+        transaction, bind the rebuild to the outer commit (inert on
+        rollback, when there is no row to track). Without one, the row
+        is already committed and the rebuild is scheduled immediately.
+        """
+        if session is None:
+            self.schedule_rebuild_index()
+            return
+        try:
+            in_transaction = session.in_transaction()
+        except Exception:
+            in_transaction = False
+        if not in_transaction:
+            self.schedule_rebuild_index()
+            return
+        from sqlalchemy import event
+
+        state = {"done": False}
+        enclosing = set()
+        transaction = session.get_nested_transaction()
+        while transaction is not None:
+            enclosing.add(transaction)
+            transaction = transaction.parent
+
+        def _on_commit(committed_session) -> None:
+            # after_commit also fires on RELEASE SAVEPOINT; only the
+            # outer commit makes the row visible to the rebuild.
+            if state["done"] or committed_session.in_nested_transaction():
+                return
+            state["done"] = True
+            self.schedule_rebuild_index()
+
+        def _on_rollback(_sess, previous_transaction) -> None:
+            if previous_transaction.parent is None or previous_transaction in enclosing:
+                state["done"] = True
+
+        event.listen(session, "after_commit", _on_commit)
+        event.listen(session, "after_soft_rollback", _on_rollback)
+
+    async def add_trigger_data(self, item_data: Dict[str, Any], *, required: bool = False,
+                               session=None) -> None:
         # Same ownership rule as remove_single_trigger: the index and
         # engine state are mutated on the background loop, and
         # _triggers_lock belongs to it. Creation callers run on the main
@@ -2539,12 +2620,40 @@ class AlertService:
             except RuntimeError:
                 current = None
             if current is not bg_loop:
-                await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-                    AlertService._add_trigger_data_on_loop(self, item_data, required=required), bg_loop))
+                _abandoned = threading.Event()
+                _future = asyncio.run_coroutine_threadsafe(
+                    AlertService._add_trigger_data_on_loop(
+                        self, item_data, required=required, _abandoned=_abandoned), bg_loop)
+                try:
+                    await asyncio.wait_for(
+                        asyncio.wrap_future(_future), timeout=OWNER_LOOP_HOP_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    # Caller cancelled: same abandonment as a timeout, so
+                    # the queued coroutine cannot land late on recovery.
+                    _abandoned.set()
+                    _future.cancel()
+                    raise
+                except (asyncio.TimeoutError, TimeoutError):
+                    _abandoned.set()
+                    _future.cancel()
+                    # Rebuild is the fallback for every timed-out add,
+                    # required included: the caller still sees the
+                    # explicit TimeoutError, but the committed row must
+                    # not stay untracked until some later rebuild.
+                    log.error(
+                        "add_trigger_data timed out after %ss waiting for the background "
+                        "loop (item %s); scheduling index rebuild",
+                        OWNER_LOOP_HOP_TIMEOUT_S, item_data.get("id"))
+                    self._schedule_rebuild_after_commit(session)
+                    if required:
+                        raise TimeoutError(
+                            "add_trigger_data timed out waiting for the background loop"
+                        ) from None
                 return
         await AlertService._add_trigger_data_on_loop(self, item_data, required=required)
 
-    async def _add_trigger_data_on_loop(self, item_data: Dict[str, Any], *, required: bool = False) -> None:
+    async def _add_trigger_data_on_loop(self, item_data: Dict[str, Any], *, required: bool = False,
+                                        _abandoned: Optional[threading.Event] = None) -> None:
         if not item_data:
             if required:
                 raise ValueError("Missing native trigger data")
@@ -2562,9 +2671,13 @@ class AlertService:
         try:
             if self._triggers_lock is not None:
                 async with self._triggers_lock:
+                    if _abandoned is not None and _abandoned.is_set():
+                        return  # caller timed out; rebuild re-derives the index
                     self._add_trigger_unsafe(key, item_data, item_id, item_type)
             else:
                 with self._sync_lock:
+                    if _abandoned is not None and _abandoned.is_set():
+                        return
                     self._add_trigger_unsafe(key, item_data, item_id, item_type)
         except Exception as _e:
             if required:
@@ -2599,23 +2712,49 @@ class AlertService:
             except RuntimeError:
                 current = None
             if current is not bg_loop:
+                _abandoned = threading.Event()
+                _future = asyncio.run_coroutine_threadsafe(
+                    self._remove_single_trigger_on_loop(
+                        item_type, item_id, _abandoned=_abandoned), bg_loop)
                 try:
-                    await asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
-                        self._remove_single_trigger_on_loop(item_type, item_id), bg_loop))
+                    await asyncio.wait_for(
+                        asyncio.wrap_future(_future), timeout=OWNER_LOOP_HOP_TIMEOUT_S)
+                except asyncio.CancelledError:
+                    _abandoned.set()
+                    _future.cancel()
+                    raise
+                except (asyncio.TimeoutError, TimeoutError):
+                    # Caller may hold an open session/row lock; never park
+                    # it on a stopped loop. Cancel the late removal and
+                    # let a rebuild drop the trigger from DB state.
+                    _abandoned.set()
+                    _future.cancel()
+                    log.error(
+                        "remove_single_trigger timed out after %ss waiting for the "
+                        "background loop (%s:%s); scheduling index rebuild",
+                        OWNER_LOOP_HOP_TIMEOUT_S, item_type, item_id)
+                    self.schedule_rebuild_index()
                 except Exception as _e:
                     log.error("remove_single_trigger failed for %s:%s (%s)",
                               item_type, item_id, type(_e).__name__)
                 return
         await self._remove_single_trigger_on_loop(item_type, item_id)
 
-    async def _remove_single_trigger_on_loop(self, item_type: str, item_id: int) -> None:
+    async def _remove_single_trigger_on_loop(self, item_type: str, item_id: int,
+                                             _abandoned: Optional[threading.Event] = None) -> None:
         try:
             if self._triggers_lock is not None:
                 async with self._triggers_lock:
+                    if _abandoned is not None and _abandoned.is_set():
+                        return  # caller timed out; rebuild re-derives the index
                     self._remove_trigger_unsafe(item_type, item_id)
             else:
                 with self._sync_lock:
+                    if _abandoned is not None and _abandoned.is_set():
+                        return
                     self._remove_trigger_unsafe(item_type, item_id)
+            if _abandoned is not None and _abandoned.is_set():
+                return
             if item_type == "recommendation":
                 self.strategy_engine.clear_state(item_id)
         except Exception as _e:

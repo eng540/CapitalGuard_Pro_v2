@@ -1077,7 +1077,7 @@ class CreationService:
                         logger.error(f"[BG Rec {rec_id}]: No trigger data built; the trade would not be tracked.")
                         return False
                     # The existing retry must see an index failure for scalar handoffs too.
-                    await alert_service.add_trigger_data(trigger_data, required=True)
+                    await alert_service.add_trigger_data(trigger_data, required=True, session=session)
                     if native_handoff:
                         await _publish_symbol_event(trigger_data["asset"], trigger_data["market"], required=True)
                     else:
@@ -1323,7 +1323,7 @@ class CreationService:
                 db_session.refresh(new_trade, attribute_names=['user'])
                 trigger_data = self.alert_service.build_trigger_data_from_orm(new_trade)
                 if trigger_data:
-                    await self.alert_service.add_trigger_data(trigger_data)
+                    await self.alert_service.add_trigger_data(trigger_data, session=db_session)
                     # ✅ P1-FIX: إخبار PriceStreamer بالرمز الجديد فوراً
                     await _publish_symbol_event(
                         trigger_data.get("asset", ""),
@@ -1491,7 +1491,7 @@ class CreationService:
                 db_session.refresh(new_trade, attribute_names=['user'])
                 trigger_data = self.alert_service.build_trigger_data_from_orm(new_trade)
                 if trigger_data:
-                    await self.alert_service.add_trigger_data(trigger_data)
+                    await self.alert_service.add_trigger_data(trigger_data, session=db_session)
                     # ✅ P1-FIX: إخبار PriceStreamer بالرمز الجديد فوراً
                     await _publish_symbol_event(
                         trigger_data.get("asset", ""),

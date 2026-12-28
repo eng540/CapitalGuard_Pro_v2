@@ -479,3 +479,174 @@ async def test_same_symbol_fifo_while_other_symbol_proceeds():
             task.cancel()
         await asyncio.gather(router, *svc._symbol_workers.values(),
                              return_exceptions=True)
+
+
+def _blocked_bg_loop():
+    """A background loop that is running but never schedules again until
+    released -- the caller-visible shape of a loop that stops after the
+    is_running() check and before the hopped coroutine runs."""
+    loop = asyncio.new_event_loop()
+    release = threading.Event()
+    entered = threading.Event()
+
+    def _block():
+        entered.set()
+        release.wait(10)
+
+    thread = threading.Thread(target=loop.run_forever, daemon=True)
+    thread.start()
+    loop.call_soon_threadsafe(_block)
+    assert entered.wait(5), "blocking callback never entered the bg loop"
+    return loop, thread, release
+
+
+def _stop_bg_loop(loop, thread, release):
+    release.set()
+    loop.call_soon_threadsafe(loop.stop)
+    thread.join(5)
+    loop.close()
+
+
+async def test_reseed_bounded_when_bg_loop_stops_during_wait(monkeypatch):
+    # Reviewer HOLD: reseed waited on the owning loop with no timeout.
+    # process_activation_event re-seeds before commit, so a loop stopping
+    # mid-wait parked the writer thread with its session and row lock
+    # open forever. The wait must fail explicitly, release the caller,
+    # cancel the late re-seed and schedule a rebuild instead.
+    import time as _time
+
+    from capitalguard.application.services import alert_service as _mod
+
+    monkeypatch.setattr(_mod, "OWNER_LOOP_HOP_TIMEOUT_S", 0.3)
+    svc = _svc(MagicMock())
+    svc.build_trigger_data_from_orm = lambda rec: {
+        "id": 7, "entry": Decimal("100"),
+        "entry_activation_price": Decimal("105"), "status": "ACTIVE",
+    }
+    svc.schedule_rebuild_index = MagicMock(return_value=True)
+    loop, thread, release = _blocked_bg_loop()
+    try:
+        svc._bg_loop = loop
+        session_closed = threading.Event()
+        row_lock = threading.Lock()
+        elapsed = []
+
+        def _activation_writer():
+            # Shape of process_activation_event: session + row lock held
+            # across the re-seed, commit/close only after it returns.
+            row_lock.acquire()
+            try:
+                start = _time.monotonic()
+                svc.reseed_engine_state_for_recommendation(SimpleNamespace(id=7))
+                elapsed.append(_time.monotonic() - start)
+            finally:
+                row_lock.release()
+                session_closed.set()
+
+        writer = threading.Thread(target=_activation_writer, daemon=True)
+        writer.start()
+        writer.join(5)
+        assert not writer.is_alive(), "reseed parked the writer thread"
+        assert elapsed and elapsed[0] < 3, elapsed
+        assert session_closed.is_set(), "session left open after reseed timeout"
+        assert row_lock.acquire(timeout=1), "row lock left held after reseed timeout"
+        row_lock.release()
+        svc.schedule_rebuild_index.assert_called_once_with()
+        # The cancelled re-seed must not land late once the loop recovers.
+        release.set()
+        await asyncio.sleep(0.3)
+        svc.strategy_engine.initialize_state_for_recommendation.assert_not_called()
+    finally:
+        _stop_bg_loop(loop, thread, release)
+
+
+async def test_add_remove_trigger_bounded_when_bg_loop_stops_during_wait(monkeypatch):
+    import time as _time
+
+    from capitalguard.application.services import alert_service as _mod
+
+    monkeypatch.setattr(_mod, "OWNER_LOOP_HOP_TIMEOUT_S", 0.3)
+    svc = _svc(MagicMock())
+    svc.schedule_rebuild_index = MagicMock(return_value=True)
+    item = {"id": 7, "item_type": "recommendation", "asset": "BTCUSDT",
+            "market": "Futures"}
+    svc.active_triggers = {"BTCUSDT:Futures": [dict(item)]}
+    loop, thread, release = _blocked_bg_loop()
+    try:
+        svc._bg_loop = loop
+        # required add: explicit TimeoutError, bounded, and the rebuild
+        # fallback is still scheduled so the committed row is tracked.
+        start = _time.monotonic()
+        with pytest.raises(TimeoutError):
+            await asyncio.wait_for(
+                svc.add_trigger_data(dict(item, id=8), required=True), 5)
+        assert _time.monotonic() - start < 3
+        # non-required add: returns, rebuild scheduled.
+        await asyncio.wait_for(svc.add_trigger_data(dict(item, id=9)), 5)
+        # remove: returns (caller may hold session/row lock), rebuild.
+        await asyncio.wait_for(svc.remove_single_trigger("recommendation", 7), 5)
+        assert svc.schedule_rebuild_index.call_count == 3
+        # Nothing lands late after the loop recovers: the cancelled add
+        # never appears and the cancelled removal does not fire; the
+        # scheduled rebuild is what re-derives the index from the DB.
+        release.set()
+        await asyncio.sleep(0.3)
+        ids = [t["id"] for t in svc.active_triggers.get("BTCUSDT:Futures", [])]
+        assert ids == [7], ids
+    finally:
+        _stop_bg_loop(loop, thread, release)
+
+
+async def test_add_timeout_rebuild_waits_for_caller_commit(monkeypatch, tmp_path):
+    # Reviewer HOLD on f7c6a352: creation callers may hold an uncommitted
+    # session (UoW commits after the handler returns). A fallback rebuild
+    # scheduled at timeout could run before that commit, miss the new
+    # row, and leave it untracked until the periodic sync. The rebuild
+    # must be bound to the caller's commit, and by the time it is
+    # scheduled the row must be visible to another connection.
+    from sqlalchemy import create_engine, text
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.application.services import alert_service as _mod
+
+    monkeypatch.setattr(_mod, "OWNER_LOOP_HOP_TIMEOUT_S", 0.3)
+    engine = create_engine(f"sqlite:///{tmp_path}/hold.db")
+    with engine.begin() as conn:
+        conn.execute(text("CREATE TABLE t (id INTEGER PRIMARY KEY)"))
+    session = sessionmaker(bind=engine)()
+    session.execute(text("INSERT INTO t (id) VALUES (42)"))
+    session.flush()  # flushed, NOT committed -- the UoW shape
+
+    svc = _svc(MagicMock())
+    scheduled = []
+
+    def _record_schedule():
+        with engine.connect() as conn:
+            visible = conn.execute(
+                text("SELECT COUNT(*) FROM t WHERE id = 42")).scalar()
+        scheduled.append(visible)
+        return True
+
+    svc.schedule_rebuild_index = _record_schedule
+    loop, thread, release = _blocked_bg_loop()
+    try:
+        svc._bg_loop = loop
+        item = {"id": 42, "item_type": "user_trade", "asset": "BTCUSDT",
+                "market": "Futures"}
+        await asyncio.wait_for(
+            svc.add_trigger_data(item, session=session), 5)
+        # Timed out, but no rebuild yet: the row is not visible to the
+        # background loop's DB read until the caller commits.
+        assert scheduled == []
+        session.commit()
+        # Exactly one rebuild, scheduled after commit with the row
+        # already visible to a separate connection.
+        assert scheduled == [1]
+        # Let the abandoned coroutine run (and no-op) on recovery so no
+        # pending task leaks into teardown.
+        release.set()
+        await asyncio.sleep(0.3)
+    finally:
+        session.close()
+        engine.dispose()
+        _stop_bg_loop(loop, thread, release)

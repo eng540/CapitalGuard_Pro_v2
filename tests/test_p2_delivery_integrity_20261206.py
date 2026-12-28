@@ -289,7 +289,7 @@ def _act_svc(monkeypatch, trigger_results, flip_results=None):
     svc.alert_service = types.SimpleNamespace(
         build_trigger_data_from_orm=lambda orm: results.pop(0) if results else {"asset": "X", "market": "Futures", "id": 7})
 
-    async def add(data, *, required=False):
+    async def add(data, *, required=False, session=None):
         assert required
         calls["index"] += 1
     svc.alert_service.add_trigger_data = add

@@ -9,6 +9,7 @@ the live Binance feed, the live process, Telegram delivery, or the thread/loop h
 - deliveries stay PENDING rows (no outbox worker, no Telegram).
 """
 import asyncio
+import threading
 import types
 from decimal import Decimal
 from unittest.mock import MagicMock
@@ -70,7 +71,14 @@ class _Env:
         # (run_coroutine_threadsafe onto the alert loop) and lifecycle
         # writers now run in a worker thread, so the stub must honour
         # the same contract: schedule onto the test loop from any thread.
-        _test_loop = asyncio.get_running_loop()
+        # _Env is also built by synchronous tests (no running loop): then
+        # an honoured rebuild runs to completion synchronously instead of
+        # assuming a loop exists at construction time.
+        try:
+            _test_loop = asyncio.get_running_loop()
+        except RuntimeError:
+            _test_loop = None
+        _owner_thread = threading.get_ident()
 
         def _schedule():
             self.rebuilds_requested += 1
@@ -78,7 +86,17 @@ class _Env:
                 def _create():
                     self.rebuild_tasks.append(
                         asyncio.ensure_future(self.svc.build_triggers_index()))
-                _test_loop.call_soon_threadsafe(_create)
+                if _test_loop is not None:
+                    _test_loop.call_soon_threadsafe(_create)
+                elif threading.get_ident() == _owner_thread:
+                    try:
+                        asyncio.get_running_loop()
+                    except RuntimeError:
+                        asyncio.run(self.svc.build_triggers_index())
+                    else:
+                        _create()
+                else:
+                    asyncio.run(self.svc.build_triggers_index())
             return True
         self.real_scheduler = real_scheduler
         if not real_scheduler:

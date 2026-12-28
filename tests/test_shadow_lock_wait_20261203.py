@@ -57,3 +57,13 @@ def test_other_dialects_untouched():
     assert f._short_lock_wait(s) is None
     f._restore_lock_wait(s, None)
     assert s.stmts == []
+
+
+def test_restore_skips_aborted_transaction_so_original_error_surfaces():
+    # After a failed flush the session is inactive until rollback; a
+    # SET LOCAL there raises PendingRollbackError and masks the lock
+    # timeout (proven on real PostgreSQL: test_shadow_lock_wait_pg).
+    s = _Sess("postgresql", current="10s")
+    s.is_active = False
+    f._restore_lock_wait(s, "10s")
+    assert s.stmts == []
