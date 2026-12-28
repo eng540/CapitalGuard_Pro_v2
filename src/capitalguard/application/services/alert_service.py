@@ -279,10 +279,11 @@ class AlertService:
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
         # End of the latest routed episode, awaiting its own worker acknowledgments.
         self._pending_resync_completion: Dict[str, set] = {}
-        # Saturation drops whose resync request has not yet succeeded:
-        # symbol -> (key, earliest dropped agg_id, failure already logged).
-        # While an entry exists the symbol must not leave degraded, and the
-        # request is retried on the next overflow or dispatch for the symbol.
+        # Saturation drops not yet covered by a routed resync cycle:
+        # symbol -> (key, earliest dropped agg_id, failure already logged,
+        # accepted awaiting resync_start). While an entry exists the
+        # symbol must not leave degraded; unaccepted entries are retried
+        # on the next overflow or dispatch for the symbol.
         self._saturation_resync_pending: Dict[str, tuple] = {}
         self._trailing_startup_pending: set = set()
         # Recovery owns memory until its durable terms/anchor change or the item ends.
@@ -1309,6 +1310,13 @@ class AlertService:
                         # rows or a worker. An empty in-cycle horizon is real.
                         horizons.setdefault(control_key, frozenset())
                         self._pending_resync_completion.pop(sym, None)
+                        # A saturation drop accepted as launched/scheduled
+                        # is covered by the cycle whose start this is
+                        # (one backfill per symbol; its start is the
+                        # next start routed for the symbol).
+                        _sat = self._saturation_pending().get(sym)
+                        if _sat is not None and len(_sat) > 3 and _sat[3]:
+                            self._saturation_pending().pop(sym, None)
                         self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
                         self._degraded_symbols.add(sym)
@@ -1344,6 +1352,12 @@ class AlertService:
                                 payload.get("attempts"),
                                 payload.get("error_type"),
                             )
+                        if ctrl in ("unsubscribed", "resync_gap_unrecovered"):
+                            # The symbol is gone, or its gap was declared
+                            # unrecovered with evaluation resuming from
+                            # live ticks: a pending saturation drop inside
+                            # that declaration no longer blocks lifting.
+                            self._saturation_pending().pop(sym, None)
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -1466,34 +1480,49 @@ class AlertService:
 
     def _request_saturation_resync(self, key: str, symbol: str, agg_id) -> bool:
         """Ask the stream to resync from the earliest saturation-dropped id
-        not yet covered by an accepted request. The drop stays pending
-        until the client explicitly accepts (returns True: a cycle
-        covering the earliest drop is running, launched, or scheduled);
-        a raised exception, a missing client/id, or a silent no-op
-        (removed symbol, no watermark, exhausted budget) all keep it
-        pending for retry on the next overflow or dispatch, and block a
-        resync_done routed before the drop from lifting degraded over
-        the unrecovered gap. Returns True only on explicit acceptance."""
+        not yet covered by an accepted request. Explicit acceptance only:
+        "running" (an already-started cycle covers the drop; its
+        resync_done is the covering one) clears the pending drop, while
+        "launched"/"scheduled" keep it pending — marked awaiting-start —
+        until the router routes that cycle's resync_start, so an older
+        queued resync_done cannot lift degraded before the replay. A
+        raised exception, a missing client/id, or a refusal (removed
+        symbol, no watermark, exhausted budget, finishing episode)
+        keeps it pending for retry on the next overflow or dispatch.
+        Returns True only on explicit acceptance."""
         pending = self._saturation_pending()
         prior = pending.get(symbol)
         earliest = agg_id
         if prior is not None and prior[1] is not None and (earliest is None or prior[1] < earliest):
             earliest = prior[1]
         logged = bool(prior and prior[2])
+        if prior is not None and len(prior) > 3 and prior[3]:
+            # A launched/scheduled cycle already covers the earliest
+            # drop and its success gate must reach the observed head,
+            # which includes any later drop recorded here; asking again
+            # would only re-report the running cycle and clear the
+            # pending drop before its resync_start is routed.
+            pending[symbol] = (key, earliest, logged, True)
+            return True
         if earliest is not None:
             try:
                 _plain, _mkt = (key.split(":", 1) + [None])[:2]
                 _streamer = getattr(self, "streamer", None)
                 _pick = getattr(_streamer, "client_for_market", None)
                 client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
-                if client is not None and client.request_resync(_plain, int(earliest)) is True:
-                    pending.pop(symbol, None)
-                    return True
+                if client is not None:
+                    accepted = client.request_resync(_plain, int(earliest))
+                    if accepted == "running":
+                        pending.pop(symbol, None)
+                        return True
+                    if accepted in ("launched", "scheduled"):
+                        pending[symbol] = (key, earliest, logged, True)
+                        return True
             except Exception as _exc:
                 if not logged:
                     _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
                     logged = True
-        pending[symbol] = (key, earliest, logged)
+        pending[symbol] = (key, earliest, logged, False)
         return False
 
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
@@ -1972,7 +2001,12 @@ class AlertService:
                         self._worker_degraded.add(key)
                     elif ctrl in ("resync_done", "unsubscribed",
                                   "resync_gap_unrecovered"):
-                        self._worker_degraded.discard(key)
+                        # A saturation drop still pending (unaccepted, or
+                        # accepted awaiting its cycle's resync_start) is
+                        # outside this episode: keep this worker gated
+                        # until the covering cycle's own resync_done.
+                        if sym not in self._saturation_pending():
+                            self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if ctrl == "resync_done" and self.unverified_windows():
                             log.warning(

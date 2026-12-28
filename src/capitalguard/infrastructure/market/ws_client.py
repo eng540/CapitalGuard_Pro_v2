@@ -265,6 +265,10 @@ class BinanceWSClient:
         self._resync_buffers: Dict[str, List[dict]] = {}
         self._backfill_tasks: Set[asyncio.Task] = set()
         self._backfill_running: Set[str] = set()
+        # Symbols whose backfill passed the success gate and is emitting
+        # resync_done: that episode can no longer cover a new drop, so
+        # request_resync must not accept on its behalf.
+        self._backfill_finalizing: Set[str] = set()
         self._backfill_not_before: Dict[str, float] = {}
         self._backfill_failures: Dict[str, int] = {}
         # Failed attempts across ALL budgets of the current resync
@@ -391,6 +395,7 @@ class BinanceWSClient:
         self._backfill_tasks.clear()
         self._backfill_task_by_symbol.clear()
         self._backfill_running.clear()
+        self.__dict__.setdefault("_backfill_finalizing", set()).clear()
         self._resync_buffers.clear()
         if self.ws:
             try:
@@ -519,17 +524,21 @@ class BinanceWSClient:
                 getattr(self, "_diag_last_subscription_rejection", None)),
         }
 
-    def request_resync(self, symbol: str, from_agg_id: int) -> bool:
+    def request_resync(self, symbol: str, from_agg_id: int):
         """External gap report (e.g. a locally dropped tick): lower the
         watermark to just before the dropped id and resync from there.
         Never raises the watermark.
 
-        Explicit acceptance: returns True only when a resync cycle that
-        covers ``from_agg_id`` is running, launched, or scheduled. A
-        removed symbol, a symbol with no watermark, an exhausted retry
-        budget, or a finishing episode that cannot cover the drop all
-        return False — the caller must keep the drop pending and retry,
-        never infer success from the absence of an exception."""
+        Explicit acceptance, never inferred from the absence of an
+        exception: "running" when an already-started cycle covers
+        ``from_agg_id`` (its resync_start is already routed, its
+        resync_done is the covering one), "launched"/"scheduled" when a
+        fresh cycle will cover it (the caller keeps the drop pending
+        until that cycle's resync_start is routed, so an older queued
+        resync_done cannot lift degraded first), and False when no
+        cycle covers it (removed symbol, no watermark, exhausted retry
+        budget, or a finishing episode) — the caller keeps the drop
+        pending and retries."""
         key = symbol.upper()
         if key in self._removed_symbols:
             return False  # unsubscribed: never recreate sync state for it
@@ -930,6 +939,7 @@ class BinanceWSClient:
         # old task's finally must not clear that new episode's flag
         # (it only clears state it still owns).
         self._backfill_running.discard(key)
+        self.__dict__.setdefault("_backfill_finalizing", set()).discard(key)
         task = self._backfill_task_by_symbol.pop(key, None)
         if task is not None and not task.done():
             task.cancel()
@@ -1252,11 +1262,12 @@ class BinanceWSClient:
                 out[key] = tick[key]  # Preserve venue price precision and the individual ID interval.
         await self._emit(out)
 
-    def _start_resync(self, symbol: str) -> bool:
+    def _start_resync(self, symbol: str):
         """Enter resync state for a symbol and launch one bounded backfill
-        task. Returns True when a cycle covering the current watermark is
-        running, launched, or scheduled; False when none is (removed
-        symbol, exhausted retry budget, or a finishing episode)."""
+        task. Returns "running"/"launched"/"scheduled" when a cycle
+        covering the current watermark is in flight, newly launched, or
+        timer-scheduled; False when none is (removed symbol, exhausted
+        retry budget, or a finishing episode)."""
         if symbol in self._removed_symbols:
             return False  # unwanted symbol: no buffer, degraded flag, timer or task
         if symbol in self._backfill_running:
@@ -1270,8 +1281,15 @@ class BinanceWSClient:
             # a new drop, and recreating its buffer here would strand
             # live ticks with no task to flush them — report no coverage
             # and let the caller's retry (or the id chain on the next
-            # live tick) start a fresh cycle.
-            return symbol in self._resync_buffers
+            # live tick) start a fresh cycle. The same applies after
+            # the success gate, while resync_done is still being
+            # emitted (finalizing): the gate was judged on the old
+            # watermark, so a drop lowering it now is outside this
+            # episode and must stay pending for a fresh cycle.
+            if (symbol in self._resync_buffers
+                    and symbol not in self.__dict__.setdefault("_backfill_finalizing", set())):
+                return "running"
+            return False
         self._resync_buffers.setdefault(symbol, [])
         if self._backfill_failures.get(symbol, 0) >= self._BACKFILL_MAX_FAILURES:
             # Bounded recovery: retries exhausted; the symbol stays degraded
@@ -1288,12 +1306,12 @@ class BinanceWSClient:
                     delay, self._retry_backfill, symbol,
                     self._sync_gen.get(symbol, 0),
                 )
-            return True
+            return "scheduled"
         if symbol not in self._degraded:
             self._degraded.add(symbol)
             log.warning("BinanceWSClient: %s degraded — gap detected, starting backfill.", symbol)
         self._launch_backfill(symbol)
-        return True
+        return "launched"
 
     def force_resync_from(self, symbol: str, agg_id: int) -> bool:
         """Rewind the transport cursor to a consumer's retained tail and
@@ -1663,6 +1681,10 @@ class BinanceWSClient:
             if handle is not None:
                 handle.cancel()
             self._degraded.discard(symbol)
+            # Past the success gate: from here this episode covers
+            # nothing new, even while the resync_done emit below is
+            # still waiting on a full consumer queue.
+            self.__dict__.setdefault("_backfill_finalizing", set()).add(symbol)
             complete = {"control": "resync_done", "symbol": symbol}
             if symbol.lower() in self._plan_watch_symbols:
                 complete['plan_resync_through'] = self._last_agg_id.get(symbol)
@@ -1762,6 +1784,7 @@ class BinanceWSClient:
             if self._backfill_task_by_symbol.get(symbol) is asyncio.current_task():
                 del self._backfill_task_by_symbol[symbol]
                 self._backfill_running.discard(symbol)
+                self.__dict__.setdefault("_backfill_finalizing", set()).discard(symbol)
         if retry_armed and gen == self._sync_gen.get(symbol, 0):
             # Re-arm AFTER the running flag is cleared, else the resync start
             # short-circuits as "already in flight" and no retry ever happens.
