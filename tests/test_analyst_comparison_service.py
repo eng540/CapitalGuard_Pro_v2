@@ -100,8 +100,16 @@ def test_mixed_catalog_only_ranks_legacy_and_valid_native_returns(db_session):
             recommendation_id=rec.id, channel_catalog_id=channel.id,
             channel_sequence=IdentityService.channel_recommendation_sequence(db_session, channel.id),
         ))
+        # Producer shape (item 19): activation is recorded, and a legacy close carries
+        # FINAL_CLOSE with its reason; the native payload event is that same FINAL_CLOSE.
+        from datetime import datetime, timezone
+        rec.activated_at = datetime(2026, 12, 1, tzinfo=timezone.utc)
+        db_session.add(RecommendationEvent(recommendation_id=rec.id, event_type='CREATED_ACTIVE', event_data={}))
         if is_native:
             db_session.add(RecommendationEvent(recommendation_id=rec.id, event_type='FINAL_CLOSE', event_data=payload))
+        else:
+            db_session.add(RecommendationEvent(recommendation_id=rec.id, event_type='FINAL_CLOSE',
+                                               event_data={'reason': 'MANUAL_CLOSE', 'mode': 'MANUAL'}))
     db_session.flush()
     db_session.expire_all()
     comparison = AnalystComparisonService(minimum_sample_size=3).compare_channels(db_session, analyst.id)

@@ -12,6 +12,9 @@ from sqlalchemy.orm import Session
 
 from capitalguard.domain.entities import RecommendationStatus, UserType
 from capitalguard.application.services.position_returns import recorded_recommendation_result
+from capitalguard.application.services.summary_contract import (
+    MEASURABLE_CLOSED_BUCKETS, measurable_closed_result,
+)
 from capitalguard.domain.financial_metrics import effective_entry, price_return_pct
 from capitalguard.infrastructure.db.models import AnalystProfile, Recommendation, User
 from capitalguard.infrastructure.db.plan_projection import scalar_recommendation_projection
@@ -41,11 +44,20 @@ class AnalystDiscoveryService:
         as_of: datetime | None = None,
     ) -> dict[str, Any]:
         closed = [
-            (recommendation, self._pnl_pct(recommendation))
+            recommendation
             for recommendation in recommendations
             if recommendation.status == RecommendationStatus.CLOSED
         ]
-        valid = [(recommendation, pnl) for recommendation, pnl in closed if pnl is not None]
+        # One declared denominator (reviewer item 19): the measurable closed population and
+        # values are the summary contract's own - a closed record enters only with recorded
+        # activation evidence (ACTIVATED / CREATED_ACTIVE / activated_at) and a measurable
+        # result, exactly as /export and the analyst summary count it. The previous
+        # CLOSED-plus-result population contradicted that contract on the same records.
+        valid = []
+        for recommendation in closed:
+            bucket, pnl, _basis, _reason = measurable_closed_result(recommendation)
+            if bucket in MEASURABLE_CLOSED_BUCKETS and pnl is not None:
+                valid.append((recommendation, pnl))
         pnls = [pnl for _, pnl in valid]
         sample_size = len(pnls)
         winning = sum(1 for pnl in pnls if pnl > 0)
@@ -110,7 +122,7 @@ class AnalystDiscoveryService:
                 activation_to_target_minutes.append(Decimal(str((first_target - activation).total_seconds())) / Decimal("60"))
         # Terminations before activation (INVALIDATED, REVERSED_BEFORE_ENTRY). PENDING_CANCELLED is a
         # voluntary withdrawal, not a market reversal, so it is deliberately excluded here.
-        for recommendation, _pnl in closed:
+        for recommendation in closed:
             if any(
                 str(event.event_type).upper() in {"INVALIDATED", "REVERSED_BEFORE_ENTRY"}
                 for event in (getattr(recommendation, "events", []) or [])

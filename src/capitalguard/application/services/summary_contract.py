@@ -38,7 +38,7 @@ BUCKET_CLOSED_STOP = "closed_stop"
 BUCKET_EXPIRED_BEFORE_ENTRY = "expired_before_entry"
 BUCKET_CANCELLED = "cancelled"
 BUCKET_MEASUREMENT_FAILED = "measurement_failed"
-BUCKET_CLOSED_MANUAL = "closed_manual"  # any recorded close that is neither SL_HIT nor all-targets
+BUCKET_CLOSED_MANUAL = "closed_manual"  # any recorded close that is neither a stop close nor all-targets
 BUCKET_ADMINISTRATIVE = "administratively_closed"
 BUCKET_OTHER = "other_unclassified"
 
@@ -62,6 +62,19 @@ DEFAULT_MIN_SAMPLE = 10
 _TERMINAL_STOP = "SL_HIT"
 _TERMINAL_FINAL = "FINAL_CLOSE"
 _ACTIVATED = "ACTIVATED"
+# MARKET creation is born ACTIVE: it stamps activated_at and records CREATED_ACTIVE, and no
+# later path writes ACTIVATED for it (creation_service). Both are recorded activation evidence
+# equivalent to ACTIVATED; without them a closed MARKET record fell into expired_before_entry
+# and out of the performance denominator (reviewer item 19).
+_CREATED_ACTIVE = "CREATED_ACTIVE"
+_ACTIVATION_EVENT_TYPES = (_ACTIVATED, _CREATED_ACTIVE)
+# A manual cancel of a never-activated PENDING record writes status=CLOSED with this event
+# (lifecycle E-M2); it is a cancellation, not an expiry before entry.
+_PENDING_CANCELLED = "PENDING_CANCELLED"
+# Every recommendation close writes FINAL_CLOSE with the cause in event_data.reason
+# (lifecycle _stage_recommendation_close); a stop close - the trailing stop included, whose
+# reason is SL_HIT - is claimed from that recorded reason, never guessed from the exit price.
+_STOP_CLOSE_REASONS = frozenset({"SL_HIT", "PROFIT_STOP_HIT"})
 _TP_HIT_SUFFIX = "_HIT"
 _TARGET_STATUSES = {"PENDING", "ACTIVE", "CLOSED", "CANCELLED"}
 
@@ -97,6 +110,31 @@ def _terminal_event_type(record: Any) -> Optional[str]:
         if etype in (_TERMINAL_STOP, _TERMINAL_FINAL):
             terminal = etype
     return terminal
+
+
+def _event_types(record: Any) -> list[str]:
+    return [str(getattr(e, "event_type", "") or "").upper() for e in _events_of(record)]
+
+
+def has_activation_evidence(record: Any) -> bool:
+    """Recorded activation evidence: an ACTIVATED event, a CREATED_ACTIVE event (MARKET born
+    active), or the stamped activated_at. The one definition every denominator consumer uses."""
+    if getattr(record, "activated_at", None) is not None:
+        return True
+    return any(etype in _ACTIVATION_EVENT_TYPES for etype in _event_types(record))
+
+
+def _terminal_close_reason(record: Any) -> Optional[str]:
+    """The recorded cause of the last FINAL_CLOSE (event_data.reason), or None when the stored
+    payload carries no readable reason - an unreadable cause is never invented."""
+    reason = None
+    for event in _events_of(record):
+        if str(getattr(event, "event_type", "") or "").upper() != _TERMINAL_FINAL:
+            continue
+        data = getattr(event, "event_data", None)
+        raw = data.get("reason") if isinstance(data, Mapping) else None
+        reason = str(raw).strip().upper() if raw else None
+    return reason
 
 
 def _all_targets_hit(record: Any) -> bool:
@@ -142,15 +180,18 @@ def classify_record(record: Any) -> str:
     if is_administratively_closed(record):
         return BUCKET_ADMINISTRATIVE
     # CLOSED: classify by the recorded terminal evidence only.
-    activated = any(
-        str(getattr(e, "event_type", "") or "").upper() == _ACTIVATED for e in _events_of(record)
-    )
-    if not activated:
+    if _PENDING_CANCELLED in _event_types(record):
+        return BUCKET_CANCELLED  # cancelled before activation: no entry, no market result
+    if not has_activation_evidence(record):
         return BUCKET_EXPIRED_BEFORE_ENTRY  # closed without a recorded entry touch
     terminal = _terminal_event_type(record)
     if terminal == _TERMINAL_STOP:
         return BUCKET_CLOSED_STOP  # a stop close is claimed only with SL_HIT evidence
     if terminal == _TERMINAL_FINAL:
+        if _terminal_close_reason(record) in _STOP_CLOSE_REASONS:
+            # The recorded close cause is the stop (SL_HIT, trailing included) or the profit
+            # stop; naming it manual would mislabel a system stop close.
+            return BUCKET_CLOSED_STOP
         # FINAL_CLOSE without recorded hits for every target is a manual/other close, named as
         # such; it is never labeled a stop close.
         return BUCKET_CLOSED_TARGETS if _all_targets_hit(record) else BUCKET_CLOSED_MANUAL
@@ -202,6 +243,19 @@ def _record_result(record: Any, bucket: str) -> tuple[Any, Optional[str], Option
     return value, str(basis or "UNKNOWN"), None
 
 
+# The closed buckets that enter the measurable performance denominator.
+MEASURABLE_CLOSED_BUCKETS = (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL)
+
+
+def measurable_closed_result(record: Any) -> tuple[str, Any, Optional[str], Optional[str]]:
+    """One record's bucket plus its measurable result under this contract - the single
+    denominator definition. A consumer ranking analysts by closed results reads exactly the
+    population and values the summary contract declares, never a second denominator."""
+    bucket = classify_record(record)
+    value, basis, reason = _record_result(record, bucket)
+    return bucket, value, basis, reason
+
+
 def summarize_records(
     records: Iterable[Any],
     *,
@@ -242,12 +296,10 @@ def summarize_records(
             active_partial += 1
         # Activation evidence decides the target-hit basis consistently: a record counts only
         # when its activation is recorded, not merely claimed by its status.
-        has_activation_evidence = any(
-            str(getattr(e, "event_type", "") or "").upper() == _ACTIVATED for e in _events_of(record)
-        )
+        activation_evidence = has_activation_evidence(record)
 
         at_risk = bucket in (BUCKET_CLOSED_TARGETS, BUCKET_CLOSED_STOP, BUCKET_CLOSED_MANUAL) or (
-            bucket in (BUCKET_ACTIVE, BUCKET_OTHER) and has_activation_evidence
+            bucket in (BUCKET_ACTIVE, BUCKET_OTHER) and activation_evidence
         )
         if at_risk:
             # Only actually activated records enter the target-hit basis; pending, cancelled and

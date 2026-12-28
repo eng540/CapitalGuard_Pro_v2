@@ -78,6 +78,17 @@ def test_private_plan_cannot_affect_rank_health_freshness_or_compare_groups(db_s
     malformed_closed = _rec(analyst, 'SYNTH-PLAN-MALFORMED', asset='ETHUSDT', exit_price=913, entry_plan_terms={}, closed_at=now)
     db_session.add_all([active, scalar, plan_active, malformed_closed])
     db_session.flush()
+    # Producer shape (item 19): the scalar closed row records its activation and close.
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    scalar.activated_at = now - timedelta(days=3)
+    db_session.add_all([
+        RecommendationEvent(recommendation_id=scalar.id, event_type='CREATED_ACTIVE', event_data={},
+                            event_timestamp=now - timedelta(days=3)),
+        RecommendationEvent(recommendation_id=scalar.id, event_type='FINAL_CLOSE',
+                            event_data={'reason': 'MANUAL_CLOSE', 'mode': 'MANUAL'},
+                            event_timestamp=now - timedelta(days=2)),
+    ])
+    db_session.flush()
     actual = IdentityService.ensure_channel_catalog(db_session, -100047, 'Synthetic scalar')
     hidden = IdentityService.ensure_channel_catalog(db_session, -100048, 'Synthetic restricted')
     for row, channel in [(scalar, actual), (malformed_closed, actual), (malformed_closed, hidden)]:

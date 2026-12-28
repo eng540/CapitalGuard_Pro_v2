@@ -1,13 +1,19 @@
+from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 
 from capitalguard.application.services.analyst_discovery_service import AnalystDiscoveryService
 from capitalguard.domain.entities import ExitStrategy, OrderType, RecommendationStatus, UserType
-from capitalguard.infrastructure.db.models import AnalystProfile, Recommendation
+from capitalguard.infrastructure.db.models import AnalystProfile, Recommendation, RecommendationEvent
 from capitalguard.infrastructure.db.repository import UserRepository
+
+_T0 = datetime(2026, 12, 1, 12, 0, tzinfo=timezone.utc)
 
 
 def _recommendation(analyst_id, entry, exit_price, status=RecommendationStatus.CLOSED):
-    return Recommendation(
+    # Producer shape (item 19): MARKET creation stamps activated_at and records
+    # CREATED_ACTIVE; a close records FINAL_CLOSE with its reason. A closed row with
+    # neither is not a shape the system writes and is outside the one denominator.
+    rec = Recommendation(
         analyst_id=analyst_id,
         asset="BTCUSDT",
         side="LONG",
@@ -18,8 +24,17 @@ def _recommendation(analyst_id, entry, exit_price, status=RecommendationStatus.C
         order_type=OrderType.MARKET,
         exit_strategy=ExitStrategy.CLOSE_AT_FINAL_TP,
         exit_price=exit_price,
+        activated_at=_T0,
         is_shadow=False,
     )
+    rec.events = [RecommendationEvent(event_type="CREATED_ACTIVE", event_data={},
+                                      event_timestamp=_T0)]
+    if status == RecommendationStatus.CLOSED:
+        rec.events.append(RecommendationEvent(
+            event_type="FINAL_CLOSE",
+            event_data={"reason": "MANUAL_CLOSE", "mode": "MANUAL"},
+            event_timestamp=_T0 + timedelta(hours=1)))
+    return rec
 
 
 def test_small_sample_is_not_eligible_for_ranking(db_session):
