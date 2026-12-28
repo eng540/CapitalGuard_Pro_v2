@@ -38,6 +38,7 @@ import contextvars
 from dataclasses import replace
 from collections import deque
 from concurrent.futures import ThreadPoolExecutor
+from itertools import chain
 import threading
 import uuid
 from typing import List, Dict, Any, Optional, Union
@@ -278,6 +279,11 @@ class AlertService:
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
         # End of the latest routed episode, awaiting its own worker acknowledgments.
         self._pending_resync_completion: Dict[str, set] = {}
+        # Saturation drops whose resync request has not yet succeeded:
+        # symbol -> (key, earliest dropped agg_id, failure already logged).
+        # While an entry exists the symbol must not leave degraded, and the
+        # request is retried on the next overflow or dispatch for the symbol.
+        self._saturation_resync_pending: Dict[str, tuple] = {}
         self._trailing_startup_pending: set = set()
         # Recovery owns memory until its durable terms/anchor change or the item ends.
         # An index refresh is not evidence of either outcome.
@@ -1455,6 +1461,39 @@ class AlertService:
         queue = self._symbol_queues.get(key)
         return queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
 
+    def _saturation_pending(self) -> Dict[str, tuple]:
+        return self.__dict__.setdefault("_saturation_resync_pending", {})
+
+    def _request_saturation_resync(self, key: str, symbol: str, agg_id) -> bool:
+        """Ask the stream to resync from the earliest saturation-dropped id
+        not yet covered by a successful request. A failed (or impossible:
+        no client / no agg id) request is remembered so the next overflow
+        or dispatch for the symbol retries it, and so a resync_done routed
+        before the drop cannot lift degraded over the unrecovered gap.
+        Returns True only when the stream accepted the request."""
+        pending = self._saturation_pending()
+        prior = pending.get(symbol)
+        earliest = agg_id
+        if prior is not None and prior[1] is not None and (earliest is None or prior[1] < earliest):
+            earliest = prior[1]
+        logged = bool(prior and prior[2])
+        if earliest is not None:
+            try:
+                _plain, _mkt = (key.split(":", 1) + [None])[:2]
+                _streamer = getattr(self, "streamer", None)
+                _pick = getattr(_streamer, "client_for_market", None)
+                client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
+                if client is not None:
+                    client.request_resync(_plain, int(earliest))
+                    pending.pop(symbol, None)
+                    return True
+            except Exception as _exc:
+                if not logged:
+                    _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
+                    logged = True
+        pending[symbol] = (key, earliest, logged)
+        return False
+
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
         يُرسل التيك لـ queue الرمز.
@@ -1484,6 +1523,13 @@ class AlertService:
                 self._pause_trailing_db(key, q).collect(key, payload)
                 return
 
+        # A saturation resync request that failed earlier is retried on the
+        # next dispatch for the symbol, so recovery does not wait for
+        # another overflow that may never come.
+        _pending = self._saturation_pending().get(self._scope_of_key(key))
+        if _pending is not None and _pending[1] is not None:
+            self._request_saturation_resync(key, self._scope_of_key(key), _pending[1])
+
         # Controls are rare and delimit evaluation windows: they are NEVER
         # dropped. A bounded blocking put is safe because workers always drain.
         if isinstance(payload, dict) and payload.get("control"):
@@ -1498,29 +1544,27 @@ class AlertService:
             # evaluation gap — degrade the symbol (loud, /ready goes red) and
             # ask the stream to resync from the dropped tick's id so the gap
             # is backfilled and replayed instead of silently continuing.
+            # Every overflow requests, not only the first: a later dropped
+            # id is outside the earlier request's window once the stream
+            # watermark has passed it. The pending completion token is
+            # never deleted here — a successful request supersedes it via
+            # the routed resync_start, and a failed request is remembered
+            # (and blocks lifting degraded) until a retry succeeds.
             symbol = self._scope_of_key(key)
-            self._pending_resync_completion.pop(symbol, None)
             already_degraded = symbol in self._degraded_symbols
             self._degraded_symbols.add(symbol)
+            agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
+            requested = self._request_saturation_resync(key, symbol, agg_id)
             if already_degraded:
-                # Saturation episode already declared and resync already
-                # requested: count silently instead of a critical log +
-                # resync request per dropped tick at the exact moment
-                # of overload.
+                # Count silently instead of a critical log per dropped
+                # tick at the exact moment of overload; the resync
+                # request itself is a bounded dict/task check in the
+                # stream client and must not be skipped.
                 self._saturated_drops = getattr(self, "_saturated_drops", 0) + 1
                 raise
-            try:
-                agg_id = payload.get("agg_id") if isinstance(payload, dict) else None
-                _plain, _mkt = (key.split(":", 1) + [None])[:2]
-                _streamer = getattr(self, "streamer", None)
-                _pick = getattr(_streamer, "client_for_market", None)
-                client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
-                if client is not None and agg_id is not None:
-                    client.request_resync(_plain, int(agg_id))
-            except Exception as _exc:
-                _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
             log.critical(
-                "Financial observation queue saturated; symbol degraded and resync requested",
+                "Financial observation queue saturated; symbol degraded and resync %s",
+                "requested" if requested else "request pending retry",
                 extra={"symbol": key, "queue_size": q.qsize(), "queue_capacity": q.maxsize},
             )
             raise
@@ -1589,6 +1633,7 @@ class AlertService:
     def _clear_symbol_resync_state(self, symbol: str) -> None:
         self._clear_routed_horizon(symbol)
         self._pending_resync_completion.pop(symbol, None)
+        self._saturation_pending().pop(symbol, None)
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
@@ -1931,7 +1976,12 @@ class AlertService:
                             completion.discard(key)
                             if not completion:
                                 self._pending_resync_completion.pop(sym, None)
-                                self._degraded_symbols.discard(sym)
+                                # A saturation drop whose resync request
+                                # has not yet succeeded is outside this
+                                # episode's window: stay degraded until
+                                # the retry's own resync_done arrives.
+                                if sym not in self._saturation_pending():
+                                    self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
@@ -3375,18 +3425,21 @@ class AlertService:
                            *, first_eval, venue_crossing):
         """Ordered lifecycle effects for one recommendation tick, decided
         without writing. Each entry is (kind, price, index, late); STOP
-        carries its CloseAction price and writes nothing itself."""
+        carries its CloseAction price and writes nothing itself. Lazy:
+        effects are produced as the executor consumes them, so a corrupt
+        later target cannot prevent an earlier effect that precedes it
+        (the pre-batch interleaved order)."""
         status = trigger.get("status")
         if trigger.get("reference_price") is None and status == RecommendationStatusEnum.PENDING:
             trigger = {**trigger, "reference_price": self._observed_reference(
                 trigger.get("item_type", "recommendation"), trigger.get("id"),
                 close_price if close_price is not None else high_price)}
-        return list(self.recommendation_window_effects(
-            trigger, high_price, low_price, close_price, first_eval=first_eval))
+        yield from self.recommendation_window_effects(
+            trigger, high_price, low_price, close_price, first_eval=first_eval)
 
     def _plan_user_trade_effects(self, trigger, high_price, low_price, close_price):
-        """Ordered lifecycle effects for one user-trade tick, decided
-        without writing. Kinds mirror the lifecycle calls they replace."""
+        """Lazy like _plan_core_effects: a corrupt later target must not
+        prevent an earlier effect that precedes it."""
         status = trigger.get("status")
         side = trigger.get("side")
         processed_events = trigger.get("processed_events", set())
@@ -3395,11 +3448,11 @@ class AlertService:
             sl_price = trigger.get("stop_loss")
             published_at = trigger.get("original_published_at")
             if published_at and datetime.now(timezone.utc) < published_at:
-                return []
+                return
             if trigger.get("tracking_kind") == "WATCH":
                 if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                    return [("WATCH_TERMINAL", sl_price, "STOP_TOUCHED", None)]
-                plan = []
+                    yield ("WATCH_TERMINAL", sl_price, "STOP_TOUCHED", None)
+                    return
                 targets = trigger.get("targets") or []
                 for i, target in enumerate(targets, 1):
                     if f"WATCH_TP{i}_HIT" in processed_events:
@@ -3408,41 +3461,41 @@ class AlertService:
                     if not self._is_price_condition_met(side, low_price, high_price, price, "TP"):
                         break
                     if i == len(targets):
-                        plan.append(("WATCH_TERMINAL", price, "TARGET_REACHED",
-                                     {"tracking": "FULL", "targets_total": len(targets)}))
+                        yield ("WATCH_TERMINAL", price, "TARGET_REACHED",
+                               {"tracking": "FULL", "targets_total": len(targets)})
                     else:
-                        plan.append(("WATCH_TARGET", price, i, None))
-                return plan
+                        yield ("WATCH_TARGET", price, i, None)
+                return
             if "INVALIDATED" not in processed_events and self._is_price_condition_met(
                     side, low_price, high_price, sl_price, "SL"):
-                return [("UT_INVALIDATE", sl_price, None, None)]
+                yield ("UT_INVALIDATE", sl_price, None, None)
+                return
             if "ACTIVATED" not in processed_events and price_condition_met(
                     side, low_price, high_price, entry_price, "ENTRY",
                     reference_price=trigger.get("reference_price") or self._observed_reference(
                         trigger.get("item_type", "user_trade"), trigger.get("id"),
                         close_price if close_price is not None else high_price),
                     order_type=trigger.get("order_type") or "LIMIT"):
-                return [("UT_ACTIVATE", None, None, None)]
-            return []
+                yield ("UT_ACTIVATE", None, None, None)
+            return
         if status == UserTradeStatusEnum.ACTIVATED:
             stuck = self._stuck_final_target(trigger)
             if stuck is not None:
-                return [("UT_STUCK", stuck[1], stuck[0], None)]
-            plan = []
+                yield ("UT_STUCK", stuck[1], stuck[0], None)
+                return
             sl_price = trigger.get("stop_loss")
             if "SL_HIT" not in processed_events and "FINAL_CLOSE" not in processed_events:
                 if self._is_price_condition_met(side, low_price, high_price, sl_price, "SL"):
-                    return [("UT_SL", self._paper_stop_fill(
+                    yield ("UT_SL", self._paper_stop_fill(
                         side, sl_price,
-                        close_price if trigger.get("close_fill_ok", False) else None), None, None)]
+                        close_price if trigger.get("close_fill_ok", False) else None), None, None)
+                    return
             for i, target in enumerate(trigger.get("targets", []) or [], 1):
                 if f"TP{i}_HIT" in processed_events:
                     continue
                 price = Decimal(str(target.get("price")))
                 if self._is_price_condition_met(side, low_price, high_price, price, "TP"):
-                    plan.append(("UT_TP", price, i, None))
-            return plan
-        return []
+                    yield ("UT_TP", price, i, None)
 
     async def _execute_core_effects(self, trigger, plan, *, trailing_fence=None,
                                     venue_crossing=None):
@@ -3615,27 +3668,38 @@ class AlertService:
                 # trigger, on a 0.3 vCPU host). Only a planned lifecycle
                 # DB write is offloaded, preserving order and the
                 # mark-mutated-after-write contract.
+                # Peek the first effect on this loop: no effect (the
+                # overwhelmingly common no-touch tick) pays no thread.
+                # The rest of the lazy plan is consumed by the executor
+                # in order, preserving the interleaved plan/apply order.
                 plan = self._plan_core_effects(
                     trigger, high_price, low_price, close_price,
                     first_eval=first_eval, venue_crossing=venue_crossing)
-                if plan and any(kind != "STOP" for kind, *_ in plan):
-                    actions.extend(await self._run_off_loop(
-                        lambda: self._execute_core_effects(
-                            trigger, plan, trailing_fence=trailing_fence,
-                            venue_crossing=venue_crossing)))
-                elif plan:
-                    actions.extend(await self._execute_core_effects(
-                        trigger, plan, trailing_fence=trailing_fence,
-                        venue_crossing=venue_crossing))
+                first = next(plan, None)
+                if first is not None:
+                    chained = chain((first,), plan)
+                    if first[0] == "STOP":
+                        # STOP writes nothing itself; its close is
+                        # applied by the worker off this loop.
+                        actions.extend(await self._execute_core_effects(
+                            trigger, chained, trailing_fence=trailing_fence,
+                            venue_crossing=venue_crossing))
+                    else:
+                        actions.extend(await self._run_off_loop(
+                            lambda: self._execute_core_effects(
+                                trigger, chained, trailing_fence=trailing_fence,
+                                venue_crossing=venue_crossing)))
                 return actions
 
             if item_type == "user_trade":
                 plan = self._plan_user_trade_effects(
                     trigger, high_price, low_price, close_price)
-                if plan:
+                first = next(plan, None)
+                if first is not None:
+                    chained = chain((first,), plan)
                     actions.extend(await self._run_off_loop(
                         lambda: self._execute_core_effects(
-                            trigger, plan, trailing_fence=trailing_fence)))
+                            trigger, chained, trailing_fence=trailing_fence)))
                 return actions
 
         except TrailingRecoveryStale:

@@ -215,12 +215,18 @@ def child(url, phase):
                 assert final[:3] == ('CLOSED',D(0),D(145)) and final[4][:len(first[4])] == first[4]
                 assert sum(kind == 'TP2_HIT' for _, kind, _ in final[4]) == 1
     elif phase in {'hit-first', 'manual-close-after-hit'}:
+        editor_ident = threading.get_ident()
         def first_commit(_session):
             # after_commit also fires on SAVEPOINT release (begin_nested);
             # only a real commit is visible to the second connection.
+            # The writer side is identified by exclusion: the edit/manual
+            # close below runs on this (editor) thread, while the tick
+            # evaluation's DB write runs on its worker thread. (The
+            # resource batch moved that write off the evaluating thread,
+            # so the old tp-writer thread-name match never fires.)
             if _session.in_nested_transaction():
                 return
-            if threading.current_thread().name.startswith('tp-writer') and not marked.is_set():
+            if threading.get_ident() != editor_ident and not marked.is_set():
                 marked.set()  # PostgreSQL has committed; a second connection can now edit.
                 assert release.wait(8)
         event.listen(Session, 'after_commit', first_commit)

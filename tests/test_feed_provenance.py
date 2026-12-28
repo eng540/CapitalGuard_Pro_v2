@@ -699,6 +699,104 @@ async def test_queue_saturation_requests_stream_resync_from_dropped_id():
     client.request_resync.assert_called_once_with("BTCUSDT", 42)
 
 
+async def test_repeated_saturation_keeps_pending_completion_and_requests_each_drop(monkeypatch):
+    """Reviewer HOLD on dae70802: repeated overflow while a resync_done is
+    queued must not delete the completion token, must request resync for
+    the later dropped ids too, and must end with degraded lifted."""
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    client = SimpleNamespace(request_resync=MagicMock())
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    entered, release = threading.Event(), threading.Event()
+    calls = []
+
+    async def evaluate(*args, **kwargs):
+        calls.append(1)
+        if len(calls) == 1:
+            entered.set()
+            await asyncio.to_thread(release.wait)
+        return []
+
+    svc._evaluate_core_triggers.side_effect = evaluate
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    try:
+        await _run_router(svc, [live], drain_workers=False)
+        assert await asyncio.to_thread(entered.wait, 2)
+        await _run_router(svc, [{**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}], drain_workers=False)
+        completion = svc._pending_resync_completion["BTCUSDT"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        queue = svc._symbol_queues[key]
+        while not queue.full():
+            queue.put_nowait(live)
+        for agg_id in (42, 43):
+            with pytest.raises(asyncio.QueueFull):
+                await svc._dispatch_to_symbol(key, {**live, "agg_id": agg_id})
+            # The queued resync_done's token survives every overflow.
+            assert svc._pending_resync_completion["BTCUSDT"] is completion
+        # Each dropped id got its own resync request (later ids are
+        # outside the first request's window once the watermark passes).
+        assert [c.args for c in client.request_resync.call_args_list] == [
+            ("BTCUSDT", 42), ("BTCUSDT", 43)]
+        release.set()
+        await asyncio.wait_for(queue.join(), 5)
+        # The stream answers the new requests with a fresh episode; its
+        # resync_done lifts degraded for good.
+        await _run_router(svc, [{**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}])
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_saturation_first_request_failure_is_retried_and_lifts_degraded(monkeypatch):
+    """Reviewer HOLD on dae70802: if the first saturation resync request
+    raises, the next overflow retries it from the earliest dropped id
+    (window includes later drops) and degraded eventually lifts."""
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    client = SimpleNamespace(request_resync=MagicMock(
+        side_effect=[RuntimeError("stream client down"), None, None]))
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait(live)
+    svc._symbol_queues[key] = q
+    try:
+        with pytest.raises(asyncio.QueueFull):
+            await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        assert svc._saturation_pending()["BTCUSDT"][1] == 42
+        with pytest.raises(asyncio.QueueFull):
+            await svc._dispatch_to_symbol(key, {**live, "agg_id": 43})
+        # Retried from the earliest dropped id on the next dispatch; the
+        # later drop then gets its own request, so the recovery window
+        # includes both ids.
+        assert [c.args for c in client.request_resync.call_args_list] == [
+            ("BTCUSDT", 42), ("BTCUSDT", 42), ("BTCUSDT", 43)]
+        assert not svc._saturation_pending()
+        # The retried request's episode completes and lifts degraded.
+        del svc._symbol_queues[key]
+        await _run_router(svc, [live, {**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}])
+        assert svc.degraded_symbols() == []
+        assert not svc._pending_resync_completion
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 async def test_router_synthetic_burst_no_silent_drop(monkeypatch):
     """Synthetic burst load: every queued tick is consumed and accounted for.
     This proves queue mechanics under a synthetic load only; it says nothing

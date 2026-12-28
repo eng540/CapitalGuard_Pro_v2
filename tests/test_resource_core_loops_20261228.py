@@ -79,6 +79,26 @@ async def test_target_write_still_offloaded_and_applied():
     assert seen["thread"] != threading.current_thread().name
 
 
+async def test_corrupt_later_target_does_not_prevent_earlier_effect():
+    """Lazy planning: materializing the whole plan first (list(...)) let a
+    corrupt later target prevent an earlier target effect that precedes
+    it; plan/apply order is interleaved again."""
+    seen = []
+
+    class Lifecycle:
+        async def process_tp_hit_event(self, item_id, index, price, **kwargs):
+            seen.append((item_id, index, price))
+            return True
+
+    svc = _svc(Lifecycle())
+    trigger = _rec(targets=[{"price": Decimal("110"), "close_percent": 50},
+                            {"price": "not-a-price", "close_percent": 50}])
+    acts = await svc._evaluate_core_triggers(
+        trigger, Decimal("115"), Decimal("109"), Decimal("112"))
+    assert acts == []
+    assert seen == [(7, 1, Decimal("110"))]
+
+
 async def test_stop_action_needs_no_offload(monkeypatch):
     calls = []
 
