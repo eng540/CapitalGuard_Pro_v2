@@ -3692,6 +3692,10 @@ class PublicationOutboxService:
                         PublicationDeliveryStatus.RETRY.value,
                     ]),
                     PublicationDelivery.next_attempt_at <= now,
+                    # Drill rows are never due; excluding them in SQL
+                    # keeps a settled drill row from being re-fetched
+                    # full-payload every sweep and filling the page.
+                    _payload_flag_not_set('ops_drill_row'),
                 )
                 if deliveries:
                     query = query.filter(PublicationDelivery.id.notin_(
