@@ -946,7 +946,20 @@ def _finish_backup(token: str, now: int, outcome: str | None) -> int | None:
         return due if rows == 1 else None
 
 
+def auto_backup_disabled() -> bool:
+    """Emergency brake: CG_AUTO_BACKUP_DISABLED=1 stops scheduled dumps.
+
+    A dump moves the whole database over the metered DB link (~0.37 GB);
+    when the transfer quota is nearly exhausted one scheduled backup can
+    suspend the database. Manual admin backup stays available.
+    """
+    return (os.getenv("CG_AUTO_BACKUP_DISABLED") or "").strip() == "1"
+
+
 async def auto_backup_loop() -> None:
+    if auto_backup_disabled():
+        logger.warning("auto_backup_loop: disabled by CG_AUTO_BACKUP_DISABLED")
+        return
     token = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
     admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
     if not token or not admin_id:
