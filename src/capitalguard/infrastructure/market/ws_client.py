@@ -519,20 +519,27 @@ class BinanceWSClient:
                 getattr(self, "_diag_last_subscription_rejection", None)),
         }
 
-    def request_resync(self, symbol: str, from_agg_id: int) -> None:
+    def request_resync(self, symbol: str, from_agg_id: int) -> bool:
         """External gap report (e.g. a locally dropped tick): lower the
         watermark to just before the dropped id and resync from there.
-        Never raises the watermark. No-op when the symbol is unknown."""
+        Never raises the watermark.
+
+        Explicit acceptance: returns True only when a resync cycle that
+        covers ``from_agg_id`` is running, launched, or scheduled. A
+        removed symbol, a symbol with no watermark, an exhausted retry
+        budget, or a finishing episode that cannot cover the drop all
+        return False — the caller must keep the drop pending and retry,
+        never infer success from the absence of an exception."""
         key = symbol.upper()
         if key in self._removed_symbols:
-            return  # unsubscribed: never recreate sync state for it
+            return False  # unsubscribed: never recreate sync state for it
         current = self._last_agg_id.get(key)
         if current is None:
-            return
+            return False
         if from_agg_id - 1 < current:
             self._last_agg_id[key] = from_agg_id - 1
         self._gap_start_mono.setdefault(key, time.monotonic())
-        self._start_resync(key)
+        return self._start_resync(key)
 
     # ─────────────────────────────────────────────────────────────
     # Subscriptions
@@ -1245,32 +1252,48 @@ class BinanceWSClient:
                 out[key] = tick[key]  # Preserve venue price precision and the individual ID interval.
         await self._emit(out)
 
-    def _start_resync(self, symbol: str) -> None:
-        """Enter resync state for a symbol and launch one bounded backfill task."""
+    def _start_resync(self, symbol: str) -> bool:
+        """Enter resync state for a symbol and launch one bounded backfill
+        task. Returns True when a cycle covering the current watermark is
+        running, launched, or scheduled; False when none is (removed
+        symbol, exhausted retry budget, or a finishing episode)."""
         if symbol in self._removed_symbols:
-            return  # unwanted symbol: no buffer, degraded flag, timer or task
-        self._resync_buffers.setdefault(symbol, [])
+            return False  # unwanted symbol: no buffer, degraded flag, timer or task
         if symbol in self._backfill_running:
-            return  # a backfill task is already in flight for this symbol
+            # A backfill task is already in flight. It covers the current
+            # watermark: delivery is chain-checked against it and the
+            # success gate requires it to reach the observed head, so a
+            # watermark lowered mid-flight forces a continuity failure
+            # and a retry cycle from the lowered point instead of a
+            # silent pass. The one exception is a finishing episode
+            # (buffer already popped after resync_done): it cannot cover
+            # a new drop, and recreating its buffer here would strand
+            # live ticks with no task to flush them — report no coverage
+            # and let the caller's retry (or the id chain on the next
+            # live tick) start a fresh cycle.
+            return symbol in self._resync_buffers
+        self._resync_buffers.setdefault(symbol, [])
         if self._backfill_failures.get(symbol, 0) >= self._BACKFILL_MAX_FAILURES:
             # Bounded recovery: retries exhausted; the symbol stays degraded
             # (and /ready stays red) until a reconnect re-attempts.
-            return
+            return False
         now = time.monotonic()
         delay = self._backfill_not_before.get(symbol, 0.0) - now
         if delay > 0:
             # Backoff after a failed attempt; at most ONE pending retry timer
-            # per symbol; ticks keep buffering until it fires.
+            # per symbol; ticks keep buffering until it fires. The
+            # scheduled cycle covers the current watermark.
             if symbol not in self._retry_timers:
                 self._retry_timers[symbol] = asyncio.get_running_loop().call_later(
                     delay, self._retry_backfill, symbol,
                     self._sync_gen.get(symbol, 0),
                 )
-            return
+            return True
         if symbol not in self._degraded:
             self._degraded.add(symbol)
             log.warning("BinanceWSClient: %s degraded — gap detected, starting backfill.", symbol)
         self._launch_backfill(symbol)
+        return True
 
     def force_resync_from(self, symbol: str, agg_id: int) -> bool:
         """Rewind the transport cursor to a consumer's retained tail and

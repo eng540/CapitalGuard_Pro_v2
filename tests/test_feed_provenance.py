@@ -691,7 +691,7 @@ async def test_queue_saturation_requests_stream_resync_from_dropped_id():
     q = asyncio.Queue(maxsize=1)
     q.put_nowait({"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
     svc._symbol_queues[key] = q
-    client = SimpleNamespace(request_resync=MagicMock())
+    client = SimpleNamespace(request_resync=MagicMock(return_value=True))
     svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
     with pytest.raises(asyncio.QueueFull):
         await svc._dispatch_to_symbol(key, {"symbol": "BTCUSDT", "market": "Futures", "low": 1,
@@ -707,7 +707,7 @@ async def test_repeated_saturation_keeps_pending_completion_and_requests_each_dr
     svc = _svc()
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
-    client = SimpleNamespace(request_resync=MagicMock())
+    client = SimpleNamespace(request_resync=MagicMock(return_value=True))
     svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
     entered, release = threading.Event(), threading.Event()
     calls = []
@@ -765,7 +765,7 @@ async def test_saturation_first_request_failure_is_retried_and_lifts_degraded(mo
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
     client = SimpleNamespace(request_resync=MagicMock(
-        side_effect=[RuntimeError("stream client down"), None, None]))
+        side_effect=[RuntimeError("stream client down"), True, True]))
     svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
     live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     q = asyncio.Queue(maxsize=1)
@@ -790,6 +790,141 @@ async def test_saturation_first_request_failure_is_retried_and_lifts_degraded(mo
                                 {**live, "control": "resync_done"}])
         assert svc.degraded_symbols() == []
         assert not svc._pending_resync_completion
+    finally:
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_saturation_pending_until_real_client_explicitly_accepts(monkeypatch):
+    """Reviewer HOLD on 9ff4c0a0: request_resync returning without an
+    exception is not acceptance. With the real client, a removed symbol
+    and a symbol with no watermark both refuse; the drop stays pending,
+    an old resync_done does not lift degraded early, and only explicit
+    acceptance plus its episode lifts it."""
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    for setup in ("removed", "no_watermark"):
+        client = BinanceWSClient(rest_get=AsyncMock(return_value=[]))
+        client.handler = _Collector()
+        if setup == "removed":
+            await client._route_tick(_tick(agg_id=10))
+            client._removed_symbols.add("BTCUSDT")
+        svc = _svc()
+        key = "BTCUSDT:Futures"
+        svc.active_triggers[key] = [_trig()]
+        svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+        q = asyncio.Queue(maxsize=1)
+        q.put_nowait(live)
+        svc._symbol_queues[key] = q
+        try:
+            with pytest.raises(asyncio.QueueFull):
+                await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
+            # No exception, but no acceptance either: still pending.
+            assert svc.degraded_symbols() == ["BTCUSDT"], setup
+            assert svc._saturation_pending()["BTCUSDT"][1] == 42, setup
+            # An old episode's resync_done must not lift degraded early.
+            del svc._symbol_queues[key]
+            await _run_router(svc, [live, {**live, "control": "resync_start"},
+                                    {**live, "control": "resync_done"}])
+            assert svc.degraded_symbols() == ["BTCUSDT"], setup
+            assert svc._saturation_pending()["BTCUSDT"][1] == 42, setup
+            # The client becomes able to accept; the next dispatch retries
+            # and explicit acceptance clears the pending drop.
+            if setup == "removed":
+                client._removed_symbols.discard("BTCUSDT")
+            else:
+                await client._route_tick(_tick(agg_id=41))
+            await svc._dispatch_to_symbol(key, {**live, "agg_id": 43})
+            assert not svc._saturation_pending(), setup
+            await _drain(client)
+            await _run_router(svc, [{**live, "control": "resync_start"},
+                                    {**live, "control": "resync_done"}])
+            assert svc.degraded_symbols() == [], setup
+        finally:
+            workers = list(svc._symbol_workers.values())
+            for worker in workers:
+                worker.cancel()
+            await asyncio.gather(*workers, return_exceptions=True)
+
+
+async def test_saturation_drop_covered_by_running_backfill_without_new_start():
+    """Real client, backfill already running: a saturation drop below the
+    watermark lowers it, the running cycle cannot silently pass the
+    lowered point (continuity failure), and its retry replays the
+    dropped id. Acceptance is explicit and no new resync_start is
+    emitted for the drop itself."""
+    entered, release = threading.Event(), threading.Event()
+
+    async def rest(symbol, from_id, limit):
+        entered.set()
+        await asyncio.to_thread(release.wait)
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 16)]
+
+    client = BinanceWSClient(rest_get=rest)
+    client._BACKFILL_RETRY_SECONDS = 0.05
+    seen = _Collector()
+    client.handler = seen
+    for agg_id in (10, 11, 12):
+        await client._route_tick(_tick(agg_id=agg_id))
+    await client._route_tick(_tick(agg_id=15))  # gap: backfill from 13, buffer [15]
+    assert await asyncio.to_thread(entered.wait, 2)
+    assert [p.get("control") for p in seen.payloads if "control" in p] == ["resync_start"]
+
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait(live)
+    svc._symbol_queues[key] = q
+    with pytest.raises(asyncio.QueueFull):
+        await svc._dispatch_to_symbol(key, {**live, "agg_id": 12})
+    # Explicit acceptance from the running cycle; nothing left pending,
+    # and the drop emitted no second resync_start.
+    assert not svc._saturation_pending()
+    assert [p.get("control") for p in seen.payloads if "control" in p] == ["resync_start"]
+    release.set()
+    for _ in range(100):
+        if any(p.get("control") == "resync_done" for p in seen.payloads if "control" in p):
+            break
+        await asyncio.sleep(0.05)
+    replayed = [p["agg_id"] for p in seen.payloads if p.get("replay")]
+    assert 12 in replayed  # the saturation-dropped id was recovered
+    assert client._last_agg_id["BTCUSDT"] == 15
+    assert "BTCUSDT" not in client._degraded
+
+
+async def test_saturation_drop_without_id_retried_on_next_dispatch_with_id(monkeypatch):
+    """A drop carrying no agg id stays pending, then the next ordinary
+    dispatch carrying an id retries the request from that id; explicit
+    acceptance clears it and degraded lifts after the episode."""
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
+    client = BinanceWSClient(rest_get=AsyncMock(
+        return_value=[{"a": 42, "p": "100", "T": 1042}]))
+    client.handler = _Collector()
+    await client._route_tick(_tick(agg_id=41))
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait(live)
+    svc._symbol_queues[key] = q
+    try:
+        with pytest.raises(asyncio.QueueFull):
+            await svc._dispatch_to_symbol(key, live)  # no agg_id
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        assert svc._saturation_pending()["BTCUSDT"][1] is None
+        del svc._symbol_queues[key]
+        await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
+        assert not svc._saturation_pending()
+        await _drain(client)
+        await _run_router(svc, [{**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}])
+        assert svc.degraded_symbols() == []
     finally:
         workers = list(svc._symbol_workers.values())
         for worker in workers:

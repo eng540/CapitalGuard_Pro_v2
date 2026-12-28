@@ -1466,11 +1466,14 @@ class AlertService:
 
     def _request_saturation_resync(self, key: str, symbol: str, agg_id) -> bool:
         """Ask the stream to resync from the earliest saturation-dropped id
-        not yet covered by a successful request. A failed (or impossible:
-        no client / no agg id) request is remembered so the next overflow
-        or dispatch for the symbol retries it, and so a resync_done routed
-        before the drop cannot lift degraded over the unrecovered gap.
-        Returns True only when the stream accepted the request."""
+        not yet covered by an accepted request. The drop stays pending
+        until the client explicitly accepts (returns True: a cycle
+        covering the earliest drop is running, launched, or scheduled);
+        a raised exception, a missing client/id, or a silent no-op
+        (removed symbol, no watermark, exhausted budget) all keep it
+        pending for retry on the next overflow or dispatch, and block a
+        resync_done routed before the drop from lifting degraded over
+        the unrecovered gap. Returns True only on explicit acceptance."""
         pending = self._saturation_pending()
         prior = pending.get(symbol)
         earliest = agg_id
@@ -1483,8 +1486,7 @@ class AlertService:
                 _streamer = getattr(self, "streamer", None)
                 _pick = getattr(_streamer, "client_for_market", None)
                 client = _pick(_mkt) if callable(_pick) and _mkt not in (None, "Futures") else getattr(_streamer, "client", None)
-                if client is not None:
-                    client.request_resync(_plain, int(earliest))
+                if client is not None and client.request_resync(_plain, int(earliest)) is True:
                     pending.pop(symbol, None)
                     return True
             except Exception as _exc:
@@ -1523,12 +1525,18 @@ class AlertService:
                 self._pause_trailing_db(key, q).collect(key, payload)
                 return
 
-        # A saturation resync request that failed earlier is retried on the
+        # A saturation drop not yet accepted for resync is retried on the
         # next dispatch for the symbol, so recovery does not wait for
-        # another overflow that may never come.
+        # another overflow that may never come. A drop that carried no
+        # agg id is retried from the next dispatched tick's id: replay
+        # from there is the earliest window the stream can prove.
         _pending = self._saturation_pending().get(self._scope_of_key(key))
-        if _pending is not None and _pending[1] is not None:
-            self._request_saturation_resync(key, self._scope_of_key(key), _pending[1])
+        if _pending is not None:
+            _retry_id = _pending[1]
+            if _retry_id is None and isinstance(payload, dict):
+                _retry_id = payload.get("agg_id")
+            if _retry_id is not None:
+                self._request_saturation_resync(key, self._scope_of_key(key), _retry_id)
 
         # Controls are rare and delimit evaluation windows: they are NEVER
         # dropped. A bounded blocking put is safe because workers always drain.
