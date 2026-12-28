@@ -1,4 +1,4 @@
-from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Integer, String, Text, UniqueConstraint, func
+from sqlalchemy import BigInteger, Column, DateTime, ForeignKey, Index, Integer, String, Text, UniqueConstraint, func
 from sqlalchemy.orm import relationship
 
 from .base import Base, JSON_TYPE
@@ -16,6 +16,12 @@ class HistoricalForwardReceipt(Base):
             "source_message_id",
             "source_message_revision",
             name="uq_hist_forward_source_revision",
+        ),
+        # Readiness receipt counters filter status + age window.
+        Index(
+            "ix_hist_forward_receipts_status_created",
+            "validation_status",
+            "created_at",
         ),
     )
 

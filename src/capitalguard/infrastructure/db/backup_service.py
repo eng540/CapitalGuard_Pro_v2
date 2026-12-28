@@ -60,7 +60,10 @@ MAX_BACKUPS = 7                          # أقصى عدد للنسخ المحف
 # day with many deploys took no backup at all). Later backups keep the 12 h cadence.
 INITIAL_BACKUP_DELAY_SECONDS = 30 * 60
 BACKUP_INTERVAL_SECONDS = 12 * 3600
-BACKUP_RETRY_SECONDS = 30 * 60
+# A failed attempt re-dumps the whole database over the metered DB
+# link; retrying every 30 minutes could move 48 dumps a day. Two
+# hours bounds that to 12 while a successful 12h backup is unchanged.
+BACKUP_RETRY_SECONDS = 2 * 3600
 BACKUP_LEASE_SECONDS = 30 * 60
 BACKUP_ATTEMPT_TIMEOUT_SECONDS = 25 * 60  # Keep active work within the recoverable lease.
 BACKUP_CLIENT_CLOSE_TIMEOUT_SECONDS = 10.0  # Teardown bound; a proven result never waits on close.

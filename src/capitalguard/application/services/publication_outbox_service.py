@@ -7,7 +7,7 @@ from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from typing import Any, Dict, Iterable, List, Optional
 
-from sqlalchemy import event, func, or_
+from sqlalchemy import String, cast, event, func, or_
 from sqlalchemy.orm import Session
 
 from capitalguard.infrastructure.db.models import (
@@ -130,6 +130,39 @@ def _is_ops_drill_payload(payload) -> bool:
     destination, which exhausted its attempts and raised an unlabelled
     exhaustion alarm indistinguishable from a real failure."""
     return bool(isinstance(payload, dict) and payload.get('ops_drill_row'))
+
+
+def _payload_key(key):
+    """One payload key as a light SQL extract (never the whole payload).
+
+    The 15-second maintenance sweep used to fetch full ORM rows —
+    payload_json carries the Arabic card text — for up to 250 rows a
+    cycle, which on a remote metered database (Neon) burned ~1.45GB
+    of network transfer a day. Extracting only the judged keys keeps
+    the same decisions at a few dozen bytes a row."""
+    return PublicationDelivery.payload_json[key]
+
+
+def _payload_key_text(key):
+    # cast: SQLite JSON_EXTRACT returns JSON true as integer 1 while
+    # PostgreSQL ->> returns 'true'; as text both compare the same.
+    return cast(PublicationDelivery.payload_json[key].as_string(), String)
+
+
+def _payload_flag_not_set(key):
+    """SQL prefilter: key absent or definitely not JSON true.
+
+    PostgreSQL renders JSON true as 'true', SQLite as 1; any other
+    truthy value still reaches the Python check on the extracted
+    key, so semantics stay exactly the payload.get() ones."""
+    text = _payload_key_text(key)
+    return or_(text.is_(None), text.notin_(('true', '1')))
+
+
+def _payload_key_missing(key):
+    """SQL prefilter: key absent, JSON null, or empty string."""
+    text = _payload_key_text(key)
+    return or_(text.is_(None), text == '')
 
 
 _CHANNEL_NOTICE_OPERATIONS = (PublicationDeliveryOperation.REPLY.value, PublicationDeliveryOperation.CLOSE.value)
@@ -3064,10 +3097,14 @@ class PublicationOutboxService:
         cutoff = datetime.now(timezone.utc) - timedelta(seconds=float(self.processing_lease_seconds))
         recovered = 0
         with session_scope() as session:
+            # Bounded oldest-first: a crash backlog drains over sweeps
+            # instead of one unbounded full-payload fetch.
             rows = session.query(PublicationDelivery).filter(
                 PublicationDelivery.status == PublicationDeliveryStatus.PROCESSING.value,
                 PublicationDelivery.updated_at < cutoff,
-            ).with_for_update(skip_locked=True).all()
+            ).order_by(PublicationDelivery.updated_at.asc(),
+                       PublicationDelivery.id.asc()).limit(50) \
+                .with_for_update(skip_locked=True).all()
             for row in rows:
                 if _is_ops_drill_payload(row.payload_json):
                     continue
@@ -3315,7 +3352,17 @@ class PublicationOutboxService:
         between publish and delete) is reconciled; a confirmed replacement
         whose original neutralization never ran (crash after acceptance)
         is completed. Returns (previous-delete ids, replacement ids) to
-        run outside the DB transaction."""
+        run outside the DB transaction.
+
+        Resource contract (2026-12-28): every scan below selects only
+        the id and the payload keys it judges, filtered in SQL, never
+        payload_json whole — the full-row form moved ~1.45GB/day over
+        the metered Neon link. A full row is fetched only for a row
+        that actually needs mutation (a due edit replacement, a
+        reopened neutralization), which is rare. Filtering before the
+        limit also ends window starvation: an actionable row older
+        than the newest 50/100 settled rows is now found instead of
+        being hidden behind them forever."""
         now = datetime.now(timezone.utc)
         delete_ids = []
         replace_ids = []
@@ -3324,88 +3371,129 @@ class PublicationOutboxService:
             # intent with its event; enqueue it before collecting due work
             # so this same pass can deliver it.
             self.recover_private_notice_intents(session)
-            stuck = session.query(PublicationDelivery).filter(
+            stuck = session.query(
+                PublicationDelivery.id,
+                _payload_key('ops_drill_row'),
+                _payload_key('ordered_spot_notice'),
+                _payload_key('previous_live_outcome'),
+            ).filter(
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
                 PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                                 PublicationDeliveryStatus.RETRY.value)),
                 PublicationDelivery.created_at < now - timedelta(seconds=PUBLISH_STUCK_DELETE_SECONDS),
-            ).limit(50).all()
-            for row in stuck:
-                if _is_ops_drill_payload(row.payload_json):
+                _payload_flag_not_set('ops_drill_row'),
+                _payload_flag_not_set('ordered_spot_notice'),
+                _payload_key_missing('previous_live_outcome'),
+            ).order_by(PublicationDelivery.id.asc()).limit(50).all()
+            for row_id, ops_drill, ordered_spot, previous_outcome in stuck:
+                if ops_drill or ordered_spot is True or previous_outcome:
                     continue
-                if _ordered_spot_payload(row.payload_json):
-                    continue
-                if not (row.payload_json or {}).get('previous_live_outcome'):
-                    delete_ids.append(row.id)
-            edits = session.query(PublicationDelivery).filter(
+                delete_ids.append(row_id)
+            edits = session.query(
+                PublicationDelivery.id,
+                PublicationDelivery.status,
+                _payload_key('ops_drill_row'),
+                _payload_key('first_failed_at'),
+                _payload_key('replacement_enqueued'),
+            ).filter(
                 PublicationDelivery.operation == 'UPDATE',
                 PublicationDelivery.status.in_((PublicationDeliveryStatus.PENDING.value,
                                                 PublicationDeliveryStatus.RETRY.value,
                                                 PublicationDeliveryStatus.FAILED.value)),
-            ).limit(100).all()
-            for row in edits:
-                payload = row.payload_json or {}
-                if _is_ops_drill_payload(payload):
-                    continue
-                first_failed = payload.get('first_failed_at')
-                if not first_failed or payload.get('replacement_enqueued'):
+                _payload_flag_not_set('ops_drill_row'),
+                _payload_key_text('first_failed_at').isnot(None),
+                _payload_flag_not_set('replacement_enqueued'),
+            ).order_by(PublicationDelivery.id.asc()).limit(100).all()
+            for row_id, status, ops_drill, first_failed, replacement_enqueued in edits:
+                if ops_drill or not first_failed or replacement_enqueued:
                     continue
                 try:
                     first_at = datetime.fromisoformat(first_failed)
-                except ValueError as exc:
+                except (TypeError, ValueError) as exc:
                     _log_swallowed(logger, 'publication_outbox:edit_first_failed_parse', exc,
                                    level=logging.WARNING)
                     continue
                 if first_at.tzinfo is None:
                     first_at = first_at.replace(tzinfo=timezone.utc)
                 if (now - first_at).total_seconds() >= EDIT_COMPLETION_BOUND_SECONDS:
+                    # Due: only now fetch the full row to mutate it.
+                    row = session.query(PublicationDelivery).filter_by(id=row_id).one()
+                    payload = row.payload_json or {}
+                    if _is_ops_drill_payload(payload) or payload.get('replacement_enqueued'):
+                        continue
                     self._enqueue_replacement(session, row, reason='edit_bound')
                     row.payload_json = {**payload, 'replacement_enqueued': True}
                     if row.status != PublicationDeliveryStatus.FAILED.value:
                         row.status = PublicationDeliveryStatus.FAILED.value
                         row.last_error = 'EDIT_BOUND_REPLACED'
-            sent_live = session.query(PublicationDelivery).filter(
+            sent_live = session.query(
+                PublicationDelivery.id,
+                _payload_key('ops_drill_row'),
+                _payload_key('ordered_spot_notice'),
+                _payload_key('previous_live_outcome'),
+                _payload_key('previous_live_message_id'),
+                _payload_key('previous_live_delivery_id'),
+                _payload_key('previous_live_pending_delivery_id'),
+            ).filter(
                 PublicationDelivery.operation.in_(_CHANNEL_NOTICE_OPERATIONS),
                 PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
+                _payload_flag_not_set('ops_drill_row'),
+                _payload_flag_not_set('ordered_spot_notice'),
+                _payload_key_missing('previous_live_outcome'),
+                or_(
+                    _payload_key_text('previous_live_message_id').isnot(None),
+                    _payload_key_text('previous_live_delivery_id').isnot(None),
+                    _payload_key_text('previous_live_pending_delivery_id').isnot(None),
+                ),
             ).order_by(PublicationDelivery.id.desc()).limit(50).all()
-            for row in sent_live:
-                payload = row.payload_json or {}
-                if _is_ops_drill_payload(payload):
+            for (row_id, ops_drill, ordered_spot, previous_outcome,
+                 previous_message_id, previous_delivery_id,
+                 previous_pending_id) in sent_live:
+                if ops_drill or ordered_spot is True or previous_outcome:
                     continue
-                if _ordered_spot_payload(payload) or payload.get('previous_live_outcome'):
-                    continue
-                if (payload.get('previous_live_message_id')
-                        or payload.get('previous_live_delivery_id')
-                        or payload.get('previous_live_pending_delivery_id')):
-                    delete_ids.append(row.id)
-            replacements = session.query(PublicationDelivery).filter(
+                if previous_message_id or previous_delivery_id or previous_pending_id:
+                    delete_ids.append(row_id)
+            replacements = session.query(
+                PublicationDelivery.id,
+                PublicationDelivery.recommendation_id,
+                PublicationDelivery.telegram_channel_id,
+                PublicationDelivery.telegram_message_id,
+                _payload_key('ops_drill_row'),
+                _payload_key('original_neutralization'),
+            ).filter(
                 PublicationDelivery.operation == REPLACE,
                 PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
+                _payload_flag_not_set('ops_drill_row'),
+                or_(
+                    _payload_key_missing('original_neutralization'),
+                    _payload_key_text('original_neutralization') == 'no_original',
+                ),
             ).order_by(PublicationDelivery.id.desc()).limit(50).all()
-            for row in replacements:
-                payload = row.payload_json or {}
-                if _is_ops_drill_payload(payload):
+            for (row_id, recommendation_id, channel_id, message_id,
+                 ops_drill, outcome) in replacements:
+                if ops_drill:
                     continue
-                outcome = payload.get('original_neutralization')
                 if not outcome:
-                    replace_ids.append(row.id)
+                    replace_ids.append(row_id)
                 elif outcome == 'no_original':
                     # An original CREATE recorded only after this verdict
                     # (it was in flight during neutralization) reopens it.
                     standing = session.query(PublicationDelivery.id).filter(
-                        PublicationDelivery.recommendation_id == row.recommendation_id,
-                        PublicationDelivery.telegram_channel_id == row.telegram_channel_id,
+                        PublicationDelivery.recommendation_id == recommendation_id,
+                        PublicationDelivery.telegram_channel_id == channel_id,
                         PublicationDelivery.operation.in_(
                             (PublicationDeliveryOperation.CREATE.value, REPLACE)),
                         PublicationDelivery.status == PublicationDeliveryStatus.SENT.value,
-                        PublicationDelivery.id != row.id,
+                        PublicationDelivery.id != row_id,
                         PublicationDelivery.telegram_message_id.isnot(None),
-                        PublicationDelivery.telegram_message_id != row.telegram_message_id,
+                        PublicationDelivery.telegram_message_id != message_id,
                     ).first()
                     if standing is not None:
+                        row = session.query(PublicationDelivery).filter_by(id=row_id).one()
+                        payload = row.payload_json or {}
                         row.payload_json = {k: v for k, v in payload.items()
                                             if k != 'original_neutralization'}
-                        replace_ids.append(row.id)
+                        replace_ids.append(row_id)
             session.commit()
         return delete_ids, replace_ids
 

@@ -69,4 +69,18 @@ class PublicationDelivery(Base):
             "status",
             "next_attempt_at",
         ),
+        # The 15-second maintenance sweep filters operation+status and
+        # orders by id; without this it scans a SENT ledger that only
+        # grows. (status, updated_at) serves stale-PROCESSING recovery.
+        Index(
+            "ix_publication_deliveries_operation_status_id",
+            "operation",
+            "status",
+            "id",
+        ),
+        Index(
+            "ix_publication_deliveries_status_updated",
+            "status",
+            "updated_at",
+        ),
     )

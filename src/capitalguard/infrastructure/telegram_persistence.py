@@ -191,6 +191,13 @@ class _SharedPersistence(BasePersistence):
         # loaded from the store, not a local deletion of every key.
         self._known_user_local: Dict[int, int] = {}
         self._known_chat_local: Dict[int, int] = {}
+        # Last payload this process wrote/read for the singleton
+        # namespaces. PTB flushes every update_interval (60s) whether
+        # or not anything changed; rewriting identical state moved
+        # the whole entry over the metered DB link 1440 times a day.
+        # Skipping an unchanged write also stops this process from
+        # clobbering a newer external write with its stale copy.
+        self._known_singletons: Dict[str, Optional[bytes]] = {}
 
     @staticmethod
     def _merge_refresh(local: Dict[str, Any], loaded: Dict[str, Any],
@@ -234,6 +241,7 @@ class _SharedPersistence(BasePersistence):
 
     async def get_bot_data(self) -> Dict[str, Any]:
         data = self._read("bot_data", "")
+        self._known_singletons["bot_data"] = data
         return load_persistence(data) if data else {}
 
     async def update_bot_data(self, data: Dict[str, Any]) -> None:
@@ -241,7 +249,11 @@ class _SharedPersistence(BasePersistence):
         # runtime-only keys never reach the codec.
         snapshot = {k: v for k, v in dict(data).items()
                     if k not in ("services", "auto_slots")}
-        self._write("bot_data", "", dump_persistence(snapshot))
+        payload = dump_persistence(snapshot)
+        if self._known_singletons.get("bot_data") == payload:
+            return
+        self._write("bot_data", "", payload)
+        self._known_singletons["bot_data"] = payload
 
     async def get_chat_data(self) -> Dict[int, Dict[str, Any]]:
         data = {int(k): load_persistence(v) for k, v in self._read_all("chat_data").items()}
@@ -254,6 +266,8 @@ class _SharedPersistence(BasePersistence):
             self._remove("chat_data", str(chat_id))
             self._known_chat_data[chat_id] = {}
             return  # PTB marks even read-only first contacts; do not leave an ID-only entry.
+        if self._known_chat_data.get(chat_id) == dict(data) and chat_id in self._known_chat_data:
+            return  # unchanged since last write/read: no DB traffic
         self._write("chat_data", str(chat_id), dump_persistence(data))
         self._known_chat_data[chat_id] = copy.deepcopy(dict(data))
 
@@ -272,6 +286,8 @@ class _SharedPersistence(BasePersistence):
             self._remove("user_data", str(user_id))
             self._known_user_data[user_id] = {}
             return  # Same for a PTB user key created only to handle a notice.
+        if self._known_user_data.get(user_id) == snapshot and user_id in self._known_user_data:
+            return  # unchanged since last write/read: no DB traffic
         self._write("user_data", str(user_id), dump_persistence(snapshot))
         self._known_user_data[user_id] = copy.deepcopy(snapshot)
 
@@ -281,11 +297,14 @@ class _SharedPersistence(BasePersistence):
 
     async def update_conversation(self, name: str, key: Tuple[int, ...], new_state: Optional[object]) -> None:
         conversations = await self.get_conversations(name)
+        before = dump_persistence(conversations)
         if new_state is None:
             conversations.pop(key, None)
         else:
             conversations[key] = new_state
-        self._write("conversations", name, dump_persistence(conversations))
+        payload = dump_persistence(conversations)
+        if payload != before:
+            self._write("conversations", name, payload)
 
     async def drop_chat_data(self, chat_id: int) -> None:
         self._remove("chat_data", str(chat_id))
@@ -299,13 +318,20 @@ class _SharedPersistence(BasePersistence):
 
     async def get_callback_data(self) -> Optional[Any]:
         data = self._read("callback_data", "")
+        self._known_singletons["callback_data"] = data
         return load_persistence(data) if data else None
 
     async def update_callback_data(self, data: Any) -> None:
         if data:
-            self._write("callback_data", "", dump_persistence(data))
-        else:
+            payload = dump_persistence(data)
+            if self._known_singletons.get("callback_data") == payload:
+                return
+            self._write("callback_data", "", payload)
+            self._known_singletons["callback_data"] = payload
+        elif not ("callback_data" in self._known_singletons
+                  and self._known_singletons["callback_data"] is None):
             self._remove("callback_data", "")
+            self._known_singletons["callback_data"] = None
 
     async def refresh_bot_data(self, bot_data: Dict) -> None:
         bot_data.update(await self.get_bot_data())

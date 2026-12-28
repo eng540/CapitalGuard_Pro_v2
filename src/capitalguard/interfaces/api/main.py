@@ -412,7 +412,9 @@ def liveness_check():
 
 STUCK_RECEIPT_AFTER_SECONDS = 600
 STUCK_RECEIPT_MAX_AGE_SECONDS = 86400
-STUCK_RECEIPT_CACHE_SECONDS = 60
+# Counts are oversight signals, not live state: 5 minutes keeps the
+# metered-DB transfer of the background refresh negligible.
+STUCK_RECEIPT_CACHE_SECONDS = 300
 _STUCK_CACHE: dict = {"value": None, "left": None, "at": None, "running": False}
 
 # CG-A09: ai-service health is an announced readiness signal. The probe is
@@ -523,25 +525,40 @@ def _count_stuck_receipts(session, now=None) -> int:
     or gives up with its one final note (ai_retry.notified); then it leaves this count and, if it gave up, shows in left. Counts only, no content."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
-    from sqlalchemy import select
+    from sqlalchemy import func, or_, select
 
     cutoff = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_AFTER_SECONDS)
     oldest = (now or datetime.now(timezone.utc)) - timedelta(seconds=STUCK_RECEIPT_MAX_AGE_SECONDS)
-    rows = session.execute(
-        select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at < cutoff, R.created_at > oldest).limit(500)
-    ).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and meta.get("intake_mode") == "DIRECT_AUTO" and "ai_routing" not in meta and not (meta.get("ai_retry") or {}).get("notified"))
-
+    # Count in SQL on extracted keys only: fetching metadata_json for
+    # up to 500 rows every refresh moved whole receipt metadata over
+    # the metered DB link for a single integer. ai_routing is only
+    # ever written as a record dict, so a null extract is its absence.
+    notified = R.metadata_json["ai_retry"]["notified"].as_string()
+    return int(session.execute(
+        select(func.count()).select_from(R).where(
+            R.validation_status == "STAGED",
+            R.created_at < cutoff,
+            R.created_at > oldest,
+            R.metadata_json["intake_mode"].as_string() == "DIRECT_AUTO",
+            R.metadata_json["ai_routing"].as_string().is_(None),
+            or_(notified.is_(None), notified == ""),
+        )
+    ).scalar() or 0)
 
 def _count_left_receipts(session, now=None) -> int:
     """Auto-intake receipts the deferred AI re-read gave up on (marked LEFT after 24h, or FAIL after the last try, each with its one final note) in the last 7 days. Counts only."""
     from datetime import datetime, timedelta, timezone
     from capitalguard.infrastructure.db.models.historical_forwarding import HistoricalForwardReceipt as R
-    from sqlalchemy import select
+    from sqlalchemy import func, select
 
     since = (now or datetime.now(timezone.utc)) - timedelta(days=7)
-    rows = session.execute(select(R.metadata_json).where(R.validation_status == "STAGED", R.created_at > since).limit(1000)).all()
-    return sum(1 for (meta,) in rows if isinstance(meta, dict) and (meta.get("ai_retry") or {}).get("notified") in ("LEFT", "FAIL"))
+    return int(session.execute(
+        select(func.count()).select_from(R).where(
+            R.validation_status == "STAGED",
+            R.created_at > since,
+            R.metadata_json["ai_retry"]["notified"].as_string().in_(("LEFT", "FAIL")),
+        )
+    ).scalar() or 0)
 
 
 def _count_duplicate_events(session, now=None) -> int:
