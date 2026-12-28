@@ -1352,12 +1352,21 @@ class AlertService:
                                 payload.get("attempts"),
                                 payload.get("error_type"),
                             )
-                        if ctrl in ("unsubscribed", "resync_gap_unrecovered"):
-                            # The symbol is gone, or its gap was declared
-                            # unrecovered with evaluation resuming from
-                            # live ticks: a pending saturation drop inside
-                            # that declaration no longer blocks lifting.
+                        if ctrl == "unsubscribed":
+                            # Explicit removal: the pending drop is moot.
                             self._saturation_pending().pop(sym, None)
+                        elif ctrl == "resync_gap_unrecovered":
+                            # The declaration covers only through its
+                            # observed head. A saturation drop newer than
+                            # that bound (dropped while this notice was
+                            # still queued) is not covered by it and
+                            # stays pending until a cycle covering it
+                            # starts and completes, or explicit removal.
+                            _sat = self._saturation_pending().get(sym)
+                            _head = payload.get("observed_head_agg_id")
+                            if (_sat is not None and _sat[1] is not None
+                                    and isinstance(_head, int) and _sat[1] <= _head):
+                                self._saturation_pending().pop(sym, None)
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.

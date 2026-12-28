@@ -1013,6 +1013,78 @@ async def test_saturation_drop_during_resync_done_emit_stays_pending(monkeypatch
         await asyncio.gather(*workers, return_exceptions=True)
 
 
+async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch):
+    """Reviewer HOLD on 4a67537: resync_gap_unrecovered covers only
+    through its observed head. A saturation drop newer than that bound,
+    dropped while the notice emit was held, stays pending with degraded
+    held until a cycle covering it starts and completes."""
+    monkeypatch.setattr("capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
+    entered, release = threading.Event(), threading.Event()
+    seen = _Collector()
+    held = {"done": False}
+
+    async def handler(payload):
+        seen.payloads.append(payload)
+        if payload.get("control") == "resync_gap_unrecovered" and not held["done"]:
+            held["done"] = True
+            entered.set()
+            await asyncio.to_thread(release.wait)
+
+    attempts = {"n": 0}
+
+    async def rest(symbol, from_id, limit):
+        attempts["n"] += 1
+        if attempts["n"] == 1:
+            raise RuntimeError("provider down")
+        return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 16)]
+
+    client = BinanceWSClient(rest_get=rest)
+    client.handler = handler
+    client._resync_total_failures["BTCUSDT"] = 5  # next failure escalates
+    await client._route_tick(_tick(agg_id=10))
+    await client._route_tick(_tick(agg_id=13))  # gap; failure declares head 13
+    assert await asyncio.to_thread(entered.wait, 2)
+    notice = next(p for p in seen.payloads if p.get("control") == "resync_gap_unrecovered")
+    assert notice["observed_head_agg_id"] == 13
+
+    svc = _svc()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers[key] = [_trig()]
+    svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
+    q = asyncio.Queue(maxsize=1)
+    q.put_nowait(live)
+    svc._symbol_queues[key] = q
+    try:
+        with pytest.raises(asyncio.QueueFull):
+            await svc._dispatch_to_symbol(key, {**live, "agg_id": 14})
+        assert svc._saturation_pending()["BTCUSDT"][1] == 14
+        release.set()
+        await _drain(client)
+        # The old notice routes: its bound (13) does not cover drop 14.
+        del svc._symbol_queues[key]
+        marker = len(seen.payloads)
+        await _run_router(svc, [live, {**live, "control": "resync_gap_unrecovered",
+                                       "observed_head_agg_id": 13}])
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        assert svc._saturation_pending()["BTCUSDT"][1] == 14
+        # A fresh cycle covering 14 starts and completes; only then lift.
+        await svc._dispatch_to_symbol(key, {**live, "agg_id": 15})
+        assert svc._saturation_pending()["BTCUSDT"][3] is True
+        await _drain(client)
+        assert 14 in [p["agg_id"] for p in seen.payloads[marker:] if p.get("replay")]
+        await _run_router(svc, [{**live, "control": "resync_start"},
+                                {**live, "control": "resync_done"}])
+        assert svc.degraded_symbols() == []
+        assert not svc._saturation_pending()
+    finally:
+        release.set()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(*workers, return_exceptions=True)
+
+
 async def test_router_synthetic_burst_no_silent_drop(monkeypatch):
     """Synthetic burst load: every queued tick is consumed and accounted for.
     This proves queue mechanics under a synthetic load only; it says nothing
