@@ -127,7 +127,7 @@ def test_public_ready_red_when_ai_degraded_without_leaking(ready_state, monkeypa
     assert r.status_code == 503
     assert r.json()["detail"]["ai_service"] == "degraded"
     assert r.json()["detail"]["status"] == "not_ready"
-    for leaked in ("ai-service", "8001", "http", "checks", "probe"):
+    for leaked in ("ai-service", "8001", "http", '"checks":', "probe"):
         assert leaked not in r.text
     ready, detail = api_main._readiness_detail()
     assert ready is False

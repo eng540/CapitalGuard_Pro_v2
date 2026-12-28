@@ -268,13 +268,14 @@ def test_ready_reds_on_confirmed_disconnect_and_recovers(monkeypatch):
     ready, detail = api_main._readiness_detail()
     assert ready is False
     assert detail["checks"]["alert_feed_blind"] is True
-    # Public summary shape is unchanged (no new internals leak).
+    # Public summary adds only the failed check names (no values leak).
     with pytest.raises(Exception) as excinfo:
         api_main.readiness_check()
     summary = excinfo.value.detail
     assert set(summary) == {"status", "ai_service",
                             "ptb_persistence_backend", "build_commit",
-                            "build_commit_state"}
+                            "build_commit_state", "failed_checks"}
+    assert summary["failed_checks"] == ["alert_feed_blind"]
     assert summary["status"] == "not_ready"
     # Recovery: socket back + fresh tick -> green again (no
     # degraded/resync symbols in this reading).

@@ -317,7 +317,8 @@ def test_public_ready_summary_unchanged_and_leaks_no_symbols(monkeypatch):
     assert response.status_code == 503  # degraded symbol still red
     detail = response.json()["detail"]
     assert set(detail) == {"status", "ai_service", "ptb_persistence_backend",
-                           "build_commit", "build_commit_state"}
+                           "build_commit", "build_commit_state", "failed_checks"}
+    assert detail["failed_checks"] == ["alert_degraded_symbols"]
     assert "BTCUSDT" not in response.text
 
 

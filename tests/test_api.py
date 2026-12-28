@@ -71,6 +71,9 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
     assert response.json()["detail"] == {
         "status": "not_ready", "ai_service": "unknown", "build_commit": None,
         "build_commit_state": "missing", "ptb_persistence_backend": None,
+        "failed_checks": ["startup_complete", "telegram", "services",
+                          "alert_service_thread",
+                          "alert_scalar_spot_degradation"],
     }
     assert api_main._readiness_detail()[1] == {
         "status": "not_ready",
@@ -102,6 +105,9 @@ def test_readiness_is_fail_closed_with_structured_dependency_state(client: TestC
             "ai_service_probe_age_seconds": None,
             "ptb_persistence_backend": None,
         },
+        "failed_checks": ["startup_complete", "telegram", "services",
+                          "alert_service_thread",
+                          "alert_scalar_spot_degradation"],
     }
 
 

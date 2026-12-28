@@ -7,6 +7,7 @@ from collections import OrderedDict
 import logging
 import asyncio
 import os
+import threading
 from capitalguard.infrastructure.market.market_venue import spot_feed_enabled
 import re
 import html
@@ -671,7 +672,7 @@ def _alert_feed_blind(alert_service, symbol_ages: dict, market: Optional[str] = 
     else from first observation after the startup grace) so a transient drop never turns /ready red.
     That confirmation clock is shared with the owner /ops_status face: a real AlertService owns it
     (observe_feed_blind) and both surfaces observe through it, so neither confirms from trigger age
-    alone and both confirm together once the window completes. The public /ready shape is unchanged.
+    alone and both confirm together once the window completes.
     A feed that silently watches nothing must turn /ready red (it did once: 0 symbols for 13 minutes;
     again 2026-12-27: Futures socket down ~24 minutes with a 329s-old tick and /ready green, because
     any historical tick used to satisfy this check forever). Known limit: triggers only on very thin
@@ -897,22 +898,73 @@ def _readiness_detail() -> tuple[bool, dict]:
     # Validated fingerprint or a named missing/invalid state (4.4); the raw
     # value is never echoed when invalid.
     identity = declared_build_identity()
-    ready = not (not startup_complete or not telegram_ready or not services or degraded_tasks is None
-                 or degraded_tasks or not alert_thread_alive or degraded_symbols
-                 or monitoring_blind or spot_red or ai_service_status == "degraded")
+    # Fixed names of the gating checks that failed, in a stable order.
+    # Names only -- never a value, count, symbol, or task name -- so the
+    # public 503 can name its sub-reason (2026-12-28: /ready sat at 503
+    # for hours with no named cause and no log line) without disclosing
+    # the internal detail that stays behind /internal/ready. Computed
+    # from the source variables, not the merged checks values, so feed
+    # blindness and Spot degradation are named apart. Informational
+    # checks (stuck receipts, duplicate events, ...) never appear here:
+    # they do not gate readiness.
+    failed_checks = []
+    if not startup_complete:
+        failed_checks.append("startup_complete")
+    if not telegram_ready:
+        failed_checks.append("telegram")
+    if not services:
+        failed_checks.append("services")
+    if degraded_tasks is None or degraded_tasks:
+        failed_checks.append("background_tasks")
+    if not alert_thread_alive:
+        failed_checks.append("alert_service_thread")
+    if degraded_symbols:
+        failed_checks.append("alert_degraded_symbols")
+    if feed_blind:
+        failed_checks.append("alert_feed_blind")
+    if spot_degradation is not None:
+        failed_checks.append("alert_scalar_spot_degradation")
+    if spot_red:
+        failed_checks.append("alert_spot_feed_blind")
+    if ai_service_status == "degraded":
+        failed_checks.append("ai_service_status")
+    ready = not failed_checks
     detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
-              **identity, "checks": checks}
+              **identity, "checks": checks, "failed_checks": failed_checks}
     return ready, detail
+
+
+# Last failed-check set a /ready request logged, so a steady 503 logs
+# once per transition / reason change instead of once per probe.
+_READY_LOG_LOCK = threading.Lock()
+_READY_LAST_LOGGED_FAILED: tuple = ()
+
+
+def _log_readiness_transition(failed_checks) -> None:
+    """One warning when /ready enters not_ready or its reason set
+    changes; silent while the same set repeats, and re-armed by a
+    ready reading so the next failure logs again. Names only."""
+    global _READY_LAST_LOGGED_FAILED
+    current = tuple(failed_checks)
+    with _READY_LOG_LOCK:
+        if current == _READY_LAST_LOGGED_FAILED:
+            return
+        _READY_LAST_LOGGED_FAILED = current
+    if current:
+        log.warning("Readiness not_ready: failed_checks=%s", ",".join(current))
 
 
 @app.get("/ready", status_code=200, tags=["System"])
 def readiness_check():
     """Public readiness summary only: status + serving build identity.
 
-    Internal checks (feed state, counts, degradation reasons) are not
+    Internal check values (counts, symbols, task names, ages) are not
     disclosed here; they live on /internal/ready behind the diagnostics
-    guard. detail.build_commit is preserved on 503 for the guarded-deploy
-    reader (rollback_redeploy.active_build_commit).
+    guard. The one addition on 503 is failed_checks: the fixed names of
+    the gating checks that failed, so the sub-reason is named without
+    any value behind it. The 200 body is unchanged. detail.build_commit
+    is preserved on 503 for the guarded-deploy reader
+    (rollback_redeploy.active_build_commit).
     """
     ready, detail = _readiness_detail()
     # CG-A09: the coarse ai-service enum is announced publicly so a degraded
@@ -926,7 +978,9 @@ def readiness_check():
                    detail["checks"]["ptb_persistence_backend"],
                "build_commit": detail["build_commit"],
                "build_commit_state": detail["build_commit_state"]}
+    _log_readiness_transition(detail["failed_checks"])
     if not ready:
+        summary["failed_checks"] = detail["failed_checks"]
         raise HTTPException(status_code=503, detail=summary)
     return summary
 
