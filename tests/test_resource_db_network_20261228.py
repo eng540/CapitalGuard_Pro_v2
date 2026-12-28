@@ -174,3 +174,39 @@ async def test_ptb_unchanged_state_is_not_rewritten():
 def test_backup_failure_retry_is_bounded():
     # A failed attempt re-dumps the whole DB over the metered link.
     assert BACKUP_RETRY_SECONDS >= 2 * 3600
+
+
+def test_empty_first_failed_at_does_not_starve_due_edit(
+        db_session, monkeypatch):
+    """Hardening: no writer stores an empty first_failed_at, but if
+    one ever did, the SQL prefilter must exclude it before the
+    limit-100 window (matching the Python emptiness check) instead
+    of letting >100 such rows hide a due edit behind them."""
+    monkeypatch.setattr(pub, "session_scope", lambda: _scope(db_session))
+    rows = [
+        _row(i, "UPDATE", "FAILED",
+             {"text": BIG_TEXT, "first_failed_at": ""})
+        for i in range(1, 106)
+    ]
+    due_edit = _row(200, "UPDATE", "RETRY",
+                    {"text": BIG_TEXT,
+                     "first_failed_at": (datetime.now(timezone.utc)
+                                         - timedelta(seconds=900)).isoformat()})
+    rows.append(due_edit)
+    db_session.add_all(rows)
+    db_session.commit()
+
+    outbox = PublicationOutboxService(MagicMock(), MagicMock())
+    outbox._maintenance()
+
+    db_session.expire_all()
+    due = db_session.query(PublicationDelivery).filter_by(id=due_edit.id).one()
+    assert due.status == "FAILED"
+    assert due.payload_json["replacement_enqueued"] is True
+    assert db_session.query(PublicationDelivery).filter_by(
+        operation="REPLACE", status="PENDING").count() == 1
+    # The empty rows themselves are untouched: no replacement, no flag.
+    empties = db_session.query(PublicationDelivery).filter_by(
+        operation="UPDATE", status="FAILED").all()
+    assert all("replacement_enqueued" not in (row.payload_json or {})
+               for row in empties if row.id != due_edit.id)

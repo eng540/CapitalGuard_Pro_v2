@@ -94,7 +94,7 @@ def test_interrupted_and_failed_backup_get_bounded_retry(monkeypatch, tmp_path):
     assert token and token != stale_token
     assert bs._finish_backup(stale_token, expiry, None) is None
     retry_at = bs._finish_backup(token, expiry + 65, 'DELIVERY_FAILED')
-    assert retry_at == expiry + 65 + 1800
+    assert retry_at == expiry + 65 + 7200
     assert bs._next_backup(retry_at - 1) == (retry_at, None, None)
     _, new_token, prior_notice = bs._next_backup(retry_at)
     assert prior_notice == 'DELIVERY_FAILED'

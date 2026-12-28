@@ -3401,7 +3401,12 @@ class PublicationOutboxService:
                                                 PublicationDeliveryStatus.RETRY.value,
                                                 PublicationDeliveryStatus.FAILED.value)),
                 _payload_flag_not_set('ops_drill_row'),
+                # Match the Python emptiness check below in SQL, so an
+                # empty-string first_failed_at (no writer stores one;
+                # hardening) cannot occupy the limit-100 window and
+                # starve a due edit behind it.
                 _payload_key_text('first_failed_at').isnot(None),
+                _payload_key_text('first_failed_at') != '',
                 _payload_flag_not_set('replacement_enqueued'),
             ).order_by(PublicationDelivery.id.asc()).limit(100).all()
             for row_id, status, ops_drill, first_failed, replacement_enqueued in edits:
