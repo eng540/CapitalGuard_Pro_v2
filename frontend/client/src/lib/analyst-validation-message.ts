@@ -7,6 +7,7 @@ export type AnalystValidationMessage = {
 const confirmationRejectionCodes = new Set([
   "MARKET_REVIEW_CHANGED", "MARKET_PREVIEW_ALREADY_USED", "PREVIEW_REQUIRED",
   "VALIDATION_ERROR", "COMMAND_REJECTED", "INVALID_TARGETS", "UNSUPPORTED_VENUE_SYMBOL", "VENUE_SYMBOL_CATALOG_UNAVAILABLE",
+  "LIMIT_ENTRY_WRONG_SIDE", "STOP_ENTRY_ALREADY_REACHED",
 ]);
 
 export function analystConfirmRejectionReason(data: unknown): string | undefined {
@@ -37,6 +38,12 @@ export function analystValidationMessage(rawError: string): AnalystValidationMes
   }
   if (raw === "preview_required") {
     return { field: "entry", title: "معاينة جديدة مطلوبة", message: "اطلب معاينة موقعة جديدة قبل التأكيد." };
+  }
+  if (raw === "limit_entry_wrong_side") {
+    return { field: "entry", title: "دخول LIMIT في الجهة الخاطئة من السعر الحالي", message: "اضبط دخول LIMIT في جهة الانتظار من السعر الحي: شراء LONG عند السعر أو دونه، وبيع SHORT عند السعر أو فوقه. أو استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري. لم تُحفظ توصية." };
+  }
+  if (raw === "stop_entry_already_reached") {
+    return { field: "entry", title: "دخول STOP_MARKET بلغته الأسعار", message: "اضبط دخول STOP_MARKET أمام السعر الحي: أعلى منه للشراء وأدنى منه للبيع. لم تُحفظ توصية." };
   }
   if (raw === "command_rejected" || raw === "validation_error") {
     return { field: "form", title: "رفض Core الشروط", message: "لم يُقبل الطلب. راجع الشروط ثم أعد المعاينة." };

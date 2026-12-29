@@ -57,6 +57,18 @@ describe("Analyst signed confirmation HTTP boundary", () => {
       expect(responseBody).not.toContain("stack");
     });
 
+  it.each([
+    ["سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي (1557.25): شراء LONG ينتظر عند السعر أو دونه، وبيع SHORT عند السعر أو فوقه. استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري.", "LIMIT_ENTRY_WRONG_SIDE"],
+    ["سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.", "STOP_ENTRY_ALREADY_REACHED"],
+  ])("names the wrong-side entry rule crossed between preview and confirm as %s", async (message, expected) => {
+    const { status, result, responseBody } = await confirm({ ok: false, error: { code: "VALIDATION_ERROR", message } });
+    expect(status).toBe(400);
+    expect(result.error.json).toMatchObject({ data: { code: "BAD_REQUEST", httpStatus: 400, analystConfirmReason: expected } });
+    expect(result.result).toBeUndefined();
+    expect(responseBody).not.toContain(message);
+    expect(responseBody).not.toContain("1557.25");
+  });
+
   it.each(["CONFIRMATION_PENDING", "INTERNAL_ERROR", "NOT_A_RECOGNIZED_REJECTION"])(
     "keeps %s out of the definitive refusal lane", async reason => {
       const { status, result, responseBody } = await confirm({ ok: false, error: { code: reason, message: "synthetic-private-confirm-detail" } });

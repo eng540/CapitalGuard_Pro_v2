@@ -390,7 +390,16 @@ function previewRejection(result: unknown): CoreAnalystPreviewRejected["reason"]
   if (envelope.error?.code !== "VALIDATION_ERROR") return;
   // Core's preview route only returns a public validation envelope here. Translate
   // known static reasons; never expose free-form upstream text to the client.
+  // The wrong-side LIMIT text embeds the live price, so it can never exact-match
+  // the table below; match its fixed prefix, as the Telegram bot does, and name
+  // the violated rule instead of collapsing to the generic validation refusal.
+  if (typeof envelope.error.message === "string" &&
+      envelope.error.message.startsWith("سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي")) {
+    return "LIMIT_ENTRY_WRONG_SIDE";
+  }
   switch (envelope.error.message) {
+    case "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.":
+      return "STOP_ENTRY_ALREADY_REACHED";
     case "Signed entry must be strictly inside the approved MARKET band.":
       return "MARKET_PREVIEW_OUTSIDE_BAND";
     case "A fresh venue-timed price is required. Refresh the form price.":
