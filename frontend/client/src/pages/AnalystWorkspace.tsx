@@ -140,8 +140,8 @@ export default function AnalystWorkspace() {
   // The dashboard returns no activated, valid-entry count. A zero sum alone does not establish a measured exposure.
   const stopExposure = health && Number.isFinite(health.risk_exposure_pct) && health.risk_exposure_pct > 0
     ? `${health.risk_exposure_pct.toFixed(2)}%` : null;
-  const assets = trpc.capitalguard.analyst.assets.useQuery({ market });
-  const channels = trpc.capitalguard.analyst.publicationChannels.useQuery();
+  const assets = trpc.capitalguard.analyst.assets.useQuery({ market }, { refetchOnWindowFocus: true });
+  const channels = trpc.capitalguard.analyst.publicationChannels.useQuery(undefined, { refetchOnWindowFocus: true });
   const price = trpc.capitalguard.core.price.useQuery({ symbol, market }, {
     enabled: symbol.length >= 3,
     // Do not make the fresh venue quote wait for the dashboard read batch.
@@ -163,7 +163,7 @@ export default function AnalystWorkspace() {
     document.addEventListener("visibilitychange", onVisible);
     return () => document.removeEventListener("visibilitychange", onVisible);
   }, [isMarket, market, symbol, refetchQuote]);
-  const { data: identity } = trpc.auth.me.useQuery();
+  const { data: identity } = trpc.auth.me.useQuery(undefined, { refetchOnWindowFocus: true });
   const preferencesKey = identity?.openId ? `cg-analyst-create-preferences:${identity.openId}` : null;
   useEffect(() => {
     setLastPreviewSeed(null);
@@ -245,6 +245,7 @@ export default function AnalystWorkspace() {
     { publicRef: confirmedPublicRef ?? "pending" },
     {
       enabled: Boolean(confirmedPublicRef),
+      refetchOnWindowFocus: true,
       refetchInterval: query => {
         const status = query.state.data;
         if (!status || status.public_ref !== confirmedPublicRef) return false;

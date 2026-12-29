@@ -8,7 +8,7 @@
   },
   "scripts": {
     "dev": "NODE_ENV=development tsx watch server/_core/index.ts",
-    "build": "vite build && esbuild server/_core/index.ts --platform=node --packages=external --bundle --format=esm --outdir=dist",
+    "build": "vite build && esbuild server/_core/index.ts --minify --platform=node --packages=external --bundle --format=esm --outdir=dist",
     "vercel-build": "vite build",
     "start": "NODE_ENV=production node dist/index.js",
     "check": "tsc --noEmit",
@@ -16,7 +16,7 @@
     "test": "vitest run",
     "db:generate": "drizzle-kit generate",
     "db:migrate": "drizzle-kit migrate",
-    "build:pages": "vite build && esbuild server/_core/pages-worker.ts --bundle --format=esm --platform=neutral --main-fields=module,main --conditions=worker,import,module,default --alias:pg=./server/_core/pages-pg-stub.ts --alias:@shared=./shared --external:node:* --outfile=dist/public/_worker.js"
+    "build:pages": "vite build && esbuild server/_core/pages-worker.ts --bundle --minify --format=esm --platform=neutral --main-fields=module,main --conditions=worker,import,module,default --alias:pg=./server/_core/pages-pg-stub.ts --alias:@shared=./shared --external:node:* --outfile=dist/public/_worker.js"
   },
   "dependencies": {
     "@aws-sdk/client-s3": "^3.693.0",

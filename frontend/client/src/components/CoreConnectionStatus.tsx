@@ -6,7 +6,7 @@ import React from "react";
 
 export default function CoreConnectionStatus() {
   const core = trpc.capitalguard.core.health.useQuery(undefined, { retry: false, refetchInterval: 30_000 });
-  const auth = trpc.auth.me.useQuery(undefined, { retry: false });
+  const auth = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const hasTelegramInitData = Boolean(getTelegramInitData());
   const verifiedTelegramSession = Boolean(auth.data?.openId?.startsWith("telegram:"));
   const healthy = !core.isError && core.fetchStatus !== "paused" && core.data?.status === "ok";

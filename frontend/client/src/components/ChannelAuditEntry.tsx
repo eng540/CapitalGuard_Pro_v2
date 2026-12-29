@@ -599,7 +599,7 @@ function SavedAuditHistoryPage({ scopeKey, position, heading, onPage, onOpenRece
   const selected = position.selected ?? [];
   const compareButton = useRef<HTMLButtonElement>(null);
   const beforeId = cursors.at(-1);
-  const history = trpc.capitalguard.channelAudit.publicHistory.useQuery({ scopeKey, beforeId }, { retry: false, staleTime: 0 });
+  const history = trpc.capitalguard.channelAudit.publicHistory.useQuery({ scopeKey, beforeId }, { retry: false, staleTime: 0, refetchOnWindowFocus: true });
   const denied = lostAuditIdentity(history.error?.data?.code);
   const page = history.isError || history.fetchStatus === "paused" ? null : history.data;
   const failed = page === null;
@@ -803,9 +803,9 @@ function EnabledChannelAudit({ scopeKey, mode, previewUri }: { scopeKey: string;
     enabled: mode === "public", retry: false, staleTime: 0,
     refetchInterval: query => active(query.state.data?.audit?.phase) ? 4000 : false,
   });
-  const list = trpc.capitalguard.channelAudit.forwardList.useQuery({ scopeKey }, { enabled: mode === "forward", retry: false });
+  const list = trpc.capitalguard.channelAudit.forwardList.useQuery({ scopeKey }, { enabled: mode === "forward", retry: false, refetchOnWindowFocus: true });
   const forward = trpc.capitalguard.channelAudit.forwardStatus.useQuery({ scopeKey, receiptId }, {
-    enabled: mode === "forward" && receiptId > 0, retry: false,
+    enabled: mode === "forward" && receiptId > 0, retry: false, refetchOnWindowFocus: true,
   });
   const rawAudit = status.isError || status.fetchStatus === "paused" ? null : status.data?.audit;
   const audit = !requested || (rawAudit?.id === requested.id && rawAudit?.link === requested.link) ? rawAudit : null;

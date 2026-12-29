@@ -100,7 +100,7 @@ export function parseIntakeFiles(files: IntakeFile[]) {
 }
 
 export default function Historical() {
-  const historical = trpc.capitalguard.historicalWallet.useQuery();
+  const historical = trpc.capitalguard.historicalWallet.useQuery(undefined, { refetchOnWindowFocus: true });
   const [acquisition, setAcquisition] = React.useState<Acquisition>("PASTE");
   const [rawInput, setRawInput] = React.useState("");
   const [sourceFiles, setSourceFiles] = React.useState<IntakeFile[]>([]);
@@ -130,7 +130,7 @@ export default function Historical() {
   }, [batchId]);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
   const api = trpc.useUtils().client;
-  const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const identity = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const account = identity.data?.openId;
   const [intakeAttempts] = React.useState(() => historicalIntakeAttempts());
   const accountNow = React.useRef(account);

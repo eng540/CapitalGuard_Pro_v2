@@ -128,7 +128,7 @@ function positionMarketCells({ price, pnl }: { price: number | null | undefined;
 }
 
 function PrivateLedgerSummary() {
-  const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: false, retry: false });
+  const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: true, retry: false });
   const data = view.data;
   const validScope = (data?.scope?.kind === "ANALYST_SCALAR_RECOMMENDATIONS" || data?.scope?.kind === "PERSONAL_SCALAR_TRADES")
     && data.scope.period === "ALL" && data.scope.market === "ALL" && data.outcome?.unit === "PRICE_RETURN_PCT";

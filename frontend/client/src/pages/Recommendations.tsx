@@ -24,7 +24,7 @@ import { Link, useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
-  const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const identity = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const search = useSearch();
   const accountId = identity.isError || identity.fetchStatus === "paused" ? undefined : identity.data?.id;
   if (new URLSearchParams(search).has("closedScope")) {
@@ -115,7 +115,7 @@ function ClosedJourneySheet({ title = "دليل النتيجة المغلقة", 
 }
 
 function RecommendationsWorkspace({ accountId }: { accountId: number | undefined }) {
-  const query = trpc.capitalguard.recommendations.useQuery();
+  const query = trpc.capitalguard.recommendations.useQuery(undefined, { refetchOnWindowFocus: true });
   const [location, navigate] = useLocation();
   const search = useSearch();
   const refs = new URLSearchParams(search).getAll("ref");
@@ -128,7 +128,7 @@ function RecommendationsWorkspace({ accountId }: { accountId: number | undefined
   const [partialClosePercent, setPartialClosePercent] = useState("");
   const [pendingEntryValue, setPendingEntryValue] = useState("");
   const sending = useRef<string | null>(null);
-  const detailQuery = trpc.capitalguard.recommendationDetail.useQuery({ publicRef: selectedRef ?? "pending" }, { enabled: Boolean(selectedRef) });
+  const detailQuery = trpc.capitalguard.recommendationDetail.useQuery({ publicRef: selectedRef ?? "pending" }, { enabled: Boolean(selectedRef), refetchOnWindowFocus: true });
 
   const outcomeRead = trpc.capitalguard.trader.userTradeCommandOutcome.useMutation({ retry: false });
   const recovery = useTradeCommandReceipt(accountId, selectedRef, outcomeRead.mutateAsync, sending.current !== null);
