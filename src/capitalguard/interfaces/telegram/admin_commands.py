@@ -1511,8 +1511,10 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
                     )
                     diagnosis = {**diagnosis,
                                  "durable_evidence": load_evidence(s)}
-                except Exception:
-                    pass
+                except Exception as exc:
+                    log.warning(
+                        "ops_status durable feed evidence unavailable: %s",
+                        type(exc).__name__)
             return owner_operations_text(
                 s, page=page, latest_quote=latest_quote,
                 feed_diagnosis=diagnosis)
