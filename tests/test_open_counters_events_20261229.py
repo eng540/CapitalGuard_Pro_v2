@@ -158,16 +158,37 @@ def test_clean_timeline_separates_plan_event_and_save_time():
     assert "وضع غير متاح" not in text
 
 
-def test_plan_target_writer_carries_detail():
+def test_plan_target_writer_carries_clock_only_not_plan_effect():
     import inspect
 
     from capitalguard.application.services import lifecycle_service
 
-    source = inspect.getsource(lifecycle_service.LifecycleService._apply_plan_outcome) \
-        if hasattr(lifecycle_service.LifecycleService, "_apply_plan_outcome") else ""
-    if not source:
-        # The staged-prefix loop is the only plan TARGET writer; read the
-        # module source for its exact call shape.
-        source = inspect.getsource(lifecycle_service)
-    assert "_stage_recommendation_target(session, rec, event.target, event.price,\n" in source
-    assert "'NATIVE_PLAN', evidence=detail" in source
+    # The staged-prefix loop is the only ordered-plan TARGET writer; read
+    # the module source for its exact call shape.  The TP<n>_HIT row is a
+    # derived marker of the partial/close transition: it carries the venue
+    # clock (so /events names its own event time) but never plan_effect,
+    # which belongs to the PARTIAL/FINAL_CLOSE row alone —
+    # _read_ordered_plan_events reconstructs prior effects from
+    # plan_effect rows and explicitly skips TP hits, so a duplicated
+    # plan_effect would double-count the target effect (and did: it is
+    # what failed CI #8378's PostgreSQL job, whose reply-binding test
+    # filters events by plan_effect).
+    source = inspect.getsource(lifecycle_service)
+    assert "evidence=({'plan_venue_clock': detail['plan_venue_clock']}" in source
+    # No target writer anywhere passes the full detail (the partial/close
+    # writers legitimately do; the derived TP marker must not).
+    import re
+
+    assert not re.search(r"_stage_recommendation_target\([^)]*evidence=detail", source)
+
+    # Behavioural pin: staging a target with clock-only evidence records
+    # the clock and no plan_effect.
+    added = []
+    session = NS(add=added.append)
+    lifecycle_service.LifecycleService._stage_recommendation_target(
+        session, NS(id=7), 1, 110, "NATIVE_PLAN",
+        evidence={"plan_venue_clock": {"basis": "VENUE_POINT", "utc": VENUE}})
+    (event,) = added
+    assert event.event_type == "TP1_HIT"
+    assert event.event_data["plan_venue_clock"] == {"basis": "VENUE_POINT", "utc": VENUE}
+    assert "plan_effect" not in event.event_data
