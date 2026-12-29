@@ -450,6 +450,18 @@ export default function AnalystWorkspace() {
     : (Number.isFinite(normalizeFinancialNumber(entry)) && normalizeFinancialNumber(entry) > 0);
   const canPreview = symbol.length >= 3 && entryIsValid && (!planActive || (planExactStop !== null && planExactStop !== "0" && planExactTargets !== null)) && !stopInvalid && Number.isFinite(stopValue) && stopValue > 0 && !targets.some((_, i) => targetError(i)) && parsedTargets.length > 0 && parsedTargets.every((target, i) => target.price > 0 && Number.isFinite(target.price) && (!targets[i].percent.trim() || (target.percent >= 0 && Number.isFinite(target.percent)))) && targetTotal <= 100 && (targetTotal > 0 || targets.every(target => !target.percent.trim()));
 
+  // Name the exact missing piece instead of a generic «قيد التحقق» state:
+  // the analyst must see whether the blocker is the venue quote, the
+  // slippage, a field, or the publication channel selection.
+  const previewBlocker = isMarket && !priceView?.timed
+    ? "بانتظار سعر منصة مؤرّخ وحديث"
+    : isMarket && !slippageValid
+      ? "عدّل نسبة الانزلاق المسموح"
+      : !canPreview
+        ? "أكمل الحقول المطلوبة"
+        : selectedChannelIds.length === 0
+          ? "اختر قناة نشر واحدة على الأقل"
+          : null;
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {
     if (currentInput.current.key === inputKey) return;
@@ -552,7 +564,7 @@ export default function AnalystWorkspace() {
         {assets.isLoading ? <p>جارٍ تحميل الاقتراحات…</p> : assets.isError ? <p>تعذر تحميل الاقتراحات؛ أدخل رمزاً صحيحاً يدوياً.</p> : assetSuggestions.slice(0,4).map(item=><Button key={item} type="button" className="cg-target-preset" variant="outline" onClick={()=>setAsset(item)}><bdi>{item}</bdi></Button>)}
         {recentAsset?.market === market && recentAsset.symbol !== symbol ? <Button type="button" className="cg-target-preset" variant="outline" onClick={() => setAsset(recentAsset.symbol)}>آخر أصل عاينته: <bdi>{recentAsset.symbol}</bdi></Button> : null}
       </div>
-      <div className="cg-create-live"><div><p>{priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"}</p><small>{priceView ? "المصدر: المنصة" : "لا توجد لقطة موثّقة حالياً"} {priceView ? <>· {priceView.timed ? "وقت الرصد" : "وقت الاستلام"} (UTC): <time dateTime={new Date(priceView.stamp).toISOString()} dir="ltr">{new Date(priceView.stamp).toISOString()}</time></> : null}</small></div><strong><bdi>{priceText}</bdi></strong></div>
+      <div className="cg-create-live"><div><p>{price.isError && !priceView ? "تعذر جلب سعر المنصة" : price.isFetching && !priceView ? "جارٍ جلب سعر المنصة…" : priceView && !priceView.timed ? "عرض فقط، ليس بسعر سوق موثّق" : "سعر السوق الحي"}</p><small>{priceView ? "المصدر: المنصة" : "لا توجد لقطة موثّقة حالياً"} {priceView ? <>· {priceView.timed ? "وقت الرصد" : "وقت الاستلام"} (UTC): <time dateTime={new Date(priceView.stamp).toISOString()} dir="ltr">{new Date(priceView.stamp).toISOString()}</time></> : null}</small></div><strong><bdi>{priceText}</bdi></strong><Button type="button" size="sm" variant="outline" disabled={price.isFetching} onClick={() => { void price.refetch({ cancelRefetch: false }); }}>{price.isFetching ? "جارٍ التحديث…" : "تحديث السعر"}</Button></div>
     </section>
     <section className="cg-create-card cg-create-entry" aria-labelledby="cg-create-entry-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-entry-heading">الاتجاه والدخول</h2><bdi dir="ltr" className="cg-create-status">2 / 4</bdi></header>
@@ -615,7 +627,7 @@ export default function AnalystWorkspace() {
       {targets.some((_,i)=>targetError(i)) ? <p role="status" className="cg-target-error">{targets.map((_,i)=>targetError(i)).filter(Boolean).join(" · ")}</p> : null}
     </section>
     <section className="cg-create-card cg-create-wide cg-create-summary-card" aria-labelledby="cg-create-summary-heading">
-      <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{canPreview && selectedChannelIds.length ? "جاهز للمعاينة" : "قيد التحقق"}</span></header>
+      <header className="cg-create-section-title"><h2 id="cg-create-summary-heading">ملخص مباشر</h2><span className="cg-create-status">{previewBlocker ?? "جاهز للمعاينة"}</span></header>
       <dl className="cg-create-summary">{[
         ["حصص الأهداف", `${targetTotal}%`],
         ["البقية المعلنة", targets.some(target => !target.percent.trim()) ? "حصة غير مذكورة؛ تُغلق البقية عند الهدف الأخير" : targets.some(target => !shareLiteralIsStorable(target.percent)) ? "حصة أدق من دقة الحفظ 0.01%؛ عدّلها قبل المعاينة، فلا وعد ببقية مفتوحة" : (declaredRemainderPercent(targets.map(target => target.percent)) ?? 0) > 0 ? `${declaredRemainderPercent(targets.map(target => target.percent))}% تبقى مفتوحة بعد الأهداف` : "لا بقية؛ الحصص كاملة"],
@@ -669,7 +681,7 @@ export default function AnalystWorkspace() {
         previewMutation.mutate(payload());
       }
     }} disabled={!canPreview || recoveryBlocked || hasUnavailableSelectedChannels || Boolean(pendingConfirm) || previewMutation.isPending}>{previewMutation.isPending ? "جارٍ التحقق…" : alreadySaved ? "معاينة جديدة بالقيم نفسها" : "معاينة آمنة"}</Button></div></aside>
-    <section className="min-h-8" aria-label="متطلبات المعاينة">{!canPreview ? <p className="mt-3 text-xs text-amber-200">{isMarket && !priceView?.timed ? "لا تتوفر لقطة منصة مؤرّخة؛ لا يمكن طلب معاينة جديدة." : isMarket && !slippageValid ? "عدّل نسبة الانزلاق المسموح." : "أكمل الحقول المطلوبة قبل المعاينة. حصص الأهداف دون 100% تنشر ببقيتها المعلنة."}</p> : null}</section>
+    <section className="min-h-8" aria-label="متطلبات المعاينة">{previewBlocker ? <p className="mt-3 text-xs text-amber-200">{previewBlocker === "بانتظار سعر منصة مؤرّخ وحديث" ? "لا تتوفر لقطة منصة مؤرّخة وحديثة؛ لا يمكن طلب معاينة MARKET حتى تصل. حدّث السعر أو انتظر اللقطة التالية." : previewBlocker === "اختر قناة نشر واحدة على الأقل" ? "اختر قناة نشر واحدة على الأقل قبل المعاينة؛ لا تُنشأ توصية بلا قناة." : `${previewBlocker} قبل المعاينة. حصص الأهداف دون 100% تنشر ببقيتها المعلنة.`}</p> : null}</section>
     {attemptRef && !pendingConfirm && (recoveryBlocked || recovery.data?.state === "NOT_RECORDED") ? <div role="status" className="rounded-lg border p-4 text-sm">
       {recovery.data?.state === "NOT_RECORDED" ? "لا يظهر تأكيد محفوظ لهذه المحاولة في سجلك." : "جارٍ التحقق من نتيجة محاولة التأكيد السابقة قبل السماح بمعاينة أخرى."}
       {recovery.isError || recovery.data?.state === "IN_PROGRESS" ? <Button variant="outline" size="sm" onClick={() => void recovery.refetch()}>تحقق من النتيجة مجدداً</Button> : null}

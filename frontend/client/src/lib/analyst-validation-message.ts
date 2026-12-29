@@ -56,8 +56,8 @@ export function analystValidationMessage(rawError: string): AnalystValidationMes
   if (raw.includes("channel") || raw.includes("publication")) {
     return { field: "channels", title: "القنوات", message: "اختر قنوات نشطة تملك صلاحية النشر إليها، أو احفظ التوصية بلا قنوات." };
   }
-  if (raw.includes("timeout") || raw.includes("unavailable")) {
-    return { field: "service", title: "اتصال Core", message: "تعذر الاتصال بـCore مؤقتاً. لم تُنشأ توصية؛ أعد المحاولة بعد لحظات." };
+  if (raw.includes("analyst_creation_timeout") || raw.includes("timed out") || raw.includes("timeout") || raw.includes("unavailable") || raw.includes("aborted")) {
+    return { field: "service", title: "انتهت مهلة الرد", message: "لم يصل رد مؤكد خلال المهلة. لم تُعتمد المعاينة؛ تحقق من الاتصال ثم أعد المحاولة، وفي التأكيد أعد بنفس التأكيد حتى لا تتكرر التوصية." };
   }
   return { field: "form", title: "التحقق", message: "تعذرت المعاينة. راجع الحقول المطلوبة ثم حاول مجدداً؛ لم تُنشأ توصية." };
 }
