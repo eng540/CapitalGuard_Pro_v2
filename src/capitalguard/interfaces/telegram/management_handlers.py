@@ -39,7 +39,7 @@ from capitalguard.interfaces.telegram.session import SessionContext
 from capitalguard.interfaces.telegram.helpers import get_service
 from capitalguard.interfaces.telegram.keyboards import (
     CallbackNamespace, CallbackAction, CallbackBuilder,
-    analyst_control_panel_keyboard, build_open_recs_keyboard,
+    analyst_control_panel_keyboard, refresh_only_keyboard, build_open_recs_keyboard,
     build_user_trade_control_keyboard, build_channels_list_keyboard,
     build_trade_data_edit_keyboard, build_close_options_keyboard,
     build_partial_close_keyboard, build_exit_management_keyboard,
@@ -507,8 +507,18 @@ class PortfolioController:
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None
-        if (status in ["ACTIVE", "WATCHLIST"] and getattr(pos, 'native_order_kind', None) != 'PLAN'):
-            kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
+        if status in ["ACTIVE", "WATCHLIST"]:
+            if getattr(pos, 'native_order_kind', None) == 'PLAN':
+                # Item 16: a structured plan's state-changing panel stays
+                # hidden (its lifecycle is the ordered plan engine's and
+                # manual actions are refused without an ordered exit
+                # proof), but refreshing the observed price changes no
+                # state, so the refresh button alone is offered instead
+                # of leaving the card with no way to update its price.
+                if not is_trade:
+                    kb = refresh_only_keyboard(pos)
+            else:
+                kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
         back = [InlineKeyboardButton("⬅️ رجوع", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
         if kb:
             new_kb = list(kb.inline_keyboard)

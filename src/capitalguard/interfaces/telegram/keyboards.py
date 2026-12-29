@@ -731,6 +731,27 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
 
 
 # --- Management Sub-menu Keyboards (REFACTORED for R2 Nav) ---
+def _refresh_price_button(rec_id) -> InlineKeyboardButton:
+    """Read-only re-render of the management card with a fresh observed
+    price (item 16): the same SHOW callback that opens the card, so a
+    press changes no state and needs no lifecycle action."""
+    return InlineKeyboardButton(
+        "🔄 تحديث السعر",
+        callback_data=CallbackBuilder.create(
+            CallbackNamespace.POSITION, CallbackAction.SHOW, 'rec', rec_id))
+
+
+def refresh_only_keyboard(rec: RecommendationEntity) -> InlineKeyboardMarkup:
+    """Card keyboard for a structured-plan (PLAN) recommendation.
+
+    The analyst panel's state-changing actions (partial/full close, exit
+    management, edit) stay hidden for PLAN: its lifecycle is the ordered
+    plan engine's, and the lifecycle guards refuse manual actions without
+    an ordered exit proof. Refreshing the observed price changes nothing,
+    so it alone is offered (item 16)."""
+    return InlineKeyboardMarkup([[_refresh_price_button(_get_attr(rec, 'id'))]])
+
+
 def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardMarkup:
     """
     Unified control panel for active recommendations.
@@ -739,11 +760,10 @@ def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     rec_id = _get_attr(rec, 'id')
     ns_rec = CallbackNamespace.RECOMMENDATION
     ns_exit = CallbackNamespace.EXIT_STRATEGY
-    ns_pos = CallbackNamespace.POSITION
 
     keyboard = [
-        [ 
-            InlineKeyboardButton("🔄 تحديث السعر", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.SHOW, 'rec', rec_id)),
+        [
+            _refresh_price_button(rec_id),
             InlineKeyboardButton("💰 إغلاق جزئي", callback_data=CallbackBuilder.create(ns_rec, "partial_close_menu", rec_id)),
         ],
         [ 
