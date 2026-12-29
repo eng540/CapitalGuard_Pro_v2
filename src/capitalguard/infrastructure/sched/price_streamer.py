@@ -66,6 +66,14 @@ SYMBOL_UPDATE_CHANNEL = "cg:symbol_update"
 # فترة الـ Safety Sweep (دقائق) — من الذاكرة لا DB
 SAFETY_SWEEP_INTERVAL = 300  # 5 دقائق
 
+# A held plan's evidence recovery must not wait for the 5-minute sweep
+# or an unrelated subscription event: while a hold stands, re-sync on
+# this short cadence, bounded per unchanged hold signature so a
+# permanently refused resync falls back to the sweep instead of
+# spinning. Accepted resyncs are separately bounded by the registry.
+HELD_PLAN_RETRY_SECONDS = 20.0
+HELD_PLAN_RETRY_MAX = 15
+
 
 class PriceStreamer:
     """
@@ -104,6 +112,9 @@ class PriceStreamer:
 
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
+        self._held_plan_retry_task: Optional[asyncio.Task] = None
+        self._held_plan_retry_signature = None
+        self._held_plan_retry_count = 0
         self._running = False
 
         # ✅ FIX BUG-W2: نحفظ مرجع الـ loop لاستخدامه في stop()
@@ -182,7 +193,8 @@ class PriceStreamer:
         from capitalguard.infrastructure.sched import symbol_events
         symbol_events.unregister(self._handle_symbol_event)
 
-        for task in (self._pubsub_task, self._sweep_task):
+        for task in (self._pubsub_task, self._sweep_task,
+                     getattr(self, '_held_plan_retry_task', None)):
             if task:
                 try:
                     task.cancel()
@@ -268,12 +280,56 @@ class PriceStreamer:
         if getattr(self, 'client', None) is not None:
             await self.client.update_plan_kline_scopes(
                 by_market['Futures'], watched_symbols=watched_for('Futures') if watched_for else frozenset())
-        for market, symbol, tail in getattr(owner, 'held_recovery_requests', lambda: [])():
+        requests = list(getattr(owner, 'held_recovery_requests', lambda: [])())
+        for request in requests:
+            market, symbol, tail = request[:3]
             client = self.spot_client if market == 'Spot' else getattr(self, 'client', None)
             force = getattr(client, 'force_resync_from', None)
-            if force is not None:
-                force(symbol, tail)
+            if force is None:
+                continue
+            # Spend one bounded attempt only on an accepted resync; a
+            # refusal (backfill running, budget exhausted, cursor at
+            # the tail) keeps the attempt for the next retry.
+            if force(symbol, tail) is True and len(request) >= 5:
+                note = getattr(owner, 'note_recovery_accepted', None)
+                if note is not None:
+                    note(market, symbol, request[3], tail, request[4])
+        self._schedule_held_plan_retry(requests)
         return owner.watched_symbols_for('Spot') if watched_for else owner.watched_symbols
+
+    def _schedule_held_plan_retry(self, requests) -> None:
+        """Prompt bounded retry while a plan hold stands, so recovery
+        does not wait for the 5-minute sweep or an unrelated symbol
+        event. One task at a time; an unchanged hold signature gets
+        at most HELD_PLAN_RETRY_MAX prompt retries, then the sweep
+        cadence owns it. A changed/cleared hold resets the count."""
+        signature = tuple(sorted(
+            (r[0], r[1], r[2], r[4] if len(r) >= 5 else None)
+            for r in requests))
+        if not signature:
+            self._held_plan_retry_signature = None
+            self._held_plan_retry_count = 0
+            return
+        if signature != getattr(self, '_held_plan_retry_signature', None):
+            self._held_plan_retry_signature = signature
+            self._held_plan_retry_count = 0
+        task = getattr(self, '_held_plan_retry_task', None)
+        if task is not None and not task.done():
+            return
+        if self._held_plan_retry_count >= HELD_PLAN_RETRY_MAX:
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self._held_plan_retry_count += 1
+        self._held_plan_retry_task = loop.create_task(
+            self._held_plan_retry_later())
+
+    async def _held_plan_retry_later(self) -> None:
+        await asyncio.sleep(HELD_PLAN_RETRY_SECONDS)
+        if getattr(self, '_running', False):
+            await self._sync_plan_streams()
 
     def _existing_spot_watch(self, symbol):
         rows = (self.active_triggers_ref or {}).get(f"{symbol}:{SPOT}", ())

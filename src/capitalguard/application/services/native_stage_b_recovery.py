@@ -587,24 +587,47 @@ class LivePlanEvidenceRegistry:
         return frozenset(key[1] for key in self._owners if key[0] == market)
 
     def held_recovery_requests(self):
-        """(market, symbol, retained_tail_seq) for held owners: REST
-        backfill must restart from the owner's retained tail, never from
-        a transport cursor that advanced past a rejected aggregate."""
+        """(market, symbol, retained_tail_seq, step, held_reason) for held
+        owners: REST backfill must restart from the owner's retained
+        tail, never from a transport cursor that advanced past a
+        rejected aggregate.
+
+        Listing a request spends nothing. An attempt is spent only by
+        ``note_recovery_accepted`` once the transport confirms a covering
+        resync cycle actually started; a refused request (backfill
+        already running, retry budget exhausted, cursor already at the
+        tail) must never burn the bounded budget, or three refusals
+        strand the plan held with no recovery ever attempted."""
         requests = []
-        for (market, symbol, _step), owner in self._owners.items():
+        for (market, symbol, step), owner in self._owners.items():
             if owner.held_reason is None or owner.retained_tail_seq is None:
-                self._recovery_attempts.pop((market, symbol, _step), None)
+                self._recovery_attempts.pop((market, symbol, step), None)
                 continue
-            key = (market, symbol, _step)
             signature = (owner.retained_tail_seq, owner.held_reason)
-            prior_signature, attempts = self._recovery_attempts.get(key, (None, 0))
+            prior_signature, attempts = self._recovery_attempts.get(
+                (market, symbol, step), (None, 0))
             if prior_signature != signature:
                 attempts = 0
             if attempts >= 3:
                 continue  # bounded: permanent omission stays held, honestly
-            self._recovery_attempts[key] = (signature, attempts + 1)
-            requests.append((market, symbol, owner.retained_tail_seq))
+            requests.append((market, symbol, owner.retained_tail_seq,
+                             step, owner.held_reason))
         return requests
+
+    def note_recovery_accepted(self, market, symbol, step, tail, held_reason):
+        """Spend one bounded recovery attempt for a resync the transport
+        accepted. The signature is rechecked so an acceptance for a
+        superseded hold never spends the new hold's budget."""
+        owner = self._owners.get((market, symbol, step))
+        if owner is None or owner.held_reason != held_reason \
+                or owner.retained_tail_seq != tail:
+            return
+        signature = (tail, held_reason)
+        prior_signature, attempts = self._recovery_attempts.get(
+            (market, symbol, step), (None, 0))
+        if prior_signature != signature:
+            attempts = 0
+        self._recovery_attempts[(market, symbol, step)] = (signature, attempts + 1)
 
     def for_item(self, item_id):
         return self._owners.get(self._scope_by_id.get(item_id))
