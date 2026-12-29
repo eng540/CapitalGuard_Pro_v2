@@ -7,6 +7,7 @@
 #    3. Immediate Commit: Data becomes real BEFORE indexing.
 
 from __future__ import annotations
+import hashlib
 import html
 import logging
 import json
@@ -72,6 +73,23 @@ def build_pin_success_message(asset, status_str, state_emoji, *, channel_title=N
     from capitalguard.interfaces.telegram.private_face import activation_receipt
     return activation_receipt(asset=str(asset), channel_title=channel_title, link=post_link,
                        status_label=f"{state_emoji} {label}", qualified_ref=qualified_ref)
+
+
+def bounded_plan_revision(revision: str) -> str:
+    """Fit a reviewed-plan revision inside native_acceptance_revision.
+
+    The column is String(64) and every plan row stores the
+    ``telegram-plan:`` prefix, leaving 50 characters. A Telegram review
+    token (uuid, 36) fits unchanged; a Web signed-preview attempt
+    reference (``preview-v1-`` + 64 hex = 75) overflowed PostgreSQL and
+    failed confirmation generically while preview succeeded. Hash only
+    over-long revisions, deterministically, so the same reviewed attempt
+    always stores the same revision and short revisions keep their exact
+    historical form.
+    """
+    if len(revision) <= 50:
+        return revision
+    return hashlib.sha256(revision.encode()).hexdigest()[:50]
 
 
 class RecommendationValidationError(ValueError):
@@ -881,7 +899,7 @@ class CreationService:
                 'native_acceptance_revision': (PAPER_REVISION_PREFIX if paper_native else '') + uuid4().hex,
                 'native_eligible_at': datetime.now(timezone.utc)}
                if native else ({'native_order_kind': 'PLAN', 'native_price_policy': 'ENGINE_PLAN',
-                    'native_acceptance_revision': 'telegram-plan:' + _telegram_plan_revision,
+                    'native_acceptance_revision': 'telegram-plan:' + bounded_plan_revision(_telegram_plan_revision),
                     'entry_plan_terms': plan.as_terms()} if plan is not None else {})),
         )
         
