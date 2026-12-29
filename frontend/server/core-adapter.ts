@@ -945,7 +945,7 @@ export type CorePrivateLedgerSummary = {
   schema: "capitalguard_private_ledger_v1";
   as_of_utc: string;
   row_count: number;
-  scope: { kind: "ANALYST_SCALAR_RECOMMENDATIONS" | "PERSONAL_SCALAR_TRADES"; period: "ALL"; market: "ALL"; outside_scope: string[] };
+  scope: { kind: "ANALYST_RECOMMENDATIONS" | "ANALYST_SCALAR_RECOMMENDATIONS" | "PERSONAL_SCALAR_TRADES"; period: "ALL"; market: "ALL"; outside_scope: string[] };
   outcome: { method: string; unit: "PRICE_RETURN_PCT"; denominator: number; wins: number; losses: number; breakeven: number; win_rate_pct: string | number | null; basis_mix: Record<string, number> };
 };
 export async function coreReadPrivateLedgerSummary(telegramId: number, fetchImpl: typeof fetch = fetch, env = process.env) {
