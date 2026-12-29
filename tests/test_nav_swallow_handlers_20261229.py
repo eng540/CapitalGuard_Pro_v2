@@ -17,6 +17,12 @@ old action behind the navigation.
 
 Callback-only states (unlink confirm, forward review) stay untouched: their
 later explicit button press is itself the confirmation, as in c21d3ed.
+
+Reviewer follow-up 2026-12-29 14:46 Aden, closing the item fully:
+- Linking and STAGING are both group 0 and linking is registered first, so
+  one navigation press taken by either dialogue must end both waits.
+- A forwarded post whose text is exactly a menu label is intake, not a
+  navigation press, in every navigation handler added here.
 """
 import asyncio
 from datetime import datetime, timezone
@@ -40,12 +46,12 @@ def _text_update(text):
     return Update(update_id=1, message=message)
 
 
-def _forward_update():
+def _forward_update(text="BTCUSDT LONG 90000"):
     now = datetime.now(timezone.utc)
     message = Message(
         message_id=2, date=now, chat=Chat(id=7, type=Chat.PRIVATE),
         from_user=User(id=7, is_bot=False, first_name="t"),
-        text="BTCUSDT LONG 90000",
+        text=text,
         forward_origin=MessageOriginChannel(
             date=now, chat=Chat(id=-1009999999999, type="channel", title="T"),
             message_id=5))
@@ -155,3 +161,108 @@ def test_nav_ends_historical_staging_later_forward_is_direct(monkeypatch):
     # A forward after navigation is no longer captured by the old batch:
     # the single entry handler routes it to Direct intake.
     assert hf.staging_session_declared(ctx) is False
+
+
+def _linking_and_staging_conversations():
+    app = MagicMock()
+    cl.register_channel_linking_handler(app)
+    link_conv, unlink_conv = (call.args[0] for call in app.add_handler.call_args_list)
+    app = MagicMock()
+    hf.register_historical_forwarding_handlers(app)
+    staging_conv = next(
+        call.args[0] for call in app.add_handler.call_args_list
+        if isinstance(call.args[0], ConversationHandler)
+        and call.args[0].name == "historical_forwarding_intake")
+    return link_conv, unlink_conv, staging_conv
+
+
+def _both_armed_ctx(link_conv, unlink_conv, staging_conv):
+    link_conv._conversations[(7, 7)] = cl.AWAITING_CHANNEL_FORWARD
+    staging_conv._conversations[(7, 7)] = hf.STAGING
+    return SimpleNamespace(
+        user_data={
+            cl.LAST_ACTIVITY_KEY: 123.0,
+            hf.BATCH_KEY: 42,
+            hf.STAGING_DECLARED_KEY: True,
+            hf.AUTO_BATCH_KEY: 43,
+        },
+        bot=AsyncMock(),
+        # Registration order in handlers.py: linking before staging, both
+        # group 0, so group 0 runs linking's handler alone for one press.
+        application=SimpleNamespace(
+            handlers={0: [link_conv, unlink_conv, staging_conv]}),
+    )
+
+
+def test_one_nav_press_ends_linking_and_staging_together(monkeypatch):
+    link_conv, unlink_conv, staging_conv = _linking_and_staging_conversations()
+    ctx = _both_armed_ctx(link_conv, unlink_conv, staging_conv)
+    dispatch = AsyncMock(return_value=True)
+    monkeypatch.setattr(cl, "dispatch_main_menu_nav", dispatch)
+
+    nav_update = _text_update("📂 محفظتي")
+    # Group 0 takes the first matching handler: linking's nav exit alone.
+    checked = link_conv.check_update(nav_update)
+    assert checked is not None and checked[2].callback is cl.nav_exit_linking
+    _handle(link_conv, nav_update, ctx)
+
+    # Both waits ended, not just the one that took the press; the auto
+    # (Direct) batch is still never cleared.
+    assert (7, 7) not in link_conv._conversations
+    assert (7, 7) not in staging_conv._conversations
+    assert ctx.user_data == {hf.AUTO_BATCH_KEY: 43}
+    assert hf.staging_session_declared(ctx) is False
+    dispatch.assert_awaited_once_with(nav_update, ctx)
+    # A channel forward after navigation links nothing and is not staged.
+    assert link_conv.check_update(_forward_update()) is None
+    assert staging_conv.check_update(_forward_update()) is None
+
+
+def test_staging_first_nav_press_also_ends_linking(monkeypatch):
+    link_conv, unlink_conv, staging_conv = _linking_and_staging_conversations()
+    ctx = _both_armed_ctx(link_conv, unlink_conv, staging_conv)
+    dispatch = AsyncMock(return_value=True)
+    monkeypatch.setattr(hf, "dispatch_main_menu_nav", dispatch)
+
+    nav_update = _text_update("📂 محفظتي")
+    checked = staging_conv.check_update(nav_update)
+    assert checked is not None and checked[2].callback is hf.nav_exit_staging
+    _handle(staging_conv, nav_update, ctx)
+
+    assert (7, 7) not in staging_conv._conversations
+    assert (7, 7) not in link_conv._conversations
+    assert ctx.user_data == {hf.AUTO_BATCH_KEY: 43}
+    dispatch.assert_awaited_once_with(nav_update, ctx)
+    assert link_conv.check_update(_forward_update()) is None
+
+
+def test_forwarded_menu_label_is_not_navigation():
+    forwarded_label = _forward_update("📂 محفظتي")
+
+    # Linking: the forwarded post still reaches the link handler it was
+    # waiting for; it is not treated as a navigation press.
+    link_conv, _unlink_conv, staging_conv = _linking_and_staging_conversations()
+    link_conv._conversations[(7, 7)] = cl.AWAITING_CHANNEL_FORWARD
+    checked = link_conv.check_update(forwarded_label)
+    assert checked is not None
+    assert checked[2].callback is not cl.nav_exit_linking
+    assert getattr(checked[2].callback, "__wrapped__", None) is cl.received_channel_forward
+    # The same label typed (not forwarded) is still navigation.
+    checked = link_conv.check_update(_text_update("📂 محفظتي"))
+    assert checked is not None and checked[2].callback is cl.nav_exit_linking
+
+    # Staging: the forwarded label is not captured as navigation; the
+    # single forward entry handler routes it by declared-session state.
+    staging_conv._conversations[(7, 7)] = hf.STAGING
+    assert staging_conv.check_update(forwarded_label) is None
+    checked = staging_conv.check_update(_text_update("📂 محفظتي"))
+    assert checked is not None and checked[2].callback is hf.nav_exit_staging
+
+    # Correction value: neither navigation nor a typed correction value.
+    app = MagicMock()
+    fp.register_forward_parsing_handlers(app)
+    conv = app.add_handler.call_args_list[0].args[0]
+    conv._conversations[(7, 7)] = fp.AWAIT_CORRECTION_VALUE
+    assert conv.check_update(forwarded_label) is None
+    checked = conv.check_update(_text_update("📂 محفظتي"))
+    assert checked is not None and checked[2].callback is fp.nav_exit_parsing

@@ -1033,7 +1033,7 @@ def register_forward_parsing_handlers(app: Application):
         states={
             AWAIT_REVIEW: [CallbackQueryHandler(review_callback_handler, pattern=_pat)],
             AWAIT_CORRECTION_VALUE: [
-                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_parsing),
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_parsing),
                 MessageHandler(filters.TEXT & ~filters.COMMAND
                                & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)), correction_value_handler),
                 CallbackQueryHandler(review_callback_handler, pattern=_pat),
