@@ -128,6 +128,19 @@ def services(db_session):
     # Build services, but inject our mock notifier
     app_services = build_services()
     app_services["notifier"] = mock_notifier
+
+    # Pin the price input the creation guard reads. CreationService's
+    # wrong-side LIMIT/STOP guard calls get_cached_price(force_refresh=True),
+    # which reaches Binance REST live: on CI run 52505149539 (main 35ede30)
+    # the network answered (BTC ~48.2k, ETH 1546.84) and six tests creating
+    # fixed LONG LIMIT entries (BTC 60000 / ETH 3000) through this fixture
+    # were rejected as wrong-side, while the same head passed when no live
+    # price came back. Fixture-built services must not read the live
+    # market, so the price is pinned unverifiable (None) -- the production
+    # contract's allowed branch for LIMIT creation. A test that exercises
+    # the known-price guard overrides get_cached_price on this shared
+    # instance with its own pinned price, as the dedicated guard tests do.
+    app_services["price_service"].get_cached_price = AsyncMock(return_value=None)
     
     # Inject the test db_session into services that need it for their internal logic
     # (This is a simplified approach for demonstration)
