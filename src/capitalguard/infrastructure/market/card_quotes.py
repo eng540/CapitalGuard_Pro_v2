@@ -9,6 +9,15 @@ from .market_venue import FUTURES, SPOT, canonical_market
 
 CARD_QUOTE_MAX_AGE = 10
 
+# The venue-timed sources a card quote may carry, per market: the stream
+# tick, or the timed REST print of that same venue (Futures ticker time,
+# Spot aggTrade print time). A source from the other venue never proves
+# this market's price.
+CARD_QUOTE_SOURCES = {
+    SPOT: ('BINANCE_WS', 'BINANCE_SPOT_AGGTRADE'),
+    FUTURES: ('BINANCE_WS', 'BINANCE_REST'),
+}
+
 
 def price_source_label(source, market) -> str:
     """Name the recorded price venue, or declare it unrecorded.

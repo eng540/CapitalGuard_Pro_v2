@@ -31,7 +31,7 @@ from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.application.services.telegram_market_entry import MANUAL, REVIEW_KEY, VENUE, positive_price
 from capitalguard.interfaces.telegram.helpers import _get_attr, _to_decimal
 from capitalguard.domain.financial_metrics import price_return_pct, effective_entry
-from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CardObservedQuote, price_source_label
+from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE, CARD_QUOTE_SOURCES, CardObservedQuote, price_source_label
 from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT, canonical_market
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -206,7 +206,8 @@ async def get_live_price(symbol: str, market: str = "Futures") -> Optional[float
 def _available_card_quote(rec, symbol: str, quote: CardObservedQuote | None) -> CardObservedQuote | None:
     market = canonical_market(getattr(rec, 'market', None))
     if (not isinstance(quote, CardObservedQuote) or market not in (SPOT, FUTURES)
-            or quote.market != market or quote.symbol != symbol or quote.source not in ('BINANCE_WS', 'BINANCE_REST')
+            or quote.market != market or quote.symbol != symbol
+            or quote.source not in CARD_QUOTE_SOURCES[market]
             or not isinstance(quote.observed_at, datetime) or quote.observed_at.utcoffset() is None):
         return None
     age_seconds = (datetime.now(timezone.utc) - quote.observed_at).total_seconds()
@@ -220,14 +221,19 @@ def _available_card_price(rec, symbol: str, quote: CardObservedQuote | None) -> 
 
 
 def _live_price_observed_stamp(rec, *, arabic: bool = False) -> str:
-    """Suffix naming the displayed price's own observation time. A rendered card outlives its
-    quote's 10s freshness window, so the time is what tells the reader the price is a snapshot,
-    never a live value; a missing or zone-less time adds nothing rather than guessing one."""
+    """Suffix naming the displayed price's own observation time and venue. A rendered card
+    outlives its quote's 10s freshness window, so the time is what tells the reader the price
+    is a snapshot, never a live value; a missing or zone-less time adds nothing rather than
+    guessing one. The venue is named only from the quote's own recorded source (item 16);
+    when the render carried no source, no venue is invented."""
     observed_at = getattr(rec, 'live_price_observed_at', None)
     if not isinstance(observed_at, datetime) or observed_at.utcoffset() is None:
         return ''
     stamp = observed_at.astimezone(timezone.utc).strftime('%H:%M:%S UTC')
-    return f' · رُصد {stamp}'
+    source = getattr(rec, 'live_price_source', None)
+    venue = (f' · المصدر: {price_source_label_ar(source, getattr(rec, "market", None))}'
+             if source else '')
+    return f' · رُصد {stamp}{venue}'
 
 
 # --- CORE: Real PnL Calculator ---
@@ -692,7 +698,10 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
         source = SimpleNamespace(status=getattr(rec, 'source_plan_status', None),
                                  events=getattr(rec, 'source_plan_events', None), native_order_kind='PLAN',
                                  native_acceptance_revision=getattr(rec, 'native_acceptance_revision', None),
-                                 live_price=getattr(rec, 'live_price', None))
+                                 market=getattr(rec, 'market', None),
+                                 live_price=getattr(rec, 'live_price', None),
+                                 live_price_observed_at=getattr(rec, 'live_price_observed_at', None),
+                                 live_price_source=getattr(rec, 'live_price_source', None))
         return 'متابعة خطة المصدر · ليست صفقة مستقلة\n' + _build_plan_status_dashboard(source, plan)
     status_str = getattr(status, 'value', status)
     if status_str == 'PENDING':
@@ -1880,6 +1889,7 @@ async def build_trade_card_text(
             # Face 2k carries no current price; rendering it never reads a quote.
             setattr(rec, 'live_price', None)
             setattr(rec, 'live_price_observed_at', None)
+            setattr(rec, 'live_price_source', None)
             return build_channel_decision_text(
                 rec, display_number=display_number, channel_name=channel_name,
                 channel_url=channel_url)
@@ -1890,6 +1900,9 @@ async def build_trade_card_text(
         live_quote = _available_card_quote(rec, symbol, observed_quote) if status != 'CLOSED' else None
         setattr(rec, 'live_price', _to_decimal(live_quote.price) if live_quote is not None else None)
         setattr(rec, 'live_price_observed_at', live_quote.observed_at if live_quote is not None else None)
+        # Item 16: the quote's own recorded source travels with its price
+        # and time so the card names the venue it was observed on.
+        setattr(rec, 'live_price_source', live_quote.source if live_quote is not None else None)
         
         DIVIDER = "────────────────"
         parts = []
