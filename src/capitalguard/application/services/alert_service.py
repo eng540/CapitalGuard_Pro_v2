@@ -1902,6 +1902,62 @@ class AlertService:
         # No replay result or use of a previously held point under new terms.
         return True, None, []
 
+    async def _expand_window_legs(self, key: str, payload: dict):
+        """Ordered legs of a collapsed replay window, when order matters.
+
+        A collapsed window's low/high alone cannot say whether the stop
+        or the target was reached first (reviewer HOLD 2026-12-29,
+        cause 3), so the window carries ordered monotonic legs between
+        turning points. Expand into per-leg payloads -- evaluated in
+        FIFO order by this worker, still ONE queue item -- only when a
+        live level (entry/stop/target) lies inside the window range or
+        a trailing profit-stop is armed, where sequence decides the
+        outcome. Otherwise the single window evaluation (extremes +
+        close) is already exact and no leg work is spent."""
+        legs = payload.get("legs")
+        if not isinstance(legs, (list, tuple)) or len(legs) < 2:
+            return None
+        try:
+            low = Decimal(str(payload.get("low")))
+            high = Decimal(str(payload.get("high")))
+        except Exception:
+            return None
+        async with self._triggers_lock:
+            triggers = list(self.active_triggers.get(key, []))
+        if not triggers:
+            return None
+        needed = False
+        for t in triggers:
+            if t.get("profit_stop_active") or \
+                    str(t.get("profit_stop_mode") or "NONE").upper() != "NONE":
+                needed = True
+                break
+            levels = [t.get("entry"), t.get("stop_loss")]
+            levels += [tg.get("price") for tg in (t.get("targets") or [])
+                       if isinstance(tg, dict)]
+            for level in levels:
+                try:
+                    if level is not None and low <= Decimal(str(level)) <= high:
+                        needed = True
+                        break
+                except Exception:
+                    continue
+            if needed:
+                break
+        if not needed:
+            return None
+        expanded = []
+        for i, leg in enumerate(legs):
+            leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
+            item = {k: v for k, v in payload.items() if k != "legs"}
+            item.update(low=leg_low, high=leg_high, close=leg_close,
+                        venue_ts=t0, venue_ts_end=t1, agg_id=last_id,
+                        window=n)
+            if i == len(legs) - 1:
+                item["_window_last_leg"] = True
+            expanded.append(item)
+        return expanded
+
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
         الطبقة 2: معالج مستقل لرمز واحد.
@@ -1909,10 +1965,12 @@ class AlertService:
         """
         log.debug("AlertService: worker started for %s", key)
         cold, pending_live, fence = deque(), None, None
+        legs_pending = deque()  # ordered legs of one collapsed window
         pause_replay_through = None
         while True:
             replaying = bool(cold)
             handoff = check_live = False
+            from_legs = False
             waiting_without_fence = False
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
@@ -1928,7 +1986,12 @@ class AlertService:
                     else:
                         await asyncio.sleep(_REBUILD_RETRY_DELAYS[1])
                     continue
-                if replaying:
+                if legs_pending:
+                    # Legs of the collapsed window being evaluated, in
+                    # order, before any later queued payload.
+                    payload = legs_pending.popleft()
+                    from_legs = True
+                elif replaying:
                     payload = cold.popleft()
                 elif pending_live is not None:
                     payload, pending_live = pending_live, None
@@ -2000,7 +2063,22 @@ class AlertService:
                         handoff = True
 
 
-                done = (lambda: None) if replaying else queue.task_done
+                # Leg payloads are not queue items: only the last leg
+                # completes the window's queue item.
+                done = (lambda: None) if replaying or (
+                    from_legs and not payload.get("_window_last_leg")) \
+                    else queue.task_done
+
+                # Collapsed window with ordered legs: expand when a
+                # level inside its range makes sequence decisive, then
+                # evaluate the legs in order (see _expand_window_legs).
+                if not from_legs and isinstance(payload, dict) \
+                        and not payload.get("control") \
+                        and payload.get("legs"):
+                    expanded = await self._expand_window_legs(key, payload)
+                    if expanded:
+                        legs_pending.extend(expanded)
+                        continue
 
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):

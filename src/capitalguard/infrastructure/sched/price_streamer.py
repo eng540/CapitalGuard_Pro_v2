@@ -708,6 +708,7 @@ class PriceStreamer:
             "venue_ts": payload.get("venue_ts"),
             "venue_ts_end": payload.get("venue_ts_end"),
             "window":   payload.get("window"),
+            "legs":     payload.get("legs"),  # ordered turning-point legs of a collapsed window
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
             "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,
