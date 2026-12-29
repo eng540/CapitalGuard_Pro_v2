@@ -130,7 +130,7 @@ export default function Historical() {
   }, [batchId]);
   const intakeList = trpc.capitalguard.historicalIntakeList.useQuery(undefined, { refetchInterval: 10_000 });
   const api = trpc.useUtils().client;
-  const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const identity = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const account = identity.data?.openId;
   const [intakeAttempts] = React.useState(() => historicalIntakeAttempts());
   const accountNow = React.useRef(account);

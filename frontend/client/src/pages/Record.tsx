@@ -67,7 +67,7 @@ export default function Record() {
   const invalidLayer = requested !== null && explicitLayer === null && !invalidDismissed;
   const [autoIndex, setAutoIndex] = useState(0);
   const query = trpc.capitalguard.recommendationRecord.useQuery(
-    { ref, layer }, { retry: false, refetchOnWindowFocus: false,
+    { ref, layer }, { retry: false, refetchOnWindowFocus: true,
       enabled: !invalidLayer });
   const nextAutoLayer = !explicit && query.isError
     && query.error.data?.code === "NOT_FOUND"

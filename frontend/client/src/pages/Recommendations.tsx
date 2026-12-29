@@ -24,7 +24,7 @@ import { Link, useLocation, useSearch } from "wouter";
 import type { CoreTraderRecommendation } from "../../../server/core-adapter";
 
 export default function Recommendations() {
-  const identity = trpc.auth.me.useQuery(undefined, { retry: false });
+  const identity = trpc.auth.me.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const search = useSearch();
   const accountId = identity.isError || identity.fetchStatus === "paused" ? undefined : identity.data?.id;
   if (new URLSearchParams(search).has("closedScope")) {

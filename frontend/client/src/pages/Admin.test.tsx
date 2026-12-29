@@ -260,7 +260,7 @@ describe("Admin R4.1 Core read model", () => {
     expect(dialog.getByRole("alert").textContent).toMatch(/لم يُرسل أي قرار/);
     fireEvent.click(dialog.getByRole("button", {name:"إعادة القراءة"}));
     expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
-    expect(previewRead).toHaveBeenLastCalledWith({batchId:19, page:1}, {enabled:true});
+    expect(previewRead).toHaveBeenLastCalledWith({batchId:19, page:1}, {enabled:true, refetchOnWindowFocus:true});
     expect(confirm.disabled).toBe(true);
     previewState = {isFetching: true, refetch};
     view.rerender(<Admin />);

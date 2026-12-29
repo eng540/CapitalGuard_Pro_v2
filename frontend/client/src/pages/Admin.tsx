@@ -87,8 +87,8 @@ export default function Admin() {
       && readinessSnapshot.replay_coverage_percent >= 0 && readinessSnapshot.replay_coverage_percent <= 100))
     && Array.isArray(readiness.reasons) && readiness.reasons.every(reason => typeof reason === "string")
     ? { status: readiness.status, reasons: readiness.reasons, snapshot: readinessSnapshot } : undefined;
-  const inspector = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
-  const inspectorReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000 });
+  const inspector = trpc.capitalguard.historicalIntakeDetail.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000, refetchOnWindowFocus: true });
+  const inspectorReport = trpc.capitalguard.historicalIntakeReport.useQuery({ batchId: inspectedBatchId ?? 1 }, { enabled: inspectedBatchId !== null, staleTime: 10_000, refetchOnWindowFocus: true });
   const readBatch = inspector.data?.batch;
   const exactBatch = inspectedBatch && readBatch && !inspector.isError
     && readBatch.id === inspectedBatch.id && readBatch.ref === inspectedBatch.ref ? readBatch : undefined;
@@ -127,7 +127,7 @@ export default function Admin() {
   if (queueSort === "reference") queue.sort((a, b) => a.ref.localeCompare(b.ref));
   if (queueSort === "status") queue.sort((a, b) => a.status.localeCompare(b.status) || a.ref.localeCompare(b.ref));
   const hasLiveConnection = batches.isSuccess;
-  const decisionDetail = trpc.capitalguard.admin.previewHistoricalBatchReview.useQuery({ batchId: decision?.batch.id ?? 1, page: reviewPage }, { enabled: decision?.action === "approve" });
+  const decisionDetail = trpc.capitalguard.admin.previewHistoricalBatchReview.useQuery({ batchId: decision?.batch.id ?? 1, page: reviewPage }, { enabled: decision?.action === "approve", refetchOnWindowFocus: true });
   const reviewBatch = decisionDetail.data;
   const reviewReadInFlight = decisionDetail.isFetching || decisionDetail.isLoading;
   const showPage = decision?.action === "approve" && !reviewReadInFlight && !decisionDetail.isError

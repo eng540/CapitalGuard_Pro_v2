@@ -154,7 +154,7 @@ export function TodayTracked({ items, positions, asOf, refreshing, readNote }: {
 
 /** The analyst's first face: drafts/reviews and individual publications. */
 export function AnalystFace() {
-  const query = trpc.capitalguard.analystWorkspace.useQuery(undefined, { retry: false, refetchOnWindowFocus: false });
+  const query = trpc.capitalguard.analystWorkspace.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const read = query.data;
   return <section className={card} aria-labelledby="analyst-face-heading">
     <h2 id="analyst-face-heading" className="flex items-center gap-2 font-semibold text-cyan-100">

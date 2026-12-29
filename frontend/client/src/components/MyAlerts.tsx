@@ -50,7 +50,7 @@ function AlertRow({ alert, onRead, reading }: { alert: Alert; onRead: (id: numbe
 
 export default function MyAlerts() {
   const utils = trpc.useUtils();
-  const query = trpc.capitalguard.myAlerts.useQuery(undefined, { retry: false, refetchOnWindowFocus: false });
+  const query = trpc.capitalguard.myAlerts.useQuery(undefined, { retry: false, refetchOnWindowFocus: true });
   const markRead = trpc.capitalguard.markAlertRead.useMutation({
     onSuccess: () => { void utils.capitalguard.myAlerts.invalidate(); },
   });
