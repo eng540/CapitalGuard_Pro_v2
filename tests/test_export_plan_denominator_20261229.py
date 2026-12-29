@@ -87,7 +87,7 @@ def test_export_counts_own_closed_zone_plans_in_denominator(db_session):
 
     content = list(csv.reader(io.StringIO(ledger_csv(snap).decode('utf-8-sig'))))
     meta = {label: value for section, label, value, *_ in content[1:] if section == 'الملخص'}
-    assert json.loads(meta['المقام']) == 3
+    assert json.loads(meta['المقام المجمع (مجموع للعدّ فقط)']) == 3
 
 
 def test_closed_plan_without_recorded_result_is_named_not_measured(db_session):

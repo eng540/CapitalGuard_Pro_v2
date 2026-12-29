@@ -38,7 +38,7 @@ def ledger_csv(snapshot: dict) -> bytes:
     metadata.update(snapshot['outcome'])
     labels = {'schema': 'نسخة بنية الملف', 'as_of_utc': 'وقت اللقطة UTC', 'scope': 'نطاق السجل',
               'row_count': 'إجمالي صفوف النطاق', 'method': 'المنهج', 'unit': 'الوحدة',
-              'denominator': 'المقام', 'wins': 'الرابحة', 'losses': 'الخاسرة', 'breakeven': 'المتعادلة',
+              'denominator': 'المقام المجمع (مجموع للعدّ فقط)', 'wins': 'الرابحة', 'losses': 'الخاسرة', 'breakeven': 'المتعادلة',
               'win_rate_pct': 'نسبة الفوز %', 'basis_mix': 'مزيج الأسس',
               'basis_denominators': 'مقام كل أساس على حدة', 'not_measurable': 'غير المقاسة',
               'lifecycle_counts': 'أعداد الحالات'}
@@ -48,3 +48,28 @@ def ledger_csv(snapshot: dict) -> bytes:
     for item in snapshot['rows']:
         writer.writerow(('السجل', '', '', *(_cell(key, item[key]) for key in _FIELDS)))
     return buff.getvalue().encode('utf-8-sig')
+
+
+_BASIS_NAMES = {'LEGACY_LAST_EXIT': 'آخر خروج LEGACY_LAST_EXIT',
+                'WEIGHTED_EXITS': 'مخارج موزونة WEIGHTED_EXITS'}
+
+
+def export_denominator_caption(outcome: dict) -> str:
+    """Bot caption segment: each measured basis with its own denominator.
+
+    The combined denominator is the A1 contract value and stays in the file
+    (labelled a counting total there); the caption never presents it alone,
+    so opposite per-basis outcomes cannot hide behind one number. A basis
+    with no measured rows is omitted rather than shown as a misleading zero.
+    """
+    measured = [(basis, int(group.get('denominator') or 0))
+                for basis, group in (outcome.get('basis_denominators') or {}).items()
+                if int(group.get('denominator') or 0) > 0]
+    if not measured:
+        return 'المقام: 0 — لا صفوف مغلقة مقاسة بعد.'
+    parts = ' · '.join(f"{_BASIS_NAMES.get(basis, basis)}: {count}"
+                        for basis, count in measured)
+    if len(measured) == 1:
+        return f'المقام: {parts} صفًا مغلقًا مقاسًا.'
+    return (f'مقام كل أساس على حدة: {parts} صفًا مغلقًا مقاسًا؛ '
+            f"المجموع {outcome['denominator']} للعدّ فقط.")
