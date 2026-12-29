@@ -1043,9 +1043,33 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         # preview itself; they are never scattered as extra messages here.
         if context.user_data.get(DRAFT_KEY) is not draft or draft.get('token') != revision:
             return AWAITING_REVIEW
-        await message.reply_html(card, reply_markup=review_final_keyboard(
-            revision, paper_only=paper, no_channels=not draft['target_channel_ids']))
+        markup = review_final_keyboard(
+            revision, paper_only=paper, no_channels=not draft['target_channel_ids'])
+        if update.callback_query:
+            # Item 17: the review replaces the card the analyst just used
+            # (e.g. the channel picker on «العودة للمعاينة») in place.
+            # Replying with a new card left the picker behind with live
+            # buttons whose token this very render rotated, so every old
+            # button answered «المعاينة لم تعد صالحة» beside a sound new
+            # card. Edit first; only if the edit itself fails, strip the
+            # old buttons and fall back to a fresh message.
+            try:
+                await update.callback_query.edit_message_text(
+                    text=card, reply_markup=markup, parse_mode=ParseMode.HTML,
+                    disable_web_page_preview=True)
+            except BadRequest as exc:
+                if "message is not modified" not in str(exc).lower():
+                    raise
+        else:
+            await message.reply_html(card, reply_markup=markup)
     except Exception as exc:
+        if update.callback_query:
+            # Never leave the previous card's buttons live behind a failed
+            # replacement (item 17): strip them best-effort.
+            try:
+                await update.callback_query.edit_message_reply_markup(reply_markup=None)
+            except Exception as strip_exc:
+                log.debug('stale card button strip failed (%s)', type(strip_exc).__name__)
         if context.user_data.get(DRAFT_KEY) is draft and draft.get('token') == revision:
             for key in (_FIXED_REVIEW_KEY, _MARKET_REVIEW_KEY, 'token'):
                 draft.pop(key, None)

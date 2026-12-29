@@ -60,13 +60,15 @@ def parse_number(token: str) -> Optional[Decimal]:
         log.debug("Failed to parse number (%s)", type(e).__name__)
         return None
 
-def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[str, Any]]:
+def parse_targets_list(tokens: List[str], *, strict: bool = False, bare_unstated: bool = False) -> List[Dict[str, Any]]:
     """
     Parses a list of target tokens, e.g., ['60000@50', '62000'].
     A bare target beside a written share keeps its share unstated (None,
     the D contract) — never a written 0 and never a filled remainder.
     Only an all-bare list keeps the established convention (last target
-    closes 100%). A written share is validated on its literal Decimal
+    closes 100%), unless bare_unstated is set (the /log contract, unified
+    with /newrec): then every bare share stays unstated (None) and the
+    caller asks the analyst's explicit choice — never a silent 0/100. A written share is validated on its literal Decimal
     before any float conversion: finer than the stored 0.01% precision
     is refused explicitly, never rounded by float collapse.
     In strict mode an invalid submitted row must be corrected, never dropped or reallocated.
@@ -118,7 +120,7 @@ def parse_targets_list(tokens: List[str], *, strict: bool = False) -> List[Dict[
             log.warning("Failed to parse target token (%s)", type(e).__name__)
             continue
 
-    if parsed_targets and not explicit_share:
+    if parsed_targets and not explicit_share and not bare_unstated:
         for target in parsed_targets:
             target["close_percent"] = 0.0
         parsed_targets[-1]["close_percent"] = 100.0
@@ -310,7 +312,7 @@ def parse_entry_plan_token(value: str) -> Optional[Dict[str, Any]]:
     return {"entry": entry} if entry else None
 
 
-def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
+def parse_rec_command(text: str, *, targets_bare_unstated: bool = False) -> Optional[Dict[str, Any]]:
     """Parses a quick recommendation command string. An optional trailing leverage marker
     (`20x`, `lev:20`, `رافعة 20`) is accepted after the targets; a marker with an out-of-range
     value rejects the whole command (no guessing)."""
@@ -336,7 +338,7 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
         stop_loss = parse_number(parts[3])
         target_tokens = parts[4:]
 
-        targets = parse_targets_list(target_tokens)
+        targets = parse_targets_list(target_tokens, bare_unstated=targets_bare_unstated)
         
         # ✅ THE FIX: Check if entry/sl are valid
         if not all([asset, side, entry, stop_loss, targets, entry > 0, stop_loss > 0]):
@@ -358,7 +360,7 @@ def parse_rec_command(text: str) -> Optional[Dict[str, Any]]:
         log.error("Error parsing rec command (%s)", type(e).__name__)
         return None
 
-def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
+def parse_editor_command(text: str, *, targets_bare_unstated: bool = False) -> Optional[Dict[str, Any]]:
     """ParsES a key:value formatted text block."""
     data: Dict[str, Any] = {}
     # The editor's own Arabic example heads its lines with the definite
@@ -389,7 +391,7 @@ def parse_editor_command(text: str) -> Optional[Dict[str, Any]]:
                 main_key = reverse_key_map[key_str]
                 if main_key == "targets":
                     try:
-                        data[main_key] = parse_targets_list(value_str.split())
+                        data[main_key] = parse_targets_list(value_str.split(), bare_unstated=targets_bare_unstated)
                     except ValueError:
                         return None
                 elif main_key == "leverage_x":

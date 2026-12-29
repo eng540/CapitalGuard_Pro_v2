@@ -38,7 +38,8 @@ from capitalguard.infrastructure.observability.swallow import log_swallowed as _
 
 log = logging.getLogger(__name__)
 
-LOG_AWAIT_INPUT, LOG_AWAIT_CONFIRM = range(2)
+LOG_AWAIT_INPUT, LOG_AWAIT_CONFIRM, LOG_AWAIT_SHARES = range(3)
+LOG_SHARES_CHOICES = ("as_written", "equal_separate", "manual")
 LOG_DRAFT_KEY = "r1_log_draft"
 LOG_TOKEN_LENGTH = 12
 
@@ -59,37 +60,76 @@ def _parse_log_text(raw_text: str) -> Optional[Dict[str, Any]]:
     if not text or _contains_multiple_log_commands(text):
         return None
     parser = parse_editor_command if ":" in text or "\n" in text else parse_rec_command
-    parsed = parser(text)
+    # Item 10: /log shares the /newrec contract — bare target shares stay
+    # unstated (None) and the review asks the explicit choice; the old
+    # silent 0%/.../100% substitution is gone from this door only.
+    parsed = parser(text, targets_bare_unstated=True)
     if not parsed:
         return None
     parsed["source_type"] = "DIRECT_INPUT"
     return parsed
 
 
-def _review_markup(token: str) -> InlineKeyboardMarkup:
+def _shares_unstated(trade_data: Dict[str, Any]) -> bool:
+    targets = trade_data.get("targets") or []
+    return bool(targets) and all(
+        not isinstance(t, dict) or t.get("close_percent") in (None, 0, 0.0)
+        for t in targets)
+
+
+def _review_markup(token: str, trade_data: Optional[Dict[str, Any]] = None) -> InlineKeyboardMarkup:
     short_token = token[:LOG_TOKEN_LENGTH]
-    return InlineKeyboardMarkup(
-        [
-            [
-                InlineKeyboardButton(
-                    "✅ تسجيل في المتابعة",
-                    callback_data=CallbackBuilder.create("log", "confirm", short_token),
-                ),
-                InlineKeyboardButton(
-                    "❌ إلغاء",
-                    callback_data=CallbackBuilder.create("log", "cancel", short_token),
-                ),
-            ]
-        ]
-    )
+    rows = []
+    if trade_data is not None and _shares_unstated(trade_data) \
+            and trade_data.get("shares_choice") not in LOG_SHARES_CHOICES:
+        rows.append([
+            InlineKeyboardButton("كما كُتبت — بقية معلنة",
+                                 callback_data=CallbackBuilder.create("log", "shares_as_written", short_token)),
+            InlineKeyboardButton("سيناريو متساوٍ منفصل",
+                                 callback_data=CallbackBuilder.create("log", "shares_equal_separate", short_token)),
+        ])
+        rows.append([
+            InlineKeyboardButton("إكمال الحصص يدوياً",
+                                 callback_data=CallbackBuilder.create("log", "shares_manual", short_token)),
+        ])
+    rows.append([
+        InlineKeyboardButton(
+            "✅ تسجيل في المتابعة",
+            callback_data=CallbackBuilder.create("log", "confirm", short_token),
+        ),
+        InlineKeyboardButton(
+            "❌ إلغاء",
+            callback_data=CallbackBuilder.create("log", "cancel", short_token),
+        ),
+    ])
+    return InlineKeyboardMarkup(rows)
 
 
 def _review_text(trade_data: Dict[str, Any]) -> str:
     targets = trade_data.get("targets") or []
-    target_text = "، ".join(
-        f"{html.escape(str(target.get('price')))} ({target.get('close_percent', 0):g}%)"
-        for target in targets
-    )
+
+    def _target_label(target: Dict[str, Any]) -> str:
+        share = target.get("close_percent")
+        price = html.escape(str(target.get("price")))
+        if share in (None, 0, 0.0):
+            return f"{price} (حصة غير مذكورة)"
+        return f"{price} ({share:g}%)"
+
+    target_text = "، ".join(_target_label(target) for target in targets)
+    shares_line = ""
+    if _shares_unstated(trade_data):
+        choice = trade_data.get("shares_choice")
+        if choice == "as_written":
+            shares_line = "حصص الأهداف: كما كُتبت — غير مذكورة، والبقية معلنة بلا استبدال.\n"
+        elif choice == "equal_separate":
+            shares_line = "حصص الأهداف: سيناريو متساوٍ منفصل خارج المقام؛ الحصص نفسها غير مذكورة.\n"
+        elif choice == "manual":
+            shares_line = "حصص الأهداف: إكمال يدوي — أدخل حصة موجبة لكل هدف.\n"
+        else:
+            shares_line = ("حصص الأهداف غير مذكورة: اختر صراحة من أزرار الحصص أسفل المراجعة. "
+                           "لن تُستبدل بـ0% و100% قبل اختيارك.\n")
+    notes = str(trade_data.get("notes") or "").strip()
+    notes_line = f"الملاحظات: {html.escape(notes)}\n" if notes else ""
     side_raw = str(trade_data.get('side', '')).upper()
     side_label = "شراء LONG" if side_raw in ("LONG", "BUY") else "بيع SHORT" if side_raw in ("SHORT", "SELL") else "غير متاح"
     leverage_x = trade_data.get("leverage_x")
@@ -105,7 +145,8 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
         f"الدخول: <code>{html.escape(str(trade_data.get('entry', '')))}</code>\n"
         f"الوقف: <code>{html.escape(str(trade_data.get('stop_loss', '')))}</code>\n"
         f"{leverage_line}"
-        f"الأهداف: <code>{html.escape(target_text)}</code>\n\n"
+        f"الأهداف: <code>{target_text}</code>\n"
+        f"{shares_line}{notes_line}\n"
         f"الحالة بعد التأكيد: <b>{arabic_status_label('WATCHLIST')}</b>\n"
         f"المصدر: <b>{arabic_mode_label('DIRECT_INPUT')}</b>"
     )
@@ -120,7 +161,7 @@ async def _show_log_review(update: Update, context: ContextTypes.DEFAULT_TYPE) -
         message = update.callback_query.message
     await message.reply_html(
         _review_text(draft["trade_data"]),
-        reply_markup=_review_markup(draft["token"]),
+        reply_markup=_review_markup(draft["token"], draft["trade_data"]),
     )
     return LOG_AWAIT_CONFIRM
 
@@ -213,12 +254,33 @@ async def log_confirmation_handler(
         return ConversationHandler.END
 
     action = callback.get("action")
+    if action in ("shares_as_written", "shares_equal_separate"):
+        draft["trade_data"]["shares_choice"] = action.removeprefix("shares_")
+        await query.edit_message_text(
+            _review_text(draft["trade_data"]), parse_mode=ParseMode.HTML,
+            reply_markup=_review_markup(draft["token"], draft["trade_data"]))
+        return LOG_AWAIT_CONFIRM
+    if action == "shares_manual":
+        draft["trade_data"]["shares_choice"] = "manual"
+        count = len(draft["trade_data"].get("targets") or [])
+        await query.edit_message_text(
+            f"✍️ أرسل حصة كل هدف ({count}) مفصولة بمسافة، مثل: <code>"
+            + " ".join(["50"] * count) + "</code>\n"
+            "حصة موجبة لكل هدف ومجموعها لا يتجاوز 100%.",
+            parse_mode=ParseMode.HTML)
+        return LOG_AWAIT_SHARES
     if action == "cancel":
         await query.edit_message_text("❌ تم إلغاء تسجيل الصفقة.")
         _clear_log_state(context)
         return ConversationHandler.END
 
     if action != "confirm":
+        return LOG_AWAIT_CONFIRM
+    if _shares_unstated(draft["trade_data"]) \
+            and draft["trade_data"].get("shares_choice") not in ("as_written", "equal_separate"):
+        await query.edit_message_text(
+            _review_text(draft["trade_data"]), parse_mode=ParseMode.HTML,
+            reply_markup=_review_markup(draft["token"], draft["trade_data"]))
         return LOG_AWAIT_CONFIRM
 
     trade_service = get_service(context, "trade_service", TradeService)
@@ -261,6 +323,34 @@ async def log_confirmation_handler(
     return ConversationHandler.END
 
 
+async def log_shares_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Manual share completion for /log (item 10): one positive share per
+    target, total at most 100 — the same rule /newrec manual choice uses."""
+    draft = context.user_data.get(LOG_DRAFT_KEY)
+    if not draft:
+        return ConversationHandler.END
+    targets = draft["trade_data"].get("targets") or []
+    raw = (update.message.text or "").strip().replace("%", " ").replace("٪", " ")
+    parts = raw.split()
+    shares = []
+    for part in parts:
+        try:
+            value = float(part)
+        except ValueError:
+            value = -1.0
+        shares.append(value)
+    if len(shares) != len(targets) or any(v <= 0 or v > 100 for v in shares) \
+            or sum(shares) > 100:
+        await update.message.reply_html(
+            f"⚠️ يلزم {len(targets)} حصة موجبة، واحدة لكل هدف، ومجموعها لا يتجاوز 100%. "
+            "أعد الإرسال، أو /cancel للإلغاء.")
+        return LOG_AWAIT_SHARES
+    for target, share in zip(targets, shares):
+        target["close_percent"] = share
+    draft["trade_data"]["shares_choice"] = "manual"
+    return await _show_log_review(update, context)
+
+
 async def log_cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     _clear_log_state(context)
     if update.effective_message:
@@ -279,7 +369,15 @@ def register_log_handler(application: Application) -> None:
                 )
             ],
             LOG_AWAIT_CONFIRM: [
-                CallbackQueryHandler(log_confirmation_handler, pattern=r"^log:(confirm|cancel):")
+                CallbackQueryHandler(
+                    log_confirmation_handler,
+                    pattern=r"^log:(confirm|cancel|shares_as_written|shares_equal_separate|shares_manual):")
+            ],
+            LOG_AWAIT_SHARES: [
+                MessageHandler(
+                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+                    log_shares_handler,
+                )
             ],
         },
         fallbacks=[CommandHandler("cancel", log_cancel_handler)],

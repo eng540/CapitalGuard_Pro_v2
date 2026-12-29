@@ -215,7 +215,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "entry_kind": data.get("entry_kind") or ("LADDER" if level_terms else None),
         **({"entry_high": data["entry_high"]} if data.get("entry_high") is not None else {}),
         "entry_note": data.get("entry_note"),  # range/ladder note, shown like the historical path
-        "notes": None,
+        "notes": (str(data["notes"]).strip() or None) if isinstance(data.get("notes"), str) else None,
         "order_type": None,                    # the typed preview installs source-proven order types below
         "awaiting_field": None,
     }
@@ -1104,6 +1104,26 @@ async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str
         return None
 
 
+_EXPLICIT_NOTES_RE = re.compile(
+    r"^\s*(?:notes?|ملاحظات|الملاحظات|ملاحظة|الملاحظة)\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _explicit_notes_line(raw_text: str) -> Optional[str]:
+    """The author's own labeled Notes line, verbatim (item 15).
+
+    The AI reading schema carries no notes field, so an explicit
+    ``Notes: ...`` line the analyst typed was dropped before the preview
+    while /editor saved it. Copying the labeled line exactly as written
+    is not interpretation — no market/order/number is read here, the AI
+    reading stays the record for every interpreted field — and the
+    analyst reviews/edits the notes on the preview before approval,
+    exactly like the editor path. Unlabeled prose is never harvested."""
+    found = [m.group(1).strip() for m in _EXPLICIT_NOTES_RE.finditer(raw_text or "")]
+    found = [line for line in found if line]
+    return "\n".join(found) or None
+
+
 async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optional[int], message_date) -> Optional[Dict[str, Any]]:
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
@@ -1148,6 +1168,8 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
+    if not preview.get("notes"):
+        preview["notes"] = _explicit_notes_line(raw_text)
     if preview.get("entry") in (None, "") and preview.get("entry_terms"):
         # Scalar projection of a structured plan is its first written leg;
         # the terms themselves stay authoritative and unflattened.
