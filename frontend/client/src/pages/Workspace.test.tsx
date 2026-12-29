@@ -103,6 +103,7 @@ describe("Workspace R4.1 live read model", () => {
   it("private ledger summary accepts the analyst scope including zone plans", () => {
     ledgerState = {data: {row_count: 4, as_of_utc: "2026-12-29T07:37:00+00:00", scope: {kind: "ANALYST_RECOMMENDATIONS",period:"ALL",market:"ALL"}, outcome: {unit:"PRICE_RETURN_PCT",denominator: 3, wins: 0, losses: 3, breakeven: 0, win_rate_pct: "0.00", method: "summary_c_v1", basis_mix: {WEIGHTED_EXITS: 3}}}};
     render(<Workspace/>);
+    fireEvent.click(screen.getByRole("button", { name: "عرض ملخص التصدير" }));
     const text = document.body.textContent ?? "";
     expect(text).toContain("توصياتي (تشمل خطط المنطقة/الموزونة)");
     expect(text).toContain("المقام: 3 مغلقة مقاسة");
