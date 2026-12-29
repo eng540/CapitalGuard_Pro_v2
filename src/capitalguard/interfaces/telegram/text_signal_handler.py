@@ -1406,10 +1406,39 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             await query.answer("⚠️ إعادة القراءة للمحلل فقط.", show_alert=True)
             return
         await query.answer("تُعاد قراءة الذكاء…")
+        # The saved message_date (ISO string) must travel into the re-read:
+        # MARKET/ZONE candle entry resolution keys off the original moment,
+        # and passing None silently breaks it.
+        saved_date = preview.get("message_date")
+        try:
+            message_date = datetime.fromisoformat(str(saved_date)) if saved_date else None
+        except ValueError:
+            message_date = None
         fresh = await build_preview_from_text(
-            preview.get("raw_text") or "", actor.id, preview.get("message_id"), None)
+            preview.get("raw_text") or "", actor.id, preview.get("message_id"), message_date)
         if fresh is not None:
-            await send_creation_preview(query.message, context, fresh)
+            # Edit the failed card in place: a new card would leave the old
+            # one standing with stale buttons that no longer match any pid.
+            if preview.get("form_actor"):
+                fresh["form_actor"] = preview["form_actor"]
+                if not _preview_form_url(fresh):
+                    fresh.pop("form_actor")
+            _unregister_pid(pid)
+            clear_preview(context)
+            context.user_data[PREVIEW_KEY] = fresh
+            try:
+                await query.edit_message_text(render_preview_card(fresh), parse_mode="HTML",
+                                              reply_markup=preview_keyboard(fresh))
+            except Exception:
+                # The card cannot be edited (e.g. too old): strip its stale
+                # buttons first, then send the fresh card as the only live one.
+                try:
+                    await query.edit_message_reply_markup(reply_markup=None)
+                except Exception as exc:
+                    log.debug("stale card button strip failed: %s", type(exc).__name__)
+                await send_creation_preview(query.message, context, fresh)
+            else:
+                fresh["card_message_id"] = getattr(query.message, "message_id", None)
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
