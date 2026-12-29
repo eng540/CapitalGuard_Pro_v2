@@ -56,7 +56,7 @@ def test_plain_legacy_record_reports_legacy_basis():
     svc, session = _service(_rec(), [_event("CREATED_ACTIVE", {"entry": "47000"}),
                                     _event("FINAL_CLOSE", {"price": 46000.0, "mode": "AUTO"})])
     _, flags = svc.get_recommendation_events_with_basis_for_user(25, "555", session=session)
-    assert flags == {"activation_price_flag": "NONE", "result_path": "LEGACY"}
+    assert flags == {"activation_price_flag": "WRITTEN_ENTRY", "result_path": "LEGACY"}  # item 16: written entry is the basis
     line = _basis_flags_line(flags)
     assert "قياسي" in line and "أصيل" not in line
 
@@ -121,5 +121,5 @@ def test_valid_native_evidence_reports_status_without_its_numeric_result():
                                 "result_basis": "WEIGHTED_EXITS", "weighted_price_return_pct": "1.2345"})],
     )
     _, flags = svc.get_recommendation_events_with_basis_for_user(25, "555", session=session)
-    assert flags == {"activation_price_flag": "NONE", "result_path": "NATIVE_WEIGHTED"}
+    assert flags == {"activation_price_flag": "NOT_ACTIVATED", "result_path": "NATIVE_WEIGHTED"}  # item 16: no activation event in this ledger
     assert "1.2345" not in _basis_flags_line(flags)
