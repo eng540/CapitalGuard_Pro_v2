@@ -8,13 +8,24 @@ on:
 permissions:
   contents: read
 
+# Resource rule 2026-12-29: a newer head on the same branch/PR supersedes
+# the older run; cancel it immediately instead of letting stale checks
+# burn runner minutes (audit: superseded run kept running, 2026-12-28).
+# Manual dispatch gets its own group so a deliberate rerun never cancels
+# (or is cancelled by) a push/PR run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   core:
     name: Core tests (G6 and Core)
     runs-on: ubuntu-latest
-    # CG-A07: a declared bound, and the junit names survive as an artifact
-    # even when the worker is stopped before the pytest summary prints.
-    timeout-minutes: 60
+    # CG-A07 + resource rule 2026-12-29: declared bound tightened from 60
+    # (three hangs burned >60m each, 2026-12-28) to 25, with the test step
+    # itself capped at 20 below so the annotate/upload steps still run and
+    # name the hanging test instead of a blind job kill.
+    timeout-minutes: 25
     env:
       DATABASE_URL: sqlite:///./dev.db
       API_KEY: test_api_key
@@ -58,7 +69,11 @@ jobs:
         run: python scripts/generate_channel_audit_limits.py --check
 
       - name: G6 and Core tests
-        run: pytest -q --junitxml=core-junit.xml
+        # faulthandler dumps the hanging test's stack after 5m and
+        # --durations names the slowest tests; step cap 20m < job cap 25m
+        # so failure annotation + junit upload below always execute.
+        timeout-minutes: 20
+        run: pytest -q -p no:cacheprovider -o faulthandler_timeout=300 --durations=20 --junitxml=core-junit.xml
 
       - name: Annotate failed Core test names
         if: failure()
@@ -486,6 +501,8 @@ jobs:
   frontend:
     name: Frontend tests
     runs-on: ubuntu-latest
+    # Resource rule 2026-12-29: was the only CI job with no declared bound.
+    timeout-minutes: 20
     defaults:
       run:
         working-directory: frontend

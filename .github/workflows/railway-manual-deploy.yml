@@ -25,6 +25,8 @@ on:
 jobs:
   deploy:
     runs-on: ubuntu-latest
+    # Resource rule 2026-12-29: declared bound, no unbounded jobs.
+    timeout-minutes: 20
     container: ghcr.io/railwayapp/cli:latest
     env:
       RAILWAY_TOKEN: ${{ secrets.RAILWAY_TOKEN }}
