@@ -251,6 +251,22 @@ async def on_startup():
     except _owner_controls.OwnerControlUnavailable as _compat_exc:
         raise RuntimeError(_compat_exc.declared_message) from _compat_exc
     log.info("Version/schema compatibility verified.")
+    # Durable feed evidence: name this restart against the previous
+    # process and preserve its degradation snapshot, so an unexplained
+    # host restart no longer wipes the failure-layer evidence.
+    try:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            record_process_start as _record_feed_start,
+        )
+        with _compat_session_scope() as _feed_session:
+            _feed_start = _record_feed_start(
+                _feed_session,
+                build_commit=os.getenv("DEPLOY_SOURCE_SHA"))
+        log.info("Feed evidence restart reason: %s",
+                 _feed_start.get("restart_reason"))
+    except Exception as _exc:
+        log.warning("Feed evidence start record unavailable (%s)",
+                    type(_exc).__name__)
 
     # Redis stays the backend while it answers; when it does not (or is
     # unset) PTB persistence runs on the existing PostgreSQL database.
@@ -321,6 +337,29 @@ async def on_startup():
         raise RuntimeError("AlertService is required; refusing to start without it.")
     await _start_market_observers(alert_service, app.state.services.get('native_spot_evidence_owner'))
     log.info("AlertService background tasks started.")
+
+    async def _feed_evidence_loop():
+        # One small durable snapshot a minute: degradation evidence
+        # survives the restart it may be needed to explain.
+        from capitalguard.infrastructure.db.uow import session_scope as _fs
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            persist_snapshot as _persist_feed,
+        )
+        while True:
+            try:
+                snapshot = alert_service.feed_diagnostics()
+                def _write():
+                    with _fs() as _session:
+                        _persist_feed(_session, snapshot)
+                await asyncio.to_thread(_write)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _exc:
+                log.warning("Feed evidence persist unavailable (%s)",
+                            type(_exc).__name__)
+            await asyncio.sleep(60)
+    _register_background_task(asyncio.create_task(
+        _feed_evidence_loop(), name="feed-evidence"))
 
     publication_outbox = app.state.services.get("publication_outbox_service")
     if publication_outbox:
@@ -407,6 +446,16 @@ async def on_shutdown():
         await app.state.ptb_app.stop()
         await app.state.ptb_app.shutdown()
         log.info("Telegram app shut down.")
+    try:
+        from capitalguard.infrastructure.db.uow import session_scope as _gs
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            mark_graceful_shutdown as _mark_graceful,
+        )
+        with _gs() as _graceful_session:
+            _mark_graceful(_graceful_session)
+    except Exception as _exc:
+        log.warning("Feed evidence graceful marker unavailable (%s)",
+                    type(_exc).__name__)
     app.state.runtime_status = "stopped"
     log.info("🔌 Application shutdown complete.")
 

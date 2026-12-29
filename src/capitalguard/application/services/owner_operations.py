@@ -701,6 +701,16 @@ def _feed_names(names, *, cap: int = 4, char_budget: int = 120) -> str:
 
 
 def _feed_time(value) -> str:
+    # Durable evidence stores ISO strings (JSON), live diagnostics carry
+    # datetimes; both render. A naive or unparsable value stays honestly
+    # unavailable rather than guessing a zone.
+    if isinstance(value, str) and 0 < len(value) <= 40:
+        try:
+            value = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith(("Z", "z"))
+                else value)
+        except ValueError:
+            return "الوقت غير متاح"
     if isinstance(value, datetime) and value.utcoffset() is not None:
         aden = value.astimezone(timezone.utc) + timedelta(hours=3)
         return f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن"
@@ -724,9 +734,13 @@ def _feed_error_face(record) -> str:
     reason = _FEED_REASON_AR.get(str(record.get("reason_code") or ""))
     if reason:
         parts.append(reason)
+    venue_code = record.get("venue_code")
+    if type(venue_code) is int:
+        parts.append(f"رمز المنصة {venue_code}")
     phase = {"handshake": "مرحلة المصافحة",
              "subscribe": "مرحلة إعداد الاشتراك",
-             "recv": "مرحلة الاستقبال"}.get(str(record.get("phase") or ""))
+             "recv": "مرحلة الاستقبال",
+             "unknown": "المرحلة غير مسماة"}.get(str(record.get("phase") or ""))
     if phase:
         parts.append(phase)
     return " · ".join(parts)
@@ -859,6 +873,26 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
         lines.append(f"عمر آخر تيك موجه: {_seconds_face(tick_age)} ثانية.")
     else:
         lines.append("عمر آخر تيك موجه: لا تيك موجه في هذه العملية بعد.")
+    durable = feed.get("durable_evidence")
+    if isinstance(durable, Mapping):
+        reason = {
+            "first_record": "أول سجل دائم",
+            "graceful_shutdown": "إيقاف مخطط موثق للعملية السابقة",
+            "ungraceful_end_host_crash_or_deploy":
+                "انتهاء غير مخطط للعملية السابقة (إعادة مضيف أو انهيار "
+                "أو نشر خارجي، لا يفصل بينها من داخل العملية)",
+        }.get(str(durable.get("restart_reason") or ""))
+        if reason:
+            lines.append(
+                f"إعادة تشغيل العملية: {reason} · بدء الحالية "
+                f"{_feed_time((durable.get('current_process') or {}).get('started_at') if isinstance(durable.get('current_process'), Mapping) else None)}.")
+        prev = durable.get("previous_snapshot")
+        if isinstance(prev, Mapping) and prev.get("degraded_symbols"):
+            lines.append(
+                "دليل تدهور العملية السابقة محفوظ: رموز متدهورة "
+                + _feed_names(prev.get("degraded_symbols"),
+                              cap=name_cap, char_budget=name_budget)
+                + f" · آخر لقطة {_feed_time(durable.get('previous_snapshot_at'))}.")
     streamer = feed.get("streamer")
     clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
     if not clients:
@@ -987,6 +1021,17 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 f"السبب {_feed_error_face(unrecovered)}؛ استؤنف التقييم من "
                 "التيكات الحية بعدها دون تقييم رجعي داخل الفجوة "
                 "ودون ادعاء استرداد.")
+        total_failures = client.get("resync_total_failures") or {}
+        if isinstance(total_failures, Mapping) and total_failures:
+            entries = [f"{escape(str(sym))} ×{_number_face(count)}"
+                       for sym, count in total_failures.items()
+                       if _FEED_NAME_RE.match(str(sym))
+                       and type(count) is int]
+            if entries:
+                lines.append(
+                    f"إخفاقات استرداد متراكمة في الحلقة ({market_face}): "
+                    + "، ".join(entries[:name_cap] if name_cap else entries[:1])
+                    + ".")
     if hidden_clients:
         lines.append(f"عملاء بث آخرون: {hidden_clients} "
                      "(لا تُعرض تفاصيلهم هنا منعاً لتجاوز حد تيليجرام؛ "
