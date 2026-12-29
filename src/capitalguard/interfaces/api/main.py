@@ -48,8 +48,6 @@ from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.market_data_service import MarketDataService
 from capitalguard.infrastructure.observability.metrics import HTTP_REQUEST_LATENCY_SECONDS, HTTP_REQUESTS_TOTAL
 
-# ✅ NEW: Import auto_backup_loop for background execution in production
-from capitalguard.infrastructure.db.backup_service import auto_backup_loop
 
 log = logging.getLogger(__name__)
 TELEGRAM_WEBHOOK_ALLOWED_UPDATES = (
@@ -330,9 +328,8 @@ async def on_startup():
         await publication_outbox.start()
         log.info("PublicationOutbox worker started.")
 
-    # Start recurring work only after all critical dependencies are ready.
-    backup_task = asyncio.create_task(auto_backup_loop(), name="auto-backup")
-    _register_background_task(backup_task)
+    # Backups are manual-only (owner order 2026-12-29): no scheduled
+    # backup task is created at startup, whatever the environment says.
 
     # A6: weekly awareness notice for PENDING recommendations that never activated (notice only,
     # never changes state on its own). Runs after all critical dependencies are ready.
