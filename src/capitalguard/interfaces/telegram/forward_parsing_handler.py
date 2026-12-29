@@ -33,7 +33,7 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.application.services.image_parsing_service import ImageParsingService 
 from capitalguard.interfaces.telegram.keyboards import (
     CallbackBuilder, CallbackNamespace, CallbackAction,
-    build_editable_review_card, ButtonTexts
+    build_editable_review_card, ButtonTexts, MAIN_MENU_NAV_TEXTS
 )
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, targets_from_structured
 from capitalguard.infrastructure.db.models import ParsingAttempt
@@ -1000,6 +1000,25 @@ async def cancel_parsing_conversation(update: Update, context: ContextTypes.DEFA
         log.debug("Failed to send cancel confirmation; ignoring.")
     return ConversationHandler.END
 
+async def nav_exit_parsing(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends the correction-value dialogue.
+
+    This conversation lives in group 1, so the group-0 commands.py
+    navigation handler has already navigated before this runs: dispatching
+    again would navigate twice. What remained was the swallow — the
+    correction handler matched the label as typed input, deleted the
+    message, and could store it as the edited field (e.g. asset). Same
+    cleanup and review-card retirement as explicit cancel, without a
+    cancellation reply; the callback-only review state is untouched.
+    """
+    target_chat_id = update.effective_chat.id if update.effective_chat else None
+    target_message_id = context.user_data.get(ORIGINAL_MESSAGE_ID_KEY)
+    clean_parsing_conversation_state(context)
+    if target_message_id and target_chat_id:
+        await smart_safe_edit(context.bot, target_chat_id, target_message_id,
+                              text="❌ Operation cancelled.", reply_markup=None)
+    return ConversationHandler.END
+
 # --- Registration ---
 async def expired_forward_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     query = update.callback_query
@@ -1014,7 +1033,9 @@ def register_forward_parsing_handlers(app: Application):
         states={
             AWAIT_REVIEW: [CallbackQueryHandler(review_callback_handler, pattern=_pat)],
             AWAIT_CORRECTION_VALUE: [
-                MessageHandler(filters.TEXT & ~filters.COMMAND, correction_value_handler),
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_parsing),
+                MessageHandler(filters.TEXT & ~filters.COMMAND
+                               & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)), correction_value_handler),
                 CallbackQueryHandler(review_callback_handler, pattern=_pat),
             ],
         },

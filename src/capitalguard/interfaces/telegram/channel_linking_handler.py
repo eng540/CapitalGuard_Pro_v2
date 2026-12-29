@@ -24,7 +24,8 @@ from telegram.ext import (
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user, require_analyst_user
-from .handler_flow import consumes_update
+from .handler_flow import consumes_update, dispatch_main_menu_nav
+from .keyboards import MAIN_MENU_NAV_TEXTS
 from capitalguard.infrastructure.db.repository import ChannelRepository
 
 log = logging.getLogger(__name__)
@@ -349,6 +350,67 @@ async def cancel_link_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     clean_linking_state(context)
     return ConversationHandler.END
 
+def _end_named_conversation(update, context, name: str) -> bool:
+    """Remove one named group-0 conversation state for this chat/user.
+
+    PTB runs one handler per group, so a navigation press taken by one
+    armed dialogue never reaches another armed dialogue in the same group;
+    the first dialogue ends the other explicitly instead of leaving it
+    armed behind the navigation. Same registry lookup pattern as
+    conversation_handlers._creation_conversation_state. Returns True if a
+    live state was removed; any lookup problem is logged by type only and
+    reported as False, never raised into the navigation.
+    """
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == name:
+                key = (chat.id, user.id)
+                was_active = handler._conversations.pop(key, None) is not None
+                job = handler.timeout_jobs.pop(key, None)
+                if job is not None:
+                    job.schedule_removal()
+                return was_active
+    except Exception as exc:
+        log.warning("ending %s conversation failed (%s)", name, type(exc).__name__)
+    return False
+
+
+def end_linking_conversation(update, context) -> bool:
+    """End the link wait from another dialogue's navigation exit.
+
+    Linking is registered before historical staging in group 0, so when
+    both waits are armed the press is taken by linking alone and staging
+    would stay armed (reviewer 2026-12-29 14:46 Aden); symmetrically, a
+    staging-first press ends the link wait through here. Same key cleanup
+    as explicit cancel.
+    """
+    clean_linking_state(context)
+    return _end_named_conversation(update, context, "channel_linking_conversation")
+
+
+async def nav_exit_linking(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends the link wait, then navigates.
+
+    The forward-only state never matched a navigation label, so the press
+    navigated (commands.py, same group) while the link wait stayed armed
+    behind it: a channel forward sent later, meant as historical/direct
+    intake, would link that channel with no confirmation. Same cleanup as
+    explicit cancel, without the cancellation reply; the callback-only
+    unlink state is untouched (its later button press is the confirmation).
+    A staging session armed at the same time ends too: group 0 runs this
+    handler alone, so staging never sees the press.
+    """
+    clean_linking_state(context)
+    from .historical_forwarding_handler import end_staging_conversation
+
+    end_staging_conversation(update, context)
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
 # --- Registration ---
 def register_channel_linking_handler(app: Application):
     """تسجيل معالجات ربط وفك ربط القنوات"""
@@ -358,6 +420,7 @@ def register_channel_linking_handler(app: Application):
         entry_points=[CommandHandler("link_channel", link_channel_entry)],
         states={
             AWAITING_CHANNEL_FORWARD: [
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_linking),
                 MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, consumes_update(received_channel_forward))
             ]
         },
