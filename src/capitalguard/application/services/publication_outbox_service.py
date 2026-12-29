@@ -858,8 +858,19 @@ class PublicationOutboxService:
             if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is None:
                 return []
             if operation not in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, REPLACE, DELIVERY_ALERT, PublicationDeliveryOperation.FOLLOWER_NOTICE.value, *_PRIVATE_POST_ALERTS):
-                if operation != PublicationDeliveryOperation.REPLY.value or not self._plan_notice_text(
-                        session, recommendation_id, cohort[0], payload, event_key):
+                # The repost announcement is the one live event that
+                # replaces the standing notice after a card replacement;
+                # it is not a plan step, so the plan-step gate must not
+                # silently drop it (item 27 repeat: the activation
+                # notice stayed because its successor never existed).
+                repost_announce = (operation == PublicationDeliveryOperation.REPLY.value
+                                   and isinstance(payload, dict)
+                                   and payload.get('repost_announce') is True
+                                   and bool(payload.get('text')))
+                if not repost_announce and (
+                        operation != PublicationDeliveryOperation.REPLY.value
+                        or not self._plan_notice_text(
+                            session, recommendation_id, cohort[0], payload, event_key)):
                     return []
         normalized_channel_ids = sorted({int(value) for value in channel_ids})
         if operation not in {PublicationDeliveryOperation.FOLLOWER_NOTICE.value, DELIVERY_ALERT, *_PRIVATE_POST_ALERTS}:
@@ -919,7 +930,9 @@ class PublicationOutboxService:
                     # still in flight (claimed, message id not yet recorded)
                     # is the predecessor too: linking only to the last SENT
                     # row would leave both cards standing once it lands.
-                    previous = self._previous_live_link(session, recommendation_id, channel_id)
+                    previous = self._previous_live_link(
+                        session, recommendation_id, channel_id,
+                        include_plan=delivery_payload.get('repost_announce') is True)
                     if previous is not None:
                         delivery_payload['previous_live_delivery_id'] = previous[0]
                         if previous[1] is not None:
@@ -1034,7 +1047,7 @@ class PublicationOutboxService:
 
     @staticmethod
     def _latest_sent_live_notice(session, recommendation_id, channel_id,
-                                 *, before_row=None):
+                                 *, before_row=None, include_plan=False):
         """The standing predecessor of ``before_row``: the latest sent
         live notice that occurred before it. Occurrence, not row id,
         bounds the search — the (0,40) group recovered onto a larger
@@ -1053,7 +1066,8 @@ class PublicationOutboxService:
                                            or not _precedes(row, before_row)):
                 continue
             if _ordered_spot_payload(row.payload_json) \
-                    or _plan_notice_payload(row.payload_json):
+                    or (_plan_notice_payload(row.payload_json)
+                        and not include_plan):
                 continue
             message_id = (row.payload_json or {}).get('telegram_reply_message_id')
             if _valid_post_id(message_id):
@@ -1066,11 +1080,14 @@ class PublicationOutboxService:
         return row.id, message_id, sent_at.isoformat() if sent_at else None
 
     @staticmethod
-    def _previous_live_link(session, recommendation_id, channel_id):
+    def _previous_live_link(session, recommendation_id, channel_id,
+                            *, include_plan=False):
         """The live event this one replaces: the newest earlier live notice
         that is SENT, or still in flight after a claim (its message id is
         resolved at delete time). Rows confirmed not sent / never attempted
-        will be superseded by this enqueue, so they are skipped."""
+        will be superseded by this enqueue, so they are skipped. Plan
+        steps are predecessors only of the repost announcement, never of
+        each other."""
         rows = session.query(PublicationDelivery).filter(
             PublicationDelivery.recommendation_id == recommendation_id,
             PublicationDelivery.telegram_channel_id == channel_id,
@@ -1078,7 +1095,8 @@ class PublicationOutboxService:
         ).order_by(PublicationDelivery.id.desc()).limit(20).all()
         for row in rows:
             if _ordered_spot_payload(row.payload_json) \
-                    or _plan_notice_payload(row.payload_json):
+                    or (_plan_notice_payload(row.payload_json)
+                        and not include_plan):
                 continue
             if row.status == PublicationDeliveryStatus.SENT.value:
                 message_id = (row.payload_json or {}).get('telegram_reply_message_id')
@@ -1736,7 +1754,12 @@ class PublicationOutboxService:
             # unconfirmed attempt may already be standing in the channel.
             if (older.attempts or 0) > 0 and not older_payload.get('retryable_confirmed'):
                 continue
-            if _sequence_exempt(older_payload):
+            if _sequence_exempt(older_payload) \
+                    and payload.get('repost_announce') is not True:
+                # Plan steps keep each other; only the repost
+                # announcement supersedes a still-unpublished step,
+                # which would otherwise send after it and stay standing
+                # beside the one live event.
                 continue
             if scope and not self._is_older_notice_event(
                     older, delivery, scope, seq, watermark):
@@ -2002,6 +2025,9 @@ class PublicationOutboxService:
             payload = dict(delivery.payload_json or {})
             if payload.get('previous_live_outcome'):
                 return
+            # Only the repost announcement replaces standing plan
+            # steps; plan steps never delete each other.
+            repost_announce = payload.get('repost_announce') is True
             # A predecessor still in flight defers the outcome,
             # judged by occurrence: the earlier group may sit on a
             # larger row than this notice, and a successor in flight
@@ -2016,7 +2042,8 @@ class PublicationOutboxService:
             ).all()
             in_flight = [row for row in earlier
                          if not _ordered_spot_payload(row.payload_json)
-                         and not _plan_notice_payload(row.payload_json)
+                         and (repost_announce
+                              or not _plan_notice_payload(row.payload_json))
                          and _precedes(row, delivery)]
             if in_flight:
                 delivery.payload_json = {
@@ -2027,7 +2054,7 @@ class PublicationOutboxService:
                 return
             latest = self._latest_sent_live_notice(
                 session, delivery.recommendation_id, delivery.telegram_channel_id,
-                before_row=delivery)
+                before_row=delivery, include_plan=repost_announce)
             recorded_id = payload.get('previous_live_delivery_id')
             recorded_message = payload.get('previous_live_message_id')
             recorded_row = (session.query(PublicationDelivery)
@@ -2058,34 +2085,77 @@ class PublicationOutboxService:
                 return
             payload.pop('previous_live_pending_delivery_id', None)
             delivery.payload_json = payload
+            # The repost announcement is the one live event: every
+            # earlier standing channel notice (plan steps included)
+            # is its predecessor, not only the latest one — deleting
+            # just the latest would leave the activation standing
+            # beside it. Ordinary live events keep the established
+            # single-predecessor chain.
+            targets = [(payload['previous_live_message_id'],
+                        payload.get('previous_live_sent_at'))]
+            if repost_announce:
+                standing = session.query(PublicationDelivery).filter(
+                    PublicationDelivery.recommendation_id
+                    == delivery.recommendation_id,
+                    PublicationDelivery.telegram_channel_id
+                    == delivery.telegram_channel_id,
+                    PublicationDelivery.operation.in_(
+                        _CHANNEL_NOTICE_OPERATIONS),
+                    PublicationDelivery.status
+                    == PublicationDeliveryStatus.SENT.value,
+                ).all()
+                targets = []
+                for row in sorted(
+                        (row for row in standing
+                         if row.id != delivery.id
+                         and not _ordered_spot_payload(row.payload_json)
+                         and _precedes(row, delivery)),
+                        key=_notice_order_key):
+                    message_id = (row.payload_json or {}).get(
+                        'telegram_reply_message_id')
+                    if not _valid_post_id(message_id) or any(
+                            message_id == known for known, _ in targets):
+                        continue
+                    sent_at = _utc(row.sent_at) or _utc(row.created_at)
+                    targets.append((message_id,
+                                    sent_at.isoformat() if sent_at else None))
+                recorded = payload['previous_live_message_id']
+                if _valid_post_id(recorded) and all(
+                        recorded != known for known, _ in targets):
+                    targets.append((recorded,
+                                    payload.get('previous_live_sent_at')))
             session.commit()
-            message_id = payload['previous_live_message_id']
-            sent_at = payload.get('previous_live_sent_at')
             channel_id = delivery.telegram_channel_id
-        outcome = 'kept'
-        try:
-            sent = datetime.fromisoformat(sent_at) if isinstance(sent_at, str) else None
-        except ValueError:
-            sent = None
-        if sent is not None and sent.tzinfo is None:
-            sent = sent.replace(tzinfo=timezone.utc)
-        age = (datetime.now(timezone.utc) - sent).total_seconds() if sent else None
-        if age is not None and age >= PREVIOUS_DELETE_WINDOW_SECONDS:
-            outcome = 'kept_over_48h'
-        else:
-            delete = getattr(self.notifier, 'delete_channel_message', None)
-            if callable(delete):
-                try:
-                    result = delete(channel_id, message_id)
-                    if inspect.isawaitable(result):
-                        result = await result
-                    outcome = 'deleted' if result is True else 'kept_delete_refused'
-                except Exception as exc:
-                    logger.warning("Previous live delete failed delivery_id=%s error=%s",
-                                   delivery_id, _safe_error_code(exc))
-                    outcome = 'kept_delete_failed'
+        outcome = 'deleted'
+        for message_id, sent_at in targets:
+            try:
+                sent = datetime.fromisoformat(sent_at) if isinstance(sent_at, str) else None
+            except ValueError:
+                sent = None
+            if sent is not None and sent.tzinfo is None:
+                sent = sent.replace(tzinfo=timezone.utc)
+            age = (datetime.now(timezone.utc) - sent).total_seconds() if sent else None
+            if age is not None and age >= PREVIOUS_DELETE_WINDOW_SECONDS:
+                kept = 'kept_over_48h'
             else:
-                outcome = 'kept_no_delete_route'
+                delete = getattr(self.notifier, 'delete_channel_message', None)
+                if callable(delete):
+                    try:
+                        result = delete(channel_id, message_id)
+                        if inspect.isawaitable(result):
+                            result = await result
+                        kept = None if result is True else 'kept_delete_refused'
+                    except Exception as exc:
+                        logger.warning("Previous live delete failed delivery_id=%s error=%s",
+                                       delivery_id, _safe_error_code(exc))
+                        kept = 'kept_delete_failed'
+                else:
+                    kept = 'kept_no_delete_route'
+            if kept is not None and outcome == 'deleted':
+                # What cannot be deleted stays naturally; the first
+                # kept reason is the recorded outcome, and the rest
+                # are still attempted.
+                outcome = kept
         with session_scope() as session:
             delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).first()
             if delivery is not None and not (delivery.payload_json or {}).get('previous_live_outcome'):
@@ -2363,6 +2433,13 @@ class PublicationOutboxService:
                 if reviewed_plan_terms(cohort[1], cohort[0], cohort[2]) is not None:
                     if delivery.operation in (PublicationDeliveryOperation.CREATE.value, PublicationDeliveryOperation.UPDATE.value, REPLACE, DELIVERY_ALERT, *_PRIVATE_POST_ALERTS):
                         plan_text = ''  # Card operations and private edit evidence do not send lifecycle replies.
+                    elif delivery.operation == PublicationDeliveryOperation.REPLY.value \
+                            and (delivery.payload_json or {}).get('repost_announce') is True \
+                            and (delivery.payload_json or {}).get('text'):
+                        # Repost announcement: the live event replacing
+                        # the standing notice, not a plan step; its
+                        # payload text sends as-is.
+                        plan_text = ''
                     elif delivery.operation in (PublicationDeliveryOperation.REPLY.value,
                                                 PublicationDeliveryOperation.FOLLOWER_NOTICE.value):
                         prefix = self._key(delivery.recommendation_id, delivery.telegram_channel_id,
@@ -2726,9 +2803,20 @@ class PublicationOutboxService:
                                  PublicationDeliveryOperation.UPDATE.value,
                                  PublicationDeliveryOperation.REPLY.value,
                                  PublicationDeliveryOperation.CLOSE.value, REPLACE):
+                    # A card being posted (CREATE/REPLACE) has no
+                    # message id yet: rendering it with the standing
+                    # card's id linked the replacement card to the
+                    # original message neutralization then deletes
+                    # (item 27 repeat). Its own link is put on by the
+                    # channel-link UPDATE after confirmation. An
+                    # UPDATE/reply names the standing card, as before.
                     face_identity = IdentityService.channel_face_identity(
                         session, recommendation_id, channel_id,
-                        message_id=target_message_id, ensure=True)
+                        message_id=(target_message_id if operation in (
+                            PublicationDeliveryOperation.UPDATE.value,
+                            PublicationDeliveryOperation.REPLY.value,
+                            PublicationDeliveryOperation.CLOSE.value) else None),
+                        ensure=True)
                     if operation in (PublicationDeliveryOperation.CREATE.value,
                                      PublicationDeliveryOperation.UPDATE.value, REPLACE):
                         # Dated edit-time price snapshot for the record depth;
@@ -2953,9 +3041,10 @@ class PublicationOutboxService:
                             self.enqueue_operation(
                                 session, recommendation_id, [channel_id], 'REPLY',
                                 f"repost:{delivery_id}",
-                                payload={'text': _event_line(
-                                    '⚠️', asset, side,
-                                    'أُعيد نشر بطاقة التوصية · السجل محدّث')})
+                                payload={'repost_announce': True,
+                                         'text': _event_line(
+                                             '⚠️', asset, side,
+                                             'أُعيد نشر بطاقة التوصية · السجل محدّث')})
                         if operation == PublicationDeliveryOperation.CREATE.value:
                             # Final per-channel publish receipt to the analyst,
                             # in this same durable box (no parallel inbox):
@@ -2963,12 +3052,14 @@ class PublicationOutboxService:
                             self._enqueue_publish_receipt(
                                 session, delivery, channel_id, target_message_id,
                                 face_identity)
-                        if (operation == PublicationDeliveryOperation.CREATE.value
+                        if (operation in (PublicationDeliveryOperation.CREATE.value,
+                                          REPLACE)
                                 and face_identity.get('channel_name')
                                 and not face_identity.get('channel_url')):
                             # Private channel: the post link exists only now
                             # that the post id is known; one UPDATE puts the
-                            # channel name link on the face.
+                            # channel name link on the face — the new
+                            # card's own live message, replacement included.
                             self.enqueue_operation(
                                 session, recommendation_id, [channel_id],
                                 PublicationDeliveryOperation.UPDATE.value,
@@ -3251,13 +3342,17 @@ class PublicationOutboxService:
                         self.enqueue_operation(
                             session, row.recommendation_id, [row.telegram_channel_id], 'REPLY',
                             f"repost:{row.id}",
-                            payload={'text': event_line(
-                                '⚠️', asset, side,
-                                'أُعيد نشر بطاقة التوصية · السجل محدّث')})
-                    if row.operation == 'CREATE':
+                            payload={'repost_announce': True,
+                                     'text': event_line(
+                                         '⚠️', asset, side,
+                                         'أُعيد نشر بطاقة التوصية · السجل محدّث')})
+                    if row.operation in ('CREATE', REPLACE):
+                        # Judged without a message id: a private
+                        # channel has no link until the channel-link
+                        # UPDATE edits the confirmed card itself.
                         identity = IdentityService.channel_face_identity(
                             session, row.recommendation_id, row.telegram_channel_id,
-                            message_id=accepted['message_id'], ensure=True)
+                            message_id=None, ensure=True)
                         if identity.get('channel_name') and not identity.get('channel_url'):
                             self.enqueue_operation(
                                 session, row.recommendation_id, [row.telegram_channel_id],
