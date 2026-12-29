@@ -21,6 +21,8 @@ SIGNAL = "BTCUSDT LONG\nEntry: 46568\nSL: 44200\nTP1: 48200 (100%)"
     "future",                       # reviewer example, verbatim
     "in the future we may add more targets",
     "future targets will be announced later",
+    "future update coming soon",
+    "Market: future update coming soon",
     "تنبيه فوري",                    # reviewer example, verbatim
     "تنبيه فوري: اقترب السعر من الدخول",
     "التنبيه الفوري يصلك عند التفعيل",
@@ -42,6 +44,8 @@ def test_ordinary_words_are_not_a_stated_market(phrase):
     ("السوق Spot", "SPOT"),
     ("Market: Spot", "SPOT"),
     ("spot market", "SPOT"),
+    ("the spot market", "SPOT"),  # reviewer HOLD 2026-12-30 02:32
+    ("in the spot market", "SPOT"),
     ("سبوت", "SPOT"),
     ("السوق الفوري", "SPOT"),
     ("سوق فوري", "SPOT"),
@@ -49,6 +53,8 @@ def test_ordinary_words_are_not_a_stated_market(phrase):
     ("Futures", "FUTURES"),
     ("BTCUSDT LONG Futures", "FUTURES"),
     ("Market: Futures", "FUTURES"),
+    ("Market: Future", "FUTURES"),  # reviewer HOLD 2026-12-30 02:32
+    ("Market - Future", "FUTURES"),
     ("futures market", "FUTURES"),
     ("فيوتشر", "FUTURES"),
     ("العقود الآجلة", "FUTURES"),
@@ -72,3 +78,38 @@ def test_ordinary_words_never_conflict_with_the_reading():
     assert market_conflict({"market": "FUTURES"}, f"تنبيه فوري\n{SIGNAL}") is False
     assert market_conflict({"market": "SPOT"}, f"future\n{SIGNAL}") is False
     assert market_conflict({"market": "FUTURES"}, f"spot the breakout\n{SIGNAL}") is False
+
+
+def _single_truth_codes(text, market_value, evidence):
+    import asyncio
+    from capitalguard.application.services import single_truth_extraction as S
+    reply = {"message_kind": "SIGNAL", "asset": {"value": "BTCUSDT", "evidence": "BTCUSDT"},
+             "side": {"value": "LONG", "source": "INFERRED_FROM_PRICES", "evidence": ""},
+             "entries": [{"price": "46568", "evidence": "Entry: 46568"}],
+             "stop_loss": {"value": "44200", "evidence": "SL: 44200"},
+             "targets": [{"price": "48200", "evidence": "TP1: 48200"}],
+             "market": {"value": market_value, "evidence": evidence}}
+
+    async def call(t, feedback):
+        return reply
+    out = asyncio.run(S.read_single_truth(text, call))
+    return [f.code for f in out.failures]
+
+
+def test_single_truth_accepts_the_spot_market_as_spot_evidence():
+    text = f"the spot market\n{SIGNAL}"
+    assert "MARKET_NOT_STATED" not in _single_truth_codes(text, "SPOT", "the spot market")
+
+
+def test_single_truth_accepts_market_future_as_futures_evidence():
+    text = f"Market: Future\n{SIGNAL}"
+    assert "MARKET_NOT_STATED" not in _single_truth_codes(text, "FUTURES", "Market: Future")
+
+
+def test_single_truth_still_rejects_ordinary_future_and_spot_verb():
+    assert "MARKET_NOT_STATED" in _single_truth_codes(
+        f"future update\n{SIGNAL}", "FUTURES", "future update")
+    assert "MARKET_NOT_STATED" in _single_truth_codes(
+        f"spot the breakout\n{SIGNAL}", "SPOT", "spot the breakout")
+    assert "MARKET_NOT_STATED" in _single_truth_codes(
+        f"on the spot\n{SIGNAL}", "SPOT", "on the spot")

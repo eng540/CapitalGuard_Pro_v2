@@ -232,8 +232,9 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
 # breakout"), "on the spot" is an idiom, and Arabic فوري/الفوري after an
 # event noun means "instant" ("تنبيه فوري" an instant alert, "دخول فوري" an
 # immediate entry), not the spot market. Only the clear statement forms
-# count: Spot/سبوت, السوق الفوري/فوري as a market word, Futures (plural --
-# singular "future" is the future, not a market), perp/perpetual, فيوتشر,
+# count: Spot/سبوت (incl. "the spot market"), السوق الفوري/فوري as a market
+# word, Futures (plural -- singular "future" is the future, not a market,
+# except an explicit label value "Market: Future"), perp/perpetual, فيوتشر,
 # عقود آجلة.
 _SPOT_VERB_OBJECT = frozenset({
     "the", "a", "an", "this", "that", "these", "those", "it", "them",
@@ -262,6 +263,8 @@ def _spot_statement(text: str) -> bool:
         before, after = _neighbour_words(text, match.start(), match.end())
         word = match.group(1).lower()
         if word == "spot":
+            if after == "market":
+                return True  # "the spot market": a stated market, not the verb
             if after in _SPOT_VERB_OBJECT or before[-1:] == ["the"] \
                     or (before and before[-1] in _SPOT_VERB_BEFORE):
                 continue  # the verb / idiom, not the market
@@ -279,7 +282,7 @@ def market_statement(raw_text: Optional[str]) -> Optional[str]:
     market absent from the reading stays absent (None), never invented."""
     text = raw_text or ""
     spot = _spot_statement(text)
-    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|\bmarket\s*[:：\-–—=]\s*future\b(?!\s+(?:updates?|outlook|forecast|plans?|price|targets?)\b)|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
     return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
 
 

@@ -51,11 +51,15 @@ def _share_pct(ev: str) -> Optional[Decimal]:
 _LONG = ("long", "buy", "لونج", "شراء")
 _SHORT = ("short", "sell", "شورت", "بيع")
 # Same breadth rule as historical_ai_first_adapter.market_statement
-# (2026-12-30): singular "future" and the verb "spot" ("spot the
-# breakout") name no market, so they cannot evidence one either.
+# (2026-12-30): singular "future" and the verb/idiom "spot" ("spot the
+# breakout", "on the spot") name no market, so they cannot evidence one
+# either; "the spot market" and an explicit label value "Market: Future" do.
 _MARKET = re.compile(
-    r"\bspot\b(?!\s+(?:the|a|an|this|that|these|those|it|them)\b)"
-    r"|\bfutures\b|\bfuture\s+contracts?\b|\bperp\w*\b|سبوت|فيوتشر", re.I)
+    r"\bspot\s+market\b"
+    r"|(?<!on the )\bspot\b(?!\s+(?:the|a|an|this|that|these|those|it|them)\b)"
+    r"|\bfutures\b|\bfuture\s+contracts?\b"
+    r"|\bmarket\s*[:：\-–—=]\s*future\b(?!\s+(?:updates?|outlook|forecast|plans?|price|targets?)\b)"
+    r"|\bperp\w*\b|سبوت|فيوتشر", re.I)
 _PLAN_WORDS = re.compile(r"\b(entry|stop ?loss|invalidation|tp ?\d?|targets?|leverage|lev)\b", re.I)
 
 
