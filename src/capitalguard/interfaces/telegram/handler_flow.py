@@ -135,3 +135,52 @@ async def safe_update_error_handler(update, context) -> None:
         await message.reply_text(SAFE_FAILURE_TEXT)
     except Exception as notify_error:  # a failing notice must not raise out of the error handler
         log.error("Failure notice not sent: error_type=%s", type(notify_error).__name__)
+
+
+# Main-menu reply-keyboard navigation (labels in keyboards.MAIN_MENU_NAV_TEXTS,
+# routed in commands.register_commands). A navigation press inside a text-input
+# dialogue ends that dialogue and navigates: the dialogue's own handler cleans
+# its state, calls dispatch_main_menu_nav, and returns ConversationHandler.END,
+# so no armed input state survives behind the navigation (reviewer
+# 2026-12-29 12:46 Aden: a number typed after «محفظتي» executed a partial
+# close with no confirmation). Keep this map in sync with MAIN_MENU_NAV_TEXTS.
+_MAIN_MENU_NAV_TARGETS = {
+    "📂 محفظتي": "portfolio_command_entry",
+    "📂 My Portfolio": "portfolio_command_entry",
+    "📱 محفظة الويب": "portfolio_webapp_handler",
+    "📱 Web Portfolio": "portfolio_webapp_handler",
+    "📚 دليل الأوامر": "commands_cmd",
+    "📚 /commands": "commands_cmd",
+    "🎓 طلب الترقية إلى محلل": "request_analyst_upgrade",
+    "💎 ترقية لمحلل (Upgrade)": "request_analyst_upgrade",
+    "🛠️ لوحة الإدارة": "_admin_panel_entry",
+    "🛠️ /admin": "_admin_panel_entry",
+}
+
+
+async def dispatch_main_menu_nav(update, context) -> bool:
+    """Run the navigation target for a main-menu label; never raises.
+
+    The caller has already ended its dialogue, so a navigation failure must
+    not propagate and resurrect the dialogue state: it is logged by type and
+    answered with the fixed safe failure line instead.
+    """
+    message = getattr(update, "effective_message", None)
+    target_name = _MAIN_MENU_NAV_TARGETS.get(getattr(message, "text", None))
+    if target_name is None:
+        return False
+    try:
+        from . import commands
+
+        await getattr(commands, target_name)(update, context)
+    except Exception as exc:
+        log.error("Main-menu navigation failed: error_type=%s", type(exc).__name__)
+        if message is not None:
+            try:
+                await message.reply_text(SAFE_FAILURE_TEXT)
+            except Exception as notify_error:
+                log.error(
+                    "Navigation failure notice not sent: error_type=%s",
+                    type(notify_error).__name__,
+                )
+    return True

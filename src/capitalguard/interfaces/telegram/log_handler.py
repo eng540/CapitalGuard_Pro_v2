@@ -31,6 +31,7 @@ from capitalguard.application.display_presentation import (
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user
+from .handler_flow import dispatch_main_menu_nav
 from .helpers import get_service
 from .keyboards import CallbackBuilder, MAIN_MENU_NAV_TEXTS
 from .parsers import parse_editor_command, parse_rec_command
@@ -377,11 +378,25 @@ async def log_cancel_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     return ConversationHandler.END
 
 
+async def nav_exit_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends the /log dialogue, then navigates.
+
+    Same state cleanup as explicit cancel, without the cancellation reply:
+    the navigation answer is the reply, and no later typed text can be
+    swallowed as log input or manual shares.
+    """
+    _clear_log_state(context)
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
+
 def register_log_handler(application: Application) -> None:
     log_conversation = ConversationHandler(
         entry_points=[CommandHandler("log", log_entrypoint)],
         states={
             LOG_AWAIT_INPUT: [
+                MessageHandler(
+                    filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_log),
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
                     & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),
@@ -394,6 +409,8 @@ def register_log_handler(application: Application) -> None:
                     pattern=r"^log:(confirm|cancel|shares_as_written|shares_equal_separate|shares_manual):")
             ],
             LOG_AWAIT_SHARES: [
+                MessageHandler(
+                    filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_log),
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
                     & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),

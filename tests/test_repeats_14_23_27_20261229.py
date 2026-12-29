@@ -103,12 +103,13 @@ def _text_update(text):
     return Update(update_id=1, message=message)
 
 
-def test_wallet_button_falls_through_prices_state():
+def test_wallet_button_ends_prices_dialogue_not_parsed_as_prices():
     # Reviewer 2026-12-29 11:57 Aden: «محفظتي» during a stuck edit/prices
     # dialogue answered «مدخلات الأسعار غير صالحة» three times until
-    # /cancel. Navigation presses must not match the prices state at all,
-    # so the commands.py wallet handler (same group, registered later)
-    # receives them; real price input still matches.
+    # /cancel. Reviewer 12:46 Aden: navigation passing through is not
+    # enough — the dialogue must end, not stay alive silently behind it.
+    # Navigation presses match only the nav-exit handler (which ends the
+    # dialogue and navigates); real price input still matches prices.
     from capitalguard.interfaces.telegram import conversation_handlers as ch
     from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS
     app = MagicMock()
@@ -116,14 +117,114 @@ def test_wallet_button_falls_through_prices_state():
     conv = app.add_handler.call_args_list[0].args[0]
     conv._conversations[(7, 7)] = ch.AWAITING_PRICES
     for nav_text in MAIN_MENU_NAV_TEXTS:
-        assert conv.check_update(_text_update(nav_text)) is None, nav_text
-    assert conv.check_update(_text_update("90000 89000 91000")) is not None
+        checked = conv.check_update(_text_update(nav_text))
+        assert checked is not None and checked[2].callback is ch.nav_exit_creation, nav_text
+    checked = conv.check_update(_text_update("90000 89000 91000"))
+    assert checked is not None and checked[2].callback is ch.prices_handler
 
 
-def test_wallet_button_falls_through_log_input_state():
+def test_wallet_button_ends_log_input_dialogue():
     app = MagicMock()
     lh.register_log_handler(app)
     conv = app.add_handler.call_args.args[0]
     conv._conversations[(7, 7)] = lh.LOG_AWAIT_INPUT
-    assert conv.check_update(_text_update("📂 محفظتي")) is None
-    assert conv.check_update(_text_update("BTCUSDT LONG 90000")) is not None
+    checked = conv.check_update(_text_update("📂 محفظتي"))
+    assert checked is not None and checked[2].callback is lh.nav_exit_log
+    checked = conv.check_update(_text_update("BTCUSDT LONG 90000"))
+    assert checked is not None and checked[2].callback is lh._accept_log_text
+
+
+def test_nav_ends_partial_close_dialogue_number_after_executes_nothing(monkeypatch):
+    # Reviewer HOLD 2026-12-29 12:46 Aden, exact scenario: percent entered
+    # in partial_close_custom, user opens «محفظتي», then types any number
+    # within 30 minutes — it executed a partial close with no confirmation.
+    # Navigation must end the dialogue: state gone, armed keys cleaned,
+    # prompt card retired, navigation dispatched, and a later number
+    # matches nothing in the conversation (not executed, not swallowed).
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+    app = MagicMock()
+    ch.register_conversation_handlers(app)
+    conv = app.add_handler.call_args_list[1].args[0]
+    assert conv.name == "partial_close_conversation"
+    conv._conversations[(7, 7)] = ch.AWAIT_PARTIAL_PRICE
+    dispatch = AsyncMock(return_value=True)
+    monkeypatch.setattr(ch, "dispatch_main_menu_nav", dispatch)
+    ctx = SimpleNamespace(
+        user_data={
+            ch.PARTIAL_CLOSE_REC_ID_KEY: 5,
+            ch.PARTIAL_CLOSE_PERCENT_KEY: Decimal("30"),
+            ch.ORIGINAL_MESSAGE_CHAT_ID_KEY: 7,
+            ch.ORIGINAL_MESSAGE_MESSAGE_ID_KEY: 9,
+            ch.AWAITING_INPUT_KEY: {"action": "edit"},
+            ch.LAST_INPUT_STATE_KEY: {"action": "edit"},
+        },
+        bot=AsyncMock())
+    nav_update = _text_update("📂 محفظتي")
+    checked = conv.check_update(nav_update)
+    assert checked is not None and checked[2].callback is ch.nav_exit_management
+    application = SimpleNamespace(bot=MagicMock(), job_queue=None)
+    asyncio.run(conv.handle_update(nav_update, application, checked, ctx))
+    assert (7, 7) not in conv._conversations
+    assert ctx.user_data == {}
+    dispatch.assert_awaited_once_with(nav_update, ctx)
+    ctx.bot.edit_message_text.assert_awaited_once_with(
+        chat_id=7, message_id=9, text="❌ Operation cancelled.", reply_markup=None)
+    # The number typed after navigation reaches no partial-close handler.
+    assert conv.check_update(_text_update("90000")) is None
+
+
+def test_nav_ends_every_text_input_state_consistently():
+    # Every text-input state excluded from nav parsing in the previous
+    # round now ends its dialogue on any main-menu nav label, while real
+    # typed input still reaches its own handler. Callback-only states are
+    # untouched: navigation falls through and the dialogue stays.
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+    from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS
+    app = MagicMock()
+    ch.register_conversation_handlers(app)
+    creation, partial, user_trade = (
+        call.args[0] for call in app.add_handler.call_args_list[:3])
+    log_app = MagicMock()
+    lh.register_log_handler(log_app)
+    log_conv = log_app.add_handler.call_args.args[0]
+    cases = [
+        (creation, ch.AWAIT_TEXT_INPUT, ch.nav_exit_creation, "BTCUSDT LONG"),
+        (creation, ch.AWAITING_ASSET, ch.nav_exit_creation, "BTCUSDT"),
+        (creation, ch.AWAITING_PRICES, ch.nav_exit_creation, "90000 89000 91000"),
+        (creation, ch.AWAIT_SIGNAL_TEXT, ch.nav_exit_creation, "BTCUSDT LONG"),
+        (creation, ch.AWAITING_NOTES, ch.nav_exit_creation, "ملاحظة"),
+        (partial, ch.AWAIT_PARTIAL_PERCENT, ch.nav_exit_management, "30"),
+        (partial, ch.AWAIT_PARTIAL_PRICE, ch.nav_exit_management, "90000"),
+        (user_trade, ch.AWAIT_USER_TRADE_CLOSE_PRICE, ch.nav_exit_management, "90000"),
+        (log_conv, lh.LOG_AWAIT_INPUT, lh.nav_exit_log, "BTCUSDT LONG 90000"),
+        (log_conv, lh.LOG_AWAIT_SHARES, lh.nav_exit_log, "50 50"),
+    ]
+    for conv, state, nav_callback, real_text in cases:
+        conv._conversations[(7, 7)] = state
+        for nav_text in MAIN_MENU_NAV_TEXTS:
+            checked = conv.check_update(_text_update(nav_text))
+            assert checked is not None and checked[2].callback is nav_callback, (
+                conv.name, state, nav_text)
+        checked = conv.check_update(_text_update(real_text))
+        assert checked is not None and checked[2].callback is not nav_callback, (
+            conv.name, state, real_text)
+        conv._conversations.pop((7, 7), None)
+    creation._conversations[(7, 7)] = ch.AWAITING_REVIEW
+    assert creation.check_update(_text_update("📂 محفظتي")) is None
+
+
+def test_main_menu_nav_dispatch_covers_all_labels(monkeypatch):
+    from capitalguard.interfaces.telegram import commands, handler_flow
+    from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS
+    assert set(handler_flow._MAIN_MENU_NAV_TARGETS) == set(MAIN_MENU_NAV_TEXTS)
+    portfolio = AsyncMock()
+    monkeypatch.setattr(commands, "portfolio_command_entry", portfolio)
+    ctx = SimpleNamespace(user_data={}, bot=AsyncMock())
+    nav_update = _text_update("📂 محفظتي")
+    assert asyncio.run(handler_flow.dispatch_main_menu_nav(nav_update, ctx)) is True
+    portfolio.assert_awaited_once_with(nav_update, ctx)
+    assert asyncio.run(
+        handler_flow.dispatch_main_menu_nav(_text_update("90000"), ctx)) is False
+    # A navigation failure never raises into the dialogue-ending caller.
+    portfolio.side_effect = RuntimeError("down")
+    assert asyncio.run(handler_flow.dispatch_main_menu_nav(nav_update, ctx)) is True

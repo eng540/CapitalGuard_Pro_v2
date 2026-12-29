@@ -46,6 +46,7 @@ from .keyboards import (
     ButtonTexts
 )
 from .auth import require_active_user, require_analyst_user
+from .handler_flow import dispatch_main_menu_nav
 from .parsers import parse_rec_command, parse_editor_command, parse_number, parse_targets_list
 
 # --- Services ---
@@ -112,9 +113,12 @@ _SAFE_PRICES_ERRORS = frozenset({
 })
 _SAFE_PRICES_PATTERN = re.compile(r"Target \d{1,3} price invalid \(must be > 0\)\.")
 _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
-# Main-menu navigation presses fall through every text-input state to their
-# commands.py handlers instead of being parsed as dialogue input.
+# Main-menu navigation presses are never parsed as dialogue input. Each
+# text-input state also carries a _NAV handler that ends the dialogue and
+# navigates, so no armed input state stays alive silently behind the
+# navigation (reviewer 2026-12-29 12:46 Aden).
 _NOT_NAV = ~filters.Text(list(MAIN_MENU_NAV_TEXTS))
+_NAV = filters.Text(list(MAIN_MENU_NAV_TEXTS))
 
 
 _PRICES_ERRORS_AR = {
@@ -1425,6 +1429,19 @@ async def cancel_creation_handler(update: Update, context: ContextTypes.DEFAULT_
     return ConversationHandler.END
 
 
+async def nav_exit_creation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends the creation dialogue, then navigates.
+
+    Same state cleanup as explicit cancel, without the cancellation reply:
+    the navigation answer is the reply, and no later typed text can be
+    swallowed as creation input.
+    """
+    clean_creation_state(context)
+    clear_stray_input_state(context)
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
+
 # ==============================================================================
 # 5. MASTER REPLY HANDLER WITH STATE FIX (COMPLETE)
 # ==============================================================================
@@ -1756,11 +1773,26 @@ async def partial_close_price_received(update: Update, context: ContextTypes.DEF
     clean_management_state(context)
     return ConversationHandler.END
 
+async def _retire_management_prompt(context: ContextTypes.DEFAULT_TYPE, chat_id, message_id) -> bool:
+    """Edit the standing management prompt card to cancelled, best effort.
+
+    Returns True when a prompt card was recorded (even if the edit failed),
+    so callers keep the explicit-cancel behavior of not also replying.
+    """
+    if not (chat_id and message_id):
+        return False
+    try:
+        await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Operation cancelled.", reply_markup=None)
+    except Exception as _exc:
+        _log_swallowed(log, "conversation_handlers:976", _exc, level=logging.DEBUG)
+    return True
+
+
 async def cancel_management_conversation(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
     """Cancels any active management conversation."""
     chat_id = context.user_data.get(ORIGINAL_MESSAGE_CHAT_ID_KEY)
     message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
-    
+
     clean_management_state(context)
     clear_stray_input_state(context)  # explicit cancel only; timeout cleanup must keep the fallback (reply path)
 
@@ -1768,14 +1800,26 @@ async def cancel_management_conversation(update: Update, context: ContextTypes.D
         try: await update.callback_query.answer("Cancelled")
         except Exception as _exc: _log_swallowed(log, "conversation_handlers:971", _exc, level=logging.DEBUG)
 
-    if chat_id and message_id:
-        try:
-            await context.bot.edit_message_text(chat_id=chat_id, message_id=message_id, text="❌ Operation cancelled.", reply_markup=None)
-        except Exception as _exc:
-            _log_swallowed(log, "conversation_handlers:976", _exc, level=logging.DEBUG)
-    elif update.message:
-        await role_menu.send_cancellation_reply(update, "❌ Operation cancelled.")
-    
+    if not await _retire_management_prompt(context, chat_id, message_id):
+        if update.message:
+            await role_menu.send_cancellation_reply(update, "❌ Operation cancelled.")
+
+    return ConversationHandler.END
+
+
+async def nav_exit_management(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends a management dialogue, then navigates.
+
+    Same cleanup and prompt-card retirement as explicit cancel, without a
+    cancellation reply: the navigation answer is the reply, and a number
+    typed afterwards cannot execute the armed partial/user-trade close.
+    """
+    chat_id = context.user_data.get(ORIGINAL_MESSAGE_CHAT_ID_KEY)
+    message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
+    clean_management_state(context)
+    clear_stray_input_state(context)
+    await _retire_management_prompt(context, chat_id, message_id)
+    await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END
 
 # --- (User Trade Close Conversation) ---
@@ -1894,9 +1938,11 @@ def register_conversation_handlers(app: Application):
         ],
         states={
             SELECT_METHOD: [CallbackQueryHandler(method_chosen, pattern="^method_")],
-            AWAIT_TEXT_INPUT: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & _NOT_NAV, received_text_input)],
+            AWAIT_TEXT_INPUT: [MessageHandler(_NAV, nav_exit_creation),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & _NOT_NAV, received_text_input)],
             AWAITING_ASSET: [
                 CallbackQueryHandler(asset_handler, pattern="^asset_"),
+                MessageHandler(_NAV, nav_exit_creation),
                 MessageHandler(filters.TEXT & ~filters.COMMAND & _NOT_NAV, asset_handler)
             ],
             AWAITING_SIDE: [
@@ -1904,13 +1950,16 @@ def register_conversation_handlers(app: Application):
                 CallbackQueryHandler(market_handler, pattern="^market_")
             ],
             AWAITING_TYPE: [CallbackQueryHandler(type_handler, pattern="^type_")],
-            AWAITING_PRICES: [MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & _NOT_NAV, prices_handler)],
+            AWAITING_PRICES: [MessageHandler(_NAV, nav_exit_creation),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & ~filters.FORWARDED & _NOT_NAV, prices_handler)],
             AWAIT_SIGNAL_TEXT: [
+                MessageHandler(_NAV, nav_exit_creation),
                 MessageHandler(filters.ChatType.PRIVATE & filters.TEXT & ~filters.COMMAND & ~filters.REPLY & ~filters.FORWARDED & _NOT_NAV, received_signal_text),
                 CallbackQueryHandler(text_signal_approve_entry, pattern="^txtrec:ok:"),
             ],
             AWAITING_REVIEW: [CallbackQueryHandler(review_handler, pattern=f"^{CallbackNamespace.RECOMMENDATION.value}:")],
-            AWAITING_NOTES: [MessageHandler(filters.TEXT & ~filters.COMMAND & _NOT_NAV, master_reply_handler)],
+            AWAITING_NOTES: [MessageHandler(_NAV, nav_exit_creation),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & _NOT_NAV, master_reply_handler)],
             AWAITING_CHANNELS: [CallbackQueryHandler(channel_picker_handler, pattern=f"^{CallbackNamespace.PUBLICATION.value}:")],
             ConversationHandler.TIMEOUT: [MessageHandler(filters.ALL, creation_timeout_handler)],
         },
@@ -1926,8 +1975,10 @@ def register_conversation_handlers(app: Application):
     partial_close_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(partial_close_custom_start, pattern=rf"^{CallbackNamespace.RECOMMENDATION.value}:partial_close_custom:")],
         states={
-            AWAIT_PARTIAL_PERCENT: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, partial_close_percent_received)],
-            AWAIT_PARTIAL_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, partial_close_price_received)],
+            AWAIT_PARTIAL_PERCENT: [MessageHandler(_NAV, nav_exit_management),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, partial_close_percent_received)],
+            AWAIT_PARTIAL_PRICE: [MessageHandler(_NAV, nav_exit_management),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, partial_close_price_received)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel_management_conversation),
@@ -1944,7 +1995,8 @@ def register_conversation_handlers(app: Application):
     user_trade_close_conv = ConversationHandler(
         entry_points=[CallbackQueryHandler(user_trade_close_start, pattern=rf"^{CallbackNamespace.POSITION.value}:{CallbackAction.CLOSE.value}:trade:")],
         states={
-            AWAIT_USER_TRADE_CLOSE_PRICE: [MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, user_trade_close_price_received)],
+            AWAIT_USER_TRADE_CLOSE_PRICE: [MessageHandler(_NAV, nav_exit_management),
+                MessageHandler(filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE & _NOT_NAV, user_trade_close_price_received)],
         },
         fallbacks=[
             CommandHandler("cancel", cancel_management_conversation),
