@@ -8,13 +8,13 @@ import re
 _FIELDS = (
     'ref', 'asset', 'side', 'market', 'status', 'status_bucket', 'recorded_entry',
     'recorded_exit', 'remaining_pct', 'price_return_pct', 'result_basis', 'result_reason',
-    'created_at', 'closed_at',
+    'created_at', 'closed_at', 'result_outcome',
 )
 _NUMERIC = {'recorded_entry', 'recorded_exit', 'remaining_pct', 'price_return_pct'}
 _NUMBER = re.compile(r'-?[0-9]+(?:\.[0-9]+)?\Z')
 _HEADER = ('المرجع', 'الأصل', 'الاتجاه', 'السوق', 'الحالة', 'فئة الحالة', 'الدخول المسجل',
            'الخروج المسجل', 'المتبقي %', 'العائد السعري %', 'أساس النتيجة', 'سبب غياب النتيجة',
-           'وقت الإنشاء UTC', 'وقت الإغلاق UTC')
+           'وقت الإنشاء UTC', 'وقت الإغلاق UTC', 'نتيجة العدّ من القيمة الخام قبل التقريب')
 
 
 def _cell(key: str, value) -> str:
