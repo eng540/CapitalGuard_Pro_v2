@@ -51,7 +51,9 @@ class Settings(BaseSettings):
     API_KEY: str | None = None
     # Legacy: owner control web_personal_reads (open by default) is the gate; this env no longer blocks.
     WEB_PERSONAL_READS_ENABLED: bool = False
-    # Dedicated, diagnostics-only credential for /internal/alert-diagnostics (unset = route returns 503). Never reuse API_KEY.
+    # Dedicated, diagnostics-only credential for /internal/alert-diagnostics and /internal/ready
+    # (>=32 random chars, host secret store only; unset/short = those routes return 503,
+    # public /ready unaffected). Never reuse API_KEY. See docs/READINESS_DIAGNOSTICS.md.
     ALERT_DIAG_KEY: str | None = None
     ENABLE_LOCAL_AUTH: bool = False
     CORS_ORIGINS: str = "*"

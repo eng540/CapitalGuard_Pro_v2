@@ -252,7 +252,7 @@ async def on_startup():
         with _compat_session_scope() as _compat_session:
             _owner_controls.check_schema_compatibility(_compat_session)
     except _owner_controls.OwnerControlUnavailable as _compat_exc:
-        raise RuntimeError(_owner_controls.SCHEMA_INCOMPATIBLE_MESSAGE) from _compat_exc
+        raise RuntimeError(_compat_exc.declared_message) from _compat_exc
     log.info("Version/schema compatibility verified.")
 
     # Redis stays the backend while it answers; when it does not (or is

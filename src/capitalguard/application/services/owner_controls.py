@@ -92,10 +92,18 @@ _BY_KEY = {s["key"]: s for s in SURFACES}
 
 class OwnerControlUnavailable(RuntimeError):
     """The persisted policy could not be read; gates must fail closed
-    with a declared reason instead of guessing from process memory."""
+    with a declared reason instead of guessing from process memory.
+
+    ``declared_message`` is the operator-facing Arabic reason for the
+    exact failure; the exception argument stays a short internal detail
+    (surface key / reason slug) and is never printed by the gates."""
 
     code = "OWNER_CONTROL_UNAVAILABLE"
     message = "تعذرت قراءة قيد المالك المحفوظ الآن؛ لم يُفترض فتح أو تقييد. أعد المحاولة."
+
+    def __init__(self, detail=None, *, declared_message=None):
+        self.declared_message = declared_message or self.message
+        super().__init__(detail or self.declared_message)
 
 
 class OwnerControlSchemaIncompatible(OwnerControlUnavailable):
@@ -107,6 +115,21 @@ class OwnerControlSchemaIncompatible(OwnerControlUnavailable):
     code = "OWNER_CONTROL_SCHEMA_INCOMPATIBLE"
     message = ("إصدار قاعدة البيانات غير متوافق مع قيود المالك في هذه النسخة؛ "
                "لن تُخدم الأسطح المقيدة حتى تُرقّى الهجرة. لم يُفترض فتح أي سطح.")
+
+
+class SchemaRevisionUnreadable(OwnerControlUnavailable):
+    """The schema revision itself could not be read (database
+    unreachable/suspended, auth, ...). This is NOT an incompatibility
+    verdict and the gate read no owner restriction: compatibility is
+    simply unproven, so startup refuses fail-closed until the database
+    answers again. Naming it as owner-controls incompatibility sent
+    the 2026-12-29 deploy diagnosis down the wrong path."""
+
+    code = "SCHEMA_REVISION_UNREADABLE"
+    message = ("تعذرت قراءة مراجعة مخطط قاعدة البيانات، فلم يثبت توافق هذه "
+               "النسخة مع المخطط؛ رفض التشغيل إغلاقاً آمناً حتى تعود قاعدة "
+               "البيانات وتُقرأ المراجعة. لم تُقرأ قيود مالك ولم يُفترض "
+               "توافق أو فتح أي سطح.")
 
 
 def _surface(key: str) -> dict:
@@ -126,7 +149,16 @@ def _is_missing_table(exc: Exception) -> bool:
     orig = getattr(exc, "orig", None)
     if getattr(orig, "pgcode", None) == "42P01":
         return True
-    return "no such table" in str(exc).lower() or "does not exist" in str(exc).lower()
+    text = str(exc).lower()
+    if "no such table" in text:  # SQLite
+        return True
+    # PostgreSQL wording only ("relation \"x\" does not exist"). A bare
+    # "does not exist" in a connection error (host/database/role) must
+    # NOT be read as a missing table: that would pass the gate as a
+    # fresh database while the real database is merely unreachable.
+    import re
+
+    return re.search(r'relation\s+"[^"]+"\s+does not exist', text) is not None
 
 
 def _validated_state(key: str, state, reason):
@@ -358,11 +390,45 @@ def _set_control_savepoint(session, model, values) -> None:
 
 REQUIRED_SCHEMA_REVISION = "20261220_owner_controls"
 
+# One declared Arabic refusal per distinct gate failure. The single
+# merged message this replaced named owner restrictions for every
+# cause -- including a merely unreadable revision, where the gate
+# reads no restriction at all -- and misled deploy diagnosis.
+# SCHEMA_INCOMPATIBLE_MESSAGE stays as the generic incompatibility
+# wording for existing readers; the gates raise the specific one.
 SCHEMA_INCOMPATIBLE_MESSAGE = (
-    "رفض تشغيل نسخة غير متوافقة مع مخطط قاعدة البيانات: قيود المالك "
-    "المحفوظة لا تستطيع هذه النسخة تنفيذها أو قراءتها، فلن تُخدم "
-    "الأسطح حتى تتوافق النسخة مع المخطط أو يفتح المالك الأسطح من "
-    "لوحته. لم يُفترض فتح أي سطح."
+    "رفض التشغيل: نسخة غير متوافقة مع مخطط قاعدة البيانات، فلن "
+    "تُخدم الأسطح حتى تتوافق النسخة مع المخطط. لم يُفترض فتح أي سطح."
+)
+SCHEMA_REVISION_UNREADABLE_MESSAGE = SchemaRevisionUnreadable.message
+SCHEMA_REVISION_UNKNOWN_MESSAGE = (
+    "رفض التشغيل: مراجعة مخطط قاعدة البيانات غير معروفة لهذه النسخة "
+    "(المخطط أحدث منها أو من فرع آخر)، فقد يحمل قيود مالك لا تستطيع "
+    "هذه النسخة تنفيذها؛ لن تُخدم الأسطح حتى تتوافق النسخة مع المخطط. "
+    "لم يُفترض فتح أي سطح."
+)
+SCHEMA_BEFORE_REQUIRED_MESSAGE = (
+    "رفض التشغيل: مخطط قاعدة البيانات أقدم من مراجعة قيود المالك التي "
+    "تتطلبها هذه النسخة؛ رقِّ الهجرة أولاً، فلن تُخدم الأسطح على مخطط "
+    "لا يحمل قيود المالك. لم يُفترض فتح أي سطح."
+)
+SCHEMA_NO_REVISION_MESSAGE = (
+    "رفض بدء التطبيق: لا مراجعة مخطط مسجلة في قاعدة البيانات، أي لم "
+    "تُطبق الهجرات بعد؛ طبّق الهجرات أولاً. لم يُفترض فتح أي سطح."
+)
+SCHEMA_TABLE_ABSENT_MESSAGE = (
+    "رفض التشغيل: مراجعة المخطط عند مراجعة قيود المالك أو بعدها لكن "
+    "جدول قيود المالك غائب، فالمخطط غير مكتمل أو غير متسق؛ لن تُخدم "
+    "الأسطح حتى يكتمل المخطط. لم يُفترض فتح أي سطح."
+)
+SCHEMA_MULTIPLE_REVISIONS_MESSAGE = (
+    "رفض التشغيل: سجل مراجعة مخطط قاعدة البيانات يحمل أكثر من مراجعة "
+    "واحدة، فلا يمكن إثبات توافق هذه النسخة مع المخطط؛ أصلح سجل "
+    "المراجعة أولاً. لم يُفترض فتح أي سطح."
+)
+SCHEMA_GATE_UNEXPECTED_MESSAGE = (
+    "تعذر إثبات توافق هذه النسخة مع مخطط قاعدة البيانات بسبب خطأ غير "
+    "متوقع؛ رفض التشغيل إغلاقاً آمناً. لم يُفترض توافق أو فتح أي سطح."
 )
 
 
@@ -431,18 +497,26 @@ def _db_revision(session):
                            rollback_exc, level=logging.WARNING)
         if _is_missing_table(exc):
             return None
-        raise OwnerControlUnavailable("schema revision unreadable") from None
+        raise SchemaRevisionUnreadable("schema revision unreadable") from None
     if not rows:
         return None
     if len(rows) > 1:
-        raise OwnerControlSchemaIncompatible("multiple schema revisions")
+        raise OwnerControlSchemaIncompatible(
+            "multiple schema revisions",
+            declared_message=SCHEMA_MULTIPLE_REVISIONS_MESSAGE)
     return rows[0][0]
 
 
 def _has_table(session, name) -> bool:
     from sqlalchemy import inspect as sa_inspect
 
-    return sa_inspect(session.get_bind()).has_table(name)
+    try:
+        return sa_inspect(session.get_bind()).has_table(name)
+    except Exception:
+        # A schema-state read failure is unreadable, not "absent":
+        # naming it absent would declare an incompatibility that was
+        # never proven.
+        raise SchemaRevisionUnreadable("schema table state unreadable") from None
 
 
 def check_schema_compatibility(session, script_directory=None) -> str:
@@ -452,13 +526,26 @@ def check_schema_compatibility(session, script_directory=None) -> str:
     older release), or an unreadable revision refuses declared in
     Arabic -- an incompatible pair never serves."""
     revision = _db_revision(session)
+    if revision is None:
+        log.error("no schema revision recorded; migrations not applied")
+        raise OwnerControlSchemaIncompatible(
+            "no schema revision", declared_message=SCHEMA_NO_REVISION_MESSAGE)
     chain = _revision_chain(revision, script_directory)
-    if chain is None or REQUIRED_SCHEMA_REVISION not in chain:
-        log.error("schema revision %r incompatible with this version", revision)
-        raise OwnerControlSchemaIncompatible(SCHEMA_INCOMPATIBLE_MESSAGE)
+    if chain is None:
+        log.error("schema revision %r unknown to this version", revision)
+        raise OwnerControlSchemaIncompatible(
+            "schema revision unknown",
+            declared_message=SCHEMA_REVISION_UNKNOWN_MESSAGE)
+    if REQUIRED_SCHEMA_REVISION not in chain:
+        log.error("schema revision %r predates owner-controls revision", revision)
+        raise OwnerControlSchemaIncompatible(
+            "schema before required revision",
+            declared_message=SCHEMA_BEFORE_REQUIRED_MESSAGE)
     if not _has_table(session, "owner_surface_controls"):
         log.error("owner_surface_controls absent at revision %r", revision)
-        raise OwnerControlSchemaIncompatible(SCHEMA_INCOMPATIBLE_MESSAGE)
+        raise OwnerControlSchemaIncompatible(
+            "owner controls table absent",
+            declared_message=SCHEMA_TABLE_ABSENT_MESSAGE)
     return revision
 
 
@@ -473,7 +560,9 @@ def check_pre_upgrade(session, script_directory=None) -> str:
         return "fresh"
     if _revision_chain(revision, script_directory) is None:
         log.error("schema revision %r unknown to this version", revision)
-        raise OwnerControlSchemaIncompatible(SCHEMA_INCOMPATIBLE_MESSAGE)
+        raise OwnerControlSchemaIncompatible(
+            "schema revision unknown",
+            declared_message=SCHEMA_REVISION_UNKNOWN_MESSAGE)
     return revision
 
 
@@ -684,11 +773,13 @@ def _cli(argv=None) -> int:
             check_schema_compatibility(session)
         print("توافق النسخة مع مخطط قاعدة البيانات مثبت.")
         return 0
-    except OwnerControlUnavailable:
-        print(SCHEMA_INCOMPATIBLE_MESSAGE)
+    except OwnerControlUnavailable as exc:
+        # The exact declared reason for this failure (unreadable vs
+        # unknown vs older vs absent...), never the merged wording.
+        print(exc.declared_message)
         return 2
-    except Exception as exc:  # unreachable DB etc.: fail closed, declared
-        print(SCHEMA_INCOMPATIBLE_MESSAGE, f"({type(exc).__name__})")
+    except Exception as exc:  # unexpected: fail closed, declared, type only
+        print(SCHEMA_GATE_UNEXPECTED_MESSAGE, f"({type(exc).__name__})")
         return 2
     finally:
         session.close()
