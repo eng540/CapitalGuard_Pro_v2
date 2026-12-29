@@ -48,7 +48,23 @@ def _result_number(value: Any) -> str | None:
         return None
     with localcontext() as ctx:
         ctx.prec = max(40, value.adjusted() + 10) if value else 40
-        return format(value.quantize(_RESULT_QUANTUM, rounding=ROUND_HALF_EVEN), 'f')
+        quantized = value.quantize(_RESULT_QUANTUM, rounding=ROUND_HALF_EVEN)
+    # A sub-quantum result rounds to unsigned 0.0000; its counted sign is carried
+    # explicitly by result_outcome, never by a '-0.0000' artifact.
+    return format(abs(quantized) if quantized == 0 else quantized, 'f')
+
+
+def _result_outcome(value: Any) -> str | None:
+    """Win/loss/breakeven from the RAW value - the same sign the summary counts.
+
+    Counting (summary_contract.summarize_records, trader SQL aggregate) reads the
+    unrounded value, while the exported price_return_pct is quantized to 0.0001:
+    a one-cent move on BTC is a real win/loss that displays as 0.0000. This field
+    states that counted outcome per row so the file never contradicts its summary.
+    """
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    return 'WIN' if value > 0 else 'LOSS' if value < 0 else 'BREAKEVEN'
 
 
 def _load_complete(session: Session, query) -> list:
@@ -72,6 +88,7 @@ def _row(record, *, status_bucket, exit_price, value, basis, reason):
         'recorded_exit': _number(exit_price),
         'remaining_pct': _number(record.open_size_percent) if status in ('ACTIVE', 'ACTIVATED') else None,
         'price_return_pct': _result_number(value),
+        'result_outcome': _result_outcome(value),
         'result_basis': basis,
         'result_reason': reason,
         'created_at': _timestamp(record.created_at),
