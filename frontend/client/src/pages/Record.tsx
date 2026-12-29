@@ -2,7 +2,7 @@ import React, { useEffect, useState } from "react";
 import { Link, useParams, useSearch } from "wouter";
 import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
-import { adenTime, facePrice, ADEN_TIME_LABEL_AR } from "@/lib/face";
+import { adenTime, facePrice, ADEN_TIME_LABEL_AR, telegramBotUrl } from "@/lib/face";
 import type { RecordLayer } from "../../../server/core-adapter";
 
 const card = "min-w-0 rounded-2xl border border-white/10 bg-card/75 p-4";
@@ -142,6 +142,11 @@ export default function Record() {
           </dl>
         </> : null}
 
+        {record.notes ? <section aria-label="ملاحظات المحلل" className="mt-4">
+          <h3 className="font-semibold">ملاحظات المحلل</h3>
+          <p className="mt-2 whitespace-pre-wrap rounded-lg bg-slate-950/45 px-3 py-2 text-sm leading-relaxed">{record.notes}</p>
+        </section> : null}
+
         {record.events?.length ? <section aria-label="أحداث التوصية" className="mt-4">
           <h3 className="font-semibold">الأحداث</h3>
           <ol className="mt-2 space-y-2">
@@ -189,6 +194,11 @@ export default function Record() {
             </ul>
           </div> : null}
           {record.correction_tools_ar ? <p className={`mt-3 ${muted}`}>{record.correction_tools_ar}</p> : null}
+          {record.management_tools_ar ? <>
+            <p className={`mt-2 ${muted}`}>{record.management_tools_ar}</p>
+            <a className="mt-2 inline-block rounded-lg border border-white/15 px-3 py-2 text-sm font-medium text-cyan-100"
+              href={telegramBotUrl} target="_blank" rel="noreferrer">فتح البوت لأدوات الإدارة</a>
+          </> : null}
         </section> : null}
 
         {record.deliveries ? <section aria-label="سجل التسليم الكامل" className="mt-4">

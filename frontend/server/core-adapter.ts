@@ -599,7 +599,9 @@ export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema
     channels?: Array<{ channel_title: string; delivery_label_ar: string;
       sent_at: string | null; failed: boolean }>;
     alarms?: Array<{ text: string; at: string | null }>;
+    notes?: string | null;
     correction_tools_ar?: string;
+    management_tools_ar?: string;
     deliveries?: Array<{ operation_label_ar: string; delivery_label_ar: string;
       attempts: number; created_at: string | null; sent_at: string | null; text: string | null }>;
     costs_label_ar?: string;

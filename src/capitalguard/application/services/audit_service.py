@@ -143,6 +143,20 @@ class AuditService:
             "activation_price_flag": cls._activation_price_flag(getattr(rec, "entry_activation_price", None)),
             "result_path": "LEGACY" if not native else ("NATIVE_WEIGHTED" if weighted is not None else "NATIVE_INCOMPLETE_ACCOUNTING"),
         }
+        if flags["activation_price_flag"] == "NONE":
+            # Item 16: only STOP_MARKET stores a separate activation
+            # price. For LIMIT/MARKET the written entry IS the
+            # activation basis (the fill assumption results use), so
+            # «غير مخزن» falsely reads as a lost value. Name the basis
+            # honestly; a STOP_MARKET without its price stays NONE, and
+            # a record never activated says so. No price is returned.
+            types = {str(getattr(e, "event_type", "") or "") for e in (events or ())}
+            order_type = str(getattr(getattr(rec, "order_type", None), "value",
+                                     getattr(rec, "order_type", "") or "")).upper()
+            if not (types & {"ACTIVATED", "CREATED_ACTIVE"}):
+                flags["activation_price_flag"] = "NOT_ACTIVATED"
+            elif order_type != "STOP_MARKET":
+                flags["activation_price_flag"] = "WRITTEN_ENTRY"
         from capitalguard.application.services.native_spot_horizon_audit import paper_activation_horizon_verdict
 
         horizon = paper_activation_horizon_verdict(rec, events)
