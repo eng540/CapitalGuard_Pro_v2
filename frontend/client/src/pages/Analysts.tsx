@@ -18,7 +18,7 @@ export default function Analysts() {
 }
 
 function AnalystDirectory() {
-  const directory = trpc.capitalguard.discoverAnalysts.useQuery(undefined, { gcTime: 0 });
+  const directory = trpc.capitalguard.discoverAnalysts.useQuery(undefined, { gcTime: 0, refetchOnWindowFocus: true });
   const [path, navigate] = useLocation();
   const search = useSearch();
   const { market, days } = readAnalystScope(search);

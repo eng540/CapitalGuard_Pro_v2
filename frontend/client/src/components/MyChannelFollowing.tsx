@@ -8,7 +8,7 @@ import { trpc } from "@/lib/trpc";
 function ChannelFollowingControls() {
   const [cursors, setCursors] = React.useState([0]);
   const afterId = cursors[cursors.length - 1];
-  const channels = trpc.capitalguard.channelFollowing.useQuery({ afterId });
+  const channels = trpc.capitalguard.channelFollowing.useQuery({ afterId }, { refetchOnWindowFocus: true });
   const change = trpc.capitalguard.setChannelFollowing.useMutation({
     onSettled: () => { void channels.refetch(); },
   });

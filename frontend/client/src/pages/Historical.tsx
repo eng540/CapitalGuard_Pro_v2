@@ -100,7 +100,7 @@ export function parseIntakeFiles(files: IntakeFile[]) {
 }
 
 export default function Historical() {
-  const historical = trpc.capitalguard.historicalWallet.useQuery();
+  const historical = trpc.capitalguard.historicalWallet.useQuery(undefined, { refetchOnWindowFocus: true });
   const [acquisition, setAcquisition] = React.useState<Acquisition>("PASTE");
   const [rawInput, setRawInput] = React.useState("");
   const [sourceFiles, setSourceFiles] = React.useState<IntakeFile[]>([]);
