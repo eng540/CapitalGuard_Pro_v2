@@ -980,6 +980,17 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
         preview["form_actor"] = actor  # private chat ID is the same Telegram ID
         if not _preview_form_url(preview):
             preview.pop("form_actor")
+    # A superseded preview card must not keep live buttons: two cards
+    # for one preview left the older one unchanged by later choices and
+    # its approve press unexplained (item 23 repeat). Strip its buttons
+    # before installing the new card; failure never blocks the preview.
+    if previous is not None and previous is not preview and previous.get("card_message_id"):
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=message.chat_id, message_id=previous["card_message_id"],
+                reply_markup=None)
+        except Exception as exc:
+            log.debug("superseded preview card strip failed: error_type=%s", type(exc).__name__)
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     try:
@@ -1376,6 +1387,18 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                       reply_markup=preview_keyboard(preview))
+        # A duplicate card for the same preview (tracked id differs from
+        # the pressed one) gets the same updated face, never left stale
+        # with the old shares/approve buttons (item 23 repeat).
+        tracked = preview.get("card_message_id")
+        if tracked and tracked != query.message.message_id:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=query.message.chat_id, message_id=tracked,
+                    text=render_preview_card(preview), parse_mode="HTML",
+                    reply_markup=preview_keyboard(preview))
+            except Exception as exc:
+                log.debug("duplicate preview card sync failed: error_type=%s", type(exc).__name__)
         return
     if action in {"ed", "mk", "ot"} and not _is_forward(preview):
         # Previously issued keyboard buttons lead to the same editor, never to a second writer.

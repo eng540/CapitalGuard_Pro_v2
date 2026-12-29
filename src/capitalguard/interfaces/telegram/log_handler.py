@@ -406,5 +406,9 @@ def register_log_handler(application: Application) -> None:
         conversation_timeout=900,
         persistent=False,
         per_message=False,
+        # /log during its own review dialogue restarts the log flow
+        # instead of falling through to "unknown command" (item 14 repeat:
+        # it only worked again after /cancel).
+        allow_reentry=True,
     )
     application.add_handler(log_conversation, group=0)

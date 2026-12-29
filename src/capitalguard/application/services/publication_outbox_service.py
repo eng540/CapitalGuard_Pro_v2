@@ -2726,9 +2726,18 @@ class PublicationOutboxService:
                                  PublicationDeliveryOperation.UPDATE.value,
                                  PublicationDeliveryOperation.REPLY.value,
                                  PublicationDeliveryOperation.CLOSE.value, REPLACE):
+                    # A CREATE/REPLACE card must not link to the standing
+                    # card it replaces: that message is deleted after the
+                    # replacement lands, so the link would point at a
+                    # deleted post (item 27 repeat). Its own post id is
+                    # unknown before sending; the channel link stands
+                    # without a message id. UPDATE/REPLY/CLOSE keep the
+                    # standing card id, which is the card itself.
                     face_identity = IdentityService.channel_face_identity(
                         session, recommendation_id, channel_id,
-                        message_id=target_message_id, ensure=True)
+                        message_id=(None if operation in (
+                            PublicationDeliveryOperation.CREATE.value, REPLACE)
+                            else target_message_id), ensure=True)
                     if operation in (PublicationDeliveryOperation.CREATE.value,
                                      PublicationDeliveryOperation.UPDATE.value, REPLACE):
                         # Dated edit-time price snapshot for the record depth;
