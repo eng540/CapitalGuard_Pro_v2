@@ -97,6 +97,64 @@ def cmd_index(root: Path) -> Path:
     return out
 
 
+def _load_verified_archive(dest: Path) -> dict[str, tuple[tarfile.TarInfo, bytes]]:
+    """Load an existing monthly archive only if its manifest proves it.
+
+    Every file member must be listed in MANIFEST.sha256 with a matching
+    SHA-256, and every manifest entry must name a member. A missing or
+    malformed manifest, a missing/extra entry, a duplicate, or a hash
+    mismatch raises before anything is written: corrupt archived content
+    is never silently accepted and re-manifested as good.
+    """
+    members: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
+    manifest_payload: bytes | None = None
+    with tarfile.open(dest, "r:gz") as tar:
+        for member in tar.getmembers():
+            if not member.isfile():
+                continue
+            extracted = tar.extractfile(member)
+            if extracted is None:
+                raise ValueError(f"unreadable member {member.name} in {dest}")
+            data = extracted.read()
+            if member.name == "MANIFEST.sha256":
+                if manifest_payload is not None:
+                    raise ValueError(f"duplicate MANIFEST.sha256 in {dest}")
+                manifest_payload = data
+                continue
+            if member.name in members:
+                raise ValueError(f"duplicate member {member.name} in {dest}")
+            members[member.name] = (member, data)
+    if manifest_payload is None:
+        raise ValueError(f"missing MANIFEST.sha256 in {dest}; refusing to rewrite it")
+    listed: dict[str, str] = {}
+    for line in manifest_payload.decode("utf-8").splitlines():
+        digest, sep, name = line.partition("  ")
+        if not sep or len(digest) != 64 or not name:
+            raise ValueError(f"malformed MANIFEST.sha256 line in {dest}: {line!r}")
+        try:
+            int(digest, 16)
+        except ValueError:
+            raise ValueError(
+                f"malformed MANIFEST.sha256 digest in {dest}: {line!r}"
+            ) from None
+        if name in listed:
+            raise ValueError(f"duplicate MANIFEST.sha256 entry {name} in {dest}")
+        listed[name] = digest
+    if set(listed) != set(members):
+        raise ValueError(
+            f"MANIFEST.sha256 in {dest} does not match archive members: "
+            f"listed-only={sorted(set(listed) - set(members))} "
+            f"members-only={sorted(set(members) - set(listed))}"
+        )
+    for name, (_info, data) in members.items():
+        if hashlib.sha256(data).hexdigest() != listed[name]:
+            raise ValueError(
+                f"SHA-256 mismatch for {name} in {dest}; "
+                "refusing to rewrite a corrupt archive"
+            )
+    return members
+
+
 def cmd_archive(root: Path, days: int) -> list[Path]:
     cutoff = time.time() - days * 86400
     by_month: dict[str, list[Path]] = {}
@@ -112,6 +170,14 @@ def cmd_archive(root: Path, days: int) -> list[Path]:
         return []
     archive_dir = root / "archive"
     archive_dir.mkdir(exist_ok=True)
+    # Verify every existing archive this run would touch before writing
+    # any of them: a corrupt one (bad/missing manifest, hash mismatch,
+    # unreadable tar) raises here with every archive left as it was.
+    existing: dict[str, dict[str, tuple[tarfile.TarInfo, bytes]]] = {}
+    for month in sorted(by_month):
+        dest = archive_dir / f"records-{month}.tar.gz"
+        if dest.exists():
+            existing[month] = _load_verified_archive(dest)
     written = []
     for month, paths in sorted(by_month.items()):
         dest = archive_dir / f"records-{month}.tar.gz"
@@ -119,18 +185,7 @@ def cmd_archive(root: Path, days: int) -> list[Path]:
         # run whose source was later deleted (owner-approved cleanup)
         # must survive a rerun. Existing members are carried over; a
         # same-named source still present wins with its current bytes.
-        # A corrupt existing archive raises here, before anything is
-        # written, instead of being silently overwritten.
-        members: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
-        if dest.exists():
-            with tarfile.open(dest, "r:gz") as tar:
-                for member in tar.getmembers():
-                    if member.name == "MANIFEST.sha256" or not member.isfile():
-                        continue
-                    extracted = tar.extractfile(member)
-                    if extracted is None:
-                        raise ValueError(f"unreadable member {member.name} in {dest}")
-                    members[member.name] = (member, extracted.read())
+        members = dict(existing.get(month, {}))
         for p in paths:
             info = tarfile.TarInfo(p.name)
             info.size = p.stat().st_size

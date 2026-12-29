@@ -132,3 +132,61 @@ def test_archive_rerun_updates_changed_source_without_duplicates(tmp_path: Path)
     with tarfile.open(dest, "r:gz") as tar:
         assert tar.getnames().count("record.md") == 1
         assert tar.extractfile("record.md").read().decode() == "version two\n"
+
+
+def _rewrite_archive(dest: Path, members: dict[str, bytes]) -> None:
+    import io
+
+    with tarfile.open(dest, "w:gz") as tar:
+        for name, data in sorted(members.items()):
+            info = tarfile.TarInfo(name)
+            info.size = len(data)
+            tar.addfile(info, io.BytesIO(data))
+
+
+def _archive_members(dest: Path) -> dict[str, bytes]:
+    with tarfile.open(dest, "r:gz") as tar:
+        return {
+            name: tar.extractfile(name).read()
+            for name in tar.getnames()
+        }
+
+
+def _assert_rerun_refused_and_archive_kept(tmp_path: Path, dest: Path) -> None:
+    tool = _load_archive_tool()
+    before = dest.read_bytes()
+    try:
+        tool.cmd_archive(tmp_path, days=7)
+    except Exception:
+        pass
+    else:
+        raise AssertionError("corrupt archive was silently accepted")
+    assert dest.read_bytes() == before
+
+
+def test_archive_rerun_refuses_wrong_manifest_hash(tmp_path: Path) -> None:
+    tool = _load_archive_tool()
+    _old_record(tmp_path, "record.md", "archived body\n")
+    dest = tool.cmd_archive(tmp_path, days=7)[0]
+    members = _archive_members(dest)
+    members["MANIFEST.sha256"] = ("0" * 64 + "  record.md\n").encode()
+    _rewrite_archive(dest, members)
+    _assert_rerun_refused_and_archive_kept(tmp_path, dest)
+
+
+def test_archive_rerun_refuses_missing_manifest(tmp_path: Path) -> None:
+    tool = _load_archive_tool()
+    _old_record(tmp_path, "record.md", "archived body\n")
+    dest = tool.cmd_archive(tmp_path, days=7)[0]
+    members = _archive_members(dest)
+    del members["MANIFEST.sha256"]
+    _rewrite_archive(dest, members)
+    _assert_rerun_refused_and_archive_kept(tmp_path, dest)
+
+
+def test_archive_rerun_refuses_corrupt_tar(tmp_path: Path) -> None:
+    tool = _load_archive_tool()
+    _old_record(tmp_path, "record.md", "archived body\n")
+    dest = tool.cmd_archive(tmp_path, days=7)[0]
+    dest.write_bytes(b"this is not a gzip tar archive")
+    _assert_rerun_refused_and_archive_kept(tmp_path, dest)
