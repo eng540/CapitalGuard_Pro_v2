@@ -9,9 +9,10 @@ from sqlalchemy.orm import Session, noload
 
 from capitalguard.application.display_presentation import qualified_display_ref
 from capitalguard.application.services.performance_service import PerformanceService
-from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
+from capitalguard.application.services.summary_contract import summarize_records
 from capitalguard.domain.entities import UserType
-from capitalguard.infrastructure.db.models import UserTrade
+from capitalguard.domain.native_spot_paper import PAPER_REVISION_PREFIX
+from capitalguard.infrastructure.db.models import Recommendation, UserTrade
 from capitalguard.infrastructure.db.performance_repository import PerformanceRepository, personal_performance_population
 from capitalguard.infrastructure.db.repository import UserRepository
 
@@ -71,7 +72,25 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
         raise ExportNotAvailable('ACTOR_NOT_ACTIVE')
     as_of = _timestamp(datetime.now(timezone.utc))
     if user.user_type == UserType.ANALYST:
-        query, scope = analyst_record_scope(user.id)
+        # The actor's own private ledger includes their structured-plan (zone/weighted)
+        # recommendations: the shared analyst_record_scope is a scalar projection for
+        # generic readers and withholds every PLAN row, which made /export report
+        # "denominator zero" after recorded plan closures (item 19, 2026-12-29).
+        # Ownership is the entitlement here; shadow and native-paper rows stay out, and
+        # the summary contract still measures only recorded results (a closed plan counts
+        # through its FINAL_CLOSE weighted result, never a derived substitute).
+        query = (
+            select(Recommendation)
+            .where(
+                Recommendation.analyst_id == user.id,
+                Recommendation.is_shadow.is_(False),
+                (Recommendation.native_acceptance_revision.is_(None)
+                 | ~Recommendation.native_acceptance_revision.startswith(PAPER_REVISION_PREFIX)),
+            )
+            .order_by(Recommendation.created_at.asc(), Recommendation.id.asc())
+        )
+        scope = {"kind": "analyst", "id": int(user.id), "window_days": None,
+                 "window_days_applied": None, "created_from": None}
         records = _load_complete(session, query)
         assessments: list = []
         summary = summarize_records(records, scope=scope, result_rows=assessments)
@@ -80,8 +99,8 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
             _row(rec, status_bucket=bucket, exit_price=rec.exit_price, value=value, basis=basis, reason=reason)
             for rec, (bucket, value, basis, reason) in zip(records, assessments, strict=True)
         ]
-        scope = {'kind': 'ANALYST_SCALAR_RECOMMENDATIONS', 'period': 'ALL', 'market': 'ALL',
-                 'outside_scope': ['SHADOW', 'STRUCTURED_PLAN', 'NATIVE_PAPER']}
+        scope = {'kind': 'ANALYST_RECOMMENDATIONS', 'period': 'ALL', 'market': 'ALL',
+                 'outside_scope': ['SHADOW', 'NATIVE_PAPER']}
         outcome = {
             'method': summary['contract'], 'unit': 'PRICE_RETURN_PCT',
             'denominator': measured['count'], 'wins': measured['win'], 'losses': measured['loss'],

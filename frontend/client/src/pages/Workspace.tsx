@@ -130,7 +130,7 @@ function positionMarketCells({ price, pnl }: { price: number | null | undefined;
 function PrivateLedgerSummary() {
   const view = trpc.capitalguard.privateLedgerSummary.useQuery(undefined, { refetchOnWindowFocus: true, retry: false });
   const data = view.data;
-  const validScope = (data?.scope?.kind === "ANALYST_SCALAR_RECOMMENDATIONS" || data?.scope?.kind === "PERSONAL_SCALAR_TRADES")
+  const validScope = (data?.scope?.kind === "ANALYST_RECOMMENDATIONS" || data?.scope?.kind === "ANALYST_SCALAR_RECOMMENDATIONS" || data?.scope?.kind === "PERSONAL_SCALAR_TRADES")
     && data.scope.period === "ALL" && data.scope.market === "ALL" && data.outcome?.unit === "PRICE_RETURN_PCT";
   const summary = view.isError || view.fetchStatus === "paused" || !validScope || recordedUtcTimestamp(data?.as_of_utc) === null ? undefined : data;
   if (view.isLoading || (!summary && view.isFetching)) {
@@ -145,15 +145,15 @@ function PrivateLedgerSummary() {
   const wins = readCount(outcome.wins);
   const rate = percentText(outcome.win_rate_pct);
   const winRate = denominator !== null && denominator > 0 && wins !== null && wins <= denominator ? rate : null;
-  const analyst = scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS";
+  const analyst = scope.kind === "ANALYST_RECOMMENDATIONS" || scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS";
   const method = (analyst && outcome.method === "summary_c_v1") ? "نتائج التوصيات المغلقة المقاسة" : (!analyst && outcome.method === "PERSONAL_CLOSED_ACTIVATED") ? "نتائج الصفقات المفعّلة المغلقة المقاسة" : "غير متاح";
   return <div className="mt-3 space-y-2 text-sm">
     <CoreReadStamp source="ملخص تصدير السجل الخاص" time={summary.as_of_utc} refreshing={view.isFetching}/>
-    <p>{scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? "توصياتي الفردية" : "صفقاتي الشخصية الفردية"} · كامل الفترة · جميع الأسواق</p>
+    <p>{scope.kind === "ANALYST_RECOMMENDATIONS" ? "توصياتي (تشمل خطط المنطقة/الموزونة)" : scope.kind === "ANALYST_SCALAR_RECOMMENDATIONS" ? "توصياتي الفردية" : "صفقاتي الشخصية الفردية"} · كامل الفترة · جميع الأسواق</p>
     <p>صفوف النطاق: {showCount(row_count)} · المقام: {denominator ?? "غير متاح"} مغلقة مقاسة</p>
     <p>نسبة الفوز: {winRate ? <><bdi>{winRate}</bdi> · رابحة {wins} من {denominator}</> : denominator === 0 ? "لا نتيجة مقاسة" : "غير متاح"} · خاسرة {showCount(outcome.losses)} · متعادلة {showCount(outcome.breakeven)}</p>
     <p className="text-muted-foreground">السجل الكامل يشمل مختلف الحالات ضمن نطاقه، لكن النتيجة من {analyst ? "التوصيات المغلقة المقاسة" : "الصفقات المفعّلة المغلقة المقاسة"} فقط. لا يدخل عائد المركز المفتوح في المقام.</p>
-    <p className="text-muted-foreground">المنهج: {method} · أساس النتيجة: عائد سعري، لا عائد رأس مال. لا تدخل الخطط المركبة والورقي والسجلات الظلية{scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.</p>
+    <p className="text-muted-foreground">المنهج: {method} · أساس النتيجة: عائد سعري، لا عائد رأس مال. {scope.kind === "ANALYST_RECOMMENDATIONS" ? "لا يدخل الورقي والسجلات الظلية في هذا النطاق." : `لا تدخل الخطط المركبة والورقي والسجلات الظلية${scope.kind === "PERSONAL_SCALAR_TRADES" ? " والمراقبة خارج سجل الصفقات" : ""} في هذا النطاق.`}</p>
     {Object.keys(outcome.basis_mix).length ? <p>مزيج الأسس: {Object.entries(outcome.basis_mix).map(([basis, n]) => <span key={basis} className="me-3 inline-block"><bdi>{({ WEIGHTED_EXITS: "خروجات موزونة", LEGACY_LAST_EXIT: "آخر خروج قديم", EXITS_INCOMPLETE: "خروجات ناقصة" } as Record<string, string>)[basis] ?? basis}</bdi>: {n}</span>)}</p> : null}
     <p className="text-muted-foreground">لملف CSV الكامل لهذا النطاق، أرسل <bdi>/export</bdi> في محادثتك الخاصة مع البوت فقط.</p>
   </div>;
