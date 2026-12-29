@@ -32,7 +32,7 @@ from capitalguard.application.services.trade_service import TradeService
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user
 from .helpers import get_service
-from .keyboards import CallbackBuilder
+from .keyboards import CallbackBuilder, MAIN_MENU_NAV_TEXTS
 from .parsers import parse_editor_command, parse_rec_command
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
@@ -383,7 +383,8 @@ def register_log_handler(application: Application) -> None:
         states={
             LOG_AWAIT_INPUT: [
                 MessageHandler(
-                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
+                    & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),
                     _accept_log_text,
                 )
             ],
@@ -394,7 +395,8 @@ def register_log_handler(application: Application) -> None:
             ],
             LOG_AWAIT_SHARES: [
                 MessageHandler(
-                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE,
+                    filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
+                    & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),
                     log_shares_handler,
                 )
             ],

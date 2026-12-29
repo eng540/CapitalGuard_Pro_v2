@@ -829,6 +829,16 @@ def build_confirmation_keyboard(
 
 LEGACY_VISUAL_CREATOR_ENTRY_TEXT = "🚀 New Signal (Visual)"
 VISUAL_CREATOR_ENTRY_TEXT = "إنشاء توصية"
+# Reply-keyboard main-menu navigation labels (current + legacy aliases,
+# routed in commands.register_commands). A text-input conversation state
+# must never swallow these as typed input: pressing «محفظتي» mid-dialogue
+# navigates, it is not a price/asset/note (reviewer 2026-12-29 11:57 Aden).
+MAIN_MENU_NAV_TEXTS = (
+    "📂 محفظتي", "📱 محفظة الويب", "📚 دليل الأوامر",
+    "🎓 طلب الترقية إلى محلل", "🛠️ لوحة الإدارة",
+    "📂 My Portfolio", "📱 Web Portfolio", "📚 /commands",
+    "💎 ترقية لمحلل (Upgrade)", "🛠️ /admin",
+)
 
 
 def market_composer_button(*, private: bool, asset=None, market=None, side=None):

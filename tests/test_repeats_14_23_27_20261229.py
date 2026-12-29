@@ -71,18 +71,59 @@ def test_23_shares_choice_syncs_duplicate_tracked_card():
     assert any(c.startswith("txtrec:ok:") for c in callbacks)
 
 
-def test_27_replacement_face_identity_has_no_deleted_card_link():
-    # The outbox passes message_id=None for CREATE/REPLACE; identity then
-    # yields no t.me/c/.../<old> link for a channel without username.
-    import inspect
-
+def test_27_face_identity_message_id_by_operation():
+    # Behavior, not source text (reviewer HOLD 2026-12-29 11:38 Aden):
+    # CREATE/REPLACE must yield None even with a standing card id present,
+    # UPDATE/REPLY/CLOSE keep the standing card id.
     from capitalguard.application.services import publication_outbox_service as pos
-    src = inspect.getsource(pos)
-    assert "message_id=(None if operation in (" in src
+    from capitalguard.infrastructure.db.models import PublicationDeliveryOperation as Op
+    for operation in (Op.CREATE.value, Op.REPLACE.value, pos.REPLACE):
+        assert pos.face_identity_message_id(operation, 555) is None
+    for operation in (Op.UPDATE.value, Op.REPLY.value, Op.CLOSE.value):
+        assert pos.face_identity_message_id(operation, 555) == 555
+    # And None yields no t.me/c/.../<deleted> link for a username-less channel.
     from capitalguard.application.services.identity_service import IdentityService
     session = MagicMock()
     session.execute.return_value.first.return_value = (None, "قناة")
     session.execute.return_value.scalar_one_or_none.return_value = None
     identity = IdentityService.channel_face_identity(
-        session, 1, -1001234567890, message_id=None)
+        session, 1, -1001234567890,
+        message_id=pos.face_identity_message_id(Op.REPLACE.value, 555))
     assert identity["channel_url"] is None
+
+
+def _text_update(text):
+    from datetime import datetime, timezone
+
+    from telegram import Chat, Message, Update, User
+    message = Message(
+        message_id=1, date=datetime.now(timezone.utc),
+        chat=Chat(id=7, type=Chat.PRIVATE),
+        from_user=User(id=7, is_bot=False, first_name="t"), text=text)
+    return Update(update_id=1, message=message)
+
+
+def test_wallet_button_falls_through_prices_state():
+    # Reviewer 2026-12-29 11:57 Aden: «محفظتي» during a stuck edit/prices
+    # dialogue answered «مدخلات الأسعار غير صالحة» three times until
+    # /cancel. Navigation presses must not match the prices state at all,
+    # so the commands.py wallet handler (same group, registered later)
+    # receives them; real price input still matches.
+    from capitalguard.interfaces.telegram import conversation_handlers as ch
+    from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS
+    app = MagicMock()
+    ch.register_conversation_handlers(app)
+    conv = app.add_handler.call_args_list[0].args[0]
+    conv._conversations[(7, 7)] = ch.AWAITING_PRICES
+    for nav_text in MAIN_MENU_NAV_TEXTS:
+        assert conv.check_update(_text_update(nav_text)) is None, nav_text
+    assert conv.check_update(_text_update("90000 89000 91000")) is not None
+
+
+def test_wallet_button_falls_through_log_input_state():
+    app = MagicMock()
+    lh.register_log_handler(app)
+    conv = app.add_handler.call_args.args[0]
+    conv._conversations[(7, 7)] = lh.LOG_AWAIT_INPUT
+    assert conv.check_update(_text_update("📂 محفظتي")) is None
+    assert conv.check_update(_text_update("BTCUSDT LONG 90000")) is not None
