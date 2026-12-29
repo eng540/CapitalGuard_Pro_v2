@@ -69,40 +69,6 @@ def test_mytrades_keeps_its_original_command_handler_not_the_hub():
     assert inspect.unwrap(handlers[0].callback) is not inspect.unwrap(mh.portfolio_command_entry)
 
 
-def test_interrupted_and_failed_backup_get_bounded_retry(monkeypatch, tmp_path):
-    from sqlalchemy import create_engine, insert, select
-    from sqlalchemy.orm import sessionmaker
-    from capitalguard.infrastructure.db import backup_service as bs
-    from capitalguard.infrastructure.db.models import base
-    from capitalguard.infrastructure.db.models.backup_schedule import BackupSchedule
-    engine = create_engine(f"sqlite:///{tmp_path / 'backup-schedule.db'}")
-    with engine.begin() as db:
-        BackupSchedule.__table__.create(db)
-        db.execute(insert(BackupSchedule).values(id=1, due_epoch=0))
-    monkeypatch.setattr(base, 'SessionLocal', sessionmaker(engine))
-    t0 = 1_700_000_000
-    due = t0 + 1800
-    assert bs._next_backup(t0) == (due, None, None)
-    assert bs._next_backup(t0 + 23) == (due, None, None)
-    expiry, stale_token, _ = bs._next_backup(due)
-    assert stale_token and expiry - due == 1800
-    with base.SessionLocal.begin() as db:
-        assert db.scalar(select(BackupSchedule.due_epoch)) == due
-        assert db.scalar(select(BackupSchedule.delivered_epoch)) is None
-    assert bs._next_backup(due + 17) == (expiry, None, None)
-    _, token, _ = bs._next_backup(expiry)
-    assert token and token != stale_token
-    assert bs._finish_backup(stale_token, expiry, None) is None
-    retry_at = bs._finish_backup(token, expiry + 65, 'DELIVERY_FAILED')
-    assert retry_at == expiry + 65 + 7200
-    assert bs._next_backup(retry_at - 1) == (retry_at, None, None)
-    _, new_token, prior_notice = bs._next_backup(retry_at)
-    assert prior_notice == 'DELIVERY_FAILED'
-    assert bs._finish_backup(new_token, retry_at + 8, None) == retry_at + 8 + 43200
-    assert bs._next_backup(retry_at + 9) == (retry_at + 8 + 43200, None, None)
-    with base.SessionLocal.begin() as db:
-        assert db.scalar(select(BackupSchedule.delivered_epoch)) == retry_at + 8
-
 
 def test_historical_card_leverage_label_is_bilingual():
     from capitalguard.interfaces.telegram.presentation_adapter import (

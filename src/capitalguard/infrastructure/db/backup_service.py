@@ -56,16 +56,6 @@ cycle_log = logging.getLogger("uvicorn.error.capitalguard.backup")
 # ✅ BUG-B1 FIX: لا شيء على مستوى الوحدة — المجلد يُنشأ فقط عند الحاجة
 BACKUP_DIR = Path("backups")
 MAX_BACKUPS = 7                          # أقصى عدد للنسخ المحفوظة
-# F-73: the first scheduled backup runs this long after process start (was 12 h: every redeploy restarted the wait, so a
-# day with many deploys took no backup at all). Later backups keep the 12 h cadence.
-INITIAL_BACKUP_DELAY_SECONDS = 30 * 60
-BACKUP_INTERVAL_SECONDS = 12 * 3600
-# A failed attempt re-dumps the whole database over the metered DB
-# link; retrying every 30 minutes could move 48 dumps a day. Two
-# hours bounds that to 12 while a successful 12h backup is unchanged.
-BACKUP_RETRY_SECONDS = 2 * 3600
-BACKUP_LEASE_SECONDS = 30 * 60
-BACKUP_ATTEMPT_TIMEOUT_SECONDS = 25 * 60  # Keep active work within the recoverable lease.
 BACKUP_CLIENT_CLOSE_TIMEOUT_SECONDS = 10.0  # Teardown bound; a proven result never waits on close.
 MAX_TELEGRAM_SIZE = 45 * 1024 * 1024    # 45MB (Telegram limit 50MB مع هامش أمان)
 # Announced restore bound: the decompressed dump may never exceed this. A gzip container can
@@ -835,7 +825,7 @@ class BackupService:
 
 
 # ─────────────────────────────────────────────────────────────────
-# Background loop
+# Explicitly requested backup cycle (manual only; nothing schedules it)
 # ─────────────────────────────────────────────────────────────────
 
 async def _notify_admin(token: str, admin_id: str, text: str) -> None:
@@ -847,9 +837,9 @@ async def _notify_admin(token: str, admin_id: str, text: str) -> None:
                 data={"chat_id": admin_id, "text": text},
             )
         if response.status_code != 200:
-            logger.warning("auto_backup_loop: admin notice rejected: HTTP %s", response.status_code)
+            logger.warning("backup: admin notice rejected: HTTP %s", response.status_code)
     except Exception as exc:  # noqa: BLE001
-        logger.warning("auto_backup_loop: admin notice failed (%s)", type(exc).__name__)
+        logger.warning("backup: admin notice failed (%s)", type(exc).__name__)
 
 
 async def _delivery_cycle_outcome(sent: str, token: str, admin_id: str,
@@ -865,14 +855,14 @@ async def _delivery_cycle_outcome(sent: str, token: str, admin_id: str,
     if sent in ("UNCERTAIN", "PARTIAL_UNCERTAIN"):
         # Delivery is unconfirmed, not disproven: the notice must never
         # claim the backup was not sent.
-        cycle_log.warning("auto_backup_loop: backup delivery unconfirmed; it may have arrived")
+        cycle_log.warning("backup: backup delivery unconfirmed; it may have arrived")
         if previous_notice != "DELIVERY_UNCERTAIN":
             await _notify_admin(token, str(admin_id),
-                "⚠️ النسخة الاحتياطية التلقائية أُنشئت، وتعذّر تأكد وصولها كاملة إلى تيليجرام؛ "
+                "⚠️ النسخة الاحتياطية أُنشئت، وتعذّر تأكد وصولها كاملة إلى تيليجرام؛ "
                 "قد تكون وصلت أو بقيت ناقصة. تحقق مما وصلك قبل إعادة الإرسال، "
                 "ولا تستخدم أجزاء دون بيان الاكتمال.")
         return "DELIVERY_UNCERTAIN"
-    cycle_log.warning("auto_backup_loop: backup created but not delivered; no complete Telegram copy")
+    cycle_log.warning("backup: backup created but not delivered; no complete Telegram copy")
     if previous_notice != "DELIVERY_FAILED":
         await _notify_admin(token, str(admin_id), "⚠️ النسخة الاحتياطية أُنشئت لكنها لم تُرسل كاملة إلى تيليجرام. راجع سجل الإرسال؛ لا تستخدم أجزاء ناقصة.")
     return "DELIVERY_FAILED"
@@ -880,131 +870,23 @@ async def _delivery_cycle_outcome(sent: str, token: str, admin_id: str,
 
 async def run_backup_cycle(token: str, admin_id: str, *, previous_notice: str | None = None,
                            delivery_outcome: dict | None = None) -> str | None:
-    """Run one cycle and return the failed stage, or None after verified delivery.
+    """Run one explicitly requested backup cycle and return the failed stage, or None after verified delivery.
 
     delivery_outcome, when given, receives the proven delivery result
     before client teardown (see send_backup_to_telegram), so the
     deadline owner's TimeoutError handler can recover it; cancellation
     itself is never swallowed on this path.
     """
-    cycle_log.info("auto_backup_loop: Starting scheduled backup...")
+    cycle_log.info("backup: Starting explicitly requested backup...")
     try:
         backup_path = await BackupService.create_backup()
     except Exception as exc:
-        cycle_log.error("auto_backup_loop: backup creation failed (%s)", type(exc).__name__)
+        cycle_log.error("backup: backup creation failed (%s)", type(exc).__name__)
         if previous_notice != "CREATE_FAILED":
-            await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية التلقائية. راجع السجل.")
+            await _notify_admin(token, str(admin_id), "⚠️ فشلت النسخة الاحتياطية. راجع السجل.")
         return "CREATE_FAILED"
     sent = await BackupService.send_backup_to_telegram(
-        backup_path=backup_path, token=token, admin_id=str(admin_id), caption="✅ أُنشئت النسخة الاحتياطية التلقائية وأُرسلت إليك.",
+        backup_path=backup_path, token=token, admin_id=str(admin_id), caption="✅ أُنشئت النسخة الاحتياطية وأُرسلت إليك.",
         delivery_outcome=delivery_outcome,
     )
     return await _delivery_cycle_outcome(sent, token, str(admin_id), previous_notice)
-
-
-def _next_backup(now: int) -> tuple[int, str | None, str | None]:
-    """Initialize one due time; claim it temporarily without marking a backup delivered."""
-    from sqlalchemy import or_, select, update
-    from .models.base import SessionLocal
-    from .models.backup_schedule import BackupSchedule as Schedule
-
-    with SessionLocal.begin() as session:
-        session.execute(update(Schedule).where(Schedule.id == 1, Schedule.due_epoch == 0)
-                        .values(due_epoch=now + INITIAL_BACKUP_DELAY_SECONDS))
-        row = session.execute(select(Schedule.due_epoch, Schedule.lease_until, Schedule.last_notice_kind)
-                              .where(Schedule.id == 1)).one()
-        due = max(row.due_epoch, row.lease_until or 0)
-        if due > now:
-            return due, None, None
-        token = uuid4().hex
-        lease_until = now + BACKUP_LEASE_SECONDS
-        claimed = session.execute(update(Schedule).where(
-            Schedule.id == 1, Schedule.due_epoch == row.due_epoch,
-            or_(Schedule.lease_until.is_(None), Schedule.lease_until <= now),
-        ).values(lease_until=lease_until, lease_token=token)).rowcount
-        if claimed != 1:
-            return now + 30, None, None
-        if row.lease_until is not None:
-            cycle_log.warning("auto_backup_loop: expired attempt recovered; no confirmed completion was recorded")
-        return lease_until, token, row.last_notice_kind
-
-
-def _finish_backup(token: str, now: int, outcome: str | None) -> int | None:
-    """Only verified delivery starts the 12-hour clock; failure gets the short retry."""
-    from sqlalchemy import update
-    from .models.base import SessionLocal
-    from .models.backup_schedule import BackupSchedule as Schedule
-
-    success = outcome is None
-    due = now + (BACKUP_INTERVAL_SECONDS if success else BACKUP_RETRY_SECONDS)
-    values = dict(due_epoch=due, lease_until=None, lease_token=None, last_notice_kind=outcome)
-    if success:
-        values["delivered_epoch"] = now
-    with SessionLocal.begin() as session:
-        rows = session.execute(update(Schedule).where(Schedule.id == 1, Schedule.lease_token == token,
-                                                       Schedule.lease_until > now).values(**values)).rowcount
-        return due if rows == 1 else None
-
-
-def auto_backup_disabled() -> bool:
-    """Emergency brake: CG_AUTO_BACKUP_DISABLED=1 stops scheduled dumps.
-
-    A dump moves the whole database over the metered DB link (~0.37 GB);
-    when the transfer quota is nearly exhausted one scheduled backup can
-    suspend the database. Manual admin backup stays available.
-    """
-    return (os.getenv("CG_AUTO_BACKUP_DISABLED") or "").strip() == "1"
-
-
-async def auto_backup_loop() -> None:
-    if auto_backup_disabled():
-        logger.warning("auto_backup_loop: disabled by CG_AUTO_BACKUP_DISABLED")
-        return
-    token = getattr(settings, "TELEGRAM_BOT_TOKEN", None)
-    admin_id = getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", None)
-    if not token or not admin_id:
-        logger.warning("auto_backup_loop: automatic delivery is not configured")
-        return
-    cycle_log.info("auto_backup_loop: started; using the database backup schedule")
-    while True:
-        now = int(time.time())
-        try:
-            due, claim, previous = await asyncio.to_thread(_next_backup, now)
-            if claim is not None:
-                # Proven delivery result, published before client teardown.
-                # asyncio.timeout converts ONLY its own cancellation to
-                # TimeoutError; an external shutdown cancel stays
-                # CancelledError, propagates out of the loop, and ends the
-                # worker with a single cancel -- it is never recovered or
-                # reclassified here.
-                delivery_outcome: dict = {}
-                try:
-                    async with asyncio.timeout(BACKUP_ATTEMPT_TIMEOUT_SECONDS):
-                        outcome = await run_backup_cycle(
-                            token, str(admin_id), previous_notice=previous,
-                            delivery_outcome=delivery_outcome)
-                except TimeoutError:
-                    proven = delivery_outcome.get("result")
-                    if proven is not None:
-                        # The deadline fired after the outcome was proven
-                        # (e.g. during client teardown): the proven result
-                        # stands with its own classification and notice --
-                        # never CYCLE_TIMEOUT denying a confirmed delivery.
-                        cycle_log.warning(
-                            "auto_backup_loop: attempt deadline fired after "
-                            "proven delivery result %s; result stands", proven)
-                        outcome = await _delivery_cycle_outcome(
-                            proven, token, str(admin_id), previous)
-                    else:
-                        outcome = "CYCLE_TIMEOUT"
-                        cycle_log.warning("auto_backup_loop: attempt timed out before confirmed delivery")
-                        if previous != outcome:
-                            await _notify_admin(token, str(admin_id), "⚠️ انتهت مهلة النسخ الاحتياطي قبل وصول نسخة مؤكدة؛ ستُعاد المحاولة.")
-                finished = await asyncio.to_thread(_finish_backup, claim, int(time.time()), outcome)
-                if finished is not None:
-                    due = finished
-            await asyncio.sleep(max(1, due - int(time.time())))
-        except Exception as exc:
-            # Fail closed on an unavailable schedule instead of rearming from worker uptime.
-            cycle_log.warning("auto_backup_loop: schedule or cycle unavailable (%s)", type(exc).__name__)
-            await asyncio.sleep(60)
