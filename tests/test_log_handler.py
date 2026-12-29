@@ -14,7 +14,9 @@ def test_log_parser_accepts_quick_command_and_marks_direct_source():
     assert parsed["side"] == "LONG"
     assert parsed["entry"] == Decimal("90000")
     assert parsed["source_type"] == "DIRECT_INPUT"
-    assert parsed["targets"][-1]["close_percent"] == 100.0
+    # Item 10: bare shares stay unstated in /log (unified with /newrec);
+    # the review asks the explicit choice, never a silent 0%/100%.
+    assert [t["close_percent"] for t in parsed["targets"]] == [None, None]
 
 
 def test_log_parser_accepts_editor_command_with_arabic_digits():

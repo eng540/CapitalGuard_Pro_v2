@@ -215,7 +215,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "entry_kind": data.get("entry_kind") or ("LADDER" if level_terms else None),
         **({"entry_high": data["entry_high"]} if data.get("entry_high") is not None else {}),
         "entry_note": data.get("entry_note"),  # range/ladder note, shown like the historical path
-        "notes": None,
+        "notes": (str(data["notes"]).strip() or None) if isinstance(data.get("notes"), str) else None,
         "order_type": None,                    # the typed preview installs source-proven order types below
         "awaiting_field": None,
     }
@@ -556,8 +556,10 @@ def _fmt_targets(targets: List[Dict[str, Any]]) -> str:
         return "—"
     parts = []
     for t in targets:
-        pct = t.get("close_percent") or 0
-        tag = f" ({_fmt(Decimal(str(pct)))}%)" if pct else ""
+        pct = _canonical_share(t.get("close_percent"))
+        # A written 0 is a stated share and shows as 0%; only an absent
+        # share (None/"") carries no tag.
+        tag = f" ({_fmt(pct)}%)" if isinstance(pct, Decimal) else ""
         parts.append("\u2066" + _fmt(t.get("price")) + tag + "\u2069")
     return "، ".join(parts)
 
@@ -1021,7 +1023,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("إكمال الحصص يدوياً", callback_data=f"txtrec:sh:manual:{pid}")],
         ]
     proceed = "✅ اعتماد واختيار القنوات"
-    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
+    # No approve button before the shares choice is complete: a press
+    # queued before the choice must never approve after it.
+    shares_incomplete = (shares_unstated(preview) or (preview.get("shares_choice") == "manual"
+                                                      and not manual_shares_complete(preview))) \
+        and not shares_choice_satisfied(preview)
+    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
+        if not shares_incomplete and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
     return InlineKeyboardMarkup(edit_rows + share_rows + actions + [[cancel_btn]])
 
 
@@ -1104,6 +1112,26 @@ async def _resolve_market_entry(raw_text: str, message_date, asset: Optional[str
         return None
 
 
+_EXPLICIT_NOTES_RE = re.compile(
+    r"^\s*(?:notes?|ملاحظات|الملاحظات|ملاحظة|الملاحظة)\s*[:：]\s*(.+?)\s*$",
+    re.IGNORECASE | re.MULTILINE)
+
+
+def _explicit_notes_line(raw_text: str) -> Optional[str]:
+    """The author's own labeled Notes line, verbatim (item 15).
+
+    The AI reading schema carries no notes field, so an explicit
+    ``Notes: ...`` line the analyst typed was dropped before the preview
+    while /editor saved it. Copying the labeled line exactly as written
+    is not interpretation — no market/order/number is read here, the AI
+    reading stays the record for every interpreted field — and the
+    analyst reviews/edits the notes on the preview before approval,
+    exactly like the editor path. Unlabeled prose is never harvested."""
+    found = [m.group(1).strip() for m in _EXPLICIT_NOTES_RE.finditer(raw_text or "")]
+    found = [line for line in found if line]
+    return "\n".join(found) or None
+
+
 async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optional[int], message_date) -> Optional[Dict[str, Any]]:
     """Read + build the preview state. None => not previewable (caller delegates to the
     historical path's honest states)."""
@@ -1148,6 +1176,8 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     if data.get("stop_close") and stated_close and stated_close["price"] == data.get("stop_loss"):
         data["stop_direction"] = stated_close["direction"]
     preview = new_preview_state(raw_text, data, message_id, message_date)
+    if not preview.get("notes"):
+        preview["notes"] = _explicit_notes_line(raw_text)
     if preview.get("entry") in (None, "") and preview.get("entry_terms"):
         # Scalar projection of a structured plan is its first written leg;
         # the terms themselves stay authoritative and unflattened.
@@ -1335,6 +1365,11 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
+        # Every shares transition retires previously issued buttons
+        # (including any queued txtrec:ok) by rotating the pid; manual
+        # completion rotates again in save_preview_values.
+        _unregister_pid(pid)
+        preview["pid"] = uuid.uuid4().hex[:12]
         await query.answer("سُجّل اختيار الحصص.")
         if parts[2] == "manual":
             await _open_values_prompt(update, context, db_user, preview)

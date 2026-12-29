@@ -53,10 +53,18 @@ def _data(kb):
 
 
 def test_image_draft_keyboard_has_edit_buttons_and_no_historical():
-    img = tsh.preview_keyboard(build([L("1", "target")]))
-    d = _data(img)
-    assert any(":ed:values:" in x for x in d) and any(":ok:" in x for x in d) and any(":no:" in x for x in d)
+    # A single target with no stated share: the shares choice comes first
+    # (item 10 contract, same as /log and /newrec) — no approve button
+    # exists before the choice, so a queued press can never approve after it.
+    preview = build([L("1", "target")])
+    d = _data(tsh.preview_keyboard(preview))
+    assert any(":ed:values:" in x for x in d) and any(":no:" in x for x in d)
+    assert any(":sh:as_written:" in x for x in d)
+    assert not any(":ok:" in x for x in d)
     assert not any(":hist:" in x for x in d)
+    preview["shares_choice"] = "as_written"
+    d = _data(tsh.preview_keyboard(preview))
+    assert any(":ok:" in x for x in d) and not any(":hist:" in x for x in d)
     typed = tsh.preview_keyboard(tsh.new_preview_state("t", {"asset": "BTCUSDT"}, 1, None))
     assert not any(":hist:" in x or ":rr:" in x for x in _data(typed))
 
