@@ -24,7 +24,11 @@ from telegram.ext import (
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user, require_analyst_user
-from .handler_flow import consumes_update, dispatch_main_menu_nav
+from .handler_flow import (
+    consumes_update,
+    dispatch_main_menu_nav,
+    end_other_nav_dialogues,
+)
 from .keyboards import MAIN_MENU_NAV_TEXTS
 from capitalguard.infrastructure.db.repository import ChannelRepository
 
@@ -401,13 +405,14 @@ async def nav_exit_linking(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     intake, would link that channel with no confirmation. Same cleanup as
     explicit cancel, without the cancellation reply; the callback-only
     unlink state is untouched (its later button press is the confirmation).
-    A staging session armed at the same time ends too: group 0 runs this
-    handler alone, so staging never sees the press.
+    Linking is registered first in group 0, so this handler takes the
+    press alone: every other named dialogue armed at the same time
+    (staging, creation, log, partial/user-trade close) ends too instead
+    of staying armed behind the navigation.
     """
     clean_linking_state(context)
-    from .historical_forwarding_handler import end_staging_conversation
-
-    end_staging_conversation(update, context)
+    end_other_nav_dialogues(
+        update, context, exclude="channel_linking_conversation")
     await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END
 
