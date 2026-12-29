@@ -215,3 +215,21 @@ def test_force_resync_from_reports_only_accepted_cycles():
     client._last_agg_id = {'ETHUSDT': 50}
     client._start_resync = lambda symbol: False
     assert client.force_resync_from('ETHUSDT', 10) is False
+
+
+def test_held_recovery_budget_rearms_after_cooldown(monkeypatch):
+    import capitalguard.application.services.native_stage_b_recovery as recovery
+
+    registry, owner = _held_registry()
+    owner._points[10] = object()
+    clock = [1000.0]
+    monkeypatch.setattr(recovery.time, 'monotonic', lambda: clock[0])
+    for _ in range(3):
+        registry.note_recovery_accepted('Futures', 'ETHUSDT', None, 10,
+                                        'PLAN_INDIVIDUAL_SEQUENCE_GAP')
+    assert registry.held_recovery_requests() == []
+    clock[0] += registry.RECOVERY_REARM_SECONDS - 1
+    assert registry.held_recovery_requests() == []
+    clock[0] += 1
+    # Transient REST failure no longer strands the plan forever.
+    assert len(registry.held_recovery_requests()) == 1

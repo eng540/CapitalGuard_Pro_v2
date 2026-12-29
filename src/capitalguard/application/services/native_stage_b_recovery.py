@@ -5,6 +5,7 @@ and the choice of aggregate versus individual evidence are external to this
 module. A contiguous result alone does not authorize a lifecycle effect.
 """
 from dataclasses import dataclass
+import time
 from datetime import datetime, timezone
 from decimal import Decimal
 
@@ -532,6 +533,7 @@ class BoundedLivePlanEvidence:
 class LivePlanEvidenceRegistry:
     """Bound the existing stream intake by active, committed PLAN scopes, not operator symbols."""
     MAX_SCOPES = 4
+    RECOVERY_REARM_SECONDS = 300.0
     MAX_PER_SCOPE = BoundedLivePlanEvidence.MAX_PLAN_BINDINGS
 
     def __init__(self):
@@ -604,12 +606,20 @@ class LivePlanEvidenceRegistry:
                 self._recovery_attempts.pop((market, symbol, step), None)
                 continue
             signature = (owner.retained_tail_seq, owner.held_reason)
-            prior_signature, attempts = self._recovery_attempts.get(
-                (market, symbol, step), (None, 0))
+            prior_signature, attempts, last_at = self._recovery_attempts.get(
+                (market, symbol, step), (None, 0, 0.0))
             if prior_signature != signature:
                 attempts = 0
             if attempts >= 3:
-                continue  # bounded: permanent omission stays held, honestly
+                # Transient REST/feed failures must not strand a plan
+                # forever: the hold stays honest meanwhile, and a fresh
+                # bounded budget re-arms after a cooldown (mirroring the
+                # transport backfill budget), so a recovered feed can
+                # still prove the ordered prefix and activate the plan.
+                if time.monotonic() - last_at < self.RECOVERY_REARM_SECONDS:
+                    continue
+                attempts = 0
+                self._recovery_attempts[(market, symbol, step)] = (signature, 0, last_at)
             requests.append((market, symbol, owner.retained_tail_seq,
                              step, owner.held_reason))
         return requests
@@ -623,11 +633,12 @@ class LivePlanEvidenceRegistry:
                 or owner.retained_tail_seq != tail:
             return
         signature = (tail, held_reason)
-        prior_signature, attempts = self._recovery_attempts.get(
-            (market, symbol, step), (None, 0))
+        prior_signature, attempts, _last_at = self._recovery_attempts.get(
+            (market, symbol, step), (None, 0, 0.0))
         if prior_signature != signature:
             attempts = 0
-        self._recovery_attempts[(market, symbol, step)] = (signature, attempts + 1)
+        self._recovery_attempts[(market, symbol, step)] = (
+            signature, attempts + 1, time.monotonic())
 
     def for_item(self, item_id):
         return self._owners.get(self._scope_by_id.get(item_id))
