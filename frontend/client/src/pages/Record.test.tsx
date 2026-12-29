@@ -4,13 +4,14 @@ import { afterEach, beforeEach, expect, it, vi } from "vitest";
 import { Route, Router } from "wouter";
 import { memoryLocation } from "wouter/memory-location";
 import Record from "./Record";
+import { TelegramLaunchGate, type LaunchGate } from "@/components/TmaBridge";
 
 // Outputs E layered record: UI layer check mirrors the read response;
 // only available layers are offered, body renders only on a match.
 let state: Record<string, unknown>;
-const useQuery = vi.fn((_input: unknown) => state);
+const useQuery = vi.fn((_input: unknown, _options?: unknown) => state);
 vi.mock("@/lib/trpc", () => ({ trpc: { capitalguard: {
-  recommendationRecord: { useQuery: (input: unknown) => useQuery(input) },
+  recommendationRecord: { useQuery: (input: unknown, options?: unknown) => useQuery(input, options) },
 } } }));
 
 const follower = {
@@ -33,10 +34,14 @@ const follower = {
   },
 };
 
-function page() {
+const verifiedGate: LaunchGate = { state: "verified", actor: "telegram:101" };
+function gated(node: React.ReactNode, gate: LaunchGate = verifiedGate) {
+  return <TelegramLaunchGate.Provider value={gate}>{node}</TelegramLaunchGate.Provider>;
+}
+function page(gate: LaunchGate = verifiedGate) {
   const memory = memoryLocation({ path: "/record/REC-ONE" });
-  return render(<Router hook={memory.hook} searchHook={memory.searchHook}>
-    <Route path="/record/:ref"><Record/></Route></Router>);
+  return render(gated(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>, gate));
 }
 
 beforeEach(() => { vi.stubGlobal("React", React); state = {}; useQuery.mockReset(); useQuery.mockImplementation(() => state); });
@@ -70,8 +75,8 @@ it("refusal is one neutral Arabic answer with a way back, never distinguishing e
   fireEvent.click(screen.getByRole("button", { name: "صفقتي" }));
   expect(useQuery.mock.calls.at(-1)?.[0]).toEqual({ ref: "REC-ONE", layer: "trader" });
   state = { isError: true, error: { message: "upstream distinguishing text", data: { code: "NOT_FOUND" } } };
-  view.rerender(<Router hook={memoryLocation({ path: "/record/REC-ONE" }).hook}>
-    <Route path="/record/:ref"><Record/></Route></Router>);
+  view.rerender(gated(<Router hook={memoryLocation({ path: "/record/REC-ONE" }).hook}>
+    <Route path="/record/:ref"><Record/></Route></Router>));
   expect(screen.getByRole("alert").textContent).toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
   expect(screen.getByRole("alert").textContent).not.toContain("upstream");
 });
@@ -89,8 +94,8 @@ it("honours an explicit trader layer in the link", () => {
   useQuery.mockImplementation((input: unknown) =>
     (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
   const memory = memoryLocation({ path: "/record/REC-ONE?layer=trader" });
-  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
-    <Route path="/record/:ref"><Record/></Route></Router>);
+  render(gated(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>));
   expect(useQuery.mock.calls[0]?.[0]).toEqual({ ref: "REC-ONE", layer: "trader" });
   expect(screen.getByText("ETHUSDT")).toBeTruthy();
   expect(screen.getByRole("button", { name: "صفقتي" })).toBeTruthy();
@@ -112,8 +117,8 @@ it("explicit wrong layer stays one neutral refusal with a way back", () => {
   useQuery.mockImplementation((input: unknown) =>
     (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
   const memory = memoryLocation({ path: "/record/REC-ONE?layer=admin" });
-  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
-    <Route path="/record/:ref"><Record/></Route></Router>);
+  render(gated(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>));
   expect(screen.getByRole("alert").textContent)
     .toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
   expect(screen.getByRole("alert").textContent).not.toContain("upstream");
@@ -125,11 +130,40 @@ it("explicit invalid layer is the same neutral refusal, no probing", () => {
   useQuery.mockImplementation((input: unknown) =>
     (input as { layer: string }).layer === "trader" ? { data: trader } : neutralRefusal);
   const memory = memoryLocation({ path: "/record/REC-ONE?layer=owner" });
-  render(<Router hook={memory.hook} searchHook={memory.searchHook}>
-    <Route path="/record/:ref"><Record/></Route></Router>);
+  render(gated(<Router hook={memory.hook} searchHook={memory.searchHook}>
+    <Route path="/record/:ref"><Record/></Route></Router>));
   expect(screen.getByRole("alert").textContent)
     .toContain("غير متاح لهذا الحساب أو رابطه غير صحيح");
   expect(screen.queryByText("ETHUSDT")).toBeNull();
   fireEvent.click(screen.getByRole("button", { name: "افتح سجل التوصية" }));
   expect(screen.getByText("ETHUSDT")).toBeTruthy();
+});
+
+it("never fires the protected record read before Telegram verification", () => {
+  state = { data: follower };
+  page({ state: "checking", stage: "verification" });
+  expect(screen.getByRole("status").textContent).toContain("جارٍ التحقق من جلسة Telegram");
+  expect(screen.queryByText("ETHUSDT")).toBeNull();
+  for (const call of useQuery.mock.calls) {
+    expect((call[1] as { enabled?: boolean }).enabled).toBe(false);
+  }
+});
+
+it("missing launch names the way in and keeps the read disabled", () => {
+  state = { data: follower };
+  const recheck = vi.fn();
+  page({ state: "missing", recheck });
+  expect(screen.getByRole("alert").textContent).toContain("حسابك الموثق في تيليجرام");
+  fireEvent.click(screen.getByRole("button", { name: "تحقق من الإطلاق مجدداً" }));
+  expect(recheck).toHaveBeenCalledTimes(1);
+  for (const call of useQuery.mock.calls) {
+    expect((call[1] as { enabled?: boolean }).enabled).toBe(false);
+  }
+});
+
+it("verified gate enables the record read", () => {
+  state = { data: follower };
+  page();
+  expect(screen.getByText("ETHUSDT")).toBeTruthy();
+  expect((useQuery.mock.calls.at(-1)?.[1] as { enabled?: boolean }).enabled).toBe(true);
 });

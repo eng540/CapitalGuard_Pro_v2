@@ -4,6 +4,7 @@ import { trpc } from "@/lib/trpc";
 import { Button } from "@/components/ui/button";
 import { adenTime, facePrice, ADEN_TIME_LABEL_AR, telegramBotUrl } from "@/lib/face";
 import type { RecordLayer } from "../../../server/core-adapter";
+import { useTelegramLaunchGate } from "@/components/TmaBridge";
 
 const card = "min-w-0 rounded-2xl border border-white/10 bg-card/75 p-4";
 const muted = "text-xs leading-relaxed text-slate-300";
@@ -66,9 +67,15 @@ export default function Record() {
   const [invalidDismissed, setInvalidDismissed] = useState(false);
   const invalidLayer = requested !== null && explicitLayer === null && !invalidDismissed;
   const [autoIndex, setAutoIndex] = useState(0);
+  // The record read is a protected procedure: firing it before the
+  // Telegram launch exchange proves the session earns a 401 and leaves
+  // the header alone on screen. Wait for the verified gate (as every
+  // workspace route does); enabling then fetches automatically.
+  const launch = useTelegramLaunchGate();
+  const verified = launch.state === "verified";
   const query = trpc.capitalguard.recommendationRecord.useQuery(
     { ref, layer }, { retry: false, refetchOnWindowFocus: true,
-      enabled: !invalidLayer });
+      enabled: verified && !invalidLayer });
   const nextAutoLayer = !explicit && query.isError
     && query.error.data?.code === "NOT_FOUND"
     && layer === AUTO_LAYERS[autoIndex]
@@ -96,7 +103,15 @@ export default function Record() {
     <h1 className="mt-2 text-2xl font-semibold">سجل التوصية</h1>
     <p className={`mt-1 ${muted}`}>{ADEN_TIME_LABEL_AR}</p>
 
-    {!invalidLayer && (query.isLoading || nextAutoLayer) ? <p role="status" className={`mt-4 ${muted}`}>جارٍ قراءة سجل التوصية…</p>
+    {!verified ? <section className={`${card} mt-4`} role={launch.state === "failed" || launch.state === "missing" ? "alert" : "status"}>
+        <p className="text-sm">{launch.state === "checking"
+          ? "جارٍ التحقق من جلسة Telegram قبل قراءة السجل…"
+          : "افتح سجل التوصية من حسابك الموثق في تيليجرام: أعد فتح التطبيق من زر CapitalGuard داخل محادثتك الخاصة مع البوت، ثم افتح رابط السجل."}</p>
+        {launch.state === "missing" && launch.recheck
+          ? <div className="mt-3"><Button type="button" variant="outline" onClick={launch.recheck}>تحقق من الإطلاق مجدداً</Button></div>
+          : null}
+      </section>
+    : !invalidLayer && (query.isLoading || nextAutoLayer) ? <p role="status" className={`mt-4 ${muted}`}>جارٍ قراءة سجل التوصية…</p>
     : invalidLayer || query.isError ? <section className={`${card} mt-4`} role="alert">
         <p className="text-sm">{!invalidLayer && query.error?.data?.code === "SERVICE_UNAVAILABLE" ? "تعذرت قراءة سجل التوصية الآن. أعد المحاولة بعد قليل." : "هذا السجل غير متاح لهذا الحساب أو رابطه غير صحيح. افتحه من حسابك الموثق في تيليجرام، أو من زر «سجل التوصية» في قناته إن كنت عضواً فيها."}</p>
         <div className="mt-3 flex flex-wrap gap-2">
