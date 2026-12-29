@@ -150,3 +150,101 @@ async def test_review_card_replaces_picker_card_in_place(db_session, monkeypatch
     query.edit_message_text.assert_awaited_once()
     message.reply_html.assert_not_awaited()
     assert draft["token"] != "picker-token"
+
+
+# ---------- reviewer HOLD on e820d51: stale confirm + written zero ----------
+
+def _log_buttons(markup):
+    return [b.callback_data for row in markup.inline_keyboard for b in row]
+
+
+def test_log_no_confirm_button_before_shares_choice():
+    parsed = lh._parse_log_text("BTCUSDT LONG 90000 89000 91000 92000")
+    buttons = _log_buttons(lh._review_markup("tok123456789", parsed))
+    assert not any(":confirm:" in b for b in buttons)
+    assert any("shares_as_written" in b for b in buttons)
+    parsed["shares_choice"] = "as_written"
+    buttons = _log_buttons(lh._review_markup("tok123456789", parsed))
+    assert any(":confirm:" in b for b in buttons)
+
+
+def test_log_written_zero_is_stated_not_unstated():
+    parsed = lh._parse_log_text("BTCUSDT LONG 90000 89000 91000@0 92000")
+    assert [t["close_percent"] for t in parsed["targets"]] == [0.0, None]
+    assert lh._shares_unstated(parsed) is False
+    text = lh._review_text(parsed)
+    assert "91000 (0%)" in text
+    assert "الصفر المكتوب حصة مذكورة" in text
+    buttons = _log_buttons(lh._review_markup("tok123456789", parsed))
+    assert not any("shares_" in b for b in buttons)
+    assert any(":confirm:" in b for b in buttons)
+
+
+def test_log_old_confirm_after_choice_creates_nothing_and_keeps_draft():
+    handler = lh.log_confirmation_handler.__wrapped__.__wrapped__
+    parsed = lh._parse_log_text("BTCUSDT LONG 90000 89000 91000 92000")
+    draft = {"raw_text": "x", "trade_data": parsed, "token": "oldtoken1234"}
+    ctx = SimpleNamespace(user_data={lh.LOG_DRAFT_KEY: draft})
+
+    def upd(data):
+        q = SimpleNamespace(data=data, answer=AsyncMock(), edit_message_text=AsyncMock())
+        return SimpleNamespace(callback_query=q), q
+
+    # Choice transition rotates the token.
+    update, q = upd("log:shares_as_written:oldtoken1234"[:len("log:shares_as_written:") + 12])
+    state = asyncio.run(handler(update, ctx, db_session=None,
+                                db_user=SimpleNamespace(telegram_user_id=1)))
+    assert state == lh.LOG_AWAIT_CONFIRM
+    assert draft["token"][:12] != "oldtoken1234"
+    # A queued confirm carrying the pre-choice token is rejected in
+    # Arabic, creates nothing, and the live draft survives.
+    update, q = upd("log:confirm:oldtoken1234")
+    state = asyncio.run(handler(update, ctx, db_session=None,
+                                db_user=SimpleNamespace(telegram_user_id=1)))
+    assert state == lh.LOG_AWAIT_CONFIRM
+    assert ctx.user_data[lh.LOG_DRAFT_KEY] is draft
+    q.answer.assert_awaited_once()
+    assert "قديم" in q.answer.await_args.args[0]
+    q.edit_message_text.assert_not_awaited()
+
+
+def test_txtrec_no_approve_before_shares_choice_and_zero_shown():
+    preview = {"pid": "p1", "asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+               "order_type": "LIMIT", "entry": "90000", "stop_loss": "89000",
+               "raw_text": "BTCUSDT LONG 90000 89000 91000 92000",
+               "targets": [{"price": "91000", "close_percent": None},
+                           {"price": "92000", "close_percent": None}]}
+    callbacks = [b.callback_data for row in tsh.preview_keyboard(preview).inline_keyboard
+                 for b in row if b.callback_data]
+    assert any(c.startswith("txtrec:sh:") for c in callbacks)
+    assert not any(c.startswith("txtrec:ok:") for c in callbacks)
+    preview["shares_choice"] = "as_written"
+    callbacks = [b.callback_data for row in tsh.preview_keyboard(preview).inline_keyboard
+                 for b in row if b.callback_data]
+    assert any(c.startswith("txtrec:ok:") for c in callbacks)
+    # Written zero renders as 0%, absent share carries no tag.
+    assert "(0%)" in tsh._fmt_targets([{"price": "91000", "close_percent": 0}])
+    assert "%" not in tsh._fmt_targets([{"price": "91000", "close_percent": None}])
+
+
+def test_txtrec_shares_choice_rotates_pid_retiring_old_ok():
+    preview = tsh.new_preview_state(
+        "BTCUSDT LONG 90000 89000 91000 92000",
+        {"asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+         "order_type": "LIMIT", "entry": Decimal("90000"),
+         "stop_loss": Decimal("89000"),
+         "targets": [{"price": Decimal("91000"), "close_percent": None},
+                     {"price": Decimal("92000"), "close_percent": None}]},
+        1, None)
+    old_pid = preview["pid"]
+    ctx = SimpleNamespace(user_data={tsh.PREVIEW_KEY: preview})
+    q = SimpleNamespace(data=f"txtrec:sh:as_written:{old_pid}", answer=AsyncMock(),
+                        edit_message_text=AsyncMock(),
+                        from_user=SimpleNamespace(id=1),
+                        message=SimpleNamespace(chat_id=1, message_id=2))
+    asyncio.run(tsh.text_signal_callback(
+        SimpleNamespace(callback_query=q), ctx))
+    assert preview["pid"] != old_pid
+    assert preview["shares_choice"] == "as_written"
+    # The pre-choice approve token no longer matches the live preview.
+    assert not tsh.pid_matches(preview, old_pid)

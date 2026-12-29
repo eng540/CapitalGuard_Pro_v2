@@ -556,8 +556,10 @@ def _fmt_targets(targets: List[Dict[str, Any]]) -> str:
         return "—"
     parts = []
     for t in targets:
-        pct = t.get("close_percent") or 0
-        tag = f" ({_fmt(Decimal(str(pct)))}%)" if pct else ""
+        pct = _canonical_share(t.get("close_percent"))
+        # A written 0 is a stated share and shows as 0%; only an absent
+        # share (None/"") carries no tag.
+        tag = f" ({_fmt(pct)}%)" if isinstance(pct, Decimal) else ""
         parts.append("\u2066" + _fmt(t.get("price")) + tag + "\u2069")
     return "، ".join(parts)
 
@@ -1021,7 +1023,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("إكمال الحصص يدوياً", callback_data=f"txtrec:sh:manual:{pid}")],
         ]
     proceed = "✅ اعتماد واختيار القنوات"
-    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] if not _plan_needs_review(preview) or _plan_source_configured(preview) else []
+    # No approve button before the shares choice is complete: a press
+    # queued before the choice must never approve after it.
+    shares_incomplete = (shares_unstated(preview) or (preview.get("shares_choice") == "manual"
+                                                      and not manual_shares_complete(preview))) \
+        and not shares_choice_satisfied(preview)
+    actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
+        if not shares_incomplete and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
     return InlineKeyboardMarkup(edit_rows + share_rows + actions + [[cancel_btn]])
 
 
@@ -1357,6 +1365,11 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
+        # Every shares transition retires previously issued buttons
+        # (including any queued txtrec:ok) by rotating the pid; manual
+        # completion rotates again in save_preview_values.
+        _unregister_pid(pid)
+        preview["pid"] = uuid.uuid4().hex[:12]
         await query.answer("سُجّل اختيار الحصص.")
         if parts[2] == "manual":
             await _open_values_prompt(update, context, db_user, preview)

@@ -71,17 +71,22 @@ def _parse_log_text(raw_text: str) -> Optional[Dict[str, Any]]:
 
 
 def _shares_unstated(trade_data: Dict[str, Any]) -> bool:
+    # A written 0 is a stated share (91000@0), never absence: only a
+    # target with no share written at all (None) is unstated.
     targets = trade_data.get("targets") or []
     return bool(targets) and all(
-        not isinstance(t, dict) or t.get("close_percent") in (None, 0, 0.0)
+        isinstance(t, dict) and t.get("close_percent") is None
         for t in targets)
 
 
 def _review_markup(token: str, trade_data: Optional[Dict[str, Any]] = None) -> InlineKeyboardMarkup:
     short_token = token[:LOG_TOKEN_LENGTH]
     rows = []
-    if trade_data is not None and _shares_unstated(trade_data) \
-            and trade_data.get("shares_choice") not in LOG_SHARES_CHOICES:
+    # No confirm button before the shares choice is complete: a press
+    # queued before the choice must never confirm after it.
+    needs_choice = trade_data is not None and _shares_unstated(trade_data) \
+        and trade_data.get("shares_choice") not in ("as_written", "equal_separate")
+    if needs_choice and trade_data.get("shares_choice") not in LOG_SHARES_CHOICES:
         rows.append([
             InlineKeyboardButton("كما كُتبت — بقية معلنة",
                                  callback_data=CallbackBuilder.create("log", "shares_as_written", short_token)),
@@ -92,16 +97,18 @@ def _review_markup(token: str, trade_data: Optional[Dict[str, Any]] = None) -> I
             InlineKeyboardButton("إكمال الحصص يدوياً",
                                  callback_data=CallbackBuilder.create("log", "shares_manual", short_token)),
         ])
-    rows.append([
-        InlineKeyboardButton(
-            "✅ تسجيل في المتابعة",
-            callback_data=CallbackBuilder.create("log", "confirm", short_token),
-        ),
-        InlineKeyboardButton(
-            "❌ إلغاء",
-            callback_data=CallbackBuilder.create("log", "cancel", short_token),
-        ),
-    ])
+    cancel = InlineKeyboardButton(
+        "❌ إلغاء", callback_data=CallbackBuilder.create("log", "cancel", short_token))
+    if needs_choice:
+        rows.append([cancel])
+    else:
+        rows.append([
+            InlineKeyboardButton(
+                "✅ تسجيل في المتابعة",
+                callback_data=CallbackBuilder.create("log", "confirm", short_token),
+            ),
+            cancel,
+        ])
     return InlineKeyboardMarkup(rows)
 
 
@@ -111,7 +118,7 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
     def _target_label(target: Dict[str, Any]) -> str:
         share = target.get("close_percent")
         price = html.escape(str(target.get("price")))
-        if share in (None, 0, 0.0):
+        if share is None:
             return f"{price} (حصة غير مذكورة)"
         return f"{price} ({share:g}%)"
 
@@ -128,6 +135,9 @@ def _review_text(trade_data: Dict[str, Any]) -> str:
         else:
             shares_line = ("حصص الأهداف غير مذكورة: اختر صراحة من أزرار الحصص أسفل المراجعة. "
                            "لن تُستبدل بـ0% و100% قبل اختيارك.\n")
+    if not shares_line and any(isinstance(t, dict) and t.get("close_percent") == 0
+                               for t in targets):
+        shares_line = "حصص الأهداف كما كُتبت، والصفر المكتوب حصة مذكورة لا غياب؛ البقية معلنة.\n"
     notes = str(trade_data.get("notes") or "").strip()
     notes_line = f"الملاحظات: {html.escape(notes)}\n" if notes else ""
     side_raw = str(trade_data.get('side', '')).upper()
@@ -243,25 +253,33 @@ async def log_confirmation_handler(
     **kwargs,
 ) -> int:
     query = update.callback_query
-    await query.answer()
     draft = context.user_data.get(LOG_DRAFT_KEY)
     callback = CallbackBuilder.parse(query.data)
     params = callback.get("params", [])
     token = params[0] if params else ""
-    if not draft or token != draft["token"][:LOG_TOKEN_LENGTH]:
+    if not draft:
+        await query.answer()
         await query.edit_message_text("❌ انتهت صلاحية جلسة /log. أعد المحاولة.")
-        _clear_log_state(context)
         return ConversationHandler.END
+    if token != draft["token"][:LOG_TOKEN_LENGTH]:
+        # Stale button from before a transition: reject it in Arabic,
+        # create nothing, and keep the live draft for its current card.
+        await query.answer("⚠️ هذا الزر قديم ولم يعد صالحاً. استخدم البطاقة الحالية.",
+                           show_alert=True)
+        return LOG_AWAIT_CONFIRM
+    await query.answer()
 
     action = callback.get("action")
     if action in ("shares_as_written", "shares_equal_separate"):
         draft["trade_data"]["shares_choice"] = action.removeprefix("shares_")
+        draft["token"] = str(uuid.uuid4())  # every transition retires old buttons
         await query.edit_message_text(
             _review_text(draft["trade_data"]), parse_mode=ParseMode.HTML,
             reply_markup=_review_markup(draft["token"], draft["trade_data"]))
         return LOG_AWAIT_CONFIRM
     if action == "shares_manual":
         draft["trade_data"]["shares_choice"] = "manual"
+        draft["token"] = str(uuid.uuid4())
         count = len(draft["trade_data"].get("targets") or [])
         await query.edit_message_text(
             f"✍️ أرسل حصة كل هدف ({count}) مفصولة بمسافة، مثل: <code>"
@@ -348,6 +366,7 @@ async def log_shares_handler(update: Update, context: ContextTypes.DEFAULT_TYPE)
     for target, share in zip(targets, shares):
         target["close_percent"] = share
     draft["trade_data"]["shares_choice"] = "manual"
+    draft["token"] = str(uuid.uuid4())  # manual completion retires old buttons
     return await _show_log_review(update, context)
 
 
