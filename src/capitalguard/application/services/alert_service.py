@@ -1942,7 +1942,20 @@ class AlertService:
         engine ratchet and dispatch the raised stop before the
         adverse leg is judged -- the trigger evaluator itself is
         untouched. A start already evaluated as the previous leg's
-        close is not repeated."""
+        close is not repeated.
+
+        The trailing split candidate is computed PER LEG from that
+        leg's own favourable extreme, in sequence -- never from the
+        whole window's high/low (reviewer HOLD 2026-12-29, cause 3,
+        fourth round): LONG entry 100, stop 90, distance 10, path
+        120 -> 100 -> 130 -> 110. The first leg's 120 peak raises
+        the stop to 110 and its descent must split there; the
+        window candidate 130 - 10 = 120 split nothing on that leg,
+        so it closed at its 100 far close instead of 110. A later
+        higher peak belongs to its own leg only. The extreme is
+        the RUNNING one up to the current leg, so a later lower
+        peak never lowers the candidate below the stop an earlier
+        higher peak already ratcheted to."""
         legs = payload.get("legs")
         if not isinstance(legs, (list, tuple)) or len(legs) < 1:
             return None
@@ -1958,6 +1971,7 @@ class AlertService:
         levels = set()
         needed = False
         armed_sides = set()
+        trailing_specs = []  # (side, value, is_percentage), per leg below
         for t in triggers:
             mode = str(t.get("profit_stop_mode") or "NONE").upper()
             if t.get("profit_stop_active") or mode != "NONE":
@@ -1968,14 +1982,16 @@ class AlertService:
             if mode == "FIXED" and t.get("profit_stop_active"):
                 raw_levels.append(t.get("profit_stop_price"))
             if mode == "TRAILING" and t.get("profit_stop_active"):
-                # The stop this window's favourable extreme ratchets
-                # to, as a split level only -- the strategy engine
-                # remains the authority that actually moves the stop
-                # (point segment above), and the evaluator judges
-                # against the stop in the index. Splitting the
-                # adverse leg there makes the segment that crosses
-                # the raised stop END at it, so the paper fill is
-                # the raised stop, not the leg's far close.
+                # Record the trailing spec only; the split candidate
+                # is derived per leg below from that leg's own
+                # favourable extreme (see docstring). The strategy
+                # engine remains the authority that actually moves
+                # the stop (point segment above), and the evaluator
+                # judges against the stop in the index. Splitting
+                # the adverse leg at its own candidate makes the
+                # segment that crosses the raised stop END at it, so
+                # the paper fill is the raised stop, not the leg's
+                # far close.
                 try:
                     value = Decimal(str(
                         t.get("profit_stop_trailing_value")))
@@ -1983,16 +1999,9 @@ class AlertService:
                     is_percentage = unit == "percentage" or (
                         unit in (None, "legacy_guess")
                         and value <= Decimal("10"))
-                    if str(t.get("side") or "LONG").upper() == "SHORT":
-                        distance = (low * value / Decimal("100")
-                                    if is_percentage else value)
-                        candidate = low + distance
-                    else:
-                        distance = (high * value / Decimal("100")
-                                    if is_percentage else value)
-                        candidate = high - distance
-                    if candidate > 0:
-                        levels.add(candidate)
+                    trailing_specs.append((
+                        str(t.get("side") or "LONG").upper(),
+                        value, is_percentage))
                 except Exception:
                     pass
             raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
@@ -2007,12 +2016,47 @@ class AlertService:
             return None
         expanded = []
         prev_close = None
+        running_peak = None    # highest leg high up to current leg
+        running_trough = None  # lowest leg low up to current leg
         for leg in legs:
             leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
             lo, hi, close = (Decimal(str(leg_low)), Decimal(str(leg_high)),
                              Decimal(str(leg_close)))
             descending = close <= lo
-            inside = sorted(level for level in levels if lo < level < hi)
+            # Sequential extremes: a descending leg starts at its
+            # high and an ascending leg at its low, so folding this
+            # leg in now never lets a LATER leg's extreme reach
+            # back into this leg's candidate.
+            running_peak = hi if running_peak is None \
+                else max(running_peak, hi)
+            running_trough = lo if running_trough is None \
+                else min(running_trough, lo)
+            leg_levels = set(levels)
+            if hi > lo:
+                # This leg's trailing candidate, from the running
+                # favourable extreme up to this leg: a LONG descent
+                # splits at peak - distance, a SHORT ascent at
+                # trough + distance (percentage distance off that
+                # same extreme). Favourable legs need no candidate:
+                # the ratchet there is judged by the point segment
+                # of the adverse leg that follows, or a later tick.
+                for side, value, is_percentage in trailing_specs:
+                    if side == "SHORT" and not descending:
+                        distance = (running_trough * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_trough + distance
+                    elif side != "SHORT" and descending:
+                        distance = (running_peak * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_peak - distance
+                    else:
+                        continue
+                    if candidate > 0:
+                        leg_levels.add(candidate)
+            inside = sorted(level for level in leg_levels
+                            if lo < level < hi)
             if not inside or hi == lo:
                 segments = [(leg_low, leg_high, leg_close)]
             elif descending:
@@ -2036,7 +2080,7 @@ class AlertService:
                 adverse_after_extreme = (
                     (descending and "LONG" in armed_sides)
                     or (not descending and "SHORT" in armed_sides))
-                if (start in levels or adverse_after_extreme) \
+                if (start in leg_levels or adverse_after_extreme) \
                         and start != prev_close:
                     segments = [(start, start, start)] + segments
             prev_close = close

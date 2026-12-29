@@ -759,6 +759,68 @@ async def test_trailing_stop_ratchets_at_leg_peak_before_descent(registry):
     assert not any(t.startswith("TP") for t, _r in events), events
 
 
+async def test_trailing_candidate_is_per_leg_not_window_extreme(registry):
+    """Reviewer example, fourth round, end to end: LONG entry 100,
+    stop 90, trailing distance 10, path 120 -> 100 -> 130 -> 110.
+    The FIRST leg's 120 peak raises the stop to 110 and its descent
+    closes there; the later, higher 130 peak must not move the first
+    leg's split level to 120 (130 - 10), which closed the first leg
+    at its 100 far close. Exactly one SL close, at 110. Mirror
+    SHORT: entry 100, stop 110, distance 10, path 80 -> 100 -> 70
+    -> 90; the first trough 80 lowers the stop to 90 and the ascent
+    closes there, not at 100 via the later 70 trough's candidate."""
+    from decimal import Decimal
+
+    path = await _collapsed_window_payload([120.0, 100.0, 130.0, 110.0])
+    assert len(path["legs"]) == 3, path["legs"]
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, path, entry="100", stop="90",
+        targets=[{"price": "140", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("110"), events
+    assert sum(1 for _t, reason in events if reason == "SL_HIT") == 1, events
+    assert not any(t.startswith("TP") for t, _r in events), events
+
+    mirror = await _collapsed_window_payload([80.0, 100.0, 70.0, 90.0])
+    assert len(mirror["legs"]) == 3, mirror["legs"]
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, mirror, side="SHORT", entry="100", stop="110",
+        targets=[{"price": "60", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("90"), events
+    assert sum(1 for _t, reason in events if reason == "SL_HIT") == 1, events
+    assert not any(t.startswith("TP") for t, _r in events), events
+
+
+async def test_trailing_candidate_keeps_running_peak_over_lower_peak(
+        registry):
+    """Sequential running extreme: LONG entry 100, stop 90, distance
+    10, path 130 -> 122 -> 125 -> 110. The 130 peak raises the stop
+    to 120; the first descent stops at 122, and the later LOWER 125
+    peak must not lower the split candidate to 115 -- the final
+    descent closes at the ratcheted 120, exactly one SL close.
+    Mirror SHORT: 70 -> 78 -> 75 -> 90 closes at 80, not 85."""
+    from decimal import Decimal
+
+    path = await _collapsed_window_payload([130.0, 122.0, 125.0, 110.0])
+    assert len(path["legs"]) == 3, path["legs"]
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, path, entry="100", stop="90",
+        targets=[{"price": "140", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("120"), events
+    assert sum(1 for _t, reason in events if reason == "SL_HIT") == 1, events
+
+    mirror = await _collapsed_window_payload([70.0, 78.0, 75.0, 90.0])
+    assert len(mirror["legs"]) == 3, mirror["legs"]
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, mirror, side="SHORT", entry="100", stop="110",
+        targets=[{"price": "60", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("80"), events
+    assert sum(1 for _t, reason in events if reason == "SL_HIT") == 1, events
+
+
 async def test_window_without_level_inside_evaluates_once():
     """No live level inside the window range: single window evaluation,
     no leg expansion spent (catch-up speed unchanged)."""
