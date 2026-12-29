@@ -1024,10 +1024,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     market_labels = {"Futures": "العقود الآجلة Futures", "Spot": "فوري Spot"}
     mk_row = [InlineKeyboardButton(("✅ " if mk == v.lower() else "") + market_labels[v],
                                    callback_data=f"txtrec:mk:{v}:{pid}") for v in _MARKETS]
+    # Item 28: the WebApp edit button never stands alone — a silent WebApp
+    # failure left no named reply, so the text edit path is always beside it.
     edit_rows = ([
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
-    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))]]
+    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))],
+                                    [InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]]
         if (form_url := _preview_form_url(preview)) else
         [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
@@ -1339,31 +1342,49 @@ async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
         return None
     if not preview_is_fresh(preview):
-        save_draft(context, preview)
+        saved_pid = save_draft(context, preview)
         clear_preview(context)
         _unregister_pid(pid)
-        await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+        if saved_pid:
+            await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+            notice = ("⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة كما هي؛ "
+                      "استأنفها بمعاينة جديدة دون إعادة إدخال.")
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]])
+        else:
+            await query.answer("انتهت المعاينة بعد 10 دقائق.", show_alert=True)
+            notice = ("⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء، وتعذّر حفظ مسودة منها؛ "
+                      "ألصق النص من جديد أو أرسل /newrec.")
+            markup = None
         try:
-            await query.edit_message_text(
-                "⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة كما هي؛ "
-                "استأنفها بمعاينة جديدة دون إعادة إدخال.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
+            await query.edit_message_text(notice, reply_markup=markup)
         except Exception as exc:
             log.debug("expiry notice edit failed: %s", type(exc).__name__)
         return None
     return preview
 
 
-def save_draft(context, preview) -> None:
-    """Persist the draft values (user_data persistence survives restart)."""
+def save_draft(context, preview) -> Optional[str]:
+    """Persist the draft values (user_data persistence survives restart).
+
+    Item 28: the saved draft carries the identity (pid) of the preview it
+    came from and the caller gets that identity back — or None when nothing
+    was saved (review-only / forwarded preview) — so no caller may announce
+    «مسودتك محفوظة» or offer a resume button for a save that never happened,
+    and resume can prove it opens the announced draft, not an older one.
+    Guided-creation drafts have no preview pid; their identity is "saved",
+    matching the existing txtrec:resume:saved button."""
     if preview and preview.get("review_only") is not True and not _is_forward(preview):
+        identity = str(preview.get("pid") or "saved")
         context.user_data[SAVED_DRAFT_KEY] = {
-            k: preview.get(k) for k in
-            ("raw_text", "asset", "side", "entry", "stop_loss", "targets", "market",
-             "leverage", "order_type", "notes", "shares_choice", "entry_terms",
-             "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
-            if preview.get(k) is not None}
+            **{k: preview.get(k) for k in
+               ("raw_text", "asset", "side", "entry", "stop_loss", "targets", "market",
+                "leverage", "order_type", "notes", "shares_choice", "entry_terms",
+                "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
+               if preview.get(k) is not None},
+            "pid": identity}
+        return identity
+    return None
 
 
 async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session=None, db_user=None, **kwargs) -> None:
@@ -1384,6 +1405,22 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if not saved:
             await query.edit_message_text("لا مسودة محفوظة للاستئناف. ألصق نص التوصية أو أرسل /newrec.")
             return
+        # Drafts saved before item 28 carry no pid; their identity is
+        # "saved", so only the generic resume button opens them directly.
+        saved_pid = str(saved.get("pid") or "saved")
+        if saved_pid != str(pid):
+            # Item 28: never silently open a different (older) draft than the
+            # one this button announced. Name what is actually saved and let
+            # the user open it knowingly, under its own identity.
+            label = " ".join(str(saved[k]) for k in ("asset", "side") if saved.get(k))
+            await query.edit_message_text(
+                "⚠️ المسودة التي طلبت استئنافها ليست هي المحفوظة الآن، فلم أفتح شيئاً. "
+                + (f"المحفوظة حالياً: {label}. " if label else "توجد مسودة محفوظة أخرى. ")
+                + "افتحها من الزر أسفل إن كانت هي مقصودك، أو ألصق النص من جديد أو أرسل /newrec.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ فتح المسودة المحفوظة" + (f" ({label})" if label else ""),
+                                         callback_data=f"txtrec:resume:{saved_pid}")]]))
+            return
         preview = new_preview_state(saved.get("raw_text") or "", dict(saved), None, None)
         for key in ("order_type", "notes", "shares_choice", "valid_until", "market_slippage_pct"):
             if saved.get(key) is not None:
@@ -1395,15 +1432,26 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if pid_matches(active, pid) and active.get("review_only") is True and not _review_actor_matches(active, query.from_user, query.message):
             await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
             return
+        saved_pid = None
         if pid_matches(active, pid):
-            save_draft(context, active)
+            saved_pid = save_draft(context, active)
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
-        await query.edit_message_text(
-            "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
+        if saved_pid:
+            await query.edit_message_text(
+                "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
+        else:
+            # Item 28: nothing was saved (the preview this button belonged
+            # to is no longer the active one, e.g. replaced after a
+            # direction-check rejection) — say so plainly instead of
+            # announcing a saved draft and offering a resume button that
+            # would open an older draft with different values.
+            await query.edit_message_text(
+                "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
+                "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
         return
     preview = await _guard_preview(query, context, pid)
     if preview is None:
