@@ -62,6 +62,15 @@ class _BackfillSuperseded(Exception):
     live episode and must stay degraded and counted."""
 
 
+class _BackfillBoundExceeded(RuntimeError):
+    """The announced episode bound (age or REST distance) is exceeded,
+    even though the backfill may still be progressing page by page.
+    Distinct from a transport/continuity failure: retrying cannot
+    shrink a distance the paced page rate cannot cover inside the
+    bound, so the gap is declared unrecovered at once instead of
+    chasing the live head with /ready red and evaluation suspended."""
+
+
 @dataclass(frozen=True)
 class BinanceFinalKline:
     symbol: str
@@ -130,14 +139,36 @@ class BinanceWSClient:
     # outlast the replay throughput. A window keeps the extremes (no touch is
     # lost) and loses only the order of trades inside it.
     _BACKFILL_COLLAPSE_AFTER_PAGES = 5
-    _BACKFILL_MAX_PAGES_COLLAPSED = 2000
+    # Page cap aligned with the episode age bound below at the paced
+    # rate: 300 collapsed pages at one page start per second is the
+    # most one episode may page before it must declare the gap
+    # unrecovered. The old 2000-page cap let a progressing backfill
+    # chase the live head for ~33 min per attempt (live 2026-12-29:
+    # BTCUSDT degraded with REST succeeding and a backfill running,
+    # /ready red, no failure for the escalation cap to judge).
+    _BACKFILL_MAX_PAGES_COLLAPSED = 300
     # REST budget arithmetic (assumption to re-verify against Binance docs before
     # deploy): fapi aggTrades costs ~20 weight/call against a ~2400 weight/min
-    # IP limit shared with the rest of the bot. One collapsed page per second is
-    # 60 calls/min = ~1200 weight/min, i.e. half the budget; the worst case of
-    # 2000 pages then takes ~33 min instead of bursting the limit (~17 min,
-    # ban risk exactly while degraded).
-    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # seconds between collapsed pages
+    # IP limit shared with the rest of the bot. One collapsed page start per
+    # second is 60 calls/min = ~1200 weight/min, i.e. half the budget. The
+    # pace is a minimum interval between page STARTS, not a fixed sleep added
+    # after REST latency: sleeping pace+latency serially capped throughput
+    # below the live agg rate of a busy symbol, so the watermark advanced
+    # forever without catching the head.
+    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # min seconds between collapsed page starts
+    # Announced bound for ONE resync episode, progressing or failing:
+    # an episode older than this (from gap start, across retry budgets)
+    # or facing a REST distance beyond the page cap above declares the
+    # gap unrecovered and resumes from the observed live head, instead
+    # of an unbounded chase that keeps /ready red and evaluation
+    # suspended. Same 300s the failure escalation already used.
+    _BACKFILL_EPISODE_MAX_SECONDS = 300.0
+    # A buffered live backlog larger than this flushes as collapsed
+    # windows (same low/high/close semantics as collapsed REST pages)
+    # instead of tick-by-tick: tens of thousands of replay ticks into
+    # the consumer queues saturate them and spawn fresh saturation
+    # resyncs, so the flush itself could never catch the live head.
+    _BACKFILL_BUFFER_COLLAPSE_OVER = 1000
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
@@ -158,9 +189,11 @@ class BinanceWSClient:
     # REST timeout + 2 x 10s retry delay = ~44s, plus the 60s cooldown;
     # two full budgets (6 failed attempts) therefore bound the common
     # case to ~2.5-3.5 minutes. The 300s age bound (with at least one
-    # full budget already failed) covers slow multi-page attempts. The
-    # cap is evaluated only on a failed attempt: a backfill that is
-    # still progressing page by page is never cut off by it.
+    # full budget already failed) covers slow multi-page attempts.
+    # This failure cap is evaluated on a failed attempt; a backfill
+    # that is still progressing is bounded separately by
+    # _BACKFILL_EPISODE_MAX_SECONDS / the page cap above, which
+    # declare the same unrecovered gap instead of chasing forever.
     _BACKFILL_ESCALATION_MAX_FAILURES = 6    # two full exhausted budgets in one episode
     _BACKFILL_ESCALATION_MAX_SECONDS = 300.0  # episode age, once >= one budget has failed
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
@@ -426,6 +459,8 @@ class BinanceWSClient:
     _BACKFILL_REASON_CODES = {
         "continuity": "CONTINUITY",
         "backfill page guard exceeded": "PAGE_GUARD",
+        "backfill episode bound exceeded": "BACKFILL_DEADLINE",
+        "backfill distance bound exceeded": "BACKFILL_DISTANCE",
         "invalid recovery sequence": "INVALID_SEQUENCE",
         "invalid recovery timestamp": "INVALID_TIMESTAMP",
         "unexpected aggTrades response shape": "UNEXPECTED_RESPONSE_SHAPE",
@@ -1562,18 +1597,59 @@ class BinanceWSClient:
             })
             self._check_backfill_current(symbol, gen)
 
+            # Fixed REST target for this attempt: the buffered live
+            # ticks already cover [first_buffered .. head], so REST
+            # only fills the fixed distance up to the buffer start --
+            # never the moving REST head. With no buffer yet, the
+            # observed head at attempt start is the fixed target;
+            # ticks arriving meanwhile buffer and flush below. The
+            # old loop paged until a short page (the live REST head),
+            # so at a busy symbol's agg rate the watermark advanced
+            # page by page without ever catching up.
+            gap_start = self._gap_start_mono.get(symbol) or time.monotonic()
+            deadline = gap_start + self._BACKFILL_EPISODE_MAX_SECONDS
+            last = self._last_agg_id.get(symbol)
+            if last is None:
+                return  # no watermark (never seeded) — abort quietly
+            buffer_now = self._resync_buffers.get(symbol) or []
+            if buffer_now:
+                target = int(buffer_now[0]["agg_id"]) - 1
+            else:
+                target = self._observed_head.get(symbol, last)
+            max_distance = (self._BACKFILL_MAX_PAGES_COLLAPSED
+                            * self._BACKFILL_PAGE_LIMIT)
+            if target - last > max_distance:
+                # The paced page rate cannot cover this distance
+                # inside the announced bound: declare now instead of
+                # paging for minutes and declaring anyway.
+                raise _BackfillBoundExceeded(
+                    "backfill distance bound exceeded")
             pages = 0
+            last_page_start = None
             while True:
                 self._check_backfill_current(symbol, gen)
                 last = self._last_agg_id.get(symbol)
                 if last is None:
                     return  # no watermark (never seeded) — abort quietly
+                if pages and last >= target:
+                    break  # fixed target covered; buffer flush below
+                if time.monotonic() > deadline and last < target:
+                    raise _BackfillBoundExceeded(
+                        "backfill episode bound exceeded")
                 if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
-                    await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    # Minimum interval between page starts: REST
+                    # latency counts toward the pace instead of being
+                    # added after a fixed sleep.
+                    wait = self._BACKFILL_COLLAPSED_PAGE_PACE
+                    if last_page_start is not None:
+                        wait -= time.monotonic() - last_page_start
+                    if wait > 0:
+                        await asyncio.sleep(wait)
                     self._check_backfill_current(symbol, gen)
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         return  # state cleared while pacing
+                last_page_start = time.monotonic()
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 # A late REST success after unsubscribe (or into a
                 # fresh re-added episode) ends here: no replay tick,
@@ -1637,6 +1713,8 @@ class BinanceWSClient:
                 self._check_backfill_current(symbol, gen)
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
                     break  # server returned everything it has up to the head
+                if self._last_agg_id.get(symbol, -1) >= target:
+                    break  # fixed target covered, full page or not
                 if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
                     raise RuntimeError("backfill page guard exceeded")
 
@@ -1649,11 +1727,53 @@ class BinanceWSClient:
                 i = 0
                 while i < len(buffer):
                     self._check_backfill_current(symbol, gen)
-                    tick = buffer[i]
-                    i += 1
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         break  # state cleared mid-flush (unsubscribed)
+                    if len(buffer) - i > self._BACKFILL_BUFFER_COLLAPSE_OVER:
+                        # Large backlog: collapse up to one page of
+                        # buffered ticks into ONE window (extremes
+                        # kept, order inside lost -- the same trade
+                        # collapsed REST pages already make), so the
+                        # flush emits ~1 payload per 1000 ticks and
+                        # catches the head instead of flooding the
+                        # consumer queues tick-by-tick. Chain is
+                        # verified id by id before the window emits.
+                        if time.monotonic() > deadline:
+                            raise _BackfillBoundExceeded(
+                                "backfill episode bound exceeded")
+                        window = None
+                        chunk_end = min(len(buffer),
+                                        i + self._BACKFILL_PAGE_LIMIT)
+                        j = i
+                        while j < chunk_end:
+                            tick = buffer[j]
+                            agg_id = tick["agg_id"]
+                            if agg_id <= last:
+                                j += 1
+                                continue
+                            if agg_id != last + 1:
+                                raise RuntimeError("continuity")
+                            price = tick["price"]
+                            if window is None:
+                                window = {"low": price, "high": price,
+                                          "t0": tick["venue_ts"],
+                                          "first_id": agg_id, "n": 0}
+                            window["low"] = min(window["low"], price)
+                            window["high"] = max(window["high"], price)
+                            window.update(close=price,
+                                          t1=tick["venue_ts"],
+                                          last_id=agg_id)
+                            window["n"] += 1
+                            last = agg_id
+                            j += 1
+                        i = j
+                        if window is not None:
+                            await self._flush_recovery_window(
+                                symbol, window, gen)
+                        continue
+                    tick = buffer[i]
+                    i += 1
                     agg_id = tick["agg_id"]
                     if agg_id <= last:
                         continue
@@ -1759,7 +1879,13 @@ class BinanceWSClient:
             total_failures = self._resync_total_failures.get(symbol, 0) + 1
             self._resync_total_failures[symbol] = total_failures
             self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
-            if self._escalation_due(symbol, total_failures):
+            if isinstance(e, _BackfillBoundExceeded):
+                # Announced episode bound exceeded while progressing:
+                # declare the gap unrecovered and resume from the
+                # observed live head now; a retry would only chase
+                # the same moving head past the bound.
+                await self._escalate_unrecovered_gap(symbol, e, total_failures, gen)
+            elif self._escalation_due(symbol, total_failures):
                 # Total cap reached: declare the gap unrecovered and
                 # resume from live ticks only, instead of granting
                 # another budget cycle with no exit.
@@ -1862,7 +1988,9 @@ class BinanceSpotWSClient(BinanceWSClient):
     _BACKFILL_PAGE_LIMIT = 1000
     _BACKFILL_COLLAPSE_AFTER_PAGES = 3
     _BACKFILL_MAX_PAGES = 20
-    _BACKFILL_MAX_PAGES_COLLAPSED = 300
+    # 100 collapsed pages at one page start per 3s aligns with the
+    # same 300s episode bound as Futures (distance bound 100,000 ids).
+    _BACKFILL_MAX_PAGES_COLLAPSED = 100
     _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
     _MIN_CALL_SPACING = 1.5               # seconds between admissions (<= 40 requests/min sustained)
     _JSON_CONTROL_SPACING = 0.36          # <= 3 JSON/rolling second, reserves 2 for regular ping/pong

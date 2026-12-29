@@ -1445,7 +1445,10 @@ async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
         await _drain(client)
     finally:
         wc.asyncio.sleep = orig
-    pace = [d for d in sleeps if d == 1.0]
+    # Pace is a minimum interval between page starts: REST latency
+    # counts toward it, so each wait is at most the pace, never
+    # pace+latency added serially.
+    pace = [d for d in sleeps if 0.9 < d <= 1.0]
     assert len(pace) >= 3            # every collapsed page waits; the exact page does not
     # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
     assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2
