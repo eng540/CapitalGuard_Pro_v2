@@ -52,6 +52,8 @@ describe("Analyst MARKET signed preview HTTP boundary", () => {
     ["INVALID_TARGETS", "At least one valid target is required", "INVALID_TARGETS"],
     ["UNSUPPORTED_VENUE_SYMBOL", "private-symbol-error", "UNSUPPORTED_VENUE_SYMBOL"],
     ["VENUE_SYMBOL_CATALOG_UNAVAILABLE", "private-catalog-error", "VENUE_SYMBOL_CATALOG_UNAVAILABLE"],
+    ["VALIDATION_ERROR", "سعر الدخول لأمر LIMIT في الجهة الخاطئة من السعر الحالي (1557.25): شراء LONG ينتظر عند السعر أو دونه، وبيع SHORT عند السعر أو فوقه. استخدم STOP_MARKET للاختراق أو MARKET للدخول الفوري.", "LIMIT_ENTRY_WRONG_SIDE"],
+    ["VALIDATION_ERROR", "سعر الدخول لأمر STOP_MARKET في الجهة الخاطئة من السعر الحالي، وسيُفعَّل فوراً. استخدم MARKET.", "STOP_ENTRY_ALREADY_REACHED"],
     ["VALIDATION_ERROR", "synthetic-private-canary", "VALIDATION_ERROR"],
   ])("maps a signed-preview business rejection %s (%s) to a safe explicit HTTP 400", async (code, message, expected) => {
     const { status, result, responseBody } = await preview({ ok: false, error: { code, message } });

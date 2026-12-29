@@ -28,6 +28,21 @@ it.each([
   expect(error.message).toContain(detail);
 });
 
+it("names the wrong-side LIMIT rule in Arabic instead of the generic Core refusal", () => {
+  const result = analystValidationMessage("LIMIT_ENTRY_WRONG_SIDE");
+  expect(result.field).toBe("entry");
+  expect(result.title).toContain("LIMIT");
+  expect(result.message).toContain("شراء LONG عند السعر أو دونه");
+  expect(result.message).toContain("بيع SHORT عند السعر أو فوقه");
+  expect(result.title).not.toContain("رفض Core الشروط");
+});
+
+it("names the already-reached STOP_MARKET rule in Arabic", () => {
+  const result = analystValidationMessage("STOP_ENTRY_ALREADY_REACHED");
+  expect(result.field).toBe("entry");
+  expect(result.message).toContain("أمام السعر الحي");
+});
+
 it("names the creation timeout instead of a generic check state", () => {
   const result = analystValidationMessage("ANALYST_CREATION_TIMEOUT: لم يصل رد خلال المهلة");
   expect(result.field).toBe("service");
