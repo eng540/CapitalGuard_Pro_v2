@@ -227,14 +227,59 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     return unique
 
 
+# Ordinary words that share a market word's spelling but state no market
+# (reviewer note 2026-12-30): the verb "spot" takes an object ("spot the
+# breakout"), "on the spot" is an idiom, and Arabic فوري/الفوري after an
+# event noun means "instant" ("تنبيه فوري" an instant alert, "دخول فوري" an
+# immediate entry), not the spot market. Only the clear statement forms
+# count: Spot/سبوت, السوق الفوري/فوري as a market word, Futures (plural --
+# singular "future" is the future, not a market), perp/perpetual, فيوتشر,
+# عقود آجلة.
+_SPOT_VERB_OBJECT = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "it", "them",
+    "him", "her", "us", "me", "you"})
+_SPOT_VERB_BEFORE = frozenset({
+    "to", "can", "could", "will", "would", "may", "might", "should",
+    "please"})
+_INSTANT_BEFORE = frozenset({
+    "تنبيه", "التنبيه", "إشعار", "الإشعار", "اشعار", "الاشعار",
+    "دخول", "الدخول", "تنفيذ", "التنفيذ", "رد", "الرد", "استجابة",
+    "الاستجابة", "تفعيل", "التفعيل", "إغلاق", "الإغلاق", "اغلاق",
+    "خروج", "الخروج", "تحديث", "التحديث", "إرسال", "الإرسال",
+    "وصول", "الوصول", "تحويل", "التحويل", "دفع", "الدفع", "سحب",
+    "السحب", "تأكيد", "التأكيد", "إلغاء", "الإلغاء", "متابعة",
+    "المتابعة", "مراقبة", "المراقبة", "تحليل", "التحليل", "بشكل"})
+
+
+def _neighbour_words(text: str, start: int, end: int) -> tuple[list[str], str]:
+    before = re.findall(r"[^\W\d_]+", text[:start].lower())[-2:]
+    after = re.match(r"[\s:：\-–—/()]*([^\W\d_]+)", text[end:].lower())
+    return before, (after.group(1) if after else "")
+
+
+def _spot_statement(text: str) -> bool:
+    for match in re.finditer(r"(?<![\w])(spot|سبوت|الفوري|فوري)(?![\w])", text, re.IGNORECASE):
+        before, after = _neighbour_words(text, match.start(), match.end())
+        word = match.group(1).lower()
+        if word == "spot":
+            if after in _SPOT_VERB_OBJECT or before[-1:] == ["the"] \
+                    or (before and before[-1] in _SPOT_VERB_BEFORE):
+                continue  # the verb / idiom, not the market
+        elif word in ("فوري", "الفوري"):
+            if before and before[-1] in _INSTANT_BEFORE:
+                continue  # "instant", not the spot market
+        return True
+    return False
+
+
 def market_statement(raw_text: Optional[str]) -> Optional[str]:
     """Evidence only: report explicit market words; two named markets stay a
     named conflict. This template never supplies, replaces, or drops the
     market of an AI reading -- the reading's market is the record, and a
     market absent from the reading stays absent (None), never invented."""
     text = raw_text or ""
-    spot = re.search(r"(?<![\w])(?:spot|سبوت|(?:السوق\s+)?الفوري|فوري)(?![\w])", text, re.IGNORECASE)
-    fut = re.search(r"\b(?:futures?|perps?|perpetual)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    spot = _spot_statement(text)
+    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
     return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
 
 
