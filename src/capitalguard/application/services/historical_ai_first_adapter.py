@@ -282,7 +282,7 @@ def market_statement(raw_text: Optional[str]) -> Optional[str]:
     market absent from the reading stays absent (None), never invented."""
     text = raw_text or ""
     spot = _spot_statement(text)
-    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|\bmarket\s*[:：\-–—=]\s*future\b(?!\s+(?:updates?|outlook|forecast|plans?|price|targets?)\b)|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|\bmarket\s*[:：\-–—=]\s*future\b(?![^\S\r\n]+(?:updates?|outlook|forecast|plans?|price|targets?)\b)|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
     return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
 
 

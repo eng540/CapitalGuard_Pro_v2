@@ -113,3 +113,31 @@ def test_single_truth_still_rejects_ordinary_future_and_spot_verb():
         f"spot the breakout\n{SIGNAL}", "SPOT", "spot the breakout")
     assert "MARKET_NOT_STATED" in _single_truth_codes(
         f"on the spot\n{SIGNAL}", "SPOT", "on the spot")
+
+
+# Reviewer HOLD 2026-12-30 02:42: the post-label exclusion after
+# "Market: Future" used \s+, which crosses newlines -- a next line starting
+# with Target/Price/Update erased a stated FUTURES market. The exclusion
+# is same-line only, in both detectors.
+@pytest.mark.parametrize("next_line", [
+    "Target: 48200",
+    "Price: 46568",
+    "Update: entry filled",
+])
+def test_market_future_label_survives_next_line(next_line):
+    text = f"BTCUSDT LONG\nMarket: Future\n{next_line}\n{SIGNAL}"
+    assert market_statement(text) == "FUTURES"
+    assert stated_market(text) == "FUTURES"
+    assert "MARKET_NOT_STATED" not in _single_truth_codes(
+        text, "FUTURES", "Market: Future")
+
+
+@pytest.mark.parametrize("phrase", [
+    "Market: Future update coming soon",
+    "Market: Future price outlook",
+    "Market: Future target plan",
+])
+def test_market_future_same_line_exclusion_still_applies(phrase):
+    assert market_statement(f"{phrase}\n{SIGNAL}") is None
+    assert "MARKET_NOT_STATED" in _single_truth_codes(
+        f"{phrase}\n{SIGNAL}", "FUTURES", phrase)
