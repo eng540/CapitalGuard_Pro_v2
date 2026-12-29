@@ -288,6 +288,23 @@ async def test_shared_budget_arithmetic_keeps_declared_margin():
         assert cls._AGGTRADES_WEIGHT == budget.weight
     assert aggtrades_budget("FUTURES").weight_limit_per_minute == 2400
     assert aggtrades_budget("SPOT").weight_limit_per_minute == 6000
+    # Third round: the Spot budget splits inside the same totals --
+    # bulk 24/min + burst 2 (Spot paging pace alone is 20/min, so
+    # backfill is not slowed) and a reserved price-read lane of
+    # 16/min + burst 1 bulk callers can never spend. Lane sums are
+    # exactly the declared sustained/worst-minute totals above.
+    spot = aggtrades_budget("SPOT")
+    assert spot.bulk_calls_per_minute == 24.0
+    assert spot.bulk_burst_calls == 2
+    assert spot.reserved_calls_per_minute == 16.0
+    assert spot.reserved_burst_calls == 1
+    assert (spot.bulk_calls_per_minute
+            + spot.reserved_calls_per_minute) == spot.calls_per_minute
+    assert spot.bulk_burst_calls + spot.reserved_burst_calls \
+        == spot.burst_calls
+    futures = aggtrades_budget("FUTURES")
+    assert futures.reserved_calls_per_minute == 0.0
+    assert futures.bulk_calls_per_minute == futures.calls_per_minute
 
 
 async def test_two_symbols_share_one_rest_budget():
@@ -339,14 +356,17 @@ async def test_two_symbols_share_one_rest_budget():
 
 
 async def test_named_aggtrades_paths_share_the_one_venue_budget(monkeypatch):
-    """Cause 2, second round: the budget used to live on each WS
-    client, while BinancePricing.get_timed_spot_price and
+    """Cause 2, second + third rounds: the budget used to live on
+    each WS client, while BinancePricing.get_timed_spot_price and
     BinanceClient.fetch_agg_trades (IntraCandleResolver) called
-    aggTrades REST outside it. With a shrunk Spot budget (burst 1,
-    refill 5 calls/s), whichever named path goes first drains it and
-    the other waits for the refill -- in both orders, and the Spot WS
-    client's backfill admission drains the same budget. Futures is a
-    separate venue limit and does not wait on Spot."""
+    aggTrades REST outside it; then the price read queued unbounded
+    behind bulk reservations. Now every named path draws from the
+    one Spot budget, split into a bulk lane (backfill paging +
+    fetch_agg_trades) and a reserved price-read lane bulk cannot
+    spend. Shrunk budget, same shape: total 15 calls/s burst 3,
+    reserved 5/s burst 1, bulk 10/s burst 2. Bulk paths wait on
+    each other; the price read does not wait on bulk, only on its
+    own lane. Futures is a separate venue limit."""
     from datetime import datetime, timedelta, timezone
 
     import capitalguard.infrastructure.market.binance_client as bc_module
@@ -406,22 +426,104 @@ async def test_named_aggtrades_paths_share_the_one_venue_budget(monkeypatch):
         assert len(trades) == 1
         return time.monotonic() - t0
 
-    # Pricing first drains the burst; fetch_agg_trades waits.
-    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
+    def shrunk_spot():
+        configure_aggtrades_budget(
+            "SPOT", calls_per_minute=900.0, burst_calls=3,
+            reserved_calls_per_minute=300.0, reserved_burst_calls=1)
+
+    # fetch_agg_trades drains the bulk burst; the next bulk call
+    # waits for the bulk refill, the price read does not wait at
+    # all -- its reserved lane was never bulk's to spend.
+    shrunk_spot()
+    assert await fetch("SPOT") < 0.1
+    assert await fetch("SPOT") < 0.1
+    assert await fetch("SPOT") >= 0.08
     assert await timed_spot() < 0.1
-    assert await fetch("SPOT") >= 0.15
+    # A second price read waits on its OWN lane's refill (5/s).
+    assert await timed_spot() >= 0.15
     # Futures does not wait on the drained Spot budget.
     assert await fetch("FUTURES") < 0.1
 
-    # fetch_agg_trades first drains it; pricing waits.
-    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
-    assert await fetch("SPOT") < 0.1
-    assert await timed_spot() >= 0.15
-
-    # The Spot WS client's backfill admission is the same budget.
-    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
+    # The Spot WS client's backfill admission is the same bulk lane:
+    # two admissions drain it and fetch_agg_trades waits, while the
+    # price read still goes straight through.
+    shrunk_spot()
     await BinanceSpotWSClient()._acquire_rest_budget()
-    assert await timed_spot() >= 0.15
+    await BinanceSpotWSClient()._acquire_rest_budget()
+    assert await fetch("SPOT") >= 0.08
+    assert await timed_spot() < 0.1
+
+
+async def test_price_read_not_starved_by_backfill_reservations(monkeypatch):
+    """Cause 2, third round, contention: a running Spot backfill
+    reserves bulk tokens far into the future (the reservation queue
+    is unbounded), and the timed price read used to queue behind
+    all of them before its 4s timeout even started. With the
+    reserved lane it answers immediately despite a deep bulk
+    backlog; and when its own lane is drained, its wait is bounded
+    by its timeout -- it refuses fast, sends nothing, and spends
+    no token doing so."""
+    from capitalguard.infrastructure.pricing.binance import BinancePricing
+
+    now_ms = int(time.time() * 1000)
+    row = {"a": 7, "p": "100.5", "T": now_ms}
+    http_calls = {"n": 0}
+
+    class _Response:
+        is_success = True
+
+        def json(self):
+            return [row]
+
+    class _PricingClient:
+        is_closed = False
+
+        async def get(self, url, params=None, timeout=None):
+            http_calls["n"] += 1
+            return _Response()
+
+    monkeypatch.setattr(BinancePricing, "_client", _PricingClient())
+
+    # Shrunk shape: bulk 6/s burst 2, reserved 4/s burst 1.
+    configure_aggtrades_budget(
+        "SPOT", calls_per_minute=600.0, burst_calls=3,
+        reserved_calls_per_minute=240.0, reserved_burst_calls=1)
+    budget = aggtrades_budget("SPOT")
+    # A backfill backlog: 30 bulk reservations, the last ~4.7s out.
+    backlog = [asyncio.ensure_future(budget.acquire())
+               for _ in range(30)]
+    try:
+        await asyncio.sleep(0.05)  # let every reservation land
+        t0 = time.monotonic()
+        quote = await BinancePricing.get_timed_spot_price("BTCUSDT")
+        elapsed = time.monotonic() - t0
+        assert quote is not None
+        assert elapsed < 0.5, elapsed  # not queued behind the backlog
+        assert not all(task.done() for task in backlog)
+    finally:
+        for task in backlog:
+            task.cancel()
+        await asyncio.gather(*backlog, return_exceptions=True)
+
+    # Own lane drained (reserved refill 2/s): a read whose bound
+    # (half its 0.6s timeout) is shorter than the refill wait
+    # refuses immediately, sends no HTTP call, and spends no token
+    # -- after the refill the next read goes straight through.
+    configure_aggtrades_budget(
+        "SPOT", calls_per_minute=600.0, burst_calls=3,
+        reserved_calls_per_minute=120.0, reserved_burst_calls=1)
+    assert await BinancePricing.get_timed_spot_price("BTCUSDT") is not None
+    calls_before = http_calls["n"]
+    t0 = time.monotonic()
+    refused = await BinancePricing.get_timed_spot_price(
+        "BTCUSDT", timeout=0.6)
+    assert refused is None
+    assert time.monotonic() - t0 < 0.3
+    assert http_calls["n"] == calls_before  # nothing was sent
+    await asyncio.sleep(0.55)  # reserved refill (2/s) lands
+    t0 = time.monotonic()
+    assert await BinancePricing.get_timed_spot_price("BTCUSDT") is not None
+    assert time.monotonic() - t0 < 0.2  # refusal spent no token
 
 
 # ── Reviewer HOLD 2026-12-29, cause 3: window order preserved ─────────
@@ -507,19 +609,30 @@ async def _evaluate_window(window):
     return [(a[1], a[2]) for a in calls]  # (high, low) per evaluation
 
 
-async def _feed_window_to_real_lifecycle(registry, window):
+async def _feed_window_to_real_lifecycle(
+        registry, window, *, side="LONG", entry="100", stop="95",
+        targets=None, trailing_distance=None):
     """One collapsed window through the REAL router/worker, trigger
-    index, core evaluator and lifecycle (SQLite rows), LONG entry 100,
-    stop 95, one 100% target at 105. Returns (event types+reasons,
-    closed exit price). Nothing in the evaluation path is replaced."""
+    index, core evaluator and lifecycle (SQLite rows); defaults LONG
+    entry 100, stop 95, one 100% target at 105. Returns (event
+    types+reasons, closed exit price). Nothing in the evaluation
+    path is replaced."""
     from decimal import Decimal
 
     from capitalguard.infrastructure.db.models import (
         RecommendationStatusEnum)
     from tests.test_alert_loop_lifecycle_e2e import _Env
 
-    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
-               "100", "95", [{"price": "105", "close_percent": 100}], True)
+    env = _Env(registry, side, RecommendationStatusEnum.ACTIVE,
+               entry, stop,
+               targets or [{"price": "105", "close_percent": 100}], True)
+    if trailing_distance is not None:
+        rec = env.rec()
+        rec.profit_stop_mode = "TRAILING"
+        rec.profit_stop_active = True
+        rec.profit_stop_trailing_value = Decimal(str(trailing_distance))
+        rec.profit_stop_trailing_unit = "price_distance"
+        env.s.commit()
     await env.start()
     try:
         await env.svc.price_queue.put({**window, "market": "Futures"})
@@ -581,6 +694,69 @@ async def test_multi_leg_window_crossing_order_end_to_end(registry):
         registry, target_first)
     assert exit_price == Decimal("105"), events
     assert not any(reason == "SL_HIT" for _t, reason in events), events
+
+
+async def test_endpoint_level_leg_target_first_vs_stop_first(registry):
+    """Reviewer example, third round, end to end: entry 80, target
+    110, stop 90, ONE leg falling 110 -> 90. Both levels are leg
+    ENDPOINTS, so no strictly-inside split happened and the single
+    segment chose the stop; the path reaches the target first, so
+    the target closes it. Mirror: LONG entry 100, stop 90, target
+    110, rising 90 -> 110 starts on the stop, so the stop closes
+    it and no target is recorded."""
+    from decimal import Decimal
+
+    falling = await _collapsed_window_payload([110.0, 90.0])
+    assert len(falling["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, falling, entry="80", stop="90",
+        targets=[{"price": "110", "close_percent": 100}])
+    assert exit_price == Decimal("110"), events
+    assert not any(reason == "SL_HIT" for _t, reason in events), events
+    assert any(t.startswith("TP") or reason == "TP_HIT"
+               for t, reason in events), events
+
+    rising = await _collapsed_window_payload([90.0, 110.0])
+    assert len(rising["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, rising, entry="100", stop="90",
+        targets=[{"price": "110", "close_percent": 100}])
+    assert exit_price == Decimal("90"), events
+    assert any(reason == "SL_HIT" for _t, reason in events), events
+    assert not any(t.startswith("TP") for t, _r in events), events
+
+
+async def test_trailing_stop_ratchets_at_leg_peak_before_descent(registry):
+    """Reviewer example, third round, end to end: LONG entry 100,
+    stop 90, trailing distance 10, ONE leg falling 120 -> 100. The
+    120 peak raises the stop to 110, but the leg evaluated as one
+    segment judged the descent against the old 90 stop, so the
+    raised stop never fired inside the window. The peak now
+    evaluates first, the strategy ratchets to 110, and the descent
+    closes at 110. Mirror SHORT: entry 100, stop 110, distance 10,
+    rising 80 -> 100 lowers the stop to 90 at the trough and the
+    ascent closes at 90."""
+    from decimal import Decimal
+
+    falling = await _collapsed_window_payload([120.0, 100.0])
+    assert len(falling["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, falling, entry="100", stop="90",
+        targets=[{"price": "130", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("110"), events
+    assert any(reason == "SL_HIT" for _t, reason in events), events
+    assert not any(t.startswith("TP") for t, _r in events), events
+
+    rising = await _collapsed_window_payload([80.0, 100.0])
+    assert len(rising["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, rising, side="SHORT", entry="100", stop="110",
+        targets=[{"price": "70", "close_percent": 100}],
+        trailing_distance="10")
+    assert exit_price == Decimal("90"), events
+    assert any(reason == "SL_HIT" for _t, reason in events), events
+    assert not any(t.startswith("TP") for t, _r in events), events
 
 
 async def test_window_without_level_inside_evaluates_once():

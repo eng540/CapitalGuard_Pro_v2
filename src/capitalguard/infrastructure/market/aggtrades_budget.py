@@ -28,6 +28,22 @@ computed wait, so async and sync callers share one FIFO order and no
 caller blocks the event loop or another thread while waiting. A caller
 cancelled while waiting has still spent its reservation -- conservative
 for the venue limit, never an over-admission.
+
+Reviewer HOLD 2026-12-29, cause 2 (third round): a reservation queue
+is unbounded, so BinancePricing.get_timed_spot_price -- whose 4s
+timeout covered only the HTTP call, after the budget wait -- could be
+starved behind a running Spot backfill that had reserved dozens of
+future tokens. The Spot budget therefore splits into two lanes inside
+the SAME declared totals: a bulk lane (backfill paging +
+fetch_agg_trades) of 24 calls/min + burst 2 -- the Spot backfill pace
+alone is 20 calls/min, so paging is not slowed -- and a RESERVED lane
+for the timed price read of 16 calls/min + burst 1 that bulk callers
+can never spend. Sustained (24+16) and worst-minute (26+17) totals
+are exactly the declared 40 / 43 calls, so the weight arithmetic
+above is unchanged. The price read additionally waits BOUNDED: if its
+reserved token would take longer than the caller's bound it does not
+reserve at all and the read fails fast inside its timeout instead of
+queueing past it.
 """
 from __future__ import annotations
 
@@ -45,6 +61,11 @@ SPOT_AGGTRADES_WEIGHT = 4
 SPOT_WEIGHT_LIMIT_PER_MINUTE = 6000
 SPOT_BUDGET_CALLS_PER_MINUTE = 40.0
 SPOT_BUDGET_BURST_CALLS = 3
+# Reserved lane for BinancePricing.get_timed_spot_price, inside the
+# totals above: bulk keeps 24/min + burst 2, the price read keeps
+# 16/min + burst 1 that no backfill can spend (see module docstring).
+SPOT_RESERVED_CALLS_PER_MINUTE = 16.0
+SPOT_RESERVED_BURST_CALLS = 1
 
 
 class AggTradesBudget:
@@ -52,38 +73,103 @@ class AggTradesBudget:
 
     def __init__(self, market: str, *, calls_per_minute: float,
                  burst_calls: int, weight: int,
-                 weight_limit_per_minute: int):
+                 weight_limit_per_minute: int,
+                 reserved_calls_per_minute: float = 0.0,
+                 reserved_burst_calls: int = 0):
         self.market = market
         self.calls_per_minute = float(calls_per_minute)
         self.burst_calls = int(burst_calls)
         self.weight = int(weight)
         self.weight_limit_per_minute = int(weight_limit_per_minute)
+        self.reserved_calls_per_minute = float(reserved_calls_per_minute)
+        self.reserved_burst_calls = int(reserved_burst_calls)
+        if not 0.0 <= self.reserved_calls_per_minute < self.calls_per_minute:
+            raise ValueError("reserved lane must leave a bulk lane")
+        if not 0 <= self.reserved_burst_calls <= self.burst_calls:
+            raise ValueError("reserved burst exceeds the declared burst")
+        # The two lanes sum to the declared totals, so splitting the
+        # budget never spends more venue weight than declared.
+        self.bulk_calls_per_minute = (self.calls_per_minute
+                                      - self.reserved_calls_per_minute)
+        self.bulk_burst_calls = self.burst_calls - self.reserved_burst_calls
         self._lock = threading.Lock()
-        self._tokens = float(self.burst_calls)
+        self._tokens = float(self.bulk_burst_calls)
         self._updated = time.monotonic()
+        self._reserved_tokens = float(self.reserved_burst_calls)
+        self._reserved_updated = self._updated
 
-    def _reserve(self) -> float:
-        """Take one call token; return seconds to wait before sending."""
-        rate = self.calls_per_minute / 60.0
+    def _reserve(self, *, reserved: bool = False,
+                 max_wait: float | None = None) -> float | None:
+        """Take one call token; return seconds to wait before sending.
+
+        With ``max_wait`` set, a wait longer than the bound reserves
+        NOTHING and returns None: a bounded caller (the timed price
+        read) fails fast instead of spending a future token on a call
+        it will never send, and never queues past its own timeout."""
+        if reserved:
+            rate = self.reserved_calls_per_minute / 60.0
+            burst = float(self.reserved_burst_calls)
+        else:
+            rate = self.bulk_calls_per_minute / 60.0
+            burst = float(self.bulk_burst_calls)
         with self._lock:
             now = time.monotonic()
-            tokens = min(float(self.burst_calls),
-                         self._tokens + (now - self._updated) * rate)
-            self._updated = now
-            self._tokens = tokens - 1.0
+            if reserved:
+                tokens = min(burst, self._reserved_tokens
+                             + (now - self._reserved_updated) * rate)
+                self._reserved_updated = now
+            else:
+                tokens = min(burst, self._tokens
+                             + (now - self._updated) * rate)
+                self._updated = now
             if tokens >= 1.0:
-                return 0.0
-            return (1.0 - tokens) / rate
+                wait = 0.0
+            elif rate > 0:
+                wait = (1.0 - tokens) / rate
+            else:
+                wait = float("inf")
+            if max_wait is not None and wait > max_wait:
+                # Refill is recorded, no token is spent.
+                if reserved:
+                    self._reserved_tokens = tokens
+                else:
+                    self._tokens = tokens
+                return None
+            if reserved:
+                self._reserved_tokens = tokens - 1.0
+            else:
+                self._tokens = tokens - 1.0
+            return wait
 
-    async def acquire(self) -> None:
-        wait = self._reserve()
+    async def acquire(self, max_wait: float | None = None) -> bool:
+        """Bulk lane admission; False only when a bounded wait refused."""
+        wait = self._reserve(max_wait=max_wait)
+        if wait is None:
+            return False
         if wait > 0:
             await asyncio.sleep(wait)
+        return True
 
-    def acquire_sync(self) -> None:
-        wait = self._reserve()
+    def acquire_sync(self, max_wait: float | None = None) -> bool:
+        wait = self._reserve(max_wait=max_wait)
+        if wait is None:
+            return False
         if wait > 0:
             time.sleep(wait)
+        return True
+
+    async def acquire_reserved(self, max_wait: float | None = None) -> bool:
+        """Reserved-lane admission (the timed Spot price read).
+
+        Bulk reservations -- a running backfill above all -- cannot
+        spend this lane, so the price read is never starved behind
+        them; ``max_wait`` bounds its own lane queue the same way."""
+        wait = self._reserve(reserved=True, max_wait=max_wait)
+        if wait is None:
+            return False
+        if wait > 0:
+            await asyncio.sleep(wait)
+        return True
 
 
 def _default_budgets() -> dict:
@@ -99,7 +185,9 @@ def _default_budgets() -> dict:
             calls_per_minute=SPOT_BUDGET_CALLS_PER_MINUTE,
             burst_calls=SPOT_BUDGET_BURST_CALLS,
             weight=SPOT_AGGTRADES_WEIGHT,
-            weight_limit_per_minute=SPOT_WEIGHT_LIMIT_PER_MINUTE),
+            weight_limit_per_minute=SPOT_WEIGHT_LIMIT_PER_MINUTE,
+            reserved_calls_per_minute=SPOT_RESERVED_CALLS_PER_MINUTE,
+            reserved_burst_calls=SPOT_RESERVED_BURST_CALLS),
     }
 
 
@@ -118,14 +206,29 @@ def aggtrades_budget(market: str) -> AggTradesBudget:
 
 
 def configure_aggtrades_budget(market: str, *, calls_per_minute: float,
-                               burst_calls: int) -> AggTradesBudget:
-    """Replace one venue budget (tests shrink it; production never does)."""
+                               burst_calls: int,
+                               reserved_calls_per_minute: float | None = None,
+                               reserved_burst_calls: int | None = None
+                               ) -> AggTradesBudget:
+    """Replace one venue budget (tests shrink it; production never does).
+
+    Unspecified reserved-lane parameters scale with the declared
+    production split, so a shrunk budget keeps the same lane shape."""
     key = str(market).strip().upper()
     current = _BUDGETS[key]
+    if reserved_calls_per_minute is None:
+        reserved_calls_per_minute = (
+            calls_per_minute * current.reserved_calls_per_minute
+            / current.calls_per_minute if current.calls_per_minute else 0.0)
+    if reserved_burst_calls is None:
+        reserved_burst_calls = min(burst_calls,
+                                   current.reserved_burst_calls)
     _BUDGETS[key] = AggTradesBudget(
         key, calls_per_minute=calls_per_minute, burst_calls=burst_calls,
         weight=current.weight,
-        weight_limit_per_minute=current.weight_limit_per_minute)
+        weight_limit_per_minute=current.weight_limit_per_minute,
+        reserved_calls_per_minute=reserved_calls_per_minute,
+        reserved_burst_calls=reserved_burst_calls)
     return _BUDGETS[key]
 
 

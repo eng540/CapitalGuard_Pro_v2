@@ -18,6 +18,7 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
@@ -131,9 +132,21 @@ class BinancePricing:
             # aggTrades REST draws from the ONE Spot venue budget,
             # shared with Spot backfill paging and fetch_agg_trades
             # (reviewer HOLD 2026-12-29, cause 2) -- never a side path
-            # around the weight limit.
-            await aggtrades_budget("SPOT").acquire()
-            response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=timeout)
+            # around the weight limit. The read draws on the budget's
+            # RESERVED lane, which bulk backfill reservations cannot
+            # spend, and waits BOUNDED inside its own timeout (half
+            # of it; the rest is the HTTP call's): a running backfill
+            # can no longer starve it past the 4s the caller allowed,
+            # and a refused wait fails fast as None, the existing
+            # no-quote outcome, instead of queueing unbounded.
+            started = time.monotonic()
+            if not await aggtrades_budget("SPOT").acquire_reserved(
+                    max_wait=max(0.0, timeout / 2.0)):
+                return None
+            remaining = timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                return None
+            response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=remaining)
             if not response.is_success:
                 return None
             rows = response.json()

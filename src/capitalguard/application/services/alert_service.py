@@ -1923,7 +1923,26 @@ class AlertService:
         next level on the path and segments evaluate in the order the
         trades reached the levels. A segment's close is its path
         endpoint (the level it ends at; the leg's real close for the
-        last segment)."""
+        last segment).
+
+        Endpoint levels split too (reviewer HOLD 2026-12-29, cause 3,
+        third round): a leg that STARTS exactly on a level -- entry
+        80, target 110, stop 90, falling 110 -> 90 -- contains no
+        strictly-inside level, so it evaluated as one segment and
+        the stop won over the target the path reached first. The
+        starting endpoint therefore evaluates first as its own point
+        segment, then the rest of the leg. The same point segment
+        carries the trailing case: LONG entry 100, stop 90, trailing
+        distance 10, falling 120 -> 100 raises the stop to 110 at
+        the 120 peak, but the leg evaluated as one segment judged
+        the descent against the OLD stop and the raised stop never
+        fired inside the window. Evaluating the favourable extreme
+        the leg starts from (peak for a LONG descent, trough for a
+        SHORT ascent) as a point segment first lets the strategy
+        engine ratchet and dispatch the raised stop before the
+        adverse leg is judged -- the trigger evaluator itself is
+        untouched. A start already evaluated as the previous leg's
+        close is not repeated."""
         legs = payload.get("legs")
         if not isinstance(legs, (list, tuple)) or len(legs) < 1:
             return None
@@ -1938,11 +1957,44 @@ class AlertService:
             return None
         levels = set()
         needed = False
+        armed_sides = set()
         for t in triggers:
-            if t.get("profit_stop_active") or \
-                    str(t.get("profit_stop_mode") or "NONE").upper() != "NONE":
+            mode = str(t.get("profit_stop_mode") or "NONE").upper()
+            if t.get("profit_stop_active") or mode != "NONE":
                 needed = True
+            if t.get("profit_stop_active") and mode != "NONE":
+                armed_sides.add(str(t.get("side") or "LONG").upper())
             raw_levels = [t.get("entry"), t.get("stop_loss")]
+            if mode == "FIXED" and t.get("profit_stop_active"):
+                raw_levels.append(t.get("profit_stop_price"))
+            if mode == "TRAILING" and t.get("profit_stop_active"):
+                # The stop this window's favourable extreme ratchets
+                # to, as a split level only -- the strategy engine
+                # remains the authority that actually moves the stop
+                # (point segment above), and the evaluator judges
+                # against the stop in the index. Splitting the
+                # adverse leg there makes the segment that crosses
+                # the raised stop END at it, so the paper fill is
+                # the raised stop, not the leg's far close.
+                try:
+                    value = Decimal(str(
+                        t.get("profit_stop_trailing_value")))
+                    unit = t.get("profit_stop_trailing_unit")
+                    is_percentage = unit == "percentage" or (
+                        unit in (None, "legacy_guess")
+                        and value <= Decimal("10"))
+                    if str(t.get("side") or "LONG").upper() == "SHORT":
+                        distance = (low * value / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = low + distance
+                    else:
+                        distance = (high * value / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = high - distance
+                    if candidate > 0:
+                        levels.add(candidate)
+                except Exception:
+                    pass
             raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
                            if isinstance(tg, dict)]
             for level in raw_levels:
@@ -1954,14 +2006,16 @@ class AlertService:
         if not needed and not any(low <= level <= high for level in levels):
             return None
         expanded = []
+        prev_close = None
         for leg in legs:
             leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
             lo, hi, close = (Decimal(str(leg_low)), Decimal(str(leg_high)),
                              Decimal(str(leg_close)))
+            descending = close <= lo
             inside = sorted(level for level in levels if lo < level < hi)
             if not inside or hi == lo:
                 segments = [(leg_low, leg_high, leg_close)]
-            elif close <= lo:
+            elif descending:
                 # Descending leg: path runs hi -> lo, levels met in
                 # descending order.
                 bounds = [hi] + list(reversed(inside)) + [lo]
@@ -1972,6 +2026,20 @@ class AlertService:
                 bounds = [lo] + inside + [hi]
                 segments = [(bounds[i], bounds[i + 1], bounds[i + 1])
                             for i in range(len(bounds) - 1)]
+            if hi > lo:
+                # The price this leg starts from, evaluated on its
+                # own before the leg when sequence makes it decisive:
+                # it IS a live level (endpoint case), or it is the
+                # favourable extreme an armed profit-stop ratchets
+                # from before the adverse move (trailing case).
+                start = hi if descending else lo
+                adverse_after_extreme = (
+                    (descending and "LONG" in armed_sides)
+                    or (not descending and "SHORT" in armed_sides))
+                if (start in levels or adverse_after_extreme) \
+                        and start != prev_close:
+                    segments = [(start, start, start)] + segments
+            prev_close = close
             for seg_low, seg_high, seg_close in segments:
                 item = {k: v for k, v in payload.items() if k != "legs"}
                 item.update(low=seg_low, high=seg_high, close=seg_close,
