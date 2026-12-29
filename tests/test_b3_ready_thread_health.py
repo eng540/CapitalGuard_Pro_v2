@@ -26,6 +26,12 @@ def ready_state(monkeypatch):
                         "runtime_status": "ready", "degraded_tasks": set()}.items():
         monkeypatch.setattr(app.state, attr, value, raising=False)
     monkeypatch.delenv("ALERT_SPOT_FEED_ENABLED", raising=False)
+    # The blind tests below write _BLIND_FIRST_SEEN[0] directly; give
+    # them fixture-owned clocks so a confirmed-blind stamp can never
+    # leak into a later test (CI #8387: it added alert_feed_blind to
+    # an unrelated /ready summary once the suite outlived the grace).
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN", [None])
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN_SPOT", [None])
     yield alert
 
 
