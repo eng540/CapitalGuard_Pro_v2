@@ -31,7 +31,7 @@ from capitalguard.application.display_presentation import (
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user
-from .handler_flow import dispatch_main_menu_nav
+from .handler_flow import dispatch_main_menu_nav, end_other_nav_dialogues
 from .helpers import get_service
 from .keyboards import CallbackBuilder, MAIN_MENU_NAV_TEXTS
 from .parsers import parse_editor_command, parse_rec_command
@@ -383,9 +383,12 @@ async def nav_exit_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
 
     Same state cleanup as explicit cancel, without the cancellation reply:
     the navigation answer is the reply, and no later typed text can be
-    swallowed as log input or manual shares.
+    swallowed as log input or manual shares. A channel-link wait, staging
+    session, or creation dialogue armed at the same time ends too: group 0
+    runs this handler alone, so none of them sees the press.
     """
     _clear_log_state(context)
+    end_other_nav_dialogues(update, context, exclude="direct_trade_log")
     await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END
 
@@ -394,9 +397,11 @@ def register_log_handler(application: Application) -> None:
     log_conversation = ConversationHandler(
         entry_points=[CommandHandler("log", log_entrypoint)],
         states={
+            # ~FORWARDED: a forwarded post whose text is exactly a menu
+            # label is intake, not a navigation press.
             LOG_AWAIT_INPUT: [
                 MessageHandler(
-                    filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_log),
+                    filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_log),
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
                     & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),
@@ -410,7 +415,7 @@ def register_log_handler(application: Application) -> None:
             ],
             LOG_AWAIT_SHARES: [
                 MessageHandler(
-                    filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_log),
+                    filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_log),
                 MessageHandler(
                     filters.TEXT & ~filters.COMMAND & filters.ChatType.PRIVATE
                     & ~filters.Text(list(MAIN_MENU_NAV_TEXTS)),
