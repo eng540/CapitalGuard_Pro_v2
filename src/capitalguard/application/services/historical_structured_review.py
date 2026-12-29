@@ -9,9 +9,21 @@ gate binds such a reading value to its own target/level and checks it against
 the source forms posts actually use (decorated rows, slash clauses,
 ``Each``/«لكل هدف», compact target lists); a value the reading omitted stays
 absent and is named as an issue. A risk percent is never a target share.
-Incomplete/conflicting shares or entry weights are money issues only; an
-entry level absent from the reading blocks the path, because simulating the
-remaining scalar entry would misrepresent the plan.
+Incomplete/conflicting shares or entry weights are money issues only. An
+entry-leg blocker (MULTI_ENTRY) comes only from the reading's own contract
+-- a declared multi-level plan (entry_kind LADDER / entry_levels) that is
+incomplete or geometrically inconsistent; a raw entry-line template never
+generates it and never reshapes entry/entry_high into levels (contract
+decision 2026-12-29). Template leg evidence the reading does not carry is
+a named hold (UNREAD_ENTRY_LEVEL, reviewer HOLD 2026-12-29): it supplies
+no level and decides no plan shape, but the record does not progress to
+simulation until the analyst confirms the plan. An unread number stays
+unread. The same hold logic covers a market the post states but the
+reading did not carry (MARKET_NOT_CARRIED, reviewer HOLD 2 2026-12-29):
+the template never fills the market, and the assumed-market default --
+which governs only a post that does not mention the market -- may not
+stand in for a stated one, so no simulation runs on a possibly wrong
+series until the analyst confirms the market.
 """
 import logging
 import re
@@ -470,28 +482,25 @@ def source_review(record: dict, raw_text: str) -> dict:
     # --- entry levels: reading-carried values, raw legs as evidence only ---
     evidence_entries = _entry_leg_evidence(text)
     reading_levels = _reading_entry_levels(record, reading)
-    if len(reading_levels) <= 1 and len(evidence_entries) > 1:
-        # The reading carries the two leg prices as entry + entry_high (a
-        # weighted Entry 1 / Entry 2 plan misread as a zone): the levels are
-        # the reading's own prices, weights stay unknown (never copied from
-        # the raw text), so the path runs per level and only money waits.
-        _e, _h = _dec_or_none(reading.get("entry")), _dec_or_none(reading.get("entry_high"))
-        _ev_prices = [_dec_or_none(e["price"]) for e in evidence_entries]
-        if _e is not None and _h is not None and _e != _h and _e in _ev_prices and _h in _ev_prices:
-            reading_levels = [
-                {"n": 1, "price": _fmt_dec(_e), "weight_pct": None, "weight_source": ShareSource.UNKNOWN},
-                {"n": 2, "price": _fmt_dec(_h), "weight_pct": None, "weight_source": ShareSource.UNKNOWN},
-            ]
+    # No reshaping: entry + entry_high stay exactly what the reading declares
+    # (a zone, or a LADDER pair via _reading_entry_levels). An entry-line
+    # template matching those prices never reclassifies the plan shape.
     reading_prices = [_dec_or_none(e["price"]) for e in reading_levels]
     evidence_prices = [_dec_or_none(e["price"]) for e in evidence_entries]
     ladder_claimed = str(reading.get("entry_kind") or
                          (record.get("ai_candidate") or {}).get("entry_kind") or "").upper() == "LADDER"
-    # A level the source states but the reading does not carry: flag/block
-    # only — the level itself never enters the contract from the raw text.
-    entry_evidence_unread = bool(
-        len(evidence_entries) > 1
-        and any(price not in reading_prices for price in evidence_prices))
-    multi_entry = len(evidence_entries) > 1 or ladder_claimed or len(reading_levels) > 1
+    # Template leg evidence the reading does not carry: a named hold, never
+    # a supplied level. Carried prices include the scalar entry/entry_high
+    # (a zone carrying both bounds is complete, not unread); only an
+    # evidence price absent from every carried form is unread.
+    carried_prices = [p for p in reading_prices if p is not None]
+    for _key in ("entry", "entry_high"):
+        _scalar = _dec_or_none(reading.get(_key))
+        if _scalar is not None and _scalar not in carried_prices:
+            carried_prices.append(_scalar)
+    unread_entry_prices = [price for price in evidence_prices
+                           if price is not None and price not in carried_prices]
+    entry_evidence_unread = bool(len(evidence_entries) > 1 and unread_entry_prices)
     # Weight evidence checks the reading's own weights; it never supplies one.
     weight_conflict_ns = set()
     weight_evidence_unread = False
@@ -516,8 +525,11 @@ def source_review(record: dict, raw_text: str) -> dict:
     geometry_ok = _entry_geometry_ok(reading_levels, reading) if len(reading_levels) > 1 else True
     weighted_levels = _resolved_weighted_entry_legs(reading_levels, reading) \
         if len(reading_levels) > 1 and geometry_ok and not weight_conflict_ns else []
-    if entry_evidence_unread or (ladder_claimed and len(reading_levels) <= 1):
-        issues.append(("MULTI_ENTRY", "entry"))  # level absent from reading: scalar path would misrepresent
+    if ladder_claimed and len(reading_levels) <= 1:
+        # The reading's own contract declares a multi-level plan but does not
+        # carry its levels: simulating the scalar entry alone would
+        # misrepresent the plan the AI itself declared.
+        issues.append(("MULTI_ENTRY", "entry"))
     elif len(reading_levels) > 1 and not geometry_ok:
         issues.append(("MULTI_ENTRY", "entry"))  # reading levels conflict geometrically with entry/stop
     elif len(reading_levels) > 1 and not weighted_levels:
@@ -528,16 +540,37 @@ def source_review(record: dict, raw_text: str) -> dict:
         else:
             # No/partial reading weights: path runs per level, aggregate return unresolved.
             issues.append(("ENTRY_WEIGHTS_UNRESOLVED", "entry"))
-    elif multi_entry and len(reading_levels) <= 1 and len(evidence_entries) > 1:
-        issues.append(("MULTI_ENTRY", "entry"))
     if weight_evidence_unread and len(reading_levels) > 1 \
             and ("ENTRY_WEIGHTS_UNRESOLVED", "entry") not in issues \
             and ("MULTI_ENTRY", "entry") not in issues:
         issues.append(("ENTRY_WEIGHTS_UNRESOLVED", "entry"))
+    if entry_evidence_unread and ("MULTI_ENTRY", "entry") not in issues:
+        # Named hold at the record boundary (reviewer HOLD 2026-12-29): the
+        # post states more than one entry level and the reading carries only
+        # some of them, so simulating the carried entry alone would silently
+        # drop a stated level. Evidence only -- no level/weight is supplied
+        # and the plan shape is not decided here; the analyst's documented
+        # confirmation (correction path) is what releases the hold. A path
+        # issue, not money-only and not provisional: needs_review holds.
+        issues.append(("UNREAD_ENTRY_LEVEL", "entry"))
+    # Stated market the reading did not carry: a named hold, never a filled
+    # value (reviewer HOLD 2 2026-12-29). The market-word template is
+    # evidence only -- it does not decide the market -- but a post that
+    # states SPOT (or FUTURES, or both) whose reading carries no market may
+    # not progress on the assumed-market default or a leverage inference:
+    # that default governs only a post that does not mention the market.
+    # A path issue, not money-only and not provisional; the analyst's
+    # documented confirmation of the market releases it.
+    from capitalguard.application.services.historical_ai_first_adapter import (
+        market_statement as _market_statement, reading_market as _reading_market)
+    stated_market_not_carried = _market_statement(text) \
+        if _reading_market(reading) is None else None
+    if stated_market_not_carried:
+        issues.append(("MARKET_NOT_CARRIED", "market"))
     # Levels pass to the saved contract only as the reading carries them, and
     # only with sane geometry; a blocked plan passes none.
     contract_levels = ([{"price": e["price"], "weight_pct": e["weight_pct"]} for e in reading_levels]
-                       if len(reading_levels) > 1 and geometry_ok and not entry_evidence_unread else [])
+                       if len(reading_levels) > 1 and geometry_ok else [])
     frames = stop_line_close_frames(text)
     direction = str(reading.get("side") or "").upper()
     predicate = None
@@ -613,6 +646,10 @@ def source_review(record: dict, raw_text: str) -> dict:
     info = {"issues": issues, "path_issues": path_issues, "money_issues": money_issues,
             "entry_legs": [],  # raw legs are evidence only; their values never enter the contract
             "entry_evidence_unread": entry_evidence_unread,
+            "unread_entry_prices": [_fmt_dec(p) for p in unread_entry_prices],
+            # Evidence name only (SPOT/FUTURES/BOTH as stated); never a
+            # market value for the contract.
+            "stated_market_not_carried": stated_market_not_carried,
             "share_evidence_unread": share_evidence_unread,
             "entry_levels": weighted_levels,
             "entry_levels_all": contract_levels,

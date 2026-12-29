@@ -299,7 +299,10 @@ async def test_legacy_reader_adapter_retains_levels_and_flags_unrepresented_term
         assert draft['entry_high'] == 95
     if kind == 'close':
         assert draft['stop_close'] == '1h'
-    if kind.startswith('unread'):
+    if kind == 'unread_entry':
+        # Named unread information, never promoted to an entry leg by template.
+        assert draft['unread_numbers'] == ['95'] and not draft.get('entry_unread')
+    if kind == 'unread_zone':
         assert draft['entry_unread']
 
 
