@@ -24,7 +24,8 @@ from telegram.ext import (
 
 from capitalguard.infrastructure.db.uow import uow_transaction
 from .auth import require_active_user, require_analyst_user
-from .handler_flow import consumes_update
+from .handler_flow import consumes_update, dispatch_main_menu_nav
+from .keyboards import MAIN_MENU_NAV_TEXTS
 from capitalguard.infrastructure.db.repository import ChannelRepository
 
 log = logging.getLogger(__name__)
@@ -349,6 +350,20 @@ async def cancel_link_handler(update: Update, context: ContextTypes.DEFAULT_TYPE
     clean_linking_state(context)
     return ConversationHandler.END
 
+async def nav_exit_linking(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
+    """Main-menu navigation ends the link wait, then navigates.
+
+    The forward-only state never matched a navigation label, so the press
+    navigated (commands.py, same group) while the link wait stayed armed
+    behind it: a channel forward sent later, meant as historical/direct
+    intake, would link that channel with no confirmation. Same cleanup as
+    explicit cancel, without the cancellation reply; the callback-only
+    unlink state is untouched (its later button press is the confirmation).
+    """
+    clean_linking_state(context)
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
 # --- Registration ---
 def register_channel_linking_handler(app: Application):
     """تسجيل معالجات ربط وفك ربط القنوات"""
@@ -358,6 +373,7 @@ def register_channel_linking_handler(app: Application):
         entry_points=[CommandHandler("link_channel", link_channel_entry)],
         states={
             AWAITING_CHANNEL_FORWARD: [
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_linking),
                 MessageHandler(filters.FORWARDED & filters.ChatType.PRIVATE, consumes_update(received_channel_forward))
             ]
         },

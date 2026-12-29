@@ -50,7 +50,7 @@ from capitalguard.application.services.historical_forwarding_service import (
     HistoricalForwardingService,
 )
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
-from capitalguard.interfaces.telegram.keyboards import build_watch_market_confirm_keyboard
+from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS, build_watch_market_confirm_keyboard
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalForwardReceipt,
@@ -65,7 +65,7 @@ from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
-from capitalguard.interfaces.telegram.handler_flow import consumes_update
+from capitalguard.interfaces.telegram.handler_flow import consumes_update, dispatch_main_menu_nav
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card, structured_review_card_lines
 
@@ -3599,6 +3599,21 @@ async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DE
     return ConversationHandler.END
 
 
+async def nav_exit_staging(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Main-menu navigation ends the declared staging session, then navigates.
+
+    STAGING matched only its commands, so a navigation press navigated
+    (commands.py, same group) while the declared session stayed armed
+    behind it: a forward sent later, meant as Direct intake, would be
+    staged into the old batch instead. Same session cleanup as explicit
+    cancel, without the cancellation reply; the batch itself is untouched,
+    exactly as on cancel, and an auto (Direct) batch is never cleared here.
+    """
+    _clear_staging_session(context)
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
+
 def register_historical_forwarding_handlers(application: Application):
     register_ai_retry_sweeper(application)
     from capitalguard.interfaces.telegram.historical_receipt_retry import register_receipt_retry_sweeper
@@ -3614,6 +3629,7 @@ def register_historical_forwarding_handlers(application: Application):
         ],
         states={
             STAGING: [
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)), nav_exit_staging),
                 # Forwards are NOT captured here: the single entry handler
                 # below routes them by declared-session state, so staging
                 # can never silently take a Direct forward.
