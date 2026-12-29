@@ -1634,7 +1634,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
-    from .private_ledger_csv import ledger_csv
+    from .private_ledger_csv import export_denominator_caption, ledger_csv
 
     try:
         snapshot = await asyncio.to_thread(read_private_ledger_snapshot, actor.id)
@@ -1648,7 +1648,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=actor.id,
             document=InputFile(body, filename=f"capitalguard-ledger-{snapshot['as_of_utc'][:10]}.csv"),
             caption=f"سجل الأداء الخاص: {snapshot['row_count']} صفًا ضمن النطاق. "
-                    f"المقام: {snapshot['outcome']['denominator']} صفًا مغلقًا مقاسًا. "
+                    f"{export_denominator_caption(snapshot['outcome'])} "
                     'النطاق والمنهج والوحدة داخل الملف. ليس عائد رأس مال.',
         )
     except ExportNotAvailable as exc:

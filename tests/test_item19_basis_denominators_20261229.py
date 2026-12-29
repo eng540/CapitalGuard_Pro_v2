@@ -84,7 +84,7 @@ def test_export_declares_each_basis_denominator_beside_combined(db_session):
     content = list(csv.reader(io.StringIO(ledger_csv(snap).decode('utf-8-sig'))))
     meta = {label: value for section, label, value, *_ in content[1:] if section == 'الملخص'}
     assert json.loads(meta['مقام كل أساس على حدة']) == outcome['basis_denominators']
-    assert json.loads(meta['المقام']) == 3
+    assert json.loads(meta['المقام المجمع (مجموع للعدّ فقط)']) == 3
 
 
 def test_trader_export_declares_each_basis_denominator(db_session):
