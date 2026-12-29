@@ -13,7 +13,7 @@ let recommendationState: Record<string, unknown>;
 let detailState: Record<string, unknown>;
 const terminalCallbacks = {closed:vi.fn(),cancelled:vi.fn(),partial:vi.fn(),breakeven:vi.fn(),entry:vi.fn()};
 let pendingAction: typeof mutate | undefined;
-const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean}) => detailState);
+const detailRead = vi.fn((input: {publicRef: string}, options: {enabled: boolean; refetchOnWindowFocus: boolean}) => detailState);
 const marketRead = vi.fn((_input: unknown, _options: {enabled: boolean}) => ({isLoading:false}));
 
 vi.mock("@/components/DashboardLayout", () => ({ default: ({ children }: { children: React.ReactNode }) => <main>{children}</main> }));
@@ -27,7 +27,7 @@ vi.mock("@/lib/trpc", () => ({
     auth: { me: { useQuery: () => authState } },
     capitalguard: {
       recommendations: { useQuery: () => recommendationState },
-      recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean}) => detailRead(input, options) },
+      recommendationDetail: { useQuery: (input: {publicRef: string}, options: {enabled: boolean; refetchOnWindowFocus: boolean}) => detailRead(input, options) },
       recommendationChartMarket: {useQuery: (input: unknown, options: {enabled: boolean}) => marketRead(input, options)},
       trader: {
         userTradeCommandOutcome: { useMutation: () => ({ mutateAsync: readCommandOutcome, isPending: false }) },
@@ -248,7 +248,7 @@ describe("UserTrade close surface", () => {
     expect(screen.queryByText(closed.display_ref)).toBeNull();
     expect(screen.queryByText(other.display_ref)).toBeNull();
     fireEvent.click(screen.getByRole("button", {name:"فتح التحليل"}));
-    expect(detailRead).toHaveBeenLastCalledWith({publicRef:cancelled.public_ref},{enabled:true});
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:cancelled.public_ref},{enabled:true, refetchOnWindowFocus:true});
     const detail = within(screen.getByRole("region", {name:"تفاصيل الصفقة والمتابعة"}));
     expect(detail.getByText(/سجل طرفي/)).toBeTruthy();
     expect(detail.queryByText(/طلب إغلاق|طلب إلغاء/)).toBeNull();
@@ -312,7 +312,7 @@ describe("UserTrade close surface", () => {
       expect(card.queryByText("SRC-123")).toBeNull();
       expect(detail.getByText("SRC-123")).toBeTruthy();
     }
-    expect(detailRead).toHaveBeenLastCalledWith({publicRef:item.public_ref},{enabled:true});
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:item.public_ref},{enabled:true, refetchOnWindowFocus:true});
     for (const action of [mutate, cancelMutate, partialMutate, breakevenMutate, entryUpdateMutate]) expect(action).not.toHaveBeenCalled();
   });
 
@@ -399,7 +399,7 @@ describe("UserTrade close surface", () => {
     assertWithheld();
     fireEvent.click(sheet.getByRole("button", {name:"إعادة القراءة"}));
     expect(refetch.mock.calls).toEqual([[{cancelRefetch:false}]]);
-    expect(detailRead).toHaveBeenLastCalledWith({publicRef:activeItem.public_ref}, {enabled:true});
+    expect(detailRead).toHaveBeenLastCalledWith({publicRef:activeItem.public_ref}, {enabled:true, refetchOnWindowFocus:true});
     expect(window.location.href).toBe(exactUrl.href);
     detailState = {...detailState, isFetching: true};
     view.rerender(<Recommendations />);
