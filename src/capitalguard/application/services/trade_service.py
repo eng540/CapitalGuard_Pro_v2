@@ -321,6 +321,54 @@ class TradeService:
                 
         return entity
 
+    @staticmethod
+    def _attach_recorded_result(entity: Any, rec: Any) -> Any:
+        """Carry a closed analyst recommendation's recorded return on its history entity.
+
+        The recommendations table stores no return column, so the history
+        list entity arrived with exit price and events but no return and
+        rendered «العائد: غير متاح» for every closed analyst row, while
+        the channel card, the export and the analyst record computed the
+        same return from the ORM row.  Attach that one canonical outcome
+        (recommendation_recorded_result + stored_result_card_model, with
+        last-exit derivation only when derive_allowed) as
+        pnl_percentage/pnl_basis; an unmeasured result attaches nothing,
+        so the list keeps its honest «غير متاح».  Never
+        final_pnl_percentage: that attribute is the UserTrade family
+        marker other readers classify by.
+        """
+        if not entity:
+            return entity
+        from capitalguard.application.services.result_card_service import (
+            recommendation_recorded_result, stored_result_card_model,
+        )
+        from capitalguard.domain.financial_metrics import effective_entry
+
+        record = SimpleNamespace(
+            entry=effective_entry(rec), side=getattr(rec, "side", None),
+            exit_price=getattr(rec, "exit_price", None),
+            events=list(getattr(rec, "events", None) or []),
+            native_order_kind=getattr(rec, "native_order_kind", None),
+            native_acceptance_revision=getattr(rec, "native_acceptance_revision", None),
+            pnl_percentage=getattr(rec, "pnl_percentage", None),
+            pnl_basis=getattr(rec, "pnl_basis", None),
+        )
+        try:
+            outcome = recommendation_recorded_result(record)
+            model = stored_result_card_model(
+                pnl_percentage=outcome["value"], pnl_basis=outcome["basis"],
+                exit_price=record.exit_price, close_reason=None,
+                market=getattr(rec, "market", None),
+                entry=record.entry if outcome["derive_allowed"] else None,
+                side=record.side if outcome["derive_allowed"] else None)
+        except Exception as exc:
+            _log_swallowed(logger, "trade_service:attach_recorded_result", exc)
+            return entity
+        if model["availability"] == "MEASURED" and model["value"] is not None:
+            entity.pnl_percentage = float(model["value"])
+            entity.pnl_basis = model["basis"]
+        return entity
+
     # --- 4. READ OPERATIONS (FIXED) ---
     @staticmethod
     def count_open_trades(trades) -> dict:
@@ -446,6 +494,7 @@ class TradeService:
                 if entity:
                     safe_channel_id = self._resolve_channel_id(rec)
                     self._enrich_entity(entity, is_trade=False, orm_status=rec.status, channel_id=safe_channel_id)
+                    self._attach_recorded_result(entity, rec)
                     entities.append(entity)
 
         entities.sort(key=lambda item: item.created_at, reverse=True)
@@ -477,6 +526,7 @@ class TradeService:
             if entity:
                 safe_channel_id = self._resolve_channel_id(r)
                 self._enrich_entity(entity, is_trade=False, orm_status=r.status, channel_id=safe_channel_id)
+                self._attach_recorded_result(entity, r)
                 entities.append(entity)
         
         return entities

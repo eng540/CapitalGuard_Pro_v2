@@ -477,7 +477,13 @@ async def build_open_recs_keyboard(
 
                 _result_line = f"{pnl_str} · الدخول: {_format_price(entry)}"
             elif list_type == "history":
+                # Personal trades carry final_pnl_percentage; a closed
+                # analyst recommendation carries the canonical recorded
+                # return as pnl_percentage (no return column exists on
+                # its table).  Either absent stays «غير متاح».
                 pnl = getattr(item, "final_pnl_percentage", None)
+                if pnl is None:
+                    pnl = getattr(item, "pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
                 _pnl_value = f"{float(pnl):+.2f}%" if pnl is not None else "غير متاح"
                 pnl_str = f"العائد: {_pnl_value}"
