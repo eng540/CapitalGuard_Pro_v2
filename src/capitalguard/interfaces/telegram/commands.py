@@ -21,7 +21,7 @@ from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandl
 
 from capitalguard.infrastructure.db.uow import independent_read_session, uow_transaction
 from .helpers import get_service
-from .handler_flow import EventsRouteStage, set_events_route_stage
+from .handler_flow import EventsRouteStage, end_dialogues_for_inline_nav, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
@@ -1123,6 +1123,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def private_face_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """pf:help / pf:newrec action buttons from /commands."""
     query = update.callback_query
+    # Inline navigation to the help / creation-methods screen ends any
+    # armed text-input dialogue, like every other inline navigation.
+    end_dialogues_for_inline_nav(update, context)
     await query.answer()
     if query.data == "pf:newrec":
         # The button does its real act: it opens the creation methods with

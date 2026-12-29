@@ -271,3 +271,80 @@ def end_other_nav_dialogues(update, context, *, exclude=()) -> set:
     except Exception as exc:
         log.warning("ending other nav dialogues failed (%s)", type(exc).__name__)
     return ended
+
+
+def _end_forward_parse_correction(update, context) -> bool:
+    """End the forward-review correction-value state, if armed.
+
+    That conversation (group 1, named forward_parse_review) is outside
+    NAV_DIALOGUE_NAMES: its review state is callback-only and stays
+    armed across navigation, exactly as typed main-menu navigation
+    leaves it (nav_exit_parsing). Only the text-input correction state
+    ends, with its own cleanup, so a later typed value cannot be stored
+    as an edited field behind the navigation.
+    """
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        from .forward_parsing_handler import (
+            AWAIT_CORRECTION_VALUE,
+            clean_parsing_conversation_state,
+        )
+
+        key = (chat.id, user.id)
+        for handlers in app.handlers.values():
+            for handler in handlers:
+                if not isinstance(handler, ConversationHandler):
+                    continue
+                if handler.name != "forward_parse_review":
+                    continue
+                if handler._conversations.get(key) != AWAIT_CORRECTION_VALUE:
+                    return False
+                handler._conversations.pop(key, None)
+                job = handler.timeout_jobs.pop(key, None)
+                if job is not None:
+                    job.schedule_removal()
+                clean_parsing_conversation_state(context)
+                return True
+    except Exception as exc:
+        log.warning("ending forward-parse correction failed (%s)", type(exc).__name__)
+    return False
+
+
+def end_dialogues_for_inline_nav(update, context) -> set:
+    """End armed text-input dialogues behind an inline navigation press
+    (hub / list / history / back / submenu / help screens).
+
+    Inline navigation handlers own no dialogue of their own. Every
+    NAV_DIALOGUE_NAMES conversation ends with its own cleanup EXCEPT
+    recommendation_creation: ending it would silently wipe the user's
+    unsaved draft, channel selection and preview on a mere display
+    press, which main never did before this helper (reviewer HOLD
+    2026-12-29 20:01 Aden) — the creation draft survives inline
+    display/navigation and stays resumable; typed main-menu navigation
+    is unchanged and still ends it via its own nav exit. A stray
+    management text-input prompt (armed without a conversation by an
+    edit button) is dropped so a later typed value cannot be applied
+    to an old record, and an armed forward-review correction value
+    ends while its callback-only review state stays. Buttons that
+    belong to a dialogue itself (wizard steps, review and
+    channel-picker buttons, confirm/cancel of the armed input, the
+    position close button that opens its own dialogue) and
+    immediate-execution buttons never call this. Never raises into the
+    navigation. Live-proven gap 2026-12-29: «📜 السجل» opened the
+    history while a channel-link wait stayed armed behind it, and a
+    later /cancel still cancelled the link.
+    """
+    ended = end_other_nav_dialogues(
+        update, context, exclude="recommendation_creation")
+    try:
+        from .conversation_handlers import clear_stray_input_state
+
+        clear_stray_input_state(context)
+    except Exception as exc:
+        log.warning("clearing stray input state failed (%s)", type(exc).__name__)
+    if _end_forward_parse_correction(update, context):
+        ended.add("forward_parse_review")
+    return ended
