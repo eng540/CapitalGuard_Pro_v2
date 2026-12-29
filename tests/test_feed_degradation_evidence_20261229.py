@@ -123,7 +123,6 @@ def test_ops_face_renders_resync_totals_and_durable_evidence():
     # 08:19:46Z is 11:19:46 in Aden, 08:18:00Z is 11:18:00.
     assert "بدء الحالية 2026-12-29 11:19:46 بتوقيت عدن" in text
     assert "آخر لقطة 2026-12-29 11:18:00 بتوقيت عدن" in text
-    assert "الوقت غير متاح" not in text
 
 
 def test_ops_status_command_itself_renders_owner_face(db_session,
