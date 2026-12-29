@@ -296,8 +296,16 @@ def test_blind_bounds_mirror_ready_constants():
 def test_public_ready_summary_unchanged_and_leaks_no_symbols(monkeypatch):
     pytest.importorskip("fastapi.testclient", reason="FastAPI test client")
     from fastapi.testclient import TestClient
+    from capitalguard.interfaces.api import main as api_main
     from capitalguard.interfaces.api.main import app
 
+    # Fresh blind-confirmation clocks, as in a new process: this
+    # fixture's no-tick alert is a first observation, never a
+    # confirmed blind feed. Without this pin, an earlier test's
+    # leaked _BLIND_FIRST_SEEN (CI #8387) adds alert_feed_blind to
+    # failed_checks once the suite outlives the startup grace.
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN", [None])
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN_SPOT", [None])
     alert = MagicMock()
     alert.is_running.return_value = True
     alert.last_tick_age_seconds.return_value = None

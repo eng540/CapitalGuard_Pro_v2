@@ -37,6 +37,35 @@ def _audit_quota_pause_isolation():
     _audit._AUDIT_PROBE_NEEDED = False
 
 
+@pytest.fixture(autouse=True)
+def _blind_clock_isolation():
+    # The /ready feed-blind confirmation clocks are process-global
+    # product state: a no-tick observation starts _BLIND_FIRST_SEEN
+    # and only a tick, an empty trigger set, or the startup grace
+    # clears it. In one pytest process under pytest-randomly that
+    # state leaked between tests (CI #8387: a leaked stamp added
+    # alert_feed_blind to an unrelated public /ready summary once
+    # the suite outlived the 180s grace). Each test starts and ends
+    # with fresh clocks, exactly as a new process; a test that
+    # exercises blindness sets its stamp up inside itself. Only an
+    # already-imported API module is touched -- importing it here
+    # would force its import order on every test.
+    import sys
+
+    def _reset():
+        api_main = sys.modules.get("capitalguard.interfaces.api.main")
+        if api_main is None:
+            return
+        for name in ("_BLIND_FIRST_SEEN", "_BLIND_FIRST_SEEN_SPOT"):
+            state = getattr(api_main, name, None)
+            if isinstance(state, list) and state:
+                state[0] = None
+
+    _reset()
+    yield
+    _reset()
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _provider_throttle_fixture_store():
     import capitalguard.infrastructure.market.binance_client as _bc
