@@ -34,8 +34,6 @@ from telegram.ext import (
 # --- INFRASTRUCTURE ---
 from capitalguard.infrastructure.db.uow import uow_transaction
 from capitalguard.infrastructure.db.repository import RecommendationRepository
-from capitalguard.infrastructure.price_cache import core_cache
-from capitalguard.interfaces.telegram import role_menu
 from capitalguard.interfaces.telegram.schemas import TypedCallback, ManagementAction
 from capitalguard.interfaces.telegram.session import SessionContext
 from capitalguard.interfaces.telegram.helpers import get_service
@@ -349,49 +347,41 @@ class PortfolioController:
             await update.effective_message.reply_text("⚠️ استخدم /open في محادثة خاصة.", quote=True)
             return
             
-        user_id = str(db_user.id)
         tg_id = str(db_user.telegram_user_id)
-        cache_key = f"portfolio_view:{user_id}"
-        test_layout = role_menu.is_test_menu_update(update)
-        if test_layout:
-            cache_key += ':role-menu-test'
-        try:
-            cached_view = await core_cache.get(cache_key)
-            if cached_view:
-                if test_layout:
-                    cached_view = {**cached_view, "is_analyst": db_user.user_type == UserTypeEntity.ANALYST}
-                await PortfolioViews.render_hub(update, **cached_view)
-                return
-        except Exception as _exc: _log_swallowed(log, "management_handlers:96", _exc, level=logging.WARNING)
         perf = get_service(context, "performance_service", PerformanceService)
         trade = get_service(context, "trade_service", TradeService)
         try:
             report = perf.get_trader_performance_report(db_session, db_user.id)
-            items = trade.get_open_positions_for_user(db_session, tg_id) or []
-            personal_counts = TradeService.count_open_trades(
-                trade.repo.get_open_trades_for_trader(db_session, db_user.id))
-            active_count = sum(1 for i in items if getattr(i, 'unified_status', None) == "ACTIVE")
-            watchlist_count = sum(1 for i in items if getattr(i, 'unified_status', None) == "WATCHLIST")
-            direct_items = [i for i in items if getattr(i, 'source_type', '') == 'DIRECT_INPUT']
-            tracked_items = [i for i in items if getattr(i, 'source_type', '') == 'TRACKED_RECOMMENDATION']
+            # ONE item list, identical to the private lists (plan-monitor
+            # links included), and ONE partition of it for every counter:
+            # text, buttons and list lengths agree by construction.  No
+            # 30s hub cache: a cached hub beside fresh lists was itself a
+            # counter conflict after any activation/close.
+            items = trade.get_open_positions_for_user(
+                db_session, tg_id, plan_monitor_links=True) or []
+            counts = TradeService.count_open_positions(items)
+            # Personal plan rows are excluded from these lists by design
+            # (scalar lists cannot render them); declare their count
+            # instead of silently inflating «صفقات شخصية» with rows no
+            # button can open.
+            plan_personal_count = sum(
+                1 for t in trade.repo.get_open_trades_for_trader(db_session, db_user.id)
+                if carries_plan(t))
             data = {
                 "user_name": db_user.first_name or db_user.username,
                 "report": report,
-                "active_count": active_count,
-                "watchlist_count": watchlist_count,
-                "personal_pending_count": personal_counts["pending"],
-                "personal_active_count": personal_counts["active"],
-                "direct_active_count": sum(1 for i in direct_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
-                "direct_watchlist_count": sum(1 for i in direct_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
-                "tracked_active_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'ACTIVE'),
-                "tracked_watchlist_count": sum(1 for i in tracked_items if getattr(i, 'unified_status', None) == 'WATCHLIST'),
+                "active_count": counts["active"],
+                "watchlist_count": counts["watchlist"],
+                "direct_active_count": counts["direct_active"],
+                "direct_watchlist_count": counts["direct_watchlist"],
+                "tracked_active_count": counts["tracked_active"],
+                "tracked_watchlist_count": counts["tracked_watchlist"],
+                "analyst_active_count": counts["analyst_active"],
+                "analyst_watchlist_count": counts["analyst_watchlist"],
+                "plan_personal_count": plan_personal_count,
             }
-            if test_layout:
-                await PortfolioViews.render_hub(update, **data, is_analyst=db_user.user_type == UserTypeEntity.ANALYST)
-            else:
-                data['is_analyst'] = db_user.user_type == UserTypeEntity.ANALYST
-                await PortfolioViews.render_hub(update, **data)
-            await core_cache.set(cache_key, data, ttl=30)
+            data['is_analyst'] = db_user.user_type == UserTypeEntity.ANALYST
+            await PortfolioViews.render_hub(update, **data)
         except Exception as e:
             _log_swallowed(log, "management_handlers:hub", e, level=logging.ERROR)
             await update.effective_message.reply_text("⚠️ تعذّر تحميل المحفظة.")
@@ -409,13 +399,15 @@ class PortfolioController:
         if list_type == "analyst":
             trade = get_service(context, "trade_service", TradeService)
             uid = str(db_user.telegram_user_id)
-            active = trade.get_open_positions_for_user(db_session, uid)
+            private = getattr(getattr(update, 'effective_chat', None), 'type', None) == 'private'
+            active = trade.get_open_positions_for_user(db_session, uid, plan_monitor_links=private)
             hist = trade.get_analyst_history_for_user(db_session, uid)
-            ac = sum(1 for i in active if getattr(i, 'unified_status', '') == "ACTIVE")
-            pc = sum(1 for i in active if getattr(i, 'unified_status', '') == "WATCHLIST")
-            txt = f"📈 <b>لوحة المحلل</b>\nالمفعّلة: {ac} | بانتظار التفعيل: {pc} | السجل: {len(hist)}"
+            counts = TradeService.count_open_positions(active)
+            ac, pc = counts["active"], counts["watchlist"]
+            txt = (f"📈 <b>لوحة المحلل</b>\nكل العناصر المفعّلة: {ac} | كل عناصر المتابعة: {pc} | "
+                   f"توصياتك كمحلل: {counts['analyst_active']} مفعّلة، {counts['analyst_watchlist']} بانتظار التفعيل | السجل: {len(hist)}")
             ns = CallbackNamespace.MGMT
-            kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🚀 المفعّلة ({ac})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],[InlineKeyboardButton(f"🟡 بانتظار التفعيل ({pc})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],[InlineKeyboardButton(f"📜 السجل ({len(hist)})", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))],[InlineKeyboardButton("🏠 الرئيسية", callback_data=CallbackBuilder.create(ns, "hub"))]])
+            kb = InlineKeyboardMarkup([[InlineKeyboardButton(f"🚀 كل العناصر المفعّلة ({ac})", callback_data=CallbackBuilder.create(ns, "show_list", "activated", 1))],[InlineKeyboardButton(f"👁️ كل عناصر المتابعة ({pc})", callback_data=CallbackBuilder.create(ns, "show_list", "watchlist", 1))],[InlineKeyboardButton(f"📜 السجل ({len(hist)})", callback_data=CallbackBuilder.create(ns, "show_list", "history", 1))],[InlineKeyboardButton("🏠 الرئيسية", callback_data=CallbackBuilder.create(ns, "hub"))]])
             await safe_edit_message(context.bot, update.callback_query.message.chat_id, update.callback_query.message.message_id, txt, kb)
             return
         trade = get_service(context, "trade_service", TradeService)
@@ -1115,20 +1107,33 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     """«صفقاتي» (policy PR slice B, v4.1): the trader's OWN trades as a STANDALONE view - not inside a card's text and
     not beside a channel name. Reads only: open personal trades (WATCH items are excluded
     by UserTrade.is_personal) and the closed-activated performance summary. Nothing is written."""
-    open_trades = RecommendationRepository().get_open_trades_for_trader(db_session, db_user.id)
+    all_open = RecommendationRepository().get_open_trades_for_trader(db_session, db_user.id)
+    # Same scope as /open lists: plan rows are not rendered there, so they
+    # are declared separately below instead of inflating these counters.
+    open_trades = [t for t in all_open if not carries_plan(t)]
+    plan_personal_count = len(all_open) - len(open_trades)
     counts = TradeService.count_open_trades(open_trades)
     pending, active = counts["pending"], counts["active"]
     report = get_service(context, "performance_service", PerformanceService).get_trader_performance_report(db_session, db_user.id)
     closed = report.get("total_trades", 0)
     if not open_trades and not closed:
+        # Personal zone plans are trades the user holds even though they
+        # are declared outside this list: announce them by count instead
+        # of denying any trades exist (reviewer HOLD 2026-12-29).
+        lines = ["📊 صفقاتي"]
+        if plan_personal_count:
+            lines.append(f"🧭 خطط منطقة شخصية خارج هذه القائمة: {plan_personal_count}")
         if report.get("error"):
-            await update.message.reply_text("📊 صفقاتي\n⚠️ قراءة الأداء غير متاحة الآن.")
-        else:
-            await update.message.reply_text("📊 صفقاتي\nلا صفقات بعد.")
+            lines.append("⚠️ قراءة الأداء غير متاحة الآن.")
+        elif not plan_personal_count:
+            lines.append("لا صفقات بعد.")
+        await update.message.reply_text("\n".join(lines))
         return
     lines = ["📊 صفقاتي",
              f"🟡 بانتظار التفعيل: {pending}",
              f"🟢 مفعّلة: {active}"]
+    if plan_personal_count:
+        lines.append(f"🧭 خطط منطقة شخصية خارج هذه القائمة: {plan_personal_count}")
     if report.get("error"):
         lines.append("⚫ المغلقة: غير متاح الآن.")
     else:

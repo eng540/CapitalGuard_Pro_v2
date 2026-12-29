@@ -227,6 +227,12 @@ async def test_plan_transition_replies_are_bound_ordered_and_dispatched_once(pla
     replies = db.query(PublicationDelivery).filter_by(recommendation_id=rec_id, operation='REPLY').order_by(PublicationDelivery.id).all()
     events = [ev for ev in rec.events if ev.event_data.get('plan_effect')]
     assert [ev.event_type for ev in events] == ['ACTIVATED', 'ENTRY_LEG_FILLED', 'PARTIAL', 'FINAL_CLOSE']
+    # The derived TP1_HIT marker carries the venue clock (its own event
+    # time for /events) but no plan_effect: the effect belongs to the
+    # PARTIAL row alone, or prior-effect reconstruction double-counts it.
+    tp_hits = [ev for ev in rec.events if ev.event_type == 'TP1_HIT']
+    assert len(tp_hits) == 1 and 'plan_effect' not in tp_hits[0].event_data
+    assert tp_hits[0].event_data['plan_venue_clock']['basis'] == 'VENUE_POINT'
     assert [r.payload_json['plan_event_id'] for r in replies] == [ev.id for ev in events]
     assert all(r.payload_json['lifecycle_reply_to'] == 11 and r.payload_json['lifecycle_reply_create_id'] == create.id for r in replies)
     # Outputs-C: the analyst's private notices mirror the same bound,

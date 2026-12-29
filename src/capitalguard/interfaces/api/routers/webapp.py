@@ -23,7 +23,10 @@ from pydantic import BaseModel, ConfigDict, Field, model_validator
 from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
-from capitalguard.application.display_presentation import qualified_display_ref
+from capitalguard.application.display_presentation import (
+    arabic_event_label, arabic_mode_label, is_plan_event, plan_event_clock,
+    qualified_display_ref,
+)
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
 from capitalguard.interfaces.api.workspace_worker import (
@@ -2697,10 +2700,26 @@ async def get_signal_details(rec_id: int, request: Request, *, actor_telegram_id
         timeline = []
         for e in rec.events:
             ts_str = e.event_timestamp.strftime("%H:%M")
-            desc = e.event_type.replace("_", " ").title()
+            # Arabic event name from the one dictionary, never a raw
+            # title-cased internal type (items 20/18).
+            desc = arabic_event_label(e.event_type)
             if e.event_data and "price" in e.event_data:
                 desc += f" @ {e.event_data['price']}"
-            event = {"time": ts_str, "description": desc}
+            event = {"time": ts_str, "description": desc,
+                     "label_ar": arabic_event_label(e.event_type),
+                     "recorded_at_utc": e.event_timestamp.astimezone(timezone.utc).isoformat()
+                     if e.event_timestamp and e.event_timestamp.utcoffset() is not None else None}
+            _data = e.event_data if isinstance(e.event_data, dict) else {}
+            if _data.get("mode"):
+                event["mode_label_ar"] = arabic_mode_label(_data["mode"])
+            _clock = plan_event_clock(_data)
+            if _clock is not None:
+                event.update({"event_at_utc": _clock["utc"],
+                              "event_time_basis": _clock["basis"],
+                              "event_time_basis_ar": _clock["basis_ar"]})
+            elif is_plan_event(_data):
+                event.update({"event_at_utc": None, "event_time_basis": "UNPROVEN",
+                              "event_time_basis_ar": "وقت الحدث غير مثبت"})
             crossing = scalar_event_clock(e.event_type, e.event_data or {})
             if crossing is not None:
                 recorded_at = e.event_timestamp

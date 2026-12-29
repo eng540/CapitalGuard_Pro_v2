@@ -39,7 +39,10 @@ from types import SimpleNamespace
 
 from sqlalchemy import and_, select
 
-from capitalguard.application.display_presentation import arabic_event_label, face_status_label
+from capitalguard.application.display_presentation import (
+    arabic_event_label, arabic_mode_label, face_status_label, is_plan_event,
+    plan_event_clock,
+)
 from capitalguard.domain.financial_metrics import effective_entry
 from capitalguard.domain.result_contract import COSTS_LABEL_AR
 from capitalguard.domain.value_objects import stored_open_after_shares
@@ -193,9 +196,19 @@ def _closed_result(rec, events):
 
 def _event_view(event):
     data = event.event_data if isinstance(event.event_data, dict) else {}
+    # Event time vs save time, named separately (item 18): ``at`` stays
+    # the recorded (persistence) instant for compatibility; a proven
+    # ordered-plan venue instant is ``event_at`` with its basis, and a
+    # plan event without one declares the event time unproven.
+    clock = plan_event_clock(data)
     view = {
         "label_ar": arabic_event_label(event.event_type),
+        "mode_label_ar": arabic_mode_label(data.get("mode")) if data.get("mode") else None,
         "at": _utc(event.event_timestamp),
+        "recorded_at": _utc(event.event_timestamp),
+        "event_at": clock["utc"] if clock else None,
+        "event_time_basis_ar": (clock["basis_ar"] if clock else
+                                "وقت الحدث غير مثبت" if is_plan_event(data) else None),
         "price": _num(data.get("price")),
         "share": _share(data.get("lifecycle_close_percent", data.get("close_percent"))),
         "return_pct": _pct(data.get("observed_return_pct")),

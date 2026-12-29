@@ -1383,7 +1383,14 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
         for event in events:
             mode = arabic_mode_label((event.get("data") or {}).get("mode") or "SYSTEM")
             clock = _h(event['timestamp'])
-            if event.get('timestamp_basis') == 'PERSISTENCE':
+            if event.get('event_time_basis'):
+                recorded = _h(event.get('recorded_at_utc') or 'غير متاح بدقة UTC')
+                if event.get('event_at_utc'):
+                    clock = (f"وقت الحدث {_h(event['event_at_utc'])} "
+                             f"({_h(event.get('event_time_basis_ar') or '')}) · وقت الحفظ {recorded}")
+                else:
+                    clock = f"وقت الحدث غير مثبت · وقت الحفظ {recorded}"
+            elif event.get('timestamp_basis') == 'PERSISTENCE':
                 crossing = event.get('venue_crossing') or {}
                 recorded = _h(event.get('recorded_at_utc') or 'غير متاح بدقة UTC')
                 if crossing.get('status') == 'OBSERVED':

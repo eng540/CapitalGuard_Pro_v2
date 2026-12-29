@@ -16,6 +16,7 @@ from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import List, Dict, Any
+from capitalguard.application.display_presentation import is_plan_event, plan_event_clock
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import UserRepository
@@ -30,6 +31,31 @@ def _use_session(session=None):
     else:
         with session_scope() as own:
             yield own
+
+
+def _add_event_clocks(item, event):
+    """Separate event time from persistence time (item 18).
+
+    ``event_timestamp`` is when the row was saved (server default); for
+    ordered-plan events the proven venue instant lives in the stored
+    ``plan_venue_clock``.  Both are exposed, named; a plan event without
+    a proven clock declares ``event_at_utc=None`` instead of letting the
+    save time pose as the event time.  Several events staged in one
+    transaction share one save time — that is now labelled as such.
+    """
+    recorded = getattr(event, "event_timestamp", None)
+    item["recorded_at_utc"] = (
+        recorded.astimezone(timezone.utc).isoformat()
+        if recorded is not None and recorded.utcoffset() is not None else None)
+    data = event.event_data if isinstance(event.event_data, dict) else {}
+    clock = plan_event_clock(data)
+    if clock is not None:
+        item.update({"event_at_utc": clock["utc"],
+                     "event_time_basis": clock["basis"],
+                     "event_time_basis_ar": clock["basis_ar"]})
+    elif is_plan_event(data):
+        item.update({"event_at_utc": None, "event_time_basis": "UNPROVEN",
+                     "event_time_basis_ar": "وقت الحدث غير مثبت"})
 
 
 class AuditService:
@@ -73,6 +99,7 @@ class AuditService:
                     "type": event.event_type,
                     "data": event.event_data or {}
                 }
+                _add_event_clocks(item, event)
                 crossing = scalar_event_clock(event.event_type, event.event_data or {})
                 if crossing is not None:
                     recorded = event.event_timestamp
@@ -113,14 +140,16 @@ class AuditService:
             events = session.query(UserTradeEvent).filter(
                 UserTradeEvent.user_trade_id == trade.id,
             ).order_by(UserTradeEvent.event_timestamp.asc(), UserTradeEvent.id.asc()).all()
-            return [
-                {
+            formatted = []
+            for event in events:
+                item = {
                     "timestamp": event.event_timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.event_timestamp else "N/A",
                     "type": event.event_type,
                     "data": event.event_data or {},
                 }
-                for event in events
-            ]
+                _add_event_clocks(item, event)
+                formatted.append(item)
+            return formatted
 
     @staticmethod
     def _activation_price_flag(value) -> str:

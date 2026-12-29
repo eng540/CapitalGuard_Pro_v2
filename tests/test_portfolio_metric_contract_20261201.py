@@ -67,8 +67,10 @@ def test_summary_query_is_personal_closed_activated_not_channel_recommendations(
 
 
 def test_combined_navigation_counts_are_not_presented_as_personal_trades():
-    text, kw = render(report(), personal_pending_count=0, personal_active_count=0)
-    assert 'صفقات شخصية: 0 بانتظار التفعيل، 0 مفعّلة' in text
+    text, kw = render(report(), direct_active_count=0, direct_watchlist_count=0,
+                      tracked_active_count=0, tracked_watchlist_count=3)
+    assert 'صفقاتي المباشرة: 0 بانتظار التفعيل، 0 مفعّلة' in text
+    assert 'توصيات متابَعة: 0 مفعّلة، 3 قيد المتابعة' in text
     assert 'العناصر تشمل الصفقات الشخصية والتوصيات المتابَعة وتوصياتك إن كنت محللاً' in text
     buttons = [b for row in kw['reply_markup'].inline_keyboard for b in row]
     assert buttons[0].text == '🚀 كل العناصر المفعّلة (0)'

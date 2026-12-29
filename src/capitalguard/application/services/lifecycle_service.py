@@ -5012,7 +5012,18 @@ class LifecycleService:
                                                     event_data={'mode': 'NATIVE_PLAN', **detail}))
                 continue
             if event.kind == 'TARGET':
-                self._stage_recommendation_target(session, rec, event.target, event.price, 'NATIVE_PLAN')
+                # The TP<n>_HIT row is a derived marker of the same logical
+                # transition the partial/close below records; plan_effect
+                # belongs to that row alone (_read_ordered_plan_events
+                # reconstructs prior effects from plan_effect rows and
+                # explicitly skips TP hits, so duplicating it here would
+                # double-count the target effect).  Carry only the venue
+                # clock, so /events can name this event's own time instead
+                # of only the shared save time.
+                self._stage_recommendation_target(
+                    session, rec, event.target, event.price, 'NATIVE_PLAN',
+                    evidence=({'plan_venue_clock': detail['plan_venue_clock']}
+                              if 'plan_venue_clock' in detail else None))
             if state.closed_share == 100:
                 self._stage_recommendation_close(session, rec, event.price,
                     reason='SL_HIT' if event.kind == 'STOP' else 'AUTO_FINAL', mode='NATIVE_PLAN', evidence=detail)

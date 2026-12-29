@@ -76,7 +76,10 @@ def test_arabic_labels_never_echo_raw_enum_or_mode():
     assert event_label_ar("SOMETHING_NEW") == "حدث مسجّل"
     assert mode_label_ar("AUTO") == "تلقائي"
     assert mode_label_ar("MANUAL") == "يدوي"
-    assert mode_label_ar("NATIVE_PLAN") is None
+    # Item 18 (2026-12-29): the ordered-plan mode names itself; only a
+    # genuinely unknown mode stays unnamed.
+    assert mode_label_ar("NATIVE_PLAN") == "خطة منطقة مرتبة"
+    assert mode_label_ar("SOME_FUTURE_MODE") is None
     assert source_label_ar("DIRECT_INPUT") == "سجل صفقاتي"
     assert source_label_ar("WHATEVER") == "توصية مسجّلة"
 

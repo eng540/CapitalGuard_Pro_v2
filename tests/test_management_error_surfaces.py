@@ -179,12 +179,12 @@ async def test_hub_failure_logs_type_only_and_replies_generic(monkeypatch, caplo
     async def reply_text(t, **k):
         replies.append(t)
 
-    async def cache_get(k):
-        return None
-
+    # No 30s hub cache (abolished 2026-12-29: a cached hub beside fresh
+    # lists was itself a /open counter conflict); the hub always reads
+    # fresh, so a performance-service failure surfaces immediately.
+    assert not hasattr(mh, "core_cache")
     perf = types.SimpleNamespace(get_trader_performance_report=lambda *a, **k: (_ for _ in ()).throw(RuntimeError(SECRET)))
     monkeypatch.setattr(mh, "get_service", lambda ctx, name, cls: perf if name == "performance_service" else object())
-    monkeypatch.setattr(mh.core_cache, "get", cache_get)
     upd = types.SimpleNamespace(effective_chat=types.SimpleNamespace(type="private"),
                                 effective_message=types.SimpleNamespace(reply_text=reply_text))
     with caplog.at_level(logging.DEBUG):

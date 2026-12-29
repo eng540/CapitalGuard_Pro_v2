@@ -171,7 +171,11 @@ export default function Record() {
                 {event.price ? <bdi dir="ltr" className={num}>{facePrice(event.price) ?? event.price}</bdi> : null}
                 {event.share ? <span className={muted}>الحصة <bdi dir="ltr" className="tabular-nums">{event.share}</bdi></span> : null}
                 {event.return_pct ? <bdi dir="ltr" className="tabular-nums text-sm">{event.return_pct}</bdi> : null}
-                <span className={muted}><Time value={event.at} /></span>
+                {event.mode_label_ar ? <span className={muted}>{event.mode_label_ar}</span> : null}
+                {event.event_time_basis_ar ? <span className={muted}>
+                  {event.event_at ? <>وقت الحدث <Time value={event.event_at} /> ({event.event_time_basis_ar}) · </> : <>{event.event_time_basis_ar} · </>}
+                  وقت الحفظ <Time value={event.recorded_at ?? event.at} />
+                </span> : <span className={muted}><Time value={event.at} /></span>}
               </p>
               {event.before_after?.length ? <ul className={`mt-1 space-y-0.5 ${muted}`}>
                 {event.before_after.map((pair, pairIndex) => <li key={pairIndex}>

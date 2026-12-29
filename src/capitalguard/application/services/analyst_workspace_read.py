@@ -14,7 +14,9 @@ from decimal import Decimal, InvalidOperation
 
 from sqlalchemy import select
 
-from capitalguard.application.display_presentation import arabic_event_label, face_status_label
+from capitalguard.application.display_presentation import (
+    arabic_event_label, face_status_label, is_plan_event, plan_event_clock,
+)
 from capitalguard.application.services.recommendation_record import _share, _targets, _utc
 from capitalguard.application.services.tradingview_intake import list_pending_drafts
 from capitalguard.domain.result_contract import COSTS_LABEL_AR
@@ -22,6 +24,17 @@ from capitalguard.infrastructure.db.models import Recommendation, Recommendation
 
 SCHEMA_VERSION = "analyst-workspace.1"
 
+
+
+def _latest_event_view(event):
+    data = event.event_data if isinstance(event.event_data, dict) else {}
+    clock = plan_event_clock(data)
+    return {"label_ar": arabic_event_label(event.event_type),
+            "at": _utc(event.event_timestamp),
+            "recorded_at": _utc(event.event_timestamp),
+            "event_at": clock["utc"] if clock else None,
+            "event_time_basis_ar": (clock["basis_ar"] if clock else
+                                    "وقت الحدث غير مثبت" if is_plan_event(data) else None)}
 
 def _num(value):
     if value is None:
@@ -80,8 +93,7 @@ def read_analyst_workspace(session, analyst):
             "targets": _targets(rec.targets),
             "remaining": remaining,
             "published_at": _utc(rec.created_at),
-            "latest_events": [{"label_ar": arabic_event_label(e.event_type),
-                               "at": _utc(e.event_timestamp)} for e in events],
+            "latest_events": [_latest_event_view(e) for e in events],
             "costs_label_ar": COSTS_LABEL_AR,
         })
     return {
