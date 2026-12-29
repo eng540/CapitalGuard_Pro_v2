@@ -20,6 +20,8 @@ on:
 jobs:
   baseline:
     runs-on: ubuntu-latest
+    # Resource rule 2026-12-29: declared bound, no unbounded jobs.
+    timeout-minutes: 10
     steps:
       - uses: actions/checkout@v4
       - name: Run non-financial SLO baseline

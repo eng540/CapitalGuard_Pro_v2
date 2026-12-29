@@ -18,6 +18,18 @@ on:
 permissions:
   contents: read
 
+# Resource rule 2026-12-29: a newer head on the same branch/PR supersedes
+# the older run; cancel it immediately instead of letting stale checks
+# burn runner minutes (audit: superseded run kept running, 2026-12-28).
+# Manual dispatch gets its own group so a deliberate rerun never cancels
+# (or is cancelled by) a push/PR run. The event name is part of the key:
+# the weekly schedule runs on the default branch ref, so without it a
+# schedule run and a push to main would share one group and cancel each
+# other. Push supersedes push, PR supersedes PR, schedule only schedule.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   synthetic-recovery:
     runs-on: ubuntu-24.04

@@ -23,6 +23,15 @@ on:
 permissions:
   contents: read
 
+# Resource rule 2026-12-29: a newer head on the same branch/PR supersedes
+# the older run; cancel it immediately instead of letting stale checks
+# burn runner minutes (audit: superseded run kept running, 2026-12-28).
+# Manual dispatch gets its own group so a deliberate rerun never cancels
+# (or is cancelled by) a push/PR run.
+concurrency:
+  group: ${{ github.workflow }}-${{ github.event_name == 'workflow_dispatch' && github.run_id || github.ref }}
+  cancel-in-progress: true
+
 jobs:
   generated-restore:
     name: Generated restore PostgreSQL ${{ matrix.major }}
