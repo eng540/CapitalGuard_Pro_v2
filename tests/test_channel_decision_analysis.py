@@ -30,7 +30,7 @@ def publication(db_session, monkeypatch):
         rec = Recommendation(analyst_id=publisher.id, asset='BTCUSDT', side='LONG', entry=100, stop_loss=95,
                              targets=[{'price': '108', 'close_percent': 37.5}, {'price': '113', 'close_percent': 62.5}],
                              status=RecommendationStatusEnum.ACTIVE, market='Spot', open_size_percent=62.5,
-                             notes='PRIVATE NOTE MUST NOT BE COPIED', **fields)
+                             notes='ANALYST NOTE ON THE FACE', **fields)
         db_session.add(rec)
         db_session.flush()
         post = PublishedMessage(recommendation_id=rec.id, telegram_channel_id=channel, telegram_message_id=18)
@@ -69,7 +69,7 @@ async def test_private_start_reads_published_source_for_a_verified_nonowner_with
     assert 'تحليل التوصية المسجّلة' in text and 'BTCUSDT' in text and '62.5%' in text
     assert 'مخارج الأهداف' in text and 'النتيجة الكلية وأساسها' in text
     assert 'الحجم المتبقي' in text
-    assert 'PRIVATE NOTE' not in text and 'test publisher' not in text and str(actor_id) not in text
+    assert 'ANALYST NOTE' not in text and 'test publisher' not in text and str(actor_id) not in text
     assert not message.reply_html.await_args.kwargs and 'start=' not in text
     assert tuple(db_session.query(m).count() for m in (User, UserTrade, PublishedMessage, PublicationDelivery)) == before
     standard.assert_not_called(); commit.assert_not_called(); message.reply_text.assert_not_called()
@@ -113,7 +113,11 @@ async def test_bound_channel_publish_and_close_keep_analysis_separate_from_track
     await notifier.post_to_channel(receipt.telegram_channel_id, rec, keyboard, **(scoped if kind == 'PLAN' else {}))
     public_text = notifier._send_text.await_args.args[1]
     assert 'TP1:' in public_text and 'TP2:' in public_text and '37.5%' in public_text and '62.5%' in public_text
-    assert not any(term in public_text for term in ('PRIVATE NOTE', 'Risk', 'Diff', 'العائد', 'النتيجة', 'startapp='))
+    # Item 25: short analyst notes are part of the published face, exactly
+    # as the creation preview promises (long notes stay in the record);
+    # the analysis/result terms below still never reach the face.
+    assert '📝 ANALYST NOTE ON THE FACE' in public_text
+    assert not any(term in public_text for term in ('Risk', 'Diff', 'العائد', 'النتيجة', 'startapp='))
     assert '🛡️ سجل التوصية' in [item.text for line in notifier._send_text.await_args.args[2].inline_keyboard for item in line]
     row.status = RecommendationStatusEnum.CLOSED
     closed = RecommendationRepository._to_entity(row)
