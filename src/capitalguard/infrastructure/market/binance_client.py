@@ -13,6 +13,7 @@ from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 
 import requests
+from capitalguard.infrastructure.market.aggtrades_budget import aggtrades_budget
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 BASE = "https://api.binance.com/api/v3"
@@ -279,6 +280,14 @@ class BinanceClient:
         for attempt in range(max_retries + 1):
             # Another worker may have persisted a wait while this call backed off.
             self._gate_check("aggregate trades")
+            self._audit_deadline_check()
+            # Every attempt is a real aggTrades REST call, so every
+            # attempt draws from the ONE budget of its venue, shared
+            # with WS backfill paging and the timed Spot price
+            # (reviewer HOLD 2026-12-29, cause 2). The vision archive
+            # fallback below is a different host with no request-weight
+            # accounting and does not draw from it.
+            aggtrades_budget(normalized_market).acquire_sync()
             self._audit_deadline_check()
             try:
                 response = self._get_with_deadline(endpoint, params=params, timeout=timeout_seconds)

@@ -42,6 +42,12 @@ import websockets
 # else the process happened to import first (CI #8298).
 import websockets.exceptions  # noqa: F401
 
+from capitalguard.infrastructure.market.aggtrades_budget import (
+    FUTURES_AGGTRADES_WEIGHT, FUTURES_BUDGET_BURST_CALLS,
+    FUTURES_BUDGET_CALLS_PER_MINUTE, FUTURES_WEIGHT_LIMIT_PER_MINUTE,
+    SPOT_AGGTRADES_WEIGHT, SPOT_BUDGET_BURST_CALLS,
+    SPOT_BUDGET_CALLS_PER_MINUTE, SPOT_WEIGHT_LIMIT_PER_MINUTE,
+    aggtrades_budget)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -154,24 +160,28 @@ class BinanceWSClient:
     # limit. The pace below is per symbol, so two symbols paging together
     # at one page start per second each would spend the WHOLE 2400/min
     # (429, then 418) -- reviewer HOLD 2026-12-29, cause 2. The shared
-    # budget enforcer (_acquire_rest_budget) therefore caps ALL aggTrades
-    # REST calls of this client across symbols: sustained 60 calls/min
+    # budget enforcer therefore caps ALL aggTrades REST calls of the
+    # venue across symbols AND across callers: the budget is the one
+    # process-wide per-venue executor in aggtrades_budget.py, shared
+    # with BinancePricing.get_timed_spot_price and
+    # BinanceClient.fetch_agg_trades, not a per-client bucket
+    # (reviewer HOLD 2026-12-29, cause 2). Sustained 60 calls/min
     # = 1200 weight/min (50% of the venue limit, the other half left to
     # the rest of the bot), burst 5 calls (the exact-replay pages), so
     # the worst rolling minute is 65 calls = 1300 weight, a declared
     # 46% margin under the venue limit. Futures and Spot do NOT share a
     # limit (fapi 2400/min vs api 6000/min, separate products), so each
-    # venue client enforces its own budget; one client per venue runs in
-    # price_streamer, so per-client == per-venue == whole program.
+    # venue has its own budget.
     # The pace is a minimum interval between page STARTS, not a fixed
     # sleep added after REST latency: sleeping pace+latency serially
     # capped throughput below the live agg rate of a busy symbol, so the
     # watermark advanced forever without catching the head.
     _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # min seconds between collapsed page starts
-    _AGGTRADES_WEIGHT = 20               # fapi aggTrades request weight
-    _REST_WEIGHT_LIMIT_PER_MINUTE = 2400  # venue IP limit (fapi)
-    _REST_BUDGET_CALLS_PER_MINUTE = 60.0  # sustained shared cap = 1200 weight/min
-    _REST_BUDGET_BURST_CALLS = 5          # exact-page burst; worst minute 1300 weight
+    # Mirrors of the aggtrades_budget constants (single source there).
+    _AGGTRADES_WEIGHT = FUTURES_AGGTRADES_WEIGHT
+    _REST_WEIGHT_LIMIT_PER_MINUTE = FUTURES_WEIGHT_LIMIT_PER_MINUTE
+    _REST_BUDGET_CALLS_PER_MINUTE = FUTURES_BUDGET_CALLS_PER_MINUTE
+    _REST_BUDGET_BURST_CALLS = FUTURES_BUDGET_BURST_CALLS
     # Announced bound for ONE resync episode, progressing or failing:
     # an episode older than this (from gap start, across retry budgets)
     # or facing a REST distance beyond the page cap above declares the
@@ -381,42 +391,17 @@ class BinanceWSClient:
         self._reconnect_attempts: int = 0
         self._disconnected_since_mono: Optional[float] = time.monotonic()
 
-        # Shared aggTrades REST weight budget across symbols (token
-        # bucket; see _REST_BUDGET_* above). One client per venue, so
-        # this is the whole program's budget for that venue's limit.
-        self._rest_budget_lock = asyncio.Lock()
-        self._rest_budget_tokens = float(self._REST_BUDGET_BURST_CALLS)
-        self._rest_budget_updated = time.monotonic()
-
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
     async def _acquire_rest_budget(self) -> None:
-        """Admit one aggTrades REST call under the shared weight budget.
+        """Admit one aggTrades REST call under the venue budget.
 
-        Token bucket shared by every symbol of this venue client:
-        refill _REST_BUDGET_CALLS_PER_MINUTE/60 tokens/s, capacity
-        _REST_BUDGET_BURST_CALLS. Waiting happens inside the lock so
-        admissions stay FIFO and two symbols can never both observe
-        the same token; a cancelled waiter consumes nothing."""
-        lock = getattr(self, "_rest_budget_lock", None)
-        if lock is None:  # partial client built without __init__
-            lock = self._rest_budget_lock = asyncio.Lock()
-            self._rest_budget_tokens = float(self._REST_BUDGET_BURST_CALLS)
-            self._rest_budget_updated = time.monotonic()
-        async with lock:
-            rate = self._REST_BUDGET_CALLS_PER_MINUTE / 60.0
-            capacity = float(self._REST_BUDGET_BURST_CALLS)
-            while True:
-                now = time.monotonic()
-                tokens = min(capacity, self._rest_budget_tokens
-                             + (now - self._rest_budget_updated) * rate)
-                self._rest_budget_tokens = tokens
-                self._rest_budget_updated = now
-                if tokens >= 1.0:
-                    self._rest_budget_tokens = tokens - 1.0
-                    return
-                await asyncio.sleep((1.0 - tokens) / rate)
+        The budget is the ONE process-wide executor for this venue
+        (aggtrades_budget.py), shared across symbols and with the
+        non-WS aggTrades callers (timed Spot price, historical
+        fetch_agg_trades) -- never a per-client bucket."""
+        await aggtrades_budget(self.MARKET).acquire()
 
     def __getattr__(self, name: str) -> Any:
         # The sync-guard state above is also lazily created for a
@@ -2100,10 +2085,10 @@ class BinanceSpotWSClient(BinanceWSClient):
     # weight/min, 2.7% of the venue limit; the rest stays for price
     # lookups on execution paths), burst 3 (the exact pages), worst
     # rolling minute 43 calls = 172 weight.
-    _AGGTRADES_WEIGHT = 4
-    _REST_WEIGHT_LIMIT_PER_MINUTE = 6000
-    _REST_BUDGET_CALLS_PER_MINUTE = 40.0
-    _REST_BUDGET_BURST_CALLS = 3
+    _AGGTRADES_WEIGHT = SPOT_AGGTRADES_WEIGHT
+    _REST_WEIGHT_LIMIT_PER_MINUTE = SPOT_WEIGHT_LIMIT_PER_MINUTE
+    _REST_BUDGET_CALLS_PER_MINUTE = SPOT_BUDGET_CALLS_PER_MINUTE
+    _REST_BUDGET_BURST_CALLS = SPOT_BUDGET_BURST_CALLS
     _MIN_CALL_SPACING = 1.5               # seconds between admissions (<= 40 requests/min sustained)
     _JSON_CONTROL_SPACING = 0.36          # <= 3 JSON/rolling second, reserves 2 for regular ping/pong
     _DEFAULT_BAN_SECONDS = 120.0

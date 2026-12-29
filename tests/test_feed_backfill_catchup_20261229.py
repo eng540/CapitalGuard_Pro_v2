@@ -31,10 +31,14 @@ import time
 
 import pytest
 
+from capitalguard.infrastructure.market.aggtrades_budget import (
+    aggtrades_budget, configure_aggtrades_budget)
 from capitalguard.infrastructure.market.ws_client import (
     BinanceSpotWSClient, BinanceWSClient)
+from tests.test_reconcile_independent_session import registry  # noqa: F401
 
 pytestmark = pytest.mark.asyncio
+
 
 BTC_PRICE = 87_000.0  # simulation price level only, not a live quote
 
@@ -76,7 +80,8 @@ async def test_fixed_target_catches_up_while_live_head_outruns_pages():
     continuity to the observed head."""
     client = BinanceWSClient(rest_get=None)
     client._BACKFILL_COLLAPSED_PAGE_PACE = 0.001
-    client._REST_BUDGET_CALLS_PER_MINUTE = 600_000  # pace shrunk: budget not under test here
+    configure_aggtrades_budget("FUTURES", calls_per_minute=600_000,
+                               burst_calls=10_000)  # budget not under test
     seen = _Collector()
     client.handler = seen
     calls = {"n": 0}
@@ -213,7 +218,8 @@ async def test_pace_is_min_interval_not_added_after_rest_latency():
     client._BACKFILL_PAGE_LIMIT = 10
     client._BACKFILL_COLLAPSE_AFTER_PAGES = 1
     client._BACKFILL_COLLAPSED_PAGE_PACE = 0.08
-    client._REST_BUDGET_CALLS_PER_MINUTE = 600_000  # pace under test, not budget
+    configure_aggtrades_budget("FUTURES", calls_per_minute=600_000,
+                               burst_calls=10_000)  # pace under test
     seen = _Collector()
     client.handler = seen
     try:
@@ -269,14 +275,19 @@ async def test_shared_budget_arithmetic_keeps_declared_margin():
     rolling minute (burst + refill) at 1300/2400; Spot, a separate
     venue limit (6000/min, weight 4), caps at 160 sustained / 172
     worst minute."""
-    for cls, sustained, worst in ((BinanceWSClient, 1200, 1300),
-                                  (BinanceSpotWSClient, 160, 172)):
-        assert cls._REST_BUDGET_CALLS_PER_MINUTE * cls._AGGTRADES_WEIGHT == sustained
-        assert (cls._REST_BUDGET_CALLS_PER_MINUTE
-                + cls._REST_BUDGET_BURST_CALLS) * cls._AGGTRADES_WEIGHT == worst
-        assert worst < cls._REST_WEIGHT_LIMIT_PER_MINUTE
-    assert BinanceWSClient._REST_WEIGHT_LIMIT_PER_MINUTE == 2400
-    assert BinanceSpotWSClient._REST_WEIGHT_LIMIT_PER_MINUTE == 6000
+    for cls, market, sustained, worst in (
+            (BinanceWSClient, "FUTURES", 1200, 1300),
+            (BinanceSpotWSClient, "SPOT", 160, 172)):
+        budget = aggtrades_budget(market)
+        assert budget.calls_per_minute * budget.weight == sustained
+        assert (budget.calls_per_minute
+                + budget.burst_calls) * budget.weight == worst
+        assert worst < budget.weight_limit_per_minute
+        # The WS client mirrors are the same declared numbers.
+        assert cls._REST_BUDGET_CALLS_PER_MINUTE == budget.calls_per_minute
+        assert cls._AGGTRADES_WEIGHT == budget.weight
+    assert aggtrades_budget("FUTURES").weight_limit_per_minute == 2400
+    assert aggtrades_budget("SPOT").weight_limit_per_minute == 6000
 
 
 async def test_two_symbols_share_one_rest_budget():
@@ -295,9 +306,8 @@ async def test_two_symbols_share_one_rest_budget():
     client._BACKFILL_COLLAPSE_AFTER_PAGES = 0
     client._BACKFILL_COLLAPSED_PAGE_PACE = 0
     # Shrunk budget, same shape: burst 2, refill 10 calls/s shared.
-    client._REST_BUDGET_BURST_CALLS = 2
-    client._REST_BUDGET_CALLS_PER_MINUTE = 600.0
-    client._rest_budget_tokens = 2.0
+    configure_aggtrades_budget("FUTURES", calls_per_minute=600.0,
+                               burst_calls=2)
     seen = _Collector()
     client.handler = seen
     try:
@@ -328,6 +338,92 @@ async def test_two_symbols_share_one_rest_budget():
         await client.stop()
 
 
+async def test_named_aggtrades_paths_share_the_one_venue_budget(monkeypatch):
+    """Cause 2, second round: the budget used to live on each WS
+    client, while BinancePricing.get_timed_spot_price and
+    BinanceClient.fetch_agg_trades (IntraCandleResolver) called
+    aggTrades REST outside it. With a shrunk Spot budget (burst 1,
+    refill 5 calls/s), whichever named path goes first drains it and
+    the other waits for the refill -- in both orders, and the Spot WS
+    client's backfill admission drains the same budget. Futures is a
+    separate venue limit and does not wait on Spot."""
+    from datetime import datetime, timedelta, timezone
+
+    import capitalguard.infrastructure.market.binance_client as bc_module
+    from capitalguard.infrastructure.market.binance_client import BinanceClient
+    from capitalguard.infrastructure.pricing.binance import BinancePricing
+
+    class _Response:
+        status_code = 200
+        headers = {}
+        is_success = True
+
+        def __init__(self, rows):
+            self._rows = rows
+
+        def json(self):
+            return self._rows
+
+        def raise_for_status(self):
+            return None
+
+    now_ms = int(time.time() * 1000)
+    row = {"a": 7, "p": "100.5", "T": now_ms}
+
+    class _PricingClient:
+        is_closed = False
+
+        async def get(self, url, params=None, timeout=None):
+            assert "aggTrades" in url
+            return _Response([row])
+
+    monkeypatch.setattr(BinancePricing, "_client", _PricingClient())
+
+    class _Gate:
+        def remaining_seconds(self):
+            return None
+
+    monkeypatch.setattr(bc_module, "_throttle_store", lambda: _Gate())
+    monkeypatch.setattr(
+        BinanceClient, "_get_with_deadline",
+        classmethod(lambda cls, url, **kw: _Response([row])))
+
+    start = datetime.fromtimestamp(now_ms / 1000, tz=timezone.utc)
+    end = start + timedelta(seconds=30)
+    client = BinanceClient()
+
+    async def timed_spot():
+        t0 = time.monotonic()
+        quote = await BinancePricing.get_timed_spot_price("BTCUSDT")
+        assert quote is not None
+        return time.monotonic() - t0
+
+    async def fetch(market):
+        t0 = time.monotonic()
+        trades = await asyncio.to_thread(
+            client.fetch_agg_trades, symbol="BTCUSDT", start=start,
+            end=end, market=market)
+        assert len(trades) == 1
+        return time.monotonic() - t0
+
+    # Pricing first drains the burst; fetch_agg_trades waits.
+    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
+    assert await timed_spot() < 0.1
+    assert await fetch("SPOT") >= 0.15
+    # Futures does not wait on the drained Spot budget.
+    assert await fetch("FUTURES") < 0.1
+
+    # fetch_agg_trades first drains it; pricing waits.
+    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
+    assert await fetch("SPOT") < 0.1
+    assert await timed_spot() >= 0.15
+
+    # The Spot WS client's backfill admission is the same budget.
+    configure_aggtrades_budget("SPOT", calls_per_minute=300.0, burst_calls=1)
+    await BinanceSpotWSClient()._acquire_rest_budget()
+    assert await timed_spot() >= 0.15
+
+
 # ── Reviewer HOLD 2026-12-29, cause 3: window order preserved ─────────
 
 class _Life:
@@ -338,8 +434,10 @@ class _Life:
 async def _collapsed_window_payload(prices):
     """One collapsed REST page carrying `prices` (ids 11..), emitted by
     the real client; returns its window payload."""
+    base_ts = int(time.time() * 1000)
+
     async def rest(symbol, from_id, limit):
-        return [{"a": 11 + i, "p": str(p), "T": 1000 + i}
+        return [{"a": 11 + i, "p": str(p), "T": base_ts + i}
                 for i, p in enumerate(prices)]
 
     client = BinanceWSClient(rest_get=rest)
@@ -349,11 +447,11 @@ async def _collapsed_window_payload(prices):
     client.handler = seen
     try:
         await client._route_tick(
-            {"symbol": "BTCUSDT", "price": 100.0, "venue_ts": 999,
+            {"symbol": "BTCUSDT", "price": 100.0, "venue_ts": base_ts - 1,
              "agg_id": 10})
         await client._route_tick(
             {"symbol": "BTCUSDT", "price": 100.0,
-             "venue_ts": 1000 + len(prices), "agg_id": 11 + len(prices)})
+             "venue_ts": base_ts + len(prices), "agg_id": 11 + len(prices)})
         assert await _wait_for(
             lambda: any(p.get("control") == "resync_done"
                         for p in seen.controls()))
@@ -409,27 +507,80 @@ async def _evaluate_window(window):
     return [(a[1], a[2]) for a in calls]  # (high, low) per evaluation
 
 
-async def test_window_crossing_order_stop_first_vs_target_first():
-    """Stop (95) and target (105) inside ONE collapsed window, in both
-    orders: the first evaluation must cross only the level the trades
-    reached first -- opposite orders, opposite correct results. The
-    old low/high/close window evaluated both extremes at once."""
+async def _feed_window_to_real_lifecycle(registry, window):
+    """One collapsed window through the REAL router/worker, trigger
+    index, core evaluator and lifecycle (SQLite rows), LONG entry 100,
+    stop 95, one 100% target at 105. Returns (event types+reasons,
+    closed exit price). Nothing in the evaluation path is replaced."""
+    from decimal import Decimal
+
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", [{"price": "105", "close_percent": 100}], True)
+    await env.start()
+    try:
+        await env.svc.price_queue.put({**window, "market": "Futures"})
+        await asyncio.wait_for(env.svc.price_queue.join(), 5)
+        queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), 5)
+        for task in list(env.rebuild_tasks):
+            await asyncio.wait_for(task, 5)
+        rec = env.rec()
+        assert rec.status == RecommendationStatusEnum.CLOSED, env.events()
+        return env.events(), Decimal(str(rec.exit_price))
+    finally:
+        await env.stop()
+
+
+async def test_single_leg_window_target_first_vs_stop_first(registry):
+    """Reviewer example, end to end: LONG target 105 / stop 95, ONE
+    monotonic leg. Falling 110 -> 90 reaches the target first, so the
+    target closes it and no stop is recorded; rising 90 -> 110 reaches
+    the stop first. A single-leg window used to skip leg expansion, so
+    one (high, low) evaluation chose the stop in both directions."""
+    from decimal import Decimal
+
+    falling = await _collapsed_window_payload([110.0, 90.0])
+    assert len(falling["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, falling)
+    assert exit_price == Decimal("105"), events
+    assert not any(reason == "SL_HIT" for _t, reason in events), events
+    assert any(t.startswith("TP") or reason == "TP_HIT"
+               for t, reason in events), events
+
+    rising = await _collapsed_window_payload([90.0, 110.0])
+    assert len(rising["legs"]) == 1
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, rising)
+    assert exit_price == Decimal("95"), events
+    assert any(reason == "SL_HIT" for _t, reason in events), events
+    assert not any(t.startswith("TP") for t, _r in events), events
+
+
+async def test_multi_leg_window_crossing_order_end_to_end(registry):
+    """The two-leg orders from the previous head, now proven on the
+    real evaluator/lifecycle instead of a replaced evaluator."""
     from decimal import Decimal
 
     stop_first = await _collapsed_window_payload([100.0, 90.0, 110.0])
-    assert stop_first["low"] == 90.0 and stop_first["high"] == 110.0
     assert len(stop_first["legs"]) == 2
-    evals = await _evaluate_window(stop_first)
-    assert len(evals) == 2, evals
-    assert evals[0][1] <= Decimal("95") < evals[0][0] < Decimal("105")
-    assert evals[1][0] >= Decimal("105")
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, stop_first)
+    assert exit_price == Decimal("95"), events
+    assert any(reason == "SL_HIT" for _t, reason in events), events
+    assert not any(t.startswith("TP") for t, _r in events), events
 
     target_first = await _collapsed_window_payload([100.0, 110.0, 90.0])
     assert len(target_first["legs"]) == 2
-    evals = await _evaluate_window(target_first)
-    assert len(evals) == 2, evals
-    assert evals[0][0] >= Decimal("105") and evals[0][1] > Decimal("95")
-    assert evals[1][1] <= Decimal("95")
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, target_first)
+    assert exit_price == Decimal("105"), events
+    assert not any(reason == "SL_HIT" for _t, reason in events), events
 
 
 async def test_window_without_level_inside_evaluates_once():

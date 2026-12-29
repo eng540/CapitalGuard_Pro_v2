@@ -1913,9 +1913,19 @@ class AlertService:
         live level (entry/stop/target) lies inside the window range or
         a trailing profit-stop is armed, where sequence decides the
         outcome. Otherwise the single window evaluation (extremes +
-        close) is already exact and no leg work is spent."""
+        close) is already exact and no leg work is spent.
+
+        A SINGLE leg is expanded too: one monotonic leg from 110 down
+        to 90 crosses a 105 target before a 95 stop, but evaluated as
+        one (high, low) pair the stop check wins and the order is
+        lost. Each leg is therefore split at the live levels strictly
+        inside it, in path order, so every segment crosses at most the
+        next level on the path and segments evaluate in the order the
+        trades reached the levels. A segment's close is its path
+        endpoint (the level it ends at; the leg's real close for the
+        last segment)."""
         legs = payload.get("legs")
-        if not isinstance(legs, (list, tuple)) or len(legs) < 2:
+        if not isinstance(legs, (list, tuple)) or len(legs) < 1:
             return None
         try:
             low = Decimal(str(payload.get("low")))
@@ -1926,37 +1936,51 @@ class AlertService:
             triggers = list(self.active_triggers.get(key, []))
         if not triggers:
             return None
+        levels = set()
         needed = False
         for t in triggers:
             if t.get("profit_stop_active") or \
                     str(t.get("profit_stop_mode") or "NONE").upper() != "NONE":
                 needed = True
-                break
-            levels = [t.get("entry"), t.get("stop_loss")]
-            levels += [tg.get("price") for tg in (t.get("targets") or [])
-                       if isinstance(tg, dict)]
-            for level in levels:
+            raw_levels = [t.get("entry"), t.get("stop_loss")]
+            raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
+                           if isinstance(tg, dict)]
+            for level in raw_levels:
                 try:
-                    if level is not None and low <= Decimal(str(level)) <= high:
-                        needed = True
-                        break
+                    if level is not None:
+                        levels.add(Decimal(str(level)))
                 except Exception:
                     continue
-            if needed:
-                break
-        if not needed:
+        if not needed and not any(low <= level <= high for level in levels):
             return None
         expanded = []
-        for i, leg in enumerate(legs):
+        for leg in legs:
             leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
-            item = {k: v for k, v in payload.items() if k != "legs"}
-            item.update(low=leg_low, high=leg_high, close=leg_close,
-                        venue_ts=t0, venue_ts_end=t1, agg_id=last_id,
-                        window=n)
-            if i == len(legs) - 1:
-                item["_window_last_leg"] = True
-            expanded.append(item)
-        return expanded
+            lo, hi, close = (Decimal(str(leg_low)), Decimal(str(leg_high)),
+                             Decimal(str(leg_close)))
+            inside = sorted(level for level in levels if lo < level < hi)
+            if not inside or hi == lo:
+                segments = [(leg_low, leg_high, leg_close)]
+            elif close <= lo:
+                # Descending leg: path runs hi -> lo, levels met in
+                # descending order.
+                bounds = [hi] + list(reversed(inside)) + [lo]
+                segments = [(bounds[i + 1], bounds[i], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            else:
+                # Ascending leg: path runs lo -> hi.
+                bounds = [lo] + inside + [hi]
+                segments = [(bounds[i], bounds[i + 1], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            for seg_low, seg_high, seg_close in segments:
+                item = {k: v for k, v in payload.items() if k != "legs"}
+                item.update(low=seg_low, high=seg_high, close=seg_close,
+                            venue_ts=t0, venue_ts_end=t1, agg_id=last_id,
+                            window=n)
+                expanded.append(item)
+        if expanded:
+            expanded[-1]["_window_last_leg"] = True
+        return expanded or None
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """

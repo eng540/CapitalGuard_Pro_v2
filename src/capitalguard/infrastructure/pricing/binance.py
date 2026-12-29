@@ -24,6 +24,7 @@ from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, ClassVar
 
 import httpx
+from capitalguard.infrastructure.market.aggtrades_budget import aggtrades_budget
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -127,6 +128,11 @@ class BinancePricing:
         """Reuse the Binance client, but read a real executed Spot print, not its untimed ticker."""
         symbol = symbol.upper()
         try:
+            # aggTrades REST draws from the ONE Spot venue budget,
+            # shared with Spot backfill paging and fetch_agg_trades
+            # (reviewer HOLD 2026-12-29, cause 2) -- never a side path
+            # around the weight limit.
+            await aggtrades_budget("SPOT").acquire()
             response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=timeout)
             if not response.is_success:
                 return None
