@@ -193,7 +193,12 @@ export function AnalystFace() {
             {pub.stop_loss ? <>Stop Loss <bdi dir="ltr" className="tabular-nums">{facePrice(pub.stop_loss) ?? pub.stop_loss}</bdi> · </> : null}
             {pub.remaining ? <>Remaining <bdi dir="ltr" className="tabular-nums font-semibold">{pub.remaining}</bdi></> : null}
           </p>
-          {pub.latest_events.length ? <p className={muted}>آخر حدث: {pub.latest_events[0].label_ar} · <bdi dir="ltr" className="tabular-nums">{adenTime(pub.latest_events[0].at) ?? ""}</bdi></p> : null}
+          {pub.latest_events.length ? (() => { const event = pub.latest_events[0]; return <p className={muted}>آخر حدث: {event.label_ar} · {event.event_time_basis_ar
+            ? <>{event.event_at
+                ? <>وقت الحدث <bdi dir="ltr" className="tabular-nums">{adenTime(event.event_at) ?? ""}</bdi> ({event.event_time_basis_ar}) · </>
+                : <>{event.event_time_basis_ar} · </>}
+              وقت الحفظ <bdi dir="ltr" className="tabular-nums">{adenTime(event.recorded_at ?? event.at) ?? ""}</bdi></>
+            : <bdi dir="ltr" className="tabular-nums">{adenTime(event.at) ?? ""}</bdi>}</p>; })() : null}
           {pub.public_ref ? <Link href={`/record/${encodeURIComponent(pub.public_ref)}?layer=analyst`}
             className="inline-flex min-h-11 items-center text-sm text-cyan-200 underline underline-offset-2">سجل التوصية</Link> : null}
         </li>)}

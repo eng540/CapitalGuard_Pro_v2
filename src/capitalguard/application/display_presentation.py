@@ -325,6 +325,9 @@ _MODE_LABELS_AR = {
     "NATIVE_LIMIT": "دخول حدّي مرتب",
     "NATIVE_BREAKOUT": "اختراق مرتب",
     "BREAK_EVEN": "نقل الوقف إلى التعادل",
+    # Explicit continuum activation (lifecycle_service.activate_pending_async
+    # writes this mode on the ACTIVATED event and its notice).
+    "EXPLICIT_CONTINUUM": "تفعيل صريح عند بلوغ الدخول",
 }
 
 

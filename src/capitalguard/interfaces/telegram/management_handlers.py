@@ -1117,10 +1117,17 @@ async def my_trades_command_entry(update: Update, context: ContextTypes.DEFAULT_
     report = get_service(context, "performance_service", PerformanceService).get_trader_performance_report(db_session, db_user.id)
     closed = report.get("total_trades", 0)
     if not open_trades and not closed:
+        # Personal zone plans are trades the user holds even though they
+        # are declared outside this list: announce them by count instead
+        # of denying any trades exist (reviewer HOLD 2026-12-29).
+        lines = ["📊 صفقاتي"]
+        if plan_personal_count:
+            lines.append(f"🧭 خطط منطقة شخصية خارج هذه القائمة: {plan_personal_count}")
         if report.get("error"):
-            await update.message.reply_text("📊 صفقاتي\n⚠️ قراءة الأداء غير متاحة الآن.")
-        else:
-            await update.message.reply_text("📊 صفقاتي\nلا صفقات بعد.")
+            lines.append("⚠️ قراءة الأداء غير متاحة الآن.")
+        elif not plan_personal_count:
+            lines.append("لا صفقات بعد.")
+        await update.message.reply_text("\n".join(lines))
         return
     lines = ["📊 صفقاتي",
              f"🟡 بانتظار التفعيل: {pending}",

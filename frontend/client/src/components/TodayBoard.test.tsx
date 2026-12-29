@@ -65,3 +65,34 @@ it("draft card resumes through the bot draft review, not a dead read-only row", 
   // Aden is declared once on the board header, not repeated per section.
   expect(screen.queryByText(/بتوقيت عدن/)).toBeNull();
 });
+
+it("latest event shows proven event time with basis, or unproven, never save time as event time", () => {
+  vi.stubGlobal("React", React);
+  const pub = (latest_events: unknown[]) => ({
+    public_ref: null, asset: "BTCUSDT", side: "LONG", market: "Futures",
+    leverage: null, status_label: "Active", entry: "70000", stop_loss: "69000",
+    remaining: null, latest_events,
+  });
+  workspaceState = { data: {
+    timezone_label_ar: "كل الأوقات هنا بتوقيت عدن", as_of: "2026-12-29T08:00:00Z",
+    drafts: [],
+    publications: [
+      pub([{ label_ar: "إغلاق التوصية", at: "2026-12-29T07:32:00Z",
+             recorded_at: "2026-12-29T07:32:00Z", event_at: "2026-12-29T07:31:58Z",
+             event_time_basis_ar: "نقطة تداول في المنصة" }]),
+      pub([{ label_ar: "تحقّق الهدف 1", at: "2026-12-29T07:32:00Z",
+             recorded_at: "2026-12-29T07:32:00Z", event_at: null,
+             event_time_basis_ar: "وقت الحدث غير مثبت" }]),
+    ],
+  } };
+  const { container } = render(<AnalystFace />);
+  // Aden = UTC+3: proven event 10:31 with its basis, save 10:32 named;
+  // the unproven plan event says so instead of dressing save time up.
+  const text = container.textContent ?? "";
+  expect(text).toContain("وقت الحدث");
+  expect(text).toContain("10:31");
+  expect(text).toContain("(نقطة تداول في المنصة)");
+  expect(text).toContain("وقت الحدث غير مثبت");
+  expect(text.match(/وقت الحفظ/g)).toHaveLength(2);
+  expect(text.match(/10:32/g)).toHaveLength(2);
+});

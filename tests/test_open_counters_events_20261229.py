@@ -86,10 +86,12 @@ def test_every_written_event_type_and_native_mode_is_named():
         assert event_label_ar(kind) != "حدث مسجّل", kind
     assert arabic_event_label("CREATED_PENDING") == "أُنشئت بانتظار التفعيل"
     for mode in ("NATIVE_PLAN", "NATIVE_LIMIT", "NATIVE_BREAKOUT",
-                 "HISTORICAL_REPLAY", "AUTO", "MANUAL"):
+                 "HISTORICAL_REPLAY", "AUTO", "MANUAL",
+                 "EXPLICIT_CONTINUUM"):
         assert mode_label_ar(mode), mode
         assert arabic_mode_label(mode) != "وضع غير متاح", mode
     assert arabic_mode_label("NATIVE_PLAN") == "خطة منطقة مرتبة"
+    assert arabic_mode_label("EXPLICIT_CONTINUUM") == "تفعيل صريح عند بلوغ الدخول"
     # A genuinely unknown future type/mode stays generic, never raw.
     assert event_label_ar("SOME_FUTURE_EVENT") == "حدث مسجّل"
     assert arabic_mode_label("SOME_FUTURE_MODE") == "وضع غير متاح"

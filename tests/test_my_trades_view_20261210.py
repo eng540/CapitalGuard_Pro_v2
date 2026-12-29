@@ -78,3 +78,19 @@ def test_performance_failure_with_no_open_trades_says_unavailable_not_empty(db_s
             return {"error": "internal"}
     text = _press(db_session, u, perf=BadPerf())
     assert "غير متاحة الآن" in text and "لا صفقات بعد" not in text
+
+
+def test_personal_zone_plans_only_are_announced_not_denied(db_session):
+    # Reviewer HOLD 2026-12-29: a user holding only personal zone plans
+    # was told «لا صفقات بعد» — plans are declared by count instead.
+    u = UserRepository(db_session).find_or_create(telegram_id=9101006, user_type=UserType.TRADER, first_name="P")
+    for ref in ("MT-10", "MT-11"):
+        db_session.add(UserTrade(user_id=u.id, public_ref=ref, asset="ETHUSDT", side="LONG",
+                                 entry=Decimal("100"), stop_loss=Decimal("95"),
+                                 targets=[{"price": "110", "close_percent": 100}],
+                                 status=UserTradeStatusEnum.PENDING_ACTIVATION,
+                                 entry_plan_terms={"legs": [{"price": "100", "share": 100}]}))
+    db_session.flush()
+    text = _press(db_session, u)
+    assert "خطط منطقة شخصية خارج هذه القائمة: 2" in text
+    assert "لا صفقات بعد" not in text
