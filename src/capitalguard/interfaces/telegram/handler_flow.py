@@ -187,20 +187,24 @@ async def dispatch_main_menu_nav(update, context) -> bool:
 
 
 # Group-0 text-input dialogues that can be armed at the same time for one
-# chat/user (each is entered by its own command, which matches no text
-# state of the others). PTB runs one handler per group, so a navigation
-# press taken by one dialogue never reaches another armed dialogue: the
-# dialogue that takes the press ends the others explicitly instead of
-# leaving them armed behind the navigation (a later channel forward would
-# link with no confirmation, a later forward meant as Direct intake would
-# enter the old staging batch, a later typed text would be swallowed as
-# creation/log input). Callback-only states (unlink confirm) are not
-# listed: their later button press is itself the confirmation.
+# chat/user (each is entered by its own command or button, which matches
+# no text state of the others). PTB runs one handler per group, so a
+# navigation press taken by one dialogue never reaches another armed
+# dialogue: the dialogue that takes the press ends the others explicitly
+# instead of leaving them armed behind the navigation (a later channel
+# forward would link with no confirmation, a later forward meant as
+# Direct intake would enter the old staging batch, a later typed text
+# would be swallowed as creation/log input, a later typed number would
+# execute an armed partial/user-trade close). Callback-only states
+# (unlink confirm) are not listed: their later button press is itself
+# the confirmation.
 NAV_DIALOGUE_NAMES = (
     "channel_linking_conversation",
     "historical_forwarding_intake",
     "recommendation_creation",
     "direct_trade_log",
+    "partial_close_conversation",
+    "user_trade_close_conversation",
 )
 
 
@@ -224,15 +228,28 @@ def _clean_ended_nav_dialogue(name, context) -> None:
         from .log_handler import _clear_log_state
 
         _clear_log_state(context)
+    elif name in ("partial_close_conversation", "user_trade_close_conversation"):
+        from .conversation_handlers import (
+            clean_management_state,
+            clear_stray_input_state,
+        )
+
+        clean_management_state(context)
+        clear_stray_input_state(context)
 
 
-def end_other_nav_dialogues(update, context, *, exclude: str) -> set:
+def end_other_nav_dialogues(update, context, *, exclude=()) -> set:
     """End every other armed NAV_DIALOGUE_NAMES conversation for this
-    chat/user, with its own cleanup. Returns the names actually ended.
-    Never raises into the navigation: any lookup problem is logged by
-    type only. Same registry lookup pattern as
+    chat/user, with its own cleanup. ``exclude`` is the caller's own
+    dialogue name (or names to spare); a shared exit that owns more than
+    one dialogue passes no exclusion, so its sibling ends too — removing
+    the caller's own state here is harmless because PTB's END handling
+    only deletes the key if it is still present. Returns the names
+    actually ended. Never raises into the navigation: any lookup
+    problem is logged by type only. Same registry lookup pattern as
     conversation_handlers._creation_conversation_state."""
     ended = set()
+    excluded = {exclude} if isinstance(exclude, str) else set(exclude)
     try:
         app = getattr(context, "application", None)
         chat, user = update.effective_chat, update.effective_user
@@ -242,7 +259,7 @@ def end_other_nav_dialogues(update, context, *, exclude: str) -> set:
         for handler in app.handlers.get(0, []):
             if not isinstance(handler, ConversationHandler):
                 continue
-            if handler.name not in NAV_DIALOGUE_NAMES or handler.name == exclude:
+            if handler.name not in NAV_DIALOGUE_NAMES or handler.name in excluded:
                 continue
             if handler._conversations.pop(key, None) is None:
                 continue

@@ -1437,9 +1437,10 @@ async def nav_exit_creation(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     Same state cleanup as explicit cancel, without the cancellation reply:
     the navigation answer is the reply, and no later typed text can be
-    swallowed as creation input. A channel-link wait, staging session, or
-    log dialogue armed at the same time ends too: group 0 runs this
-    handler alone, so none of them sees the press.
+    swallowed as creation input. A channel-link wait, staging session,
+    log dialogue, or partial/user-trade close armed at the same time
+    ends too: group 0 runs this handler alone, so none of them sees
+    the press.
     """
     clean_creation_state(context)
     clear_stray_input_state(context)
@@ -1819,11 +1820,17 @@ async def nav_exit_management(update: Update, context: ContextTypes.DEFAULT_TYPE
     Same cleanup and prompt-card retirement as explicit cancel, without a
     cancellation reply: the navigation answer is the reply, and a number
     typed afterwards cannot execute the armed partial/user-trade close.
+    This exit is shared by both management dialogues and cannot tell
+    which one took the press, so it ends every named dialogue with no
+    exclusion — the sibling management dialogue and any link wait,
+    staging session, creation, or log dialogue armed at the same time
+    end too instead of staying armed behind the navigation.
     """
     chat_id = context.user_data.get(ORIGINAL_MESSAGE_CHAT_ID_KEY)
     message_id = context.user_data.get(ORIGINAL_MESSAGE_MESSAGE_ID_KEY)
     clean_management_state(context)
     clear_stray_input_state(context)
+    end_other_nav_dialogues(update, context)
     await _retire_management_prompt(context, chat_id, message_id)
     await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END

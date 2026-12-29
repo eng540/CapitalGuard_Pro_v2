@@ -384,8 +384,9 @@ async def nav_exit_log(update: Update, context: ContextTypes.DEFAULT_TYPE) -> in
     Same state cleanup as explicit cancel, without the cancellation reply:
     the navigation answer is the reply, and no later typed text can be
     swallowed as log input or manual shares. A channel-link wait, staging
-    session, or creation dialogue armed at the same time ends too: group 0
-    runs this handler alone, so none of them sees the press.
+    session, creation dialogue, or partial/user-trade close armed at the
+    same time ends too: group 0 runs this handler alone, so none of them
+    sees the press.
     """
     _clear_log_state(context)
     end_other_nav_dialogues(update, context, exclude="direct_trade_log")

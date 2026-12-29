@@ -65,7 +65,7 @@ from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
-from capitalguard.interfaces.telegram.handler_flow import consumes_update, dispatch_main_menu_nav
+from capitalguard.interfaces.telegram.handler_flow import consumes_update, dispatch_main_menu_nav, end_other_nav_dialogues
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card, structured_review_card_lines
 
@@ -3650,16 +3650,14 @@ async def nav_exit_staging(update: Update, context: ContextTypes.DEFAULT_TYPE):
     staged into the old batch instead. Same session cleanup as explicit
     cancel, without the cancellation reply; the batch itself is untouched,
     exactly as on cancel, and an auto (Direct) batch is never cleared here.
-    A channel-link wait armed at the same time ends too, symmetrically:
-    group 0 runs one handler alone, so whichever dialogue takes the press
-    ends the other.
+    STAGING is registered before creation/log/management in group 0, so
+    this handler takes the press alone: every other named dialogue armed
+    at the same time (link wait, creation, log, partial/user-trade
+    close) ends too instead of staying armed behind the navigation.
     """
     _clear_staging_session(context)
-    from capitalguard.interfaces.telegram.channel_linking_handler import (
-        end_linking_conversation,
-    )
-
-    end_linking_conversation(update, context)
+    end_other_nav_dialogues(
+        update, context, exclude="historical_forwarding_intake")
     await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END
 
