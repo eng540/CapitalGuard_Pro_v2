@@ -13,7 +13,8 @@ import pytest
 
 from capitalguard.application.services.trade_service import TradeService
 from capitalguard.domain.entities import UserType
-from capitalguard.infrastructure.db.models import Recommendation, RecommendationStatusEnum
+from capitalguard.infrastructure.db.models import (
+    Recommendation, RecommendationEvent, RecommendationStatusEnum)
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 from capitalguard.interfaces.telegram.keyboards import build_open_recs_keyboard
 
@@ -46,19 +47,31 @@ async def test_closed_analyst_history_shows_recorded_return_and_keeps_unavailabl
     measured = _closed_rec(analyst.id, "ETHUSDT", "1560.96", "1540", "1600", "1549.87")
     # Closed with no exit price and no events: no measurable result exists.
     unmeasured = _closed_rec(analyst.id, "BTCUSDT", "60000", "59000", "61000", None)
-    db_session.add_all([measured, unmeasured])
+    # Administratively closed WITH an exit price on the row: the recorded
+    # result exclusion must win over last-exit derivation, so this row
+    # stays «غير متاح» and never shows a derived market return.
+    admin = _closed_rec(analyst.id, "SOLUSDT", "100", "90", "120", "110")
+    db_session.add_all([measured, unmeasured, admin])
+    db_session.flush()
+    db_session.add(RecommendationEvent(
+        recommendation_id=admin.id, event_type="ADMINISTRATIVE_CLOSE",
+        event_data={"reason": "PRIOR_SPOT_FEED_OUTAGE", "market_result": False}))
     db_session.commit()
 
     service = TradeService(repo=RecommendationRepository(), notifier=None,
                            market_data_service=None, price_service=None,
                            creation_service=None, lifecycle_service=None)
     history = service.get_history_for_user(db_session, str(analyst.telegram_user_id))
-    assert len(history) == 2
+    assert len(history) == 3
     by_asset = {item.asset.value: item for item in history}
     assert by_asset["ETHUSDT"].pnl_percentage == pytest.approx(-0.71, abs=0.005)
     assert not hasattr(by_asset["BTCUSDT"], "pnl_percentage")
+    assert not hasattr(by_asset["SOLUSDT"], "pnl_percentage")
 
     kb = await build_open_recs_keyboard(history, 1, _Price(), "history")
     texts = " ".join(b.text for row in kb.inline_keyboard for b in row)
     assert "-0.71%" in texts and "1549.87" in texts
-    assert "العائد: غير متاح" in texts  # the unmeasured row keeps its honest label
+    # Both the unmeasured and the administratively closed rows keep the
+    # honest label; no derived +10% leaks for the administrative close.
+    assert texts.count("العائد: غير متاح") == 2
+    assert "+10.00%" not in texts and "10.00%" not in texts

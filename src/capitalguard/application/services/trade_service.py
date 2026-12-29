@@ -332,7 +332,10 @@ class TradeService:
         same return from the ORM row.  Attach that one canonical outcome
         (recommendation_recorded_result + stored_result_card_model, with
         last-exit derivation only when derive_allowed) as
-        pnl_percentage/pnl_basis; an unmeasured result attaches nothing,
+        pnl_percentage/pnl_basis; status rides along so an
+        administratively closed row keeps its exclusion and never shows
+        a return derived from a stored exit price.  An unmeasured
+        result attaches nothing,
         so the list keeps its honest «غير متاح».  Never
         final_pnl_percentage: that attribute is the UserTrade family
         marker other readers classify by.
@@ -345,6 +348,7 @@ class TradeService:
         from capitalguard.domain.financial_metrics import effective_entry
 
         record = SimpleNamespace(
+            status=getattr(rec, "status", None),
             entry=effective_entry(rec), side=getattr(rec, "side", None),
             exit_price=getattr(rec, "exit_price", None),
             events=list(getattr(rec, "events", None) or []),
