@@ -1,7 +1,7 @@
 """Actor-owned Stage E export. Core supplies scope, counts and row values to every renderer."""
 from collections import Counter
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any
 
 from sqlalchemy import select
@@ -37,6 +37,20 @@ def _number(value: Any) -> str | None:
     return format(value, 'f') if isinstance(value, Decimal) and value.is_finite() else None
 
 
+# The one persisted result precision (UserTrade.pnl_percentage Numeric(10,4), the native
+# ledger quantum, follower close fields): a derived legacy/weighted value carries Decimal
+# context precision (28 significant digits) and must not leak that into the user's file.
+_RESULT_QUANTUM = Decimal('0.0001')
+
+
+def _result_number(value: Any) -> str | None:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    with localcontext() as ctx:
+        ctx.prec = max(40, value.adjusted() + 10) if value else 40
+        return format(value.quantize(_RESULT_QUANTUM, rounding=ROUND_HALF_EVEN), 'f')
+
+
 def _load_complete(session: Session, query) -> list:
     records = list(session.scalars(query.limit(MAX_EXPORT_ROWS + 1)))
     if len(records) > MAX_EXPORT_ROWS:
@@ -57,7 +71,7 @@ def _row(record, *, status_bucket, exit_price, value, basis, reason):
         'recorded_entry': _number(record.entry),
         'recorded_exit': _number(exit_price),
         'remaining_pct': _number(record.open_size_percent) if status in ('ACTIVE', 'ACTIVATED') else None,
-        'price_return_pct': _number(value),
+        'price_return_pct': _result_number(value),
         'result_basis': basis,
         'result_reason': reason,
         'created_at': _timestamp(record.created_at),
