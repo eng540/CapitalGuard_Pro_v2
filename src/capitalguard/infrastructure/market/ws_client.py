@@ -1316,7 +1316,16 @@ class BinanceWSClient:
     def force_resync_from(self, symbol: str, agg_id: int) -> bool:
         """Rewind the transport cursor to a consumer's retained tail and
         backfill from there (the consumer rejected a later aggregate the
-        transport had already emitted). Bounded by the same retry budget."""
+        transport had already emitted). Bounded by the same retry budget.
+
+        True only when a covering resync cycle actually started
+        (launched/scheduled/running): the caller spends one of its
+        bounded recovery attempts on this answer, so a refused start
+        must never report acceptance. Every refusal is decided before
+        the cursor moves — rewinding first and then refusing would
+        leave the cursor at the tail, and every later retry from that
+        same tail would refuse on ``agg_id >= last`` forever."""
+        symbol = symbol.upper()
         if symbol in self._removed_symbols:
             return False
         last = self._last_agg_id.get(symbol)
@@ -1324,10 +1333,11 @@ class BinanceWSClient:
             return False
         if symbol in self._backfill_running or symbol in self._resync_buffers:
             return False
+        if self._backfill_failures.get(symbol, 0) >= self._BACKFILL_MAX_FAILURES:
+            return False
         self._last_agg_id[symbol] = agg_id
         self._gap_start_mono.setdefault(symbol, time.monotonic())
-        self._start_resync(symbol)
-        return True
+        return self._start_resync(symbol) in ('launched', 'scheduled', 'running')
 
     def _retry_backfill(self, symbol: str, gen: Optional[int] = None) -> None:
         """Timer callback: the backoff window elapsed; start the retry."""
