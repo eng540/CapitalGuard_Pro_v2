@@ -13,7 +13,7 @@ describe("analystValidationMessage", () => {
   it("maps service failures to a safe retry message", () => {
     const result = analystValidationMessage("CAPITALGUARD_CORE_TIMEOUT");
     expect(result.field).toBe("service");
-    expect(result.message).toContain("لم تُنشأ توصية");
+    expect(result.message).toContain("لم يصل رد مؤكد خلال المهلة");
   });
 });
 
@@ -26,4 +26,11 @@ it.each([
   const error = analystValidationMessage(reason);
   expect(error.field).toBe("entry");
   expect(error.message).toContain(detail);
+});
+
+it("names the creation timeout instead of a generic check state", () => {
+  const result = analystValidationMessage("ANALYST_CREATION_TIMEOUT: لم يصل رد خلال المهلة");
+  expect(result.field).toBe("service");
+  expect(result.title).toContain("مهلة");
+  expect(result.message).toContain("بنفس التأكيد");
 });

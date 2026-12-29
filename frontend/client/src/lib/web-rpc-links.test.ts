@@ -71,3 +71,43 @@ it("sends only the current launch hash to the application's own RPC origin", asy
   expect(headers[1].get(TELEGRAM_LAUNCH_HEADER)).toBeNull();
   expect(headers[2].get(TELEGRAM_LAUNCH_HEADER)).toBeNull();
 });
+
+it("runs analyst creation preview standalone, never behind a batch sibling", async () => {
+  const calls: string[] = [];
+  vi.stubGlobal("fetch", vi.fn(async (input: RequestInfo | URL) => {
+    calls.push(new URL(String(input), "https://test.invalid").pathname);
+    return Response.json({ result: { data: { json: { ok: true } } } });
+  }));
+  const client = createTRPCClient<AppRouter>({ links: webRpcLinks() });
+  await Promise.all([
+    client.capitalguard.analyst.previewRecommendation.mutate({
+      asset: "BTCUSDT", side: "LONG", market: "Futures", orderType: "MARKET",
+      entry: 0, stopLoss: 90000, targetsRaw: "110000@100", notes: "",
+      marketSlippagePct: "0.10", channelIds: [1],
+    } as never).catch(() => {}),
+    client.auth.me.query().catch(() => {}),
+  ]);
+  expect(calls).toContain("/api/trpc/capitalguard.analyst.previewRecommendation");
+  expect(calls.some(path => path.includes(","))).toBe(false);
+});
+
+it("aborts a hung analyst creation request at the named timeout", async () => {
+  vi.useFakeTimers();
+  try {
+    vi.stubGlobal("fetch", vi.fn((_input: RequestInfo | URL, init?: RequestInit) =>
+      new Promise<Response>((_resolve, reject) => {
+        init?.signal?.addEventListener("abort", () => reject(init.signal?.reason));
+      })));
+    const client = createTRPCClient<AppRouter>({ links: webRpcLinks() });
+    const pending = client.capitalguard.analyst.confirmRecommendation.mutate({
+      asset: "BTCUSDT", side: "LONG", market: "Futures", orderType: "LIMIT",
+      entry: 100, stopLoss: 90, targetsRaw: "110@100", notes: "",
+      channelIds: [1], previewToken: "fixture-token",
+    } as never);
+    const assertion = expect(pending).rejects.toThrow(/ANALYST_CREATION_TIMEOUT/);
+    await vi.advanceTimersByTimeAsync(20_000);
+    await assertion;
+  } finally {
+    vi.useRealTimers();
+  }
+});
