@@ -199,6 +199,19 @@ def _unconfirmed_code(row):
 _PRIVATE_POST_ALERTS = {CHANNEL_EDIT_ALERT: EDIT_SEND_UNCONFIRMED, ABSENCE_ALERT: ABSENCE_SEND_UNCONFIRMED}
 DELIVERY_ALERT = PublicationDeliveryOperation.DELIVERY_ALERT.value
 REPLACE = PublicationDeliveryOperation.REPLACE.value
+
+
+def face_identity_message_id(operation, target_message_id):
+    """Message id the channel face may link to for this delivery.
+
+    CREATE/REPLACE post a new card whose own id is unknown before sending;
+    linking the standing card would point at the message REPLACE deletes
+    right after landing (item 27 repeat), so they link the channel only.
+    UPDATE/REPLY/CLOSE act on the standing card itself and keep its id.
+    """
+    if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE):
+        return None
+    return target_message_id
 # Named attempt limits (outputs-C §7/§9): confirmed-not-sent failures retry
 # with spacing up to the operation's limit, then exhaustion alarms the
 # analyst/recipient and the owner. Retry-After waits never consume the
@@ -2726,9 +2739,17 @@ class PublicationOutboxService:
                                  PublicationDeliveryOperation.UPDATE.value,
                                  PublicationDeliveryOperation.REPLY.value,
                                  PublicationDeliveryOperation.CLOSE.value, REPLACE):
+                    # A CREATE/REPLACE card must not link to the standing
+                    # card it replaces: that message is deleted after the
+                    # replacement lands, so the link would point at a
+                    # deleted post (item 27 repeat). Its own post id is
+                    # unknown before sending; the channel link stands
+                    # without a message id. UPDATE/REPLY/CLOSE keep the
+                    # standing card id, which is the card itself.
                     face_identity = IdentityService.channel_face_identity(
                         session, recommendation_id, channel_id,
-                        message_id=target_message_id, ensure=True)
+                        message_id=face_identity_message_id(
+                            operation, target_message_id), ensure=True)
                     if operation in (PublicationDeliveryOperation.CREATE.value,
                                      PublicationDeliveryOperation.UPDATE.value, REPLACE):
                         # Dated edit-time price snapshot for the record depth;
