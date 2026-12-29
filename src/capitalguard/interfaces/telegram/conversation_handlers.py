@@ -46,7 +46,7 @@ from .keyboards import (
     ButtonTexts
 )
 from .auth import require_active_user, require_analyst_user
-from .handler_flow import dispatch_main_menu_nav
+from .handler_flow import dispatch_main_menu_nav, end_other_nav_dialogues
 from .parsers import parse_rec_command, parse_editor_command, parse_number, parse_targets_list
 
 # --- Services ---
@@ -118,7 +118,10 @@ _GENERIC_PRICES_ERROR = "مدخلات الأسعار غير صالحة."
 # navigates, so no armed input state stays alive silently behind the
 # navigation (reviewer 2026-12-29 12:46 Aden).
 _NOT_NAV = ~filters.Text(list(MAIN_MENU_NAV_TEXTS))
-_NAV = filters.Text(list(MAIN_MENU_NAV_TEXTS))
+# A forwarded post whose text is exactly a menu label is intake, not a
+# navigation press (same exclusion as linking/staging/correction): it must
+# not end the dialogue, and _NOT_NAV keeps it out of the input handler too.
+_NAV = filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED
 
 
 _PRICES_ERRORS_AR = {
@@ -1434,10 +1437,13 @@ async def nav_exit_creation(update: Update, context: ContextTypes.DEFAULT_TYPE) 
 
     Same state cleanup as explicit cancel, without the cancellation reply:
     the navigation answer is the reply, and no later typed text can be
-    swallowed as creation input.
+    swallowed as creation input. A channel-link wait, staging session, or
+    log dialogue armed at the same time ends too: group 0 runs this
+    handler alone, so none of them sees the press.
     """
     clean_creation_state(context)
     clear_stray_input_state(context)
+    end_other_nav_dialogues(update, context, exclude="recommendation_creation")
     await dispatch_main_menu_nav(update, context)
     return ConversationHandler.END
 

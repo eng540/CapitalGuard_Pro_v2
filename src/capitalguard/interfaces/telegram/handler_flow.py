@@ -13,7 +13,7 @@ from enum import Enum
 
 from telegram import Update
 
-from telegram.ext import ApplicationHandlerStop
+from telegram.ext import ApplicationHandlerStop, ConversationHandler
 
 from capitalguard.infrastructure.observability.swallow import log_swallowed
 
@@ -184,3 +184,73 @@ async def dispatch_main_menu_nav(update, context) -> bool:
                     type(notify_error).__name__,
                 )
     return True
+
+
+# Group-0 text-input dialogues that can be armed at the same time for one
+# chat/user (each is entered by its own command, which matches no text
+# state of the others). PTB runs one handler per group, so a navigation
+# press taken by one dialogue never reaches another armed dialogue: the
+# dialogue that takes the press ends the others explicitly instead of
+# leaving them armed behind the navigation (a later channel forward would
+# link with no confirmation, a later forward meant as Direct intake would
+# enter the old staging batch, a later typed text would be swallowed as
+# creation/log input). Callback-only states (unlink confirm) are not
+# listed: their later button press is itself the confirmation.
+NAV_DIALOGUE_NAMES = (
+    "channel_linking_conversation",
+    "historical_forwarding_intake",
+    "recommendation_creation",
+    "direct_trade_log",
+)
+
+
+def _clean_ended_nav_dialogue(name, context) -> None:
+    """Run one ended dialogue's own state cleanup (lazy imports: the owning
+    modules import this one). Only called when the dialogue was armed."""
+    if name == "channel_linking_conversation":
+        from .channel_linking_handler import clean_linking_state
+
+        clean_linking_state(context)
+    elif name == "historical_forwarding_intake":
+        from .historical_forwarding_handler import _clear_staging_session
+
+        _clear_staging_session(context)
+    elif name == "recommendation_creation":
+        from .conversation_handlers import clean_creation_state, clear_stray_input_state
+
+        clean_creation_state(context)
+        clear_stray_input_state(context)
+    elif name == "direct_trade_log":
+        from .log_handler import _clear_log_state
+
+        _clear_log_state(context)
+
+
+def end_other_nav_dialogues(update, context, *, exclude: str) -> set:
+    """End every other armed NAV_DIALOGUE_NAMES conversation for this
+    chat/user, with its own cleanup. Returns the names actually ended.
+    Never raises into the navigation: any lookup problem is logged by
+    type only. Same registry lookup pattern as
+    conversation_handlers._creation_conversation_state."""
+    ended = set()
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return ended
+        key = (chat.id, user.id)
+        for handler in app.handlers.get(0, []):
+            if not isinstance(handler, ConversationHandler):
+                continue
+            if handler.name not in NAV_DIALOGUE_NAMES or handler.name == exclude:
+                continue
+            if handler._conversations.pop(key, None) is None:
+                continue
+            job = handler.timeout_jobs.pop(key, None)
+            if job is not None:
+                job.schedule_removal()
+            _clean_ended_nav_dialogue(handler.name, context)
+            ended.add(handler.name)
+    except Exception as exc:
+        log.warning("ending other nav dialogues failed (%s)", type(exc).__name__)
+    return ended
