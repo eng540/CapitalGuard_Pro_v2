@@ -12,9 +12,11 @@ no index. Watermark, execution-queue limit, zombie closure and the
 1. **Superseded runs cancel immediately.** Every push/PR workflow
    (`ci.yml`, `atomic-generated-backup-restore.yml`,
    `synthetic-encrypted-pg-recovery.yml`) declares a concurrency group
-   per workflow+ref with `cancel-in-progress: true`. A newer head on the
-   same branch/PR cancels the older run at once. Manual dispatch gets a
-   per-run group so a deliberate rerun neither cancels nor is cancelled.
+   per workflow+event+ref with `cancel-in-progress: true`. A newer head on
+   the same branch/PR cancels the older run at once; the event name in the
+   key keeps the weekly schedule (default-branch ref) from cancelling, or
+   being cancelled by, a push to main. Manual dispatch gets a per-run
+   group so a deliberate rerun neither cancels nor is cancelled.
    Acceptance: zero superseded checks running.
 2. **Declared job bounds name the hang.** Core job 25m (was 60m), its
    test step 20m with `faulthandler_timeout=300` (stack dump of the
@@ -35,7 +37,9 @@ no index. Watermark, execution-queue limit, zombie closure and the
    `scripts/records_index_archive.py both <records-dir>` writes
    `INDEX.md` (measured sizes, largest entries) and packs top-level
    `.md` records older than 7 days into `archive/records-YYYY-MM.tar.gz`
-   with a SHA-256 manifest, verified by listing back. Originals stay;
+   with a SHA-256 manifest, verified by listing back. Reruns merge into the
+   existing monthly archive (atomic rename), so a record archived earlier
+   survives a rerun after its source is deleted. Originals stay;
    deleting records remains an owner decision, unapproved.
    Acceptance: monthly record growth is measured in the index.
 

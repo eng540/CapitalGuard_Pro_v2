@@ -25,6 +25,7 @@ from __future__ import annotations
 
 import argparse
 import hashlib
+import io
 import os
 import sys
 import tarfile
@@ -114,24 +115,52 @@ def cmd_archive(root: Path, days: int) -> list[Path]:
     written = []
     for month, paths in sorted(by_month.items()):
         dest = archive_dir / f"records-{month}.tar.gz"
-        manifest = []
+        # Merge, never blindly replace: a record archived by an earlier
+        # run whose source was later deleted (owner-approved cleanup)
+        # must survive a rerun. Existing members are carried over; a
+        # same-named source still present wins with its current bytes.
+        # A corrupt existing archive raises here, before anything is
+        # written, instead of being silently overwritten.
+        members: dict[str, tuple[tarfile.TarInfo, bytes]] = {}
+        if dest.exists():
+            with tarfile.open(dest, "r:gz") as tar:
+                for member in tar.getmembers():
+                    if member.name == "MANIFEST.sha256" or not member.isfile():
+                        continue
+                    extracted = tar.extractfile(member)
+                    if extracted is None:
+                        raise ValueError(f"unreadable member {member.name} in {dest}")
+                    members[member.name] = (member, extracted.read())
         for p in paths:
-            digest = hashlib.sha256(p.read_bytes()).hexdigest()
-            manifest.append(f"{digest}  {p.name}")
-        with tarfile.open(dest, "w:gz") as tar:
-            for p in paths:
-                tar.add(p, arcname=p.name)
-            info = tarfile.TarInfo("MANIFEST.sha256")
-            data = ("\n".join(manifest) + "\n").encode()
-            info.size = len(data)
-            info.mtime = int(time.time())
-            import io
-            tar.addfile(info, io.BytesIO(data))
-        with tarfile.open(dest, "r:gz") as tar:
-            names = tar.getnames()
-        assert len(names) == len(paths) + 1, (dest, len(names), len(paths))
-        raw = sum(p.stat().st_size for p in paths)
-        print(f"archive: {dest} records={len(paths)} raw={human(raw)} "
+            info = tarfile.TarInfo(p.name)
+            info.size = p.stat().st_size
+            info.mtime = int(p.stat().st_mtime)
+            members[p.name] = (info, p.read_bytes())
+        manifest = [
+            f"{hashlib.sha256(data).hexdigest()}  {name}"
+            for name, (_info, data) in sorted(members.items())
+        ]
+        # Write beside the destination and rename, so a failed run can
+        # never leave a truncated archive in place of a good one.
+        tmp = dest.with_suffix(".tar.gz.tmp")
+        try:
+            with tarfile.open(tmp, "w:gz") as tar:
+                for name, (info, data) in sorted(members.items()):
+                    info.size = len(data)
+                    tar.addfile(info, io.BytesIO(data))
+                info = tarfile.TarInfo("MANIFEST.sha256")
+                payload = ("\n".join(manifest) + "\n").encode()
+                info.size = len(payload)
+                info.mtime = int(time.time())
+                tar.addfile(info, io.BytesIO(payload))
+            with tarfile.open(tmp, "r:gz") as tar:
+                names = tar.getnames()
+            assert len(names) == len(members) + 1, (dest, len(names), len(members))
+            os.replace(tmp, dest)
+        finally:
+            tmp.unlink(missing_ok=True)
+        raw = sum(len(data) for _info, data in members.values())
+        print(f"archive: {dest} records={len(members)} raw={human(raw)} "
               f"packed={human(dest.stat().st_size)} verified-listing=ok originals-kept")
         written.append(dest)
     return written
