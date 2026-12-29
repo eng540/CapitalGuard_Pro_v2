@@ -209,6 +209,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
         **({"entry_terms": level_terms} if level_terms else {}),
         **({"reading_source": data["reading_source"]} if data.get("reading_source") else {}),
+        **({"reader_failure": data["reader_failure"]} if data.get("reader_failure") else {}),
         "targets": list(data.get("targets") or []),
         "market": data.get("market"),          # as read; None => analyst must choose
         "leverage": data.get("leverage"),      # as read; None => no leverage line
@@ -827,6 +828,19 @@ def _reevaluate_candle_entry(preview: Dict[str, Any]) -> None:
         preview.pop("entry_market_conflict", None)
 
 
+_READER_FAILURE_AR = {
+    "AI_PROVIDER_UNAVAILABLE": "مزود الذكاء غير متاح مؤقتاً",
+    "AI_PROVIDER_RATE_LIMITED": "مزود الذكاء مقيد المعدل مؤقتاً",
+    "AI_DEADLINE": "انتهت مهلة قراءة الذكاء",
+    "AI_MALFORMED_OUTPUT": "جواب الذكاء غير صالح الشكل",
+    "AI_UNUSABLE_DATA": "قراءة الذكاء غير قابلة للاستعمال",
+    "AI_NO_SIGNAL": "الذكاء لم ير خطة في النص",
+    "AI_NO_SIGNAL_SUSPECT": "الذكاء لم ير خطة رغم مفردات خطة في النص",
+    "AI_MULTIPLE_SIGNALS": "النص يحمل أكثر من خطة",
+    "AI_NOT_CONFIGURED": "قارئ الذكاء غير مهيأ",
+}
+
+
 def render_preview_card(preview: Dict[str, Any]) -> str:
     side = str(preview.get("side") or "").upper()
     icon = "🟢" if side == "LONG" else "🔴" if side == "SHORT" else "⚪"
@@ -874,6 +888,8 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         ("🔎 <b>معاينة تصحيح القراءة — أكّد القيم لمتابعة المحاكاة</b>" if review_only else "🔎 <b>معاينة رسالة محوّلة — «متابعة» تتبّعها فقط ولا تنشر شيئًا</b>" if fwd
          else "🔎 <b>معاينة فقط — لن يُنشر شيء قبل اعتمادك</b>"),
         *([f"📣 القناة: <b>{_h(str((preview.get('channel_info') or {}).get('title') or 'غير معروفة'))}</b>"] if fwd else []),
+        *([f"⚠️ لم تكتمل قراءة الذكاء: {_READER_FAILURE_AR.get(str(preview.get('reader_failure')), 'سبب غير مسمى')} — الحقول فارغة لهذا السبب، لا لأن النص فارغ. أعد القراءة أو عدّل القيم يدوياً."]
+          if preview.get("reader_failure") else []),
         *(["🖼 مسودة من صورة شارت: يظهر فقط ما كان مكتوبًا عليها، والباقي فارغ لتكمله من «تعديل القيم نصياً»."]
           if preview.get("source") == "image" else []),
         "",
@@ -1030,17 +1046,25 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         and not shares_choice_satisfied(preview)
     actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
         if not shares_incomplete and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
-    return InlineKeyboardMarkup(edit_rows + share_rows + actions + [[cancel_btn]])
+    retry_rows = [[InlineKeyboardButton("🔁 إعادة قراءة الذكاء", callback_data=f"txtrec:ai:{pid}")]] \
+        if preview.get("reader_failure") else []
+    return InlineKeyboardMarkup(retry_rows + edit_rows + share_rows + actions + [[cancel_btn]])
 
 
 # ---------- the one verified read ----------
 
 # Log vocabulary is fixed locally, never the model response or the draft text.
 _PREVIEW_READER_REASONS = frozenset({
-    "AI_NOT_CONFIGURED", "AI_NO_SIGNAL", "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED",
+    "AI_NOT_CONFIGURED", "AI_NO_SIGNAL", "AI_NO_SIGNAL_SUSPECT", "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED",
     "AI_DEADLINE", "AI_MALFORMED_OUTPUT", "AI_MULTIPLE_SIGNALS", "AI_UNUSABLE_DATA",
     "SINGLE_TRUTH_PENDING", "SINGLE_TRUTH_READER_DISABLED", "SINGLE_TRUTH_UNREADABLE", "SINGLE_TRUTH_REVIEW",
 })
+
+_TRANSIENT_READER_FAILURES = frozenset({
+    "AI_PROVIDER_UNAVAILABLE", "AI_PROVIDER_RATE_LIMITED", "AI_DEADLINE",
+    "AI_MALFORMED_OUTPUT", "AI_UNUSABLE_DATA", "AI_NO_SIGNAL_SUSPECT",
+})
+
 
 async def read_signal_text(raw_text: str, user_id: int):
     """The same verified reader the historical path uses (SINGLE_TRUTH honored). Returns a
@@ -1144,12 +1168,22 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     layout = ("explicit_market_template" if reader_text != pipe_text else
               "pipe_template" if pipe_text != raw_text else "as_received")
     decision = await read_signal_text(reader_text, user_id)
+    if not _readable(decision) and getattr(decision, "failure_class", None) in _TRANSIENT_READER_FAILURES:
+        # One bounded retry for a transient provider/schema failure: the
+        # 2026-12-29 live weighted text read empty three times in a row
+        # while a later single read succeeded, so one immediate re-read
+        # absorbs the common blip without looping on the provider.
+        log.info("text-signal reader message_id=%s layout=%s result=RETRY_ONCE reason=%s",
+                 message_id, layout, decision.failure_class)
+        decision = await read_signal_text(reader_text, user_id)
     if not _readable(decision):
         failure = getattr(decision, "failure_class", None)
         reason = (failure if isinstance(failure, str) and failure in _PREVIEW_READER_REASONS else
                   "NO_READER_DECISION" if decision is None else "UNREADABLE_READER_DECISION")
         log.info("text-signal reader message_id=%s layout=%s result=%s", message_id, layout, reason)
-        return None
+        # Never a silent empty preview: the failure reason travels on the
+        # preview, is named on the card in Arabic, and offers a re-read.
+        return new_preview_state(raw_text, {"reader_failure": reason}, message_id, message_date)
     log.info("text-signal reader message_id=%s layout=%s result=PREVIEWABLE", message_id, layout)
     from capitalguard.application.services.stop_close_evidence import stop_line_close_frames
 
@@ -1362,6 +1396,20 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         return
     preview = await _guard_preview(query, context, pid)
     if preview is None:
+        return
+    if action == "ai":
+        # Re-read the same raw text after a named reader failure; the AI
+        # remains the only interpreter and the fresh preview replaces
+        # the failed one in place.
+        actor = db_user or _resolve_db_user(update)
+        if not _is_analyst_user(update, actor):
+            await query.answer("⚠️ إعادة القراءة للمحلل فقط.", show_alert=True)
+            return
+        await query.answer("تُعاد قراءة الذكاء…")
+        fresh = await build_preview_from_text(
+            preview.get("raw_text") or "", actor.id, preview.get("message_id"), None)
+        if fresh is not None:
+            await send_creation_preview(query.message, context, fresh)
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
