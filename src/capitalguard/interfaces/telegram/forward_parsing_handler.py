@@ -1040,6 +1040,10 @@ def register_forward_parsing_handlers(app: Application):
             ],
         },
         fallbacks=[CallbackQueryHandler(cancel_parsing_conversation, pattern=_pat)],
+        # Named so inline navigation can end the armed correction-value
+        # state (handler_flow.end_dialogues_for_inline_nav); the
+        # callback-only review state is not a nav dialogue.
+        name="forward_parse_review",
         per_message=False,
     ), group=1)
     # Keep the independent saved-template callback for already delivered buttons.
