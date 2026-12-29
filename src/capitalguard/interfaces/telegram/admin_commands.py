@@ -1499,19 +1499,23 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
     except Exception as exc:
         log.warning("ops_status feed diagnosis unavailable: %s", type(exc).__name__)
     def _run():
+        # Local copy: assigning feed_diagnosis itself here would make it
+        # local to _run and the read above would raise UnboundLocalError,
+        # taking the whole owner face down (reviewer HOLD 2026-12-29).
+        diagnosis = feed_diagnosis
         with session_scope() as s:
-            if isinstance(feed_diagnosis, dict):
+            if isinstance(diagnosis, dict):
                 try:
                     from capitalguard.infrastructure.observability.feed_evidence import (
                         load_evidence,
                     )
-                    feed_diagnosis = {**feed_diagnosis,
-                                      "durable_evidence": load_evidence(s)}
+                    diagnosis = {**diagnosis,
+                                 "durable_evidence": load_evidence(s)}
                 except Exception:
                     pass
             return owner_operations_text(
                 s, page=page, latest_quote=latest_quote,
-                feed_diagnosis=feed_diagnosis)
+                feed_diagnosis=diagnosis)
     try:
         text = await asyncio.to_thread(_run)
     except Exception as exc:

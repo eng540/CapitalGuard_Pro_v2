@@ -701,6 +701,16 @@ def _feed_names(names, *, cap: int = 4, char_budget: int = 120) -> str:
 
 
 def _feed_time(value) -> str:
+    # Durable evidence stores ISO strings (JSON), live diagnostics carry
+    # datetimes; both render. A naive or unparsable value stays honestly
+    # unavailable rather than guessing a zone.
+    if isinstance(value, str) and 0 < len(value) <= 40:
+        try:
+            value = datetime.fromisoformat(
+                value[:-1] + "+00:00" if value.endswith(("Z", "z"))
+                else value)
+        except ValueError:
+            return "الوقت غير متاح"
     if isinstance(value, datetime) and value.utcoffset() is not None:
         aden = value.astimezone(timezone.utc) + timedelta(hours=3)
         return f"{aden:%Y-%m-%d %H:%M:%S} بتوقيت عدن"

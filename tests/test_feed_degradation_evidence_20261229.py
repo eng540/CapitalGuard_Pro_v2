@@ -119,3 +119,62 @@ def test_ops_face_renders_resync_totals_and_durable_evidence():
     assert "مرحلة الاستقبال" in text
     assert "انتهاء غير مخطط للعملية السابقة" in text
     assert "دليل تدهور العملية السابقة محفوظ" in text
+    # Durable ISO strings render as Aden times, never "الوقت غير متاح":
+    # 08:19:46Z is 11:19:46 in Aden, 08:18:00Z is 11:18:00.
+    assert "بدء الحالية 2026-12-29 11:19:46 بتوقيت عدن" in text
+    assert "آخر لقطة 2026-12-29 11:18:00 بتوقيت عدن" in text
+    assert "الوقت غير متاح" not in text
+
+
+def test_ops_status_command_itself_renders_owner_face(db_session,
+                                                      monkeypatch):
+    """Through ops_status_cmd itself (reviewer HOLD 2026-12-29): the
+    inner _run used to assign feed_diagnosis, making it local and
+    raising UnboundLocalError on every /ops_status."""
+    import asyncio
+    import re
+    from contextlib import contextmanager
+    from types import SimpleNamespace
+    from unittest.mock import AsyncMock
+
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram import admin_commands, helpers
+
+    record_process_start(db_session, build_commit="a" * 40)
+    persist_snapshot(db_session, FEED)
+    record_process_start(db_session, build_commit="b" * 40)
+    db_session.flush()
+
+    alert = SimpleNamespace(
+        latest_stream_quote=lambda: None,
+        feed_diagnostics=lambda: {
+            "watched_keys": ["BTCUSDT"], "active_trigger_count": 1,
+            "degraded_symbols": ["BTCUSDT"], "feed_blind": False,
+            "feed_blind_state": "no", "uptime_seconds": 120,
+            "last_tick_age_seconds": 1,
+            "streamer": FEED["streamer"],
+        })
+    monkeypatch.setattr(admin_commands, "_is_admin", lambda _: True)
+    monkeypatch.setattr(
+        helpers, "get_service",
+        lambda context, name, kind: SimpleNamespace(alert_service=alert))
+
+    @contextmanager
+    def _scope():
+        yield db_session
+
+    monkeypatch.setattr(uow, "session_scope", _scope)
+    reply = AsyncMock()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1, type="private"),
+        message=SimpleNamespace(reply_html=reply))
+    asyncio.run(admin_commands.ops_status_cmd(
+        update, SimpleNamespace(args=[])))
+    reply.assert_awaited_once()
+    text = reply.await_args.args[0]
+    assert "تعذّرت قراءة حالة التشغيل" not in text
+    assert "انتهاء غير مخطط للعملية السابقة" in text
+    assert re.search(r"بدء الحالية \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} "
+                     r"بتوقيت عدن", text)
+    assert re.search(r"آخر لقطة \d{4}-\d{2}-\d{2} \d{2}:\d{2}:\d{2} "
+                     r"بتوقيت عدن", text)
