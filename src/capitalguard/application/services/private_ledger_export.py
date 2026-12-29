@@ -67,6 +67,39 @@ def _result_outcome(value: Any) -> str | None:
     return 'WIN' if value > 0 else 'LOSS' if value < 0 else 'BREAKEVEN'
 
 
+def _basis_denominators(rows: list) -> dict:
+    """Each measured basis as its own declared denominator beside the combined one.
+
+    The combined denominator is the A1/D2 contract (basis mix stated, never
+    hidden), but basis_mix alone only counts rows per basis: the one presented
+    win rate could mask opposite outcomes per basis (e.g. every legacy row a
+    win, every weighted row a loss). The trader performance view already
+    declares each basis with its own denominator; the export now does the same
+    for counts, from the same Core row outcomes it ships, so the per-basis
+    denominators reconcile exactly to the combined denominator and counts.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if row['price_return_pct'] is None:
+            continue
+        basis = str(row['result_basis'] or 'UNKNOWN')
+        group = groups.setdefault(
+            basis, {'denominator': 0, 'wins': 0, 'losses': 0, 'breakeven': 0})
+        group['denominator'] += 1
+        if row['result_outcome'] == 'WIN':
+            group['wins'] += 1
+        elif row['result_outcome'] == 'LOSS':
+            group['losses'] += 1
+        elif row['result_outcome'] == 'BREAKEVEN':
+            group['breakeven'] += 1
+    for group in groups.values():
+        # The rate never stands alone: its denominator and wins sit beside it.
+        group['win_rate_pct'] = format(
+            (Decimal(group['wins']) / Decimal(group['denominator']) * 100).quantize(
+                Decimal('0.01')), 'f')
+    return {basis: groups[basis] for basis in sorted(groups)}
+
+
 def _load_complete(session: Session, query) -> list:
     records = list(session.scalars(query.limit(MAX_EXPORT_ROWS + 1)))
     if len(records) > MAX_EXPORT_ROWS:
@@ -170,8 +203,17 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
         }
     else:
         raise ExportNotAvailable('ACTOR_NOT_ACTIVE')
+    outcome['basis_denominators'] = _basis_denominators(rows)
     if sum(r['price_return_pct'] is not None for r in rows) != outcome['denominator']:
         # No partial or internally inconsistent artifact, including if the source changed between reads.
+        raise ExportNotAvailable('INCONSISTENT_SNAPSHOT')
+    per_basis = outcome['basis_denominators'].values()
+    if (sum(g['denominator'] for g in per_basis) != outcome['denominator']
+            or sum(g['wins'] for g in per_basis) != outcome['wins']
+            or sum(g['losses'] for g in per_basis) != outcome['losses']
+            or sum(g['breakeven'] for g in per_basis) != outcome['breakeven']):
+        # The per-basis denominators must reconcile to the combined counts they
+        # sit beside; a mismatch means the snapshot changed between reads.
         raise ExportNotAvailable('INCONSISTENT_SNAPSHOT')
     return {'schema': 'capitalguard_private_ledger_v1', 'as_of_utc': as_of, 'scope': scope,
             'row_count': len(rows), 'outcome': outcome, 'rows': rows}

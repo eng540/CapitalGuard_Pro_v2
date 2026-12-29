@@ -39,7 +39,8 @@ def ledger_csv(snapshot: dict) -> bytes:
     labels = {'schema': 'نسخة بنية الملف', 'as_of_utc': 'وقت اللقطة UTC', 'scope': 'نطاق السجل',
               'row_count': 'إجمالي صفوف النطاق', 'method': 'المنهج', 'unit': 'الوحدة',
               'denominator': 'المقام', 'wins': 'الرابحة', 'losses': 'الخاسرة', 'breakeven': 'المتعادلة',
-              'win_rate_pct': 'نسبة الفوز %', 'basis_mix': 'مزيج الأسس', 'not_measurable': 'غير المقاسة',
+              'win_rate_pct': 'نسبة الفوز %', 'basis_mix': 'مزيج الأسس',
+              'basis_denominators': 'مقام كل أساس على حدة', 'not_measurable': 'غير المقاسة',
               'lifecycle_counts': 'أعداد الحالات'}
     for key, value in metadata.items():
         encoded = '' if value is None else json.dumps(value, ensure_ascii=False, sort_keys=True)
