@@ -526,6 +526,50 @@ async def test_price_read_not_starved_by_backfill_reservations(monkeypatch):
     assert time.monotonic() - t0 < 0.2  # refusal spent no token
 
 
+async def test_reserved_admission_reports_wait_and_keeps_timeout(
+        monkeypatch):
+    """CI on 126a94c: a no-wait reserved admission still deducted
+    its own scheduling jitter from the HTTP timeout, breaking the
+    caller's exact-timeout contract (3.99999... instead of 4.0).
+    acquire_reserved now reports the seconds waited: 0.0 immediate,
+    None refused, >0 queued -- and the price read passes its
+    timeout through unchanged when nothing waited."""
+    from capitalguard.infrastructure.pricing.binance import BinancePricing
+
+    configure_aggtrades_budget(
+        "SPOT", calls_per_minute=1200.0, burst_calls=3,
+        reserved_calls_per_minute=600.0, reserved_burst_calls=1)
+    budget = aggtrades_budget("SPOT")
+    assert await budget.acquire_reserved(max_wait=1.0) == 0.0
+    # Lane drained (refill 10/s): a bound below the refill wait is
+    # refused as None; a bound above it waits and reports >0.
+    assert await budget.acquire_reserved(max_wait=0.01) is None
+    assert await budget.acquire_reserved(max_wait=1.0) > 0
+
+    now_ms = int(time.time() * 1000)
+    seen_timeouts = []
+
+    class _Response:
+        is_success = True
+
+        def json(self):
+            return [{"a": 7, "p": "100.5", "T": now_ms}]
+
+    class _PricingClient:
+        is_closed = False
+
+        async def get(self, url, params=None, timeout=None):
+            seen_timeouts.append(timeout)
+            return _Response()
+
+    monkeypatch.setattr(BinancePricing, "_client", _PricingClient())
+    configure_aggtrades_budget(
+        "SPOT", calls_per_minute=1200.0, burst_calls=3,
+        reserved_calls_per_minute=600.0, reserved_burst_calls=1)
+    assert await BinancePricing.get_timed_spot_price("BTCUSDT") is not None
+    assert seen_timeouts == [4.0]  # unchanged: nothing waited
+
+
 # ── Reviewer HOLD 2026-12-29, cause 3: window order preserved ─────────
 
 class _Life:

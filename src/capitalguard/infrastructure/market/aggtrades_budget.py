@@ -158,18 +158,22 @@ class AggTradesBudget:
             time.sleep(wait)
         return True
 
-    async def acquire_reserved(self, max_wait: float | None = None) -> bool:
+    async def acquire_reserved(
+            self, max_wait: float | None = None) -> float | None:
         """Reserved-lane admission (the timed Spot price read).
 
         Bulk reservations -- a running backfill above all -- cannot
         spend this lane, so the price read is never starved behind
-        them; ``max_wait`` bounds its own lane queue the same way."""
+        them; ``max_wait`` bounds its own lane queue the same way.
+        Returns the seconds waited (0.0 when a token was available
+        immediately), or None when the bounded wait was refused and
+        nothing was reserved."""
         wait = self._reserve(reserved=True, max_wait=max_wait)
         if wait is None:
-            return False
+            return None
         if wait > 0:
             await asyncio.sleep(wait)
-        return True
+        return wait
 
 
 def _default_budgets() -> dict:

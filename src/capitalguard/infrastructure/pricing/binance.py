@@ -140,10 +140,15 @@ class BinancePricing:
             # and a refused wait fails fast as None, the existing
             # no-quote outcome, instead of queueing unbounded.
             started = time.monotonic()
-            if not await aggtrades_budget("SPOT").acquire_reserved(
-                    max_wait=max(0.0, timeout / 2.0)):
+            waited = await aggtrades_budget("SPOT").acquire_reserved(
+                max_wait=max(0.0, timeout / 2.0))
+            if waited is None:
                 return None
-            remaining = timeout - (time.monotonic() - started)
+            # No-wait admission passes the caller's timeout through
+            # unchanged; a waited admission deducts the actual elapsed
+            # wait (sleep overshoot included) from the HTTP timeout.
+            remaining = timeout if waited == 0 else \
+                timeout - (time.monotonic() - started)
             if remaining <= 0:
                 return None
             response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=remaining)

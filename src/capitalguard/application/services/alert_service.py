@@ -2002,16 +2002,20 @@ class AlertService:
                     trailing_specs.append((
                         str(t.get("side") or "LONG").upper(),
                         value, is_percentage))
-                except Exception:
-                    pass
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_trailing_spec",
+                        _exc, level=logging.DEBUG)
             raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
                            if isinstance(tg, dict)]
             for level in raw_levels:
                 try:
                     if level is not None:
                         levels.add(Decimal(str(level)))
-                except Exception:
-                    continue
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_level",
+                        _exc, level=logging.DEBUG)
         if not needed and not any(low <= level <= high for level in levels):
             return None
         expanded = []
