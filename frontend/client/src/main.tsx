@@ -6,7 +6,13 @@ import { createRoot } from "react-dom/client";
 import App from "./App";
 import "./index.css";
 
-const queryClient = new QueryClient();
+// Bounded defaults: one transient retry instead of React Query's three
+// (a failing read must not hit Pages/Core/Neon four times), and no blanket
+// refetch-on-focus storm. Queries that need focus/always freshness declare
+// it explicitly and keep it; staleTime stays 0 for read honesty.
+const queryClient = new QueryClient({
+  defaultOptions: { queries: { retry: 1, refetchOnWindowFocus: false } },
+});
 
 queryClient.getQueryCache().subscribe(event => {
   if (event.type === "updated" && event.action.type === "error") {

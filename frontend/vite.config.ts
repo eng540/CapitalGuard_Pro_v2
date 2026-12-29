@@ -18,6 +18,15 @@ export default defineConfig({
   build: {
     outDir: path.resolve(import.meta.dirname, "dist/public"),
     emptyOutDir: true,
+    rollupOptions: {
+      output: {
+        // Stable vendor chunk: framework/query code is cached immutably
+        // across deploys instead of re-downloading with every app change.
+        manualChunks: {
+          vendor: ["react", "react-dom", "wouter", "@tanstack/react-query", "@trpc/client", "@trpc/react-query"],
+        },
+      },
+    },
   },
   server: {
     host: true,
