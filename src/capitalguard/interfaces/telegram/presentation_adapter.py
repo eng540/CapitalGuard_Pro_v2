@@ -545,7 +545,7 @@ def _review_card_fields(candidate: Any, provenance: Mapping[str, Any]) -> tuple[
         elif code == "STOP_CLOSE_UNRESOLVED":
             details.append("شرط إغلاق شمعة الوقف لا يطابق الشرط المكتوب أو لم يُقرأ كاملًا")
         elif code == "MULTI_ENTRY":
-            details.append("المصدر يذكر أكثر من سعر دخول؛ لا تكفي قراءة سعر واحد")
+            details.append("القراءة تعلن أكثر من مستوى دخول دون اكتمال مستوياته؛ لا تكفي قراءة سعر واحد")
     geometric = {
         "LONG_STOP_MUST_BE_BELOW_ENTRY": "وقف الخسارة يجب أن يكون أدنى من الدخول في توصية شراء",
         "SHORT_STOP_MUST_BE_ABOVE_ENTRY": "وقف الخسارة يجب أن يكون أعلى من الدخول في توصية بيع",

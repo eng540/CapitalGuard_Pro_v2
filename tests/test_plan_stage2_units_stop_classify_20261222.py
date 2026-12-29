@@ -155,11 +155,13 @@ def test_structured_review_suffix_legs_and_frame_conflict():
     review = source_review({"final_reading": {
         "side": "LONG", "entry": 45500, "stop_loss": 44800, "stop_close": "1d",
         "targets": [{"price": 47500}, {"price": 49000}]}}, text)
-    # Stage-1 corrected decision: raw suffix legs/shares are evidence only.
-    # The AI reading omitted the second leg and both shares, so nothing is
-    # filled from raw text; the gaps are named and block instead.
+    # Raw suffix legs/shares are evidence only: nothing is filled from raw
+    # text. The reading declares no multi-level plan, so no template-generated
+    # MULTI_ENTRY appears (contract decision 2026-12-29); the unread leg
+    # evidence is named information and the omitted shares still block money.
     assert review["entry_levels_all"] == [] and review["entry_legs"] == []
-    assert ("MULTI_ENTRY", "entry") in review["issues"]
+    assert ("MULTI_ENTRY", "entry") not in review["issues"]
+    assert review["entry_evidence_unread"] is True
     assert ("SHARES_NOT_CARRIED", "targets") in review["issues"]
     assert review["target_share_each"] is None
     assert review["explicit_target_shares_matched"] is False

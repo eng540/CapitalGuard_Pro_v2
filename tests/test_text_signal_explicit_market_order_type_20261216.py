@@ -78,17 +78,12 @@ async def test_creation_preview_uses_the_ai_reading(monkeypatch, header, expecte
     'BTCUSDT Spot ｜ LONG │ BREAKOUT | Entry: 100 | Stop: 90 | TP1: 110@50%',
     'BTCUSDT LONG Spot BREAKOUT\nEntry: 100\nStop: 90\nTP1: 110@50%',
 ])
-def test_typed_template_has_one_reader_layout_and_separates_unread_entry_numbers(text):
-    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
+def test_typed_template_has_one_reader_layout(text):
     from capitalguard.application.services.signal_text_facts import typed_draft_reader_text
 
-    record = {'unread_numbers': ['90', '110']}
-    if '|' in text:
-        assert entry_leg_numbers(record, text) == {'90', '110'}  # old path incorrectly reads other fields as entry legs
+    # Unread numbers are never promoted into entry legs by a line template.
     canonical = typed_draft_reader_text(text)
-    assert canonical == 'BTCUSDT LONG Spot BREAKOUT\nEntry: 100\nStop: 90\nTP1: 110@50%'
-    assert entry_leg_numbers(record, canonical) == set()
-    assert entry_leg_numbers({'unread_numbers': ['100']}, canonical) == {'100'}
+    assert canonical == 'BTCUSDT LONG Spot BREAKOUT\nEntry: 100\nStop: 90\nTP1: 110@50%' 
 
 
 @pytest.mark.parametrize('text', [

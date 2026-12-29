@@ -1790,9 +1790,9 @@ async def direct_historical_forward_handler(
                 elif decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
                     live_rec["needs_review"] = True   # market entry whose candle price was not usable: never simulated silently
                 if _unread:
+                    # Named unread information only; no entry-line template
+                    # promotes a number into an entry leg.
                     live_rec["unread_numbers"] = _unread[:8]
-                    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
-                    live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         diagnostic.read("text", decision.outcome, decision.failure_class)
         # Owner approval 2026-12-22 19:52 Aden: local interpreters are frozen as reading decision-makers.

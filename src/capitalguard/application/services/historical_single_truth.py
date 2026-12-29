@@ -410,8 +410,21 @@ def projection_from_record(record: dict, base: dict, default_market: Optional[st
         out.update({"reading_source": record["reading_source"], "structured_review": structure,
                     "conflicting_fields": list(dict.fromkeys(conflicts))})
         market_issues = {code for code, field in structure.get("issues") or [] if field == "market"}
-        if market_issues & {"MARKET_CONFLICT", "MARKET_NOT_CARRIED"}:
+        if "MARKET_NOT_CARRIED" in market_issues:
+            # Named hold (reviewer HOLD 2 2026-12-29): the post states a
+            # market the reading did not carry, so neither the assumed-
+            # market default nor a leverage inference may stand in for it
+            # and the projection never succeeds on a possibly wrong series.
             out["canonical"]["market"] = None
-            out["market_resolution"] = {"value": None, "source": "CONFLICT" if "MARKET_CONFLICT" in market_issues else "NOT_CARRIED"}
+            out["market_resolution"] = {"value": None, "source": "NOT_CARRIED"}
+            if out["status"] == "SUCCESS":
+                out["status"] = "AMBIGUOUS"
+            out["reading_needs_review"] = True
+            out["reading_provisional"] = False
+        elif "MARKET_CONFLICT" in market_issues:
+            # Named conflict evidence only: the AI reading's market stays the
+            # canonical value (never dropped or replaced by a template); the
+            # review status above already holds the record for review.
+            out["market_resolution"] = {"value": out["canonical"].get("market"), "source": "CONFLICT"}
     out.pop("asset_source_issue", None)
     return out

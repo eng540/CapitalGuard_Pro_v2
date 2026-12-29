@@ -57,8 +57,11 @@ async def fixture_reader(text, _actor, *, expected=RAW):
     assert text == expected
 
     async def declared_output(_text):
-        return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "entry": 100,
-            "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]}}
+        # The reading carries the market it read (RAW declares SPOT): since
+        # the 2026-12-29 adapter batch no template fills an absent market,
+        # so a market-less fixture reading stays market-less and unreplayed.
+        return {"status": "success", "data": {"asset": "BTCUSDT", "side": "LONG", "market": "SPOT",
+            "entry": 100, "stop_loss": 90, "targets": [{"price": 110, "close_percent": 100}]}}
 
     decision, unread = await read_verified_historical_text(NO_LOCAL, text, declared_output, deadline_seconds=5)
     assert unread == []

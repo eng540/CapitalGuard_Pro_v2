@@ -51,9 +51,7 @@ def test_target_touch_without_target_linked_accounting_never_shows_an_exit():
     assert recommendation_target_exit_evidence(rec) == {2: (Decimal("88"), Decimal("40"))}
 
 
-@pytest.mark.parametrize("declared,reading_market,issue", [("العقود الآجلة", None, "MARKET_NOT_CARRIED"),
-    ("العقود الآجلة و Spot", "FUTURES", "MARKET_CONFLICT")])
-def test_market_evidence_validates_but_does_not_fill_or_resolve(declared, reading_market, issue):
+def _market_projection(declared, reading_market):
     from capitalguard.application.services.historical_ai_first_adapter import authoritative_record
     from capitalguard.application.services.historical_ai_routing_record import raw_text_sha256
     from capitalguard.application.services.historical_single_truth import projection_from_record
@@ -61,6 +59,22 @@ def test_market_evidence_validates_but_does_not_fill_or_resolve(declared, readin
     record = {"mode": "AI_FIRST", "raw_text_sha256": raw_text_sha256(text), "final_reading":
               {"asset": "BTCUSDT", "side": "LONG", "entry": "100", "stop_loss": "95", "market": reading_market,
                "targets": [{"price": "110", "close_percent": 100, "pct_observed": True}]}}
-    projection = projection_from_record(authoritative_record(record, text), {}, "FUTURES")
-    assert projection["canonical"]["market"] is None and projection["status"] != "SUCCESS"
-    assert (issue, "market") in projection["structured_review"]["issues"]
+    return projection_from_record(authoritative_record(record, text), {}, "FUTURES")
+
+
+def test_declared_market_absent_from_reading_is_not_filled_by_template():
+    # Reading carries no market: it stays absent and nothing is invented --
+    # under the named MARKET_NOT_CARRIED hold, so the projection cannot
+    # succeed on an assumed series.
+    projection = _market_projection("العقود الآجلة", None)
+    assert ("MARKET_NOT_CARRIED", "market") in projection["structured_review"]["issues"]
+    assert ("MARKET_CONFLICT", "market") not in projection["structured_review"]["issues"]
+    assert projection["canonical"]["market"] is None
+    assert projection["status"] != "SUCCESS"
+
+
+def test_conflicting_market_evidence_names_conflict_and_keeps_reading_value():
+    projection = _market_projection("العقود الآجلة و Spot", "FUTURES")
+    assert projection["canonical"]["market"] == "FUTURES"  # retained, never dropped/replaced
+    assert projection["status"] != "SUCCESS"  # held for review by the named conflict
+    assert ("MARKET_CONFLICT", "market") in projection["structured_review"]["issues"]

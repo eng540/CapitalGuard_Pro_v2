@@ -817,12 +817,11 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
     Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
     from capitalguard.application.services.historical_reading_completeness import unread_numbers
-    from capitalguard.application.services.historical_ai_first_adapter import market_statement
 
-    explicit_market = market_statement(text)
-    def market_carried(decision):
-        return explicit_market not in {"SPOT", "FUTURES"} or decision.data.get("market") == explicit_market
-
+    # No market-word template judges whether a reading "carried the market":
+    # the AI reading's market is the record, an absent market stays absent,
+    # and best-reading choice / loop-breaking below depend only on the
+    # reading contract (unread numbers, carry issues, stop presence).
     import time as _time
 
     best, best_unread, best_carry = None, None, None
@@ -856,12 +855,12 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         # Carry issues drive the re-ask and the choice of best reading, but
         # they are not unread numbers and never enter that stored list.
         if (best is None or best.outcome != AI_PARSED
-                or (decision.data.get("stop_loss") is not None, market_carried(decision),
+                or (decision.data.get("stop_loss") is not None,
                     -len(unread), -len(_carry_issues)) >
-                   (best.data.get("stop_loss") is not None, market_carried(best),
+                   (best.data.get("stop_loss") is not None,
                     -len(best_unread or []), -len(best_carry or []))):
             best, best_unread, best_carry = decision, unread, _carry_issues
-        if not unread and not _carry_issues and decision.data.get("stop_loss") is not None and market_carried(decision):
+        if not unread and not _carry_issues and decision.data.get("stop_loss") is not None:
             break
         if _carry_issues:
             # Targeted re-ask: the evidence gate proved written shares or

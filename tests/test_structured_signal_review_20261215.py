@@ -28,7 +28,6 @@ async def read(text, data=None):
     decision, contract = gate_ai_decision(decision, text, route.NO_LOCAL)
     record = live_record(decision, text, route.NO_LOCAL, None, contract)
     record['unread_numbers'] = unread
-    record['entry_legs'] = sorted(adapter.entry_leg_numbers(record, text))
     return decision, record
 
 
@@ -36,8 +35,8 @@ async def read(text, data=None):
 async def test_baseline_flattening_and_distinct_label_boundaries(db_session):
     decision, record = await read(TEXT)
     assert '7.7' in record['unread_numbers']
-    # 19:52: the AI reading omitted leg 2 (7.7 unread), so raw-text evidence
-    # only blocks (MULTI_ENTRY) — it never supplies the level or its weight.
+    # The reading itself declares entry_kind LADDER but carries no levels, so
+    # its own contract blocks (MULTI_ENTRY); raw text never supplies a level.
     assert ('MULTI_ENTRY','entry') in adapter.blockers(record,TEXT)
     from capitalguard.application.services.historical_structured_review import source_review as _sr
     review = _sr(record, TEXT)
@@ -189,7 +188,7 @@ async def test_semantic_review_edit_offer_and_owned_preview(failure):
 async def test_older_successful_projection_cannot_bypass_g5_condition_guard(db_session):
     text = '#LINKUSDT LONG Entry 8.1\nStop 7.2 (1H)\nTP1 8.9\nFutures'
     model = deepcopy(REPLY)
-    model['data'].update(targets=[{'price':'8.9'}], entry_kind='LIMIT')
+    model['data'].update(targets=[{'price':'8.9'}], entry_kind='LIMIT', market='FUTURES')  # AI carries the market; no template fills it
     _, record = await read(text, model)
     # An older draft projection that was SUCCESS under a complete reading
     # (stop_close carried); the deficient record attached afterwards must
@@ -266,7 +265,7 @@ def test_explicit_weights_require_exact_per_price_and_index_binding(source_rows,
 async def test_model_supplied_equal_values_with_wrong_target_index_path_runs_money_blocked(db_session):
     text = ('#LINKUSDT LONG\nEntry 8.1\nStop 7.2\nTP1 8.9\nTP3 9.4\n50% each\nFutures')
     model = deepcopy(REPLY)
-    model['data'].update(entry_kind='LIMIT', targets=[{'price':p,'close_percent':50} for p in ('8.9','9.4')])
+    model['data'].update(entry_kind='LIMIT', market='FUTURES', targets=[{'price':p,'close_percent':50} for p in ('8.9','9.4')])
     _, record = await read(text, model)
     assert record['allocation_provenance'] == ['SOURCE_MARKER']*2
     batch, receipt, revision, _ = _auto_batch(db_session, raw_text=text)

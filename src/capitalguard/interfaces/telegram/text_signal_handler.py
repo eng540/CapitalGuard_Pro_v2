@@ -206,7 +206,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "entry": data.get("entry"),
         "stop_loss": data.get("stop_loss"),
         "stop_close": data.get("stop_close"),
-        **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
+        **{k: data[k] for k in ("entry_terms", "entry_unread", "unread_numbers", "stop_condition_unread", "stop_direction") if data.get(k)},
         **({"entry_terms": level_terms} if level_terms else {}),
         **({"reading_source": data["reading_source"]} if data.get("reading_source") else {}),
         **({"reader_failure": data["reader_failure"]} if data.get("reader_failure") else {}),
@@ -389,6 +389,10 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
         if preview.get("entry_unread"):
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
+        if preview.get("unread_numbers"):
+            blockers.append("أرقام في النص لم تحملها القراءة: "
+                            + "، ".join(str(n) for n in preview["unread_numbers"][:6])
+                            + " — أكّد الخطة صراحة من «تعديل القيم» قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
             blockers.append("شرط الوقف غير مقروء. أكّده صراحة قبل الإنشاء.")
     # Ambiguous punctuation is refused closed, never reinterpreted: a comma
@@ -427,7 +431,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
 
 
 def _plan_needs_review(preview: Dict[str, Any]) -> bool:
-    return (bool(preview.get("entry_terms") or preview.get("entry_unread") or preview.get("stop_condition_unread"))
+    return (bool(preview.get("entry_terms") or preview.get("entry_unread") or preview.get("unread_numbers")
+                 or preview.get("stop_condition_unread"))
             or preview.get("entry_high") not in (None, "")
             or str(preview.get("entry_kind") or "").upper() in {"LADDER", "ZONE"}
             or bool(preview.get("stop_close")))
@@ -465,6 +470,7 @@ def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
     from capitalguard.domain.entry_plan import EntryPlan
 
     if (_is_forward(preview) or preview.get("review_only") is True or preview.get("entry_unread")
+            or preview.get("unread_numbers")
             or preview.get("stop_condition_unread") or str(preview.get("order_type")).upper() != "LIMIT"):
         raise ValueError("Entry terms or evidence are unavailable for this creation preview.")
     side = str(preview.get("side") or "").upper()
@@ -1119,9 +1125,10 @@ async def read_signal_text(raw_text: str, user_id: int):
     _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, user_id, ai_only=True))
     decision, unread = await route_text_ai_first_verified(NO_LOCAL, raw_text, _call)
     if decision and decision.stage and unread:
-        from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
-        if entry_leg_numbers({"unread_numbers": unread}, raw_text):
-            decision = replace(decision, data=dict(decision.data, entry_unread=True))
+        # Unread numbers stay named unread information for the analyst to
+        # confirm; no entry-line template promotes one into an entry leg
+        # (entry_unread comes only from the reading's own contract).
+        decision = replace(decision, data=dict(decision.data, unread_numbers=list(unread)[:8]))
     return decision
 
 
@@ -1238,7 +1245,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     # (conflicting/malformed selector in the text) from being guessed LIMIT.
     if (reading_order_type is None and not draft_order_type_mentioned(raw_text)
             and isinstance(scalar_entry, Decimal) and scalar_entry.is_finite() and scalar_entry > 0
-            and not preview.get('entry_unread')
+            and not preview.get('entry_unread') and not preview.get('unread_numbers')
             and str(preview.get('entry_kind') or '').upper() != 'MARKET'
             and (_typed_levels or str(preview.get('entry_kind') or '').upper() != 'ZONE')):
         # Written numeric levels (single, zone edges, weighted legs) wait
@@ -2137,6 +2144,7 @@ def apply_preview_value_fields(preview, parts):
                 if len(rows) > 1:
                     result["entry_terms"] = [{"price": p, "weight": w} for p, w in rows]
             result.pop("entry_unread", None)
+            result.pop("unread_numbers", None)  # analyst explicitly confirmed/replaced the plan entry
             result.pop("entry_note", None)  # Old range/ladder text would misdescribe an explicitly replaced entry.
             result.pop("entry_resolved_from_market", None)
             result.pop("entry_market_source", None)
@@ -2223,7 +2231,7 @@ async def _open_values_prompt(update, context, db_user, preview):
         "الوقف: touch للمس السعر، أو مثل 1h لإغلاق الشمعة. اكتب - لمسح الملاحظات أو الرافعة.\n"
         "الردّ يحفظ المعاينة فقط. لا ينشر توصية.\n"
         + ("لاستبدال النطاق أو الدخول المتعدد بدخول مفرد من اختيارك، اكتب entry=السعر@100.\n"
-           if preview.get("entry_high") or preview.get("entry_terms") or preview.get("entry_unread")
+           if preview.get("entry_high") or preview.get("entry_terms") or preview.get("entry_unread") or preview.get("unread_numbers")
            or str(preview.get("entry_kind")).upper() in {"ZONE", "LADDER"} else "")
         + "\n"
         f"<pre>{_h(template)}</pre>",
