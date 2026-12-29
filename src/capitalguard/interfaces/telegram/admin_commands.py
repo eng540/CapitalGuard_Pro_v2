@@ -1500,6 +1500,15 @@ async def ops_status_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         log.warning("ops_status feed diagnosis unavailable: %s", type(exc).__name__)
     def _run():
         with session_scope() as s:
+            if isinstance(feed_diagnosis, dict):
+                try:
+                    from capitalguard.infrastructure.observability.feed_evidence import (
+                        load_evidence,
+                    )
+                    feed_diagnosis = {**feed_diagnosis,
+                                      "durable_evidence": load_evidence(s)}
+                except Exception:
+                    pass
             return owner_operations_text(
                 s, page=page, latest_quote=latest_quote,
                 feed_diagnosis=feed_diagnosis)

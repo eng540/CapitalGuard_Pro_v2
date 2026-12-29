@@ -446,17 +446,27 @@ class BinanceWSClient:
         close_code = getattr(exc, "code", None)
         if type(close_code) is int and 1000 <= close_code <= 4999:
             facts["close_code"] = close_code
+        # Binance REST errors carry a venue code in the JSON body
+        # (e.g. -1003 rate limit): name it beside the HTTP status so
+        # a 429 layer is separable from host egress without raw text.
+        try:
+            body = response.json() if response is not None else None
+        except Exception:
+            body = None
+        if isinstance(body, dict) and type(body.get("code")) is int:
+            facts["venue_code"] = body["code"]
         return facts
 
     def _record_ws_error(self, exc: BaseException,
                          phase: Optional[str] = None) -> None:
         record = {**self._error_facts(exc),
                   "at": datetime.now(timezone.utc)}
-        if phase in ("handshake", "subscribe", "recv"):
-            # Which stage of bringing/keeping the socket up failed:
-            # a handshake timeout and a setup hang are different
-            # layers and must not read as one unnamed drop.
-            record["phase"] = phase
+        # Which stage of bringing/keeping the socket up failed: a
+        # handshake timeout and a setup hang are different layers
+        # and must not read as one unnamed drop. An unnamed stage is
+        # recorded as unknown, never silently absent.
+        record["phase"] = phase if phase in (
+            "handshake", "subscribe", "recv") else "unknown"
         self._diag_last_ws_error = record
 
     @property
@@ -882,7 +892,7 @@ class BinanceWSClient:
                     try:
                         await self._send_agg_request(ws, method, symbols)
                     except Exception as exc:
-                        self._record_ws_error(exc)
+                        self._record_ws_error(exc, phase="subscribe")
                         log.warning("%s send failed (%s)", method, type(exc).__name__)
             await self._sync_plan_kline(ws)
             if wait_ack and (self._pending_subscribe
