@@ -205,6 +205,32 @@ _EVENT_LABELS_AR = {
     # /events must name them, not fall back to the generic recorded event.
     "TRACKING_STARTED": "بدء متابعة التوصية",
     "WATCH_CONVERTED": "تحويل المتابعة إلى صفقة شخصية",
+    # Every event type a writer in src can record on a recommendation or
+    # user-trade ledger (item 20): /events and the record page must name
+    # each one; only a genuinely unknown future type stays generic.
+    "DATA_UPDATED": "تحديث بيانات التوصية",
+    "ENTRY_LEG_FILLED": "تنفيذ جزء من الدخول",
+    "EXPIRED": "انتهت الصلاحية دون دخول",
+    "LEGACY_SETTLEMENT_UNPROVEN": "تسوية قديمة غير مثبتة",
+    "LOGGED_DIRECT_INPUT": "تسجيل صفقة مباشرة",
+    "MANUAL_PARTIAL_CLOSE": "إغلاق جزئي يدوي",
+    "MANUAL_PENDING_ENTRY_UPDATED": "تعديل سعر الدخول يدوياً",
+    "MANUAL_STOP_MOVED_TO_BREAKEVEN": "نقل الوقف إلى التعادل يدوياً",
+    "PLAN_EVIDENCE_HELD": "تعليق أدلة الخطة",
+    "PRIVATE_NOTICE_INTENT": "نية إشعار خاص",
+    "PROTECTION_UPDATED": "تحديث الحماية",
+    "SL_UPDATED": "تحديث وقف الخسارة",
+    "SOURCE_PARTIAL": "إغلاق جزئي تبعاً للمصدر",
+    "SOURCE_SL_UPDATED": "تحديث وقف المصدر",
+    "SOURCE_CANCELLED": "إلغاء تبعاً للمصدر",
+    "TRACKED_REMINDER_SENT": "إرسال تذكير المتابعة",
+    "WATCH_EXPIRY_WARNING_SENT": "تحذير انتهاء المتابعة",
+    "RECOMMENDATION_AUDIT_ELIGIBLE": "أهلية تدقيق التوصية",
+    "RECOMMENDATION_AUDIT_AMENDED": "تعديل تدقيق التوصية",
+    "VERIFIED_REPLAY_CLOSURE": "إغلاق بإعادة تاريخية موثقة",
+    "VERIFIED_ORDERED_SPOT_RECONCILIATION": "مطابقة Spot مرتبة موثقة",
+    "AMBIGUOUS": "التباس في ترتيب الأحداث",
+    "SL": "بلوغ وقف الخسارة",
 }
 
 
@@ -255,9 +281,12 @@ def reason_label_ar(value: Any) -> str:
 def event_label_ar(value: Any) -> str:
     """Arabic event label, including ``TP<n>_HIT``; unknown events stay generic."""
     key = _key(value)
-    target = re.fullmatch(r"TP([1-9][0-9]{0,2})_HIT", key)
+    target = re.fullmatch(r"(?:WATCH_)?TP([1-9][0-9]{0,2})(?:_HIT)?", key)
     if target:
         return f"تحقّق الهدف {target[1]}"
+    entry = re.fullmatch(r"ENTRY([1-9][0-9]{0,2})", key)
+    if entry:
+        return f"تنفيذ الدخول {entry[1]}"
     return _EVENT_LABELS_AR.get(key, "حدث مسجّل")
 
 

@@ -351,6 +351,21 @@ def _deleted_channel_notices(session, rec_id, channel_ids):
     return notices
 
 
+def _notes(rec):
+    """Named analyst notes, full text (item 25).
+
+    Stored on the recommendation and shown in preview; the record is
+    where long notes were promised to appear. Only the technical
+    ``Lev:`` fragment is stripped, as on the cards; the analyst's own
+    words are never truncated here.
+    """
+    notes = getattr(rec, "notes", None)
+    if not isinstance(notes, str):
+        return None
+    clean = re.sub(r"Lev:?\s*\d+x?\s*\|?", "", notes, flags=re.IGNORECASE).strip()
+    return clean or None
+
+
 def _follower_layer(session, rec, events, scope_channels):
     status_label, partial = _status_face(rec, events)
     status = getattr(rec.status, "value", rec.status)
@@ -385,6 +400,7 @@ def _follower_layer(session, rec, events, scope_channels):
         "stop_loss": _num(rec.stop_loss),
         "targets": _targets(rec.targets),
         "final_target_note_ar": _final_target_note(rec, events),
+        "notes": _notes(rec),
         "remaining": _share(rec.open_size_percent),
         "result": result,
         "margin_risk": margin,
@@ -473,7 +489,12 @@ def _analyst_layer(session, rec, analyst):
         "alarms": [{"text": _plain((row.payload_json or {}).get("text")),
                     "at": _utc(row.created_at)} for row in alarms
                    if _plain((row.payload_json or {}).get("text"))],
+        "notes": _notes(rec),
         "correction_tools_ar": "التصحيح الموثق من البوت: عدّل القيمة فيُسجَّل قبل/بعد ويصل المتابعين، ولا يُمحى الأصل من السجل.",
+        # Item 25: management actions live in the bot today; the Web
+        # record names that path instead of pretending to own tools it
+        # does not have. Web mutations need a Core command API batch.
+        "management_tools_ar": "أدوات الإغلاق والإلغاء والتعديل والوقف المتحرك في البوت حالياً، من بطاقة التوصية في «المفعّلة»؛ صفحة السجل للقراءة والتوثيق.",
         "costs_label_ar": COSTS_LABEL_AR,
     }
 
@@ -487,6 +508,7 @@ def _admin_layer(session, rec, events):
     return {
         # Same safe event view as every layer: no raw event payload or
         # internal keys on a user face, admin included.
+        "notes": _notes(rec),
         "events": [_event_view(e) for e in events],
         "deliveries": [{
             "operation_label_ar": {"CREATE": "نشر البطاقة", "UPDATE": "تحديث البطاقة",

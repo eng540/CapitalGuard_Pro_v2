@@ -86,8 +86,38 @@ def _confirm_pending_targets(pending_targets):
 
 async def _render_observed_card(context, rec, *, channel_refresh=False, channel_decision=False,
                                 include_recorded_close=False, display_number=None,
-                                channel_name=None, channel_url=None):
+                                channel_name=None, channel_url=None, refresh_price=False):
     notifier = getattr(context, 'bot_data', {}).get('services', {}).get('notifier')
+    if refresh_price and not channel_decision:
+        # Item 16: «تحديث السعر» only re-rendered the card, so during a
+        # degraded feed (stream quote cleared / older than 10s) it could
+        # never fill the observed-price field. On this explicit press,
+        # fall back to the existing timed venue quote (source + venue
+        # timestamp, Binance REST, 10s cache); the card builder still
+        # rejects any quote that is stale, wrong-market or unproven.
+        status = getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', None))
+        if str(status or '').upper() != 'CLOSED':
+            quote = None
+            if isinstance(notifier, TelegramNotifier):
+                quote = notifier.observed_trade_card_quote(rec)
+            if quote is None:
+                try:
+                    price_svc = get_service(context, "price_service", PriceService)
+                    symbol = str(getattr(getattr(rec, 'asset', None), 'value',
+                                         getattr(rec, 'asset', '') or ''))
+                    market = str(getattr(rec, 'market', '') or '').lower()
+                    quote = await (price_svc.get_timed_spot_quote(symbol) if 'spot' in market
+                                   else price_svc.get_timed_futures_quote(symbol))
+                except Exception as _exc:
+                    _log_swallowed(log, "management_handlers:refresh_price", _exc,
+                                   level=logging.WARNING)
+                    quote = None
+            return await build_trade_card_text(
+                rec, context.bot.username, raise_on_error=channel_decision,
+                channel_decision=channel_decision, observed_quote=quote,
+                include_recorded_close=include_recorded_close,
+                display_number=display_number, channel_name=channel_name,
+                channel_url=channel_url)
     if isinstance(notifier, TelegramNotifier):
         return await notifier.render_trade_card(
             rec, context.bot.username, channel_refresh=channel_refresh,
@@ -480,7 +510,7 @@ class PortfolioController:
         if not pos:
             await update.callback_query.answer("⚠️ لم يتم العثور على العنصر.")
             return
-        text = await _render_observed_card(context, pos)
+        text = await _render_observed_card(context, pos, refresh_price=True)
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None

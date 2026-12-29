@@ -706,7 +706,7 @@ def _build_plan_status_dashboard(rec: Recommendation, plan: EntryPlan | None) ->
         return f'🏁 <b>أُغلقت</b>\nالعائد السعري الموزون: <b>{wrapped}</b>' + _recorded_plan_basis_line(rec)
     if status_str == 'ACTIVE':
         price = getattr(rec, 'live_price', None)
-        observed = (f'<code>{_format_price_clean(price)}</code>' + _live_price_observed_stamp(rec, arabic=True)) if price else '⚪ غير متاح'
+        observed = (f'<code>{_format_price_clean(price)}</code>' + _live_price_observed_stamp(rec, arabic=True)) if price else '⚪ غير متاح — لا نبضة حية حديثة من تغذية الأسعار؛ «تحديث السعر» يجلب سعراً موثّقاً'
         return f'🚀 <b>حية</b>\nالسعر المرصود: {observed}' + _recorded_plan_basis_line(rec)
     return '⚪ <b>حالة الخطة غير متاحة</b>'
 
@@ -781,7 +781,7 @@ def _build_status_dashboard(rec: Recommendation, is_initial_publish: bool = Fals
 
         if not live_price:
             # no live price: the entry is not a current price, so no result is shown (never a 0.00% that looks real)
-            return "🚀 <b>حية</b>\nالسعر المرصود: ⚪ غير متاح"
+            return "🚀 <b>حية</b>\nالسعر المرصود: ⚪ غير متاح — لا نبضة حية حديثة من تغذية الأسعار؛ «تحديث السعر» يجلب سعراً موثّقاً"
         current_price = live_price
         stored_entry = effective_entry(rec)
         numeric_entry = getattr(stored_entry, 'value', stored_entry)
@@ -953,7 +953,11 @@ def _face_close_reason(rec) -> str | None:
         return None
     data = _get_attr(terminal, 'event_data')
     reason = str(data.get('reason') or '').upper() if isinstance(data, dict) else ''
-    if reason in ('TP_HIT', 'AUTO_FINAL', 'AUTO_CLOSE_FINAL_TP'):
+    if reason in ('TP_HIT', 'AUTO_FINAL', 'AUTO_CLOSE_FINAL_TP', 'PARTIAL_FINAL'):
+        # PARTIAL_FINAL is the system close after a partial (final target
+        # or dust remainder); it is never manual by itself (item 21).
+        # Take Profit still needs every target hit recorded; without
+        # that proof the reason stays undeclared, never Manual.
         targets = _get_attr(rec, 'targets')
         values = getattr(targets, 'values', targets) or ()
         hits = _face_hit_targets(rec)
@@ -973,7 +977,7 @@ def _face_close_reason(rec) -> str | None:
         return 'STOP'
     if reason == 'PROFIT_STOP_HIT':
         return 'PROFIT_STOP'
-    if reason in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE', 'PARTIAL_FINAL'):
+    if reason in ('MANUAL_CLOSE', 'MANUAL', 'MANUAL_PRICE', 'CLOSE'):
         return 'MANUAL'
     if reason == 'TIME_BASED_CLOSE':
         return 'TIME_BASED'
@@ -1086,6 +1090,23 @@ def _face_target_lines(rec, *, closed: bool) -> list[str]:
         lines.append(f'│ {icon} TP{n}: {price}{share_text}{tail}')
     return lines
 
+
+def _face_notes_line(rec) -> str | None:
+    """Short named notes on the channel face (item 25).
+
+    Notes are stored on the record and shown in preview, so the published
+    face must carry them too (preview equals published). Technical
+    ``Lev:`` fragments are stripped as on the private card. Notes longer
+    than 300 characters stay off the face and in the record, exactly as
+    the preview promises; nothing is truncated into a false quote.
+    """
+    notes = getattr(rec, 'notes', None)
+    if not isinstance(notes, str):
+        return None
+    clean = re.sub(r'Lev:?\s*\d+x?\s*\|?', '', notes, flags=re.IGNORECASE).strip()
+    if not clean or len(clean) > 300:
+        return None
+    return '│ 📝 ' + _h(clean).replace('\n', '\n│ ')
 
 def build_channel_face_text(rec, *, display_number: int | None = None,
                             channel_name: str | None = None,
@@ -1384,6 +1405,9 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
             else:
                 lines.append('│ 💰 Realized on total: Unproven')
 
+    notes_line = _face_notes_line(rec)
+    if notes_line:
+        lines += ['', notes_line]
     tail = channel_line()
     if tail:
         lines += ['', tail]

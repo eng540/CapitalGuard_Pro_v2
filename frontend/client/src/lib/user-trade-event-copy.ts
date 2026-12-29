@@ -29,11 +29,28 @@ const localizedEventAliases: Record<string, string> = {
   SOURCE_PARTIAL: "إغلاق جزئي تبعاً للمصدر",
   SOURCE_SL_UPDATED: "تعديل الوقف تبعاً للمصدر",
   SOURCE_TARGETS_UPDATED: "تعديل الأهداف تبعاً للمصدر",
+  TRACKING_STARTED: "بدء متابعة التوصية",
+  LOGGED_DIRECT_INPUT: "تسجيل صفقة مباشرة",
+  CREATED: "أُنشئت",
+  CREATED_ACTIVE: "أُنشئت مفعّلة",
+  EXPIRED: "انتهت الصلاحية دون دخول",
+  DATA_UPDATED: "تحديث البيانات",
+  SL_UPDATED: "تحديث وقف الخسارة",
+  TP_UPDATED: "تحديث الأهداف",
+  PROTECTION_UPDATED: "تحديث الحماية",
+  ENTRY_LEG_FILLED: "تنفيذ جزء من الدخول",
+  PROFIT_STOP_HIT: "بلوغ وقف الربح",
+  TIME_BASED_CLOSE: "إغلاق بانتهاء المدة",
+  ADMINISTRATIVE_CLOSE: "إغلاق إداري",
+  RETRO_SETTLED: "تسوية تاريخية",
+  PLAN_EVIDENCE_HELD: "تعليق أدلة الخطة",
+  TRACKED_REMINDER_SENT: "إرسال تذكير المتابعة",
+  WATCH_EXPIRY_WARNING_SENT: "تحذير انتهاء المتابعة",
 };
 
 export function localizedUserTradeEventLabel(eventType: string): string {
   const normalized = eventType.trim().toUpperCase();
-  const target = /^TP([1-9]\d*)(?:_HIT)?$/.exec(normalized);
+  const target = /^(?:WATCH_)?TP([1-9]\d*)(?:_HIT)?$/.exec(normalized);
   if (target) return `تحقق الهدف ${target[1]}`;
   if (Object.hasOwn(localizedEventAliases, normalized)) return localizedEventAliases[normalized];
   const copy = userTradeEventCopy(normalized);

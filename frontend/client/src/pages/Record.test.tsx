@@ -27,6 +27,7 @@ const follower = {
     events: [{ label_ar: "تعديل وقف الخسارة", at: "2026-12-23T10:00:00Z", price: null,
       share: null, return_pct: null, is_edit: true,
       before_after: [{ field_ar: "Stop Loss", before: "2050", after: "2020" }] }],
+    notes: "سبب الدخول: كسر الدعم مع إعادة اختبار ناجحة",
     deleted_channel_notices: [{ text: "✅ TP1 تحقّق الهدف الأول", at: "2026-12-23T10:00:00Z" }],
     costs_label_ar: "قبل الرسوم والتمويل والانزلاق — لم تُحتسب",
   },
@@ -53,6 +54,8 @@ it("renders follower layer: events, before/after, deleted notices, costs, Aden d
   expect(screen.getByRole("button", { name: "صفقتي" })).toBeTruthy();
   expect(screen.queryByRole("button", { name: /الإدارة|قنواتي/ })).toBeNull();
   expect(screen.getByText(/الباقي المعلن 75% يبقى مفتوحاً بعد الأهداف/)).toBeTruthy();
+  expect(screen.getByText("ملاحظات المحلل")).toBeTruthy();
+  expect(screen.getByText(/كسر الدعم مع إعادة اختبار ناجحة/)).toBeTruthy();
 });
 
 it("never renders a body whose returned layer mismatches the request", () => {

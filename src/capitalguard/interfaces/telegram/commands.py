@@ -184,6 +184,8 @@ def _h(value) -> str:
 
 _BASIS_ACTIVATION_TEXT = {
     "NONE": "غير مخزن", "ZERO_OR_INVALID": "صفر أو غير صالح", "STORED": "مخزن",
+    "WRITTEN_ENTRY": "أساسه سعر الدخول المكتوب (لا سعر عبور منفصل لهذا النوع)",
+    "NOT_ACTIVATED": "لم تُفعَّل بعد",
     "STORED_EVENT": "محفوظ في سجل التفعيل بالسعر المكتوب",
 }
 _BASIS_PATH_TEXT = {
