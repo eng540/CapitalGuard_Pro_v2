@@ -21,7 +21,8 @@ from telegram.error import BadRequest
 
 # --- Internal Imports ---
 from capitalguard.application.display_presentation import (
-    display_ref_or_unavailable, event_label_ar, mode_label_ar, qualified_display_ref,
+    display_ref_or_unavailable, event_label_ar, is_plan_event, mode_label_ar,
+    plan_event_clock, qualified_display_ref,
     qualified_owner_code, source_label_ar, status_label_ar,
 )
 from capitalguard.domain.scalar_crossing import scalar_event_clock
@@ -1837,7 +1838,13 @@ def _build_clean_timeline(rec: Recommendation) -> str:
             mode_suffix = f" · {mode}" if mode else ""
 
             crossing = scalar_event_clock(getattr(event, 'event_type', ''), event_data)
-            if crossing is None:
+            plan_clock = plan_event_clock(event_data) if isinstance(event_data, dict) else None
+            if plan_clock is not None:
+                clock_text = (f"وقت الحدث `{_h(plan_clock['utc'])}` ({_h(plan_clock['basis_ar'])})"
+                              f" · وقت الحفظ `{ts}`")
+            elif isinstance(event_data, dict) and is_plan_event(event_data):
+                clock_text = f"وقت الحدث غير مثبت · وقت الحفظ `{ts}`"
+            elif crossing is None:
                 clock_text = f"`{ts}`"
             elif crossing['status'] == 'OBSERVED':
                 replay_label = ' · إعادة مرتبة' if crossing['source'] == 'ORDERED_REPLAY_AGGTRADE' else ''
@@ -2100,15 +2107,26 @@ class PortfolioViews:
                         active_count: int, watchlist_count: int, is_analyst: bool,
                         direct_active_count: int = 0, tracked_active_count: int = 0,
                         direct_watchlist_count: int = 0, tracked_watchlist_count: int = 0,
-                        personal_pending_count: int = 0, personal_active_count: int = 0):
+                        analyst_active_count: int = 0, analyst_watchlist_count: int = 0,
+                        plan_personal_count: int = 0):
         try:
             from capitalguard.interfaces.telegram.keyboards import CallbackBuilder, CallbackNamespace
             header = f"📊 <b>محفظتي وصفقاتي · CapitalGuard</b>\nأهلاً، {_h(user_name)}."
+            # One partition, named in full: direct + tracked + analyst-own
+            # is exactly the button totals below (items 5+20).
+            counter_lines = [
+                f"📝 صفقاتي المباشرة: {direct_watchlist_count} بانتظار التفعيل، {direct_active_count} مفعّلة",
+                f"📡 توصيات متابَعة: {tracked_active_count} مفعّلة، {tracked_watchlist_count} قيد المتابعة",
+            ]
+            if is_analyst or analyst_active_count or analyst_watchlist_count:
+                counter_lines.append(
+                    f"📈 توصياتي كمحلل: {analyst_active_count} مفعّلة، {analyst_watchlist_count} بانتظار التفعيل")
+            if plan_personal_count:
+                counter_lines.append(f"🧭 خطط منطقة شخصية خارج هذه القوائم: {plan_personal_count}")
             stats_card = "\n".join([
                 "────────────────", "📈 <b>نتائج الصفقات المغلقة</b>",
                 *closed_price_basis_lines(report, html_mode=True),
-                f"🟡 صفقات شخصية: {personal_pending_count} بانتظار التفعيل، {personal_active_count} مفعّلة",
-                f"📡 توصيات متابَعة: {tracked_active_count} مفعّلة، {tracked_watchlist_count} قيد المتابعة",
+                *counter_lines,
                 "────────────────", "<b>الوصول السريع</b>",
                 "<i>العناصر تشمل الصفقات الشخصية والتوصيات المتابَعة وتوصياتك إن كنت محللاً.</i>",
             ])

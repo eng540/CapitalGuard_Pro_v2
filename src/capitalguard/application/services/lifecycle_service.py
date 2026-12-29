@@ -5012,7 +5012,11 @@ class LifecycleService:
                                                     event_data={'mode': 'NATIVE_PLAN', **detail}))
                 continue
             if event.kind == 'TARGET':
-                self._stage_recommendation_target(session, rec, event.target, event.price, 'NATIVE_PLAN')
+                # Carry the same detail (plan_effect + plan_venue_clock) as
+                # the partial/close below, so the target event can name its
+                # own event time instead of only the shared save time.
+                self._stage_recommendation_target(session, rec, event.target, event.price,
+                                                  'NATIVE_PLAN', evidence=detail)
             if state.closed_share == 100:
                 self._stage_recommendation_close(session, rec, event.price,
                     reason='SL_HIT' if event.kind == 'STOP' else 'AUTO_FINAL', mode='NATIVE_PLAN', evidence=detail)

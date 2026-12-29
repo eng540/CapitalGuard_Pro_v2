@@ -178,12 +178,16 @@ async def test_portfolio_uses_fresh_role_only_for_test_chat(monkeypatch, role, u
     from capitalguard.interfaces.telegram import management_handlers as mh
     from capitalguard.domain.entities import UserType
     monkeypatch.setattr(mh,'SessionContext',lambda _:NS(touch=lambda: None))
-    monkeypatch.setattr(mh.core_cache,'get',AsyncMock(return_value={'is_analyst': role != 'ANALYST'}))
+    # No hub cache (items 5+20): the role is always the fresh account role,
+    # in the test chat and everywhere else; counters come from one read.
+    perf = NS(get_trader_performance_report=lambda s, i: {})
+    trade = NS(get_open_positions_for_user=lambda s, t, **k: [],
+               repo=NS(get_open_trades_for_trader=lambda s, i: []))
+    monkeypatch.setattr(mh,'get_service',lambda c, name, *a, **k: perf if name == 'performance_service' else trade)
     render = AsyncMock()
     monkeypatch.setattr(mh.PortfolioViews,'render_hub',render)
-    await inspect.unwrap(mh.PortfolioController.show_hub)(_update(uid),None,None,NS(id=1,telegram_user_id=uid,user_type=UserType[role]))
-    assert render.await_args.kwargs['is_analyst'] is ((role == 'ANALYST') if uid == 777 else (role != 'ANALYST'))
-    assert mh.core_cache.get.await_args.args[0] == ('portfolio_view:1:role-menu-test' if uid == 777 else 'portfolio_view:1')
+    await inspect.unwrap(mh.PortfolioController.show_hub)(_update(uid),None,None,NS(id=1,telegram_user_id=uid,first_name=None,username='u',user_type=UserType[role]))
+    assert render.await_args.kwargs['is_analyst'] is (role == 'ANALYST')
 
 
 @pytest.mark.asyncio

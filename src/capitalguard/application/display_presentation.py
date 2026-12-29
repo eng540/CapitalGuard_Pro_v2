@@ -30,6 +30,8 @@ __all__ = [
     "event_label_ar",
     "mode_label_ar",
     "source_label_ar",
+    "plan_event_clock",
+    "is_plan_event",
 ]
 
 UNAVAILABLE_REF_AR = "المرجع غير متاح"
@@ -184,7 +186,22 @@ def status_label_ar(value: Any) -> str:
 
 _EVENT_LABELS_AR = {
     "CREATED": "أُنشئت",
+    "CREATED_PENDING": "أُنشئت بانتظار التفعيل",
     "CREATED_ACTIVE": "أُنشئت مفعّلة",
+    "FORWARDED": "سُجّلت من رسالة موجّهة",
+    "PENDING_REMINDER_SENT": "إرسال تذكير بانتظار التفعيل",
+    "WATCH_STOP_TOUCHED": "انتهت المراقبة ببلوغ وقف الخسارة",
+    "WATCH_TARGET_REACHED": "انتهت المراقبة ببلوغ الهدف الأخير",
+    "WATCH_EXPIRED": "انتهت مدة المراقبة",
+    "WATCH_CANCELLED": "أُنهيت المراقبة",
+    "WATCH_REPLAY_PARTIAL": "فحص تاريخي جزئي للمراقبة",
+    "RETRO_CANCELLED": "إلغاء بتسوية تاريخية دون دخول",
+    "TARGETS_UPDATED": "تحديث الأهداف",
+    "ENTRY_UPDATED": "تحديث سعر الدخول",
+    "CORRECTION": "تصحيح موثّق",
+    "CORRECTED": "تصحيح موثّق",
+    "MANUAL_CORRECTION": "تصحيح يدوي موثّق",
+    "DATA_CORRECTED": "تصحيح بيانات موثّق",
     "ACTIVATED": "تفعيل الدخول",
     "SL_HIT": "بلوغ وقف الخسارة",
     "PARTIAL": "إغلاق جزئي",
@@ -297,9 +314,17 @@ _MODE_LABELS_AR = {
     "ADMINISTRATIVE": "إداري",
     "TRAILING": "وقف متحرك",
     "REPLAY": "إعادة تاريخية مرتبة",
+    "HISTORICAL_REPLAY": "إعادة تاريخية مرتبة",
     "MARKET": "سوقي",
     "LIMIT": "حدّي",
     "DIRECT_INPUT": "سجل صفقاتي",
+    # Ordered native engines (zone/weighted plan, limit, breakout): the
+    # mode stored on every plan event; it must name itself, never fall
+    # back to «وضع غير متاح» (reviewer item 18, 2026-12-29).
+    "NATIVE_PLAN": "خطة منطقة مرتبة",
+    "NATIVE_LIMIT": "دخول حدّي مرتب",
+    "NATIVE_BREAKOUT": "اختراق مرتب",
+    "BREAK_EVEN": "نقل الوقف إلى التعادل",
 }
 
 
@@ -332,6 +357,49 @@ def arabic_event_label(value):
 
 def arabic_mode_label(value):
     return mode_label_ar(value) or "وضع غير متاح"
+
+
+_PLAN_CLOCK_BASIS_AR = {
+    "VENUE_POINT": "نقطة تداول في المنصة",
+    "FINAL_CANDLE_END": "نهاية الشمعة الختامية",
+}
+
+
+def plan_event_clock(data: Any) -> dict | None:
+    """Validated ordered-plan event clock from stored ``plan_venue_clock``.
+
+    Returns ``{"utc": iso, "basis": ..., "basis_ar": ...}`` only for a
+    stored clock with a known basis and a parseable UTC instant; anything
+    else is ``None`` (the caller then declares the event time unproven
+    and shows the persistence time separately, never as the event time).
+    """
+    if not isinstance(data, dict):
+        return None
+    clock = data.get("plan_venue_clock")
+    if not isinstance(clock, dict):
+        return None
+    basis = clock.get("basis")
+    stamp = clock.get("utc")
+    if basis not in _PLAN_CLOCK_BASIS_AR or not isinstance(stamp, str):
+        return None
+    try:
+        from datetime import datetime, timedelta
+
+        when = datetime.fromisoformat(stamp.replace("Z", "+00:00"))
+    except ValueError:
+        return None
+    if when.utcoffset() != timedelta(0):
+        return None
+    return {"utc": when.isoformat(), "basis": basis,
+            "basis_ar": _PLAN_CLOCK_BASIS_AR[basis]}
+
+
+def is_plan_event(data: Any) -> bool:
+    """True when stored event data belongs to an ordered native engine."""
+    if not isinstance(data, dict):
+        return False
+    mode = str(data.get("mode") or "").upper()
+    return mode.startswith("NATIVE_") or "plan_effect" in data or "plan_venue_clock" in data
 
 
 # --- Channel face dictionary (owner-approved face 2k, 2026-12-23) ---

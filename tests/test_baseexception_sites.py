@@ -50,46 +50,40 @@ def _upd():
 
 @pytest.mark.asyncio
 @pytest.mark.parametrize("exc", [asyncio.CancelledError, KeyboardInterrupt])
-async def test_show_hub_cache_read_propagates_baseexception(monkeypatch, exc):
-    class Cache:
-        async def get(self, k):
-            raise exc()
+async def test_show_hub_read_propagates_baseexception(monkeypatch, exc):
+    # No hub cache any more (items 5+20): the read itself must not
+    # swallow BaseException.
+    def boom(*a, **k):
+        raise exc()
 
-    monkeypatch.setattr(mh, "core_cache", Cache())
+    perf = SimpleNamespace(get_trader_performance_report=boom)
+    monkeypatch.setattr(mh, "get_service", lambda c, name, *a, **k: perf)
     import inspect
     fn = inspect.unwrap(mh.PortfolioController.show_hub)
     ctx = SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b"))
     monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None, set_input_state=lambda s: None, clear_input_state=lambda: None))
     with pytest.raises(exc):
-        await fn(_upd(), ctx, None, SimpleNamespace(id=1, telegram_user_id=1, username="u", user_type=None))
+        await fn(_upd(), ctx, None, SimpleNamespace(id=1, telegram_user_id=1, username="u", first_name=None, user_type=None))
 
 
 @pytest.mark.asyncio
-async def test_show_hub_cache_read_ordinary_error_falls_through_to_rebuild(monkeypatch):
-    class Cache:
-        async def get(self, k):
-            raise RuntimeError("cache down")
-
-        async def set(self, *a, **k):
-            return None
-
+async def test_show_hub_ordinary_error_is_named_not_silent(monkeypatch):
     seen = []
 
     async def render_hub(update, **data):
         seen.append(data)
 
-    monkeypatch.setattr(mh, "core_cache", Cache())
     monkeypatch.setattr(mh.PortfolioViews, "render_hub", staticmethod(render_hub))
     monkeypatch.setattr(mh, "SessionContext", lambda c: SimpleNamespace(touch=lambda: None, get_input_state=lambda: None, set_input_state=lambda s: None, clear_input_state=lambda: None))
     perf = SimpleNamespace(get_trader_performance_report=lambda s, i: {})
-    trade = SimpleNamespace(get_open_positions_for_user=lambda s, t: [],
+    trade = SimpleNamespace(get_open_positions_for_user=lambda s, t, **k: [],
                             repo=SimpleNamespace(get_open_trades_for_trader=lambda s, i: []))
     monkeypatch.setattr(mh, "get_service", lambda c, name, *a, **k: perf if name == "performance_service" else trade)
     import inspect
     fn = inspect.unwrap(mh.PortfolioController.show_hub)
     await fn(_upd(), SimpleNamespace(user_data={}, bot=SimpleNamespace(username="b")), None,
              SimpleNamespace(id=1, telegram_user_id=1, username="u", first_name=None, user_type=None))
-    assert seen and seen[0]["active_count"] == 0
+    assert seen and seen[0]["active_count"] == 0 and seen[0]["watchlist_count"] == 0
 
 
 @pytest.mark.asyncio

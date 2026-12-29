@@ -329,6 +329,30 @@ class TradeService:
         active = sum(1 for t in trades if t.status == UserTradeStatusEnum.ACTIVATED)
         return {"pending": pending, "active": active}
 
+    @staticmethod
+    def count_open_positions(items) -> dict:
+        """The ONE /open counter partition (reviewer items 5+20, 2026-12-29).
+
+        Every hub number derives from this single partition of the exact
+        item list the lists render (``get_open_positions_for_user`` with
+        plan-monitor links in private chat), so text lines, buttons and
+        list lengths cannot disagree: direct + tracked + analyst-own sums
+        to the activated/watchlist totals by construction.  Previously the
+        text counted all personal UserTrades (including plan rows the
+        lists exclude) while the buttons counted the item list including
+        analyst-own recommendations that no text line named.
+        """
+        buckets = {"direct": "DIRECT_INPUT", "tracked": "TRACKED_RECOMMENDATION",
+                   "analyst": "ANALYST_RECOMMENDATION"}
+        counts = {}
+        for name, source in buckets.items():
+            mine = [i for i in items if getattr(i, "source_type", "") == source]
+            counts[f"{name}_active"] = sum(1 for i in mine if getattr(i, "unified_status", None) == "ACTIVE")
+            counts[f"{name}_watchlist"] = sum(1 for i in mine if getattr(i, "unified_status", None) == "WATCHLIST")
+        counts["active"] = sum(counts[f"{name}_active"] for name in buckets)
+        counts["watchlist"] = sum(counts[f"{name}_watchlist"] for name in buckets)
+        return counts
+
     def get_open_positions_for_user(self, db_session: Session, user_telegram_id: str, *, plan_monitor_links: bool = False,
                                     scalar_web_only: bool = False) -> List[RecommendationEntity]:
         user_id_int = self._parse_user_id(user_telegram_id)

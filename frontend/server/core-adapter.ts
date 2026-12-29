@@ -594,6 +594,8 @@ export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema
     activated_at?: string | null; closed_at?: string | null; exit_price?: string | null;
     events?: Array<{ label_ar: string; at: string | null; price: string | null;
       share: string | null; return_pct: string | null; is_edit: boolean;
+      mode_label_ar?: string | null; recorded_at?: string | null;
+      event_at?: string | null; event_time_basis_ar?: string | null;
       before_after?: Array<{ field_ar: string; before: unknown; after: unknown }> }>;
     deleted_channel_notices?: Array<{ text: string; at: string | null }>;
     channels?: Array<{ channel_title: string; delivery_label_ar: string;
@@ -640,7 +642,9 @@ const analystWorkspaceSchema = z.object({
     stop_loss: z.string().max(40).nullable(), targets: z.array(recordTarget).max(20),
     remaining: z.string().max(24).nullable(), published_at: alertInstant.nullable(),
     latest_events: z.array(z.object({ label_ar: z.string().min(1).max(200),
-      at: alertInstant.nullable() })).max(5),
+      at: alertInstant.nullable(), recorded_at: alertInstant.nullable().optional(),
+      event_at: alertInstant.nullable().optional(),
+      event_time_basis_ar: z.string().max(120).nullable().optional() })).max(5),
     costs_label_ar: z.string().min(1).max(200),
   })).max(50),
 });
