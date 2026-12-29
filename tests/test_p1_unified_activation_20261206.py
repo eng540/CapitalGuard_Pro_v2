@@ -280,9 +280,11 @@ async def test_bot_channel_picker_requires_new_final_review_then_activates_after
     token = "u" * 20
     actor = types.SimpleNamespace(id=analyst.telegram_user_id)
     reply = AsyncMock()
+    edit_card = AsyncMock()
     query = types.SimpleNamespace(
         data=CallbackBuilder.create(CallbackNamespace.PUBLICATION, CallbackAction.CONFIRM, token[:12]),
         answer=AsyncMock(), from_user=actor, message=types.SimpleNamespace(reply_html=reply),
+        edit_message_text=edit_card,
     )
     app = types.SimpleNamespace(create_task=lambda *a, **k: pytest.fail("legacy pre-commit create_task used"))
     ctx = types.SimpleNamespace(
@@ -297,7 +299,10 @@ async def test_bot_channel_picker_requires_new_final_review_then_activates_after
     assert s.query(Recommendation).count() == s.query(PublicationDelivery).count() == 0
     draft = ctx.user_data[ch.DRAFT_KEY]
     assert draft['token'] != token and draft['target_channel_ids'] == {channel.telegram_channel_id}
-    assert 'قنوات النشر المختارة' in reply.await_args.args[0]
+    # Item 17: the final review replaces the picker card in place by edit,
+    # never a fresh reply that would leave the picker buttons live behind it.
+    assert edit_card.await_count == 1 and reply.await_count == 0
+    assert 'قنوات النشر المختارة' in edit_card.await_args.kwargs['text']
     query.data = CallbackBuilder.create(CallbackNamespace.RECOMMENDATION, 'publish', draft['token'][:12])
     await inspect.unwrap(ch.review_handler)(update, ctx, db_session=s, db_user=analyst)
     rec_id = s.query(Recommendation).one().id
