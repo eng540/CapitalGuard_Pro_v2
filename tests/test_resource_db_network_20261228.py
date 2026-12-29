@@ -17,7 +17,6 @@ from sqlalchemy import event
 from capitalguard.application.services import publication_outbox_service as pub
 from capitalguard.application.services.publication_outbox_service import (
     PublicationOutboxService)
-from capitalguard.infrastructure.db.backup_service import BACKUP_RETRY_SECONDS
 from capitalguard.infrastructure.db.models import PublicationDelivery
 from capitalguard.infrastructure.telegram_persistence import _SharedPersistence
 
@@ -171,9 +170,6 @@ async def test_ptb_unchanged_state_is_not_rewritten():
     assert await persistence.get_user_data() == {7: {"draft": {"step": 2}}}
 
 
-def test_backup_failure_retry_is_bounded():
-    # A failed attempt re-dumps the whole DB over the metered link.
-    assert BACKUP_RETRY_SECONDS >= 2 * 3600
 
 
 def test_empty_first_failed_at_does_not_starve_due_edit(

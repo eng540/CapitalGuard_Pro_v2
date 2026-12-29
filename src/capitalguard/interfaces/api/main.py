@@ -1,8 +1,7 @@
 from collections import OrderedDict
 #--- START OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/interfaces/api/main.py ---
 # File: src/capitalguard/interfaces/api/main.py
-# Version: v27.2 - Webapp Portfolio Shortcut & Auto-Backup
-# ✅ THE FIX: Added Auto-Backup loop to FastAPI startup event for production.
+# Backups are manual only; startup creates no backup task.
 
 import logging
 import asyncio
