@@ -117,6 +117,11 @@ def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
         if isinstance(created, datetime):
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
+            if created.microsecond == 0:
+                # Second-precision stamp: order inside that second is
+                # unprovable; the replay horizon governs in-cycle, and
+                # out-of-band replay stays fail-open within the second.
+                return int(created.timestamp()) > ts_ms // 1000
             return created.timestamp() * 1000 > ts_ms
     except (TypeError, ValueError, OSError):
         return False
@@ -659,10 +664,170 @@ class AlertService:
             return None
         return time.monotonic() - self._last_tick_at
 
+    def _held_map(self) -> Dict[Any, Dict[str, Any]]:
+        held = self.__dict__.get("_evidence_gap_held")
+        if not isinstance(held, dict):
+            # Instances built without __init__ (tests) and any legacy
+            # set shape normalize to the record map.
+            normalized = {}
+            for entry in held or ():
+                if isinstance(entry, tuple) and len(entry) == 3:
+                    k, item_type, tid = entry
+                    normalized[(k, item_type, tid)] = {
+                        "key": k, "item_type": item_type, "id": tid}
+                elif isinstance(entry, tuple) and len(entry) == 2:
+                    k, tid = entry
+                    normalized[(k, "recommendation", tid)] = {
+                        "key": k, "item_type": "recommendation", "id": tid}
+            self.__dict__["_evidence_gap_held"] = normalized
+            return normalized
+        return held
+
     def evidence_gap_held(self) -> list:
         """Triggers held after a declared evidence gap (no invented result)."""
-        return sorted(f"{k}#{tid}" for k, tid in
-                      (self.__dict__.get("_evidence_gap_held") or set()))
+        return sorted({f"{k}#{tid}" for k, _t, tid in self._held_map()})
+
+    def evidence_gap_hold_records(self) -> list:
+        """Owner-only hold records (reason/window), copied."""
+        return [dict(r) for _k, r in sorted(self._held_map().items(),
+                                            key=lambda kv: str(kv[0]))]
+
+    def _is_evidence_held(self, key: str, trigger: Dict[str, Any]) -> bool:
+        return (key, trigger.get("item_type"), trigger.get("id")) in self._held_map()
+
+    def _hold_evidence_gap(self, records) -> list:
+        """Add holds to the in-process mirror; returns the new records."""
+        held = self._held_map()
+        new = []
+        for record in records or ():
+            identity = (record.get("key"), record.get("item_type"),
+                        record.get("id"))
+            if identity[0] and identity[1] and type(identity[2]) is int \
+                    and identity not in held:
+                held[identity] = dict(record)
+                new.append(dict(record))
+        return new
+
+    @staticmethod
+    def _persist_holds_sync(records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            add_holds)
+        with session_scope() as session:
+            add_holds(session, records)
+
+    async def _persist_evidence_holds(self, records) -> bool:
+        """Durably save holds before live evaluation resumes.
+
+        Bounded wait: a hung DB must not stall the router for every
+        symbol. On failure/timeout the in-process hold still protects
+        this process and a retry task keeps trying; only a restart
+        before the DB returns could lose it, and then the index build
+        itself cannot read triggers either. Never raises."""
+        if not records:
+            return True
+        store = self.__dict__.get("_evidence_hold_store")
+        try:
+            if store is not None:
+                await asyncio.wait_for(store(records), timeout=10)
+            else:
+                await asyncio.wait_for(
+                    asyncio.to_thread(self._persist_holds_sync, records),
+                    timeout=10)
+            return True
+        except Exception as _exc:
+            log.error(
+                "AlertService: evidence-gap hold persist failed (%s); "
+                "hold kept in process, retrying in background.",
+                type(_exc).__name__)
+            self._schedule_hold_persist_retry(records)
+            return False
+
+    def _schedule_hold_persist_retry(self, records) -> None:
+        task = self.__dict__.get("_evidence_hold_retry_task")
+        if task is not None and not task.done():
+            return
+        async def _retry():
+            pending = list(records)
+            for delay in (5, 15, 30, 60, 120):
+                await asyncio.sleep(delay)
+                try:
+                    store = self.__dict__.get("_evidence_hold_store")
+                    if store is not None:
+                        await store(pending)
+                    else:
+                        await asyncio.to_thread(
+                            self._persist_holds_sync, pending)
+                    log.warning(
+                        "AlertService: evidence-gap holds persisted on retry.")
+                    return
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:hold_persist_retry",
+                                   _exc, level=logging.WARNING)
+            log.error(
+                "AlertService: evidence-gap holds still unpersisted after "
+                "retries; they protect this process only.")
+        try:
+            self.__dict__["_evidence_hold_retry_task"] = \
+                asyncio.ensure_future(_retry())
+        except RuntimeError:
+            pass
+
+    def _stop_history_snapshot(self) -> dict:
+        with self._diag_lock:
+            return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
+                    for (it, iid), pts in list(
+                        (getattr(self, "_stop_edits", None) or {}).items())}
+
+    def _persist_held_and_history(self) -> None:
+        """Immediate durable save of holds + stop-edit history.
+
+        Reviewer HOLD 2026-12-30: neither may live only in process
+        memory -- a restart/deploy must not let a live price close a
+        held recommendation or judge a gap tick by the newest stop.
+        Never raises into evaluation."""
+        try:
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                save_held_and_stop_history)
+            with session_scope() as session:
+                save_held_and_stop_history(
+                    session, self.evidence_gap_held(),
+                    self._stop_history_snapshot())
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:persist_held", _exc,
+                           level=logging.WARNING)
+
+    def _restore_held_and_history(self) -> None:
+        """Restore durable holds/history before any live evaluation."""
+        try:
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                held_from_evidence, load_evidence,
+                stop_history_from_evidence)
+            with session_scope() as session:
+                data = load_evidence(session) or {}
+            held = self.__dict__.setdefault("_evidence_gap_held", set())
+            for entry in held_from_evidence(data):
+                key, _, tid = str(entry).rpartition("#")
+                if key and tid.isdigit():
+                    held.add((key, int(tid)))
+            for entry, pts in stop_history_from_evidence(data).items():
+                item_type, _, tid = str(entry).rpartition("#")
+                if not item_type or not tid.isdigit():
+                    continue
+                parsed = []
+                for pt in pts or []:
+                    try:
+                        parsed.append((int(pt[0]), Decimal(str(pt[1]))))
+                    except Exception:
+                        continue
+                if parsed:
+                    self._stop_edits[(item_type, int(tid))] = parsed
+            if held:
+                log.warning(
+                    "AlertService: restored %d evidence-gap hold(s) after restart; held recommendations stay held.",
+                    len(held))
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:restore_held", _exc,
+                           level=logging.WARNING)
 
     def unverified_windows(self) -> int:
         """Count of collapsed replay windows whose stop judgment was skipped."""
@@ -1034,6 +1199,7 @@ class AlertService:
             "active_trigger_count": trigger_count,
             "degraded_symbols": self.degraded_symbols(),
             "evidence_gap_held": self.evidence_gap_held(),
+            "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
             "feed_blind_markets": blind_markets,
@@ -1174,6 +1340,9 @@ class AlertService:
                 self._workers_lock = asyncio.Lock()
                 log.info("AlertService: queues and locks created.")
 
+                # Durable holds/stop history first: no live tick may
+                # evaluate before they are restored.
+                self._restore_held_and_history()
                 # ── PriceStreamer ──────────────────────────────────────────
                 self.streamer = self._build_price_streamer()
 
@@ -1406,6 +1575,8 @@ class AlertService:
                             log.error(
                                 "AlertService: %s evidence gap declared; %d trigger(s) held from live evaluation (no invented result).",
                                 sym, len(held))
+                            await asyncio.to_thread(
+                                self._persist_held_and_history)
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -2129,9 +2300,14 @@ class AlertService:
             prev_close = close
             for seg_low, seg_high, seg_close in segments:
                 item = {k: v for k, v in payload.items() if k != "legs"}
+                # Timed points: the segment crossing is proven by the
+                # leg end t1, with the leg interval [t0, t1] preserved
+                # as its evidence window -- never processing time.
+                _point = seg_low == seg_high == seg_close
                 item.update(low=seg_low, high=seg_high, close=seg_close,
-                            venue_ts=t0, venue_ts_end=t1, agg_id=last_id,
-                            window=n)
+                            venue_ts=t0 if _point else t1,
+                            venue_ts_start=t0, venue_ts_end=t1,
+                            agg_id=last_id, window=n)
                 expanded.append(item)
         if expanded:
             expanded[-1]["_window_last_leg"] = True
@@ -2396,30 +2572,39 @@ class AlertService:
                     with self._diag_lock:
                         stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
                     window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
+                    window_start = payload.get("venue_ts_start", venue_ts) if isinstance(payload, dict) else venue_ts
+                    _held_before = len(self.__dict__.get("_evidence_gap_held") or set())
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
                             pts = stop_edits.get((t.get("item_type"), t.get("id")))
-                            if pts and window_end is not None and venue_ts is not None and any(
-                                int(venue_ts) < int(st_) <= int(window_end) for st_, _ in pts
+                            if pts and window_end is not None and window_start is not None and any(
+                                int(window_start) < int(st_) <= int(window_end) for st_, _ in pts
                             ):
                                 # A stop edit lies INSIDE a collapsed window: the stop
-                                # in force is unknowable for its extremes. Never judge
-                                # it with either stop; the live tick after resync
-                                # evaluates the current index.
+                                # in force at the crossing is unprovable from
+                                # folded extremes. Hold the recommendation
+                                # (owner-only, durable) -- never judge it
+                                # with either stop and never let the next
+                                # live tick close it on a post-return price.
                                 self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
+                                self.__dict__.setdefault(
+                                    "_evidence_gap_held", set()).add(
+                                        (key, t.get("id")))
                                 log.warning(
-                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; stop judgment skipped, current index evaluates on the next live tick (total unverified: %d).",
-                                    key, t.get("id"), venue_ts, window_end, self._unverified_windows,
+                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; recommendation held for owner treatment (total unverified: %d).",
+                                    key, t.get("id"), window_start, window_end, self._unverified_windows,
                                 )
                                 continue
                             if pts:
-                                eff = _stop_in_force(pts, venue_ts)
+                                eff = _stop_in_force(pts, window_start)
                                 if eff is not None and eff != t.get("stop_loss"):
                                     t = dict(t)
                                     t["stop_loss"] = eff
                             substituted.append(t)
                         triggers_for_key = substituted
+                    if len(self.__dict__.get("_evidence_gap_held") or set()) > _held_before:
+                        await asyncio.to_thread(self._persist_held_and_history)
                 else:
                     triggers_for_key = current
 
@@ -3269,6 +3454,8 @@ class AlertService:
                             # _trigger_loaded keeps its ORIGINAL stamp: an edit must
                             # not empty replay horizons computed for an open gap.
                             patched = True
+            if patched:
+                self._persist_held_and_history()
             return patched
         except Exception as _e:
             log.error("apply_committed_stop failed (%s)", type(_e).__name__)

@@ -301,3 +301,49 @@ def add_holds(session, new_holds) -> list:
         row.payload = payload
     session.flush()
     return holds
+
+
+def _snapshot_of(data):
+    if not isinstance(data, dict):
+        return {}
+    snap = data.get("snapshot")
+    if isinstance(snap, dict) and snap:
+        return snap
+    prev = data.get("previous_snapshot")
+    return prev if isinstance(prev, dict) else {}
+
+
+def held_from_evidence(data) -> list:
+    """Durable evidence-gap holds from a loaded evidence record."""
+    held = _snapshot_of(data).get("evidence_gap_held")
+    return [s for s in held if isinstance(s, str)] if isinstance(held, list) else []
+
+
+def stop_history_from_evidence(data) -> dict:
+    hist = _snapshot_of(data).get("stop_edit_history")
+    return hist if isinstance(hist, dict) else {}
+
+
+def save_held_and_stop_history(session, held, stop_history) -> None:
+    """Persist holds/history immediately (not only on the 60s snapshot):
+    a crash right after a declaration or a stop edit must not lose it."""
+    data = load_evidence(session) or {
+        "restart_reason": REASON_FIRST,
+        "current_process": {"started_at": _now().isoformat()},
+        "graceful_shutdown": False,
+    }
+    snap = data.get("snapshot")
+    if not isinstance(snap, dict):
+        snap = dict(_snapshot_of(data))
+        data["snapshot"] = snap
+    snap["evidence_gap_held"] = [str(s)[:64] for s in list(held or [])[:512]
+                                 if isinstance(s, str)]
+    snap["stop_edit_history"] = {
+        str(k)[:64]: [[int(pt[0]), str(pt[1])[:32]]
+                       for pt in list(v or [])[:64]
+                       if isinstance(pt, (list, tuple)) and len(pt) == 2
+                       and type(pt[0]) is int]
+        for k, v in list((stop_history or {}).items())[:512]
+        if isinstance(v, (list, tuple))}
+    data["snapshot_at"] = _now().isoformat()
+    _save(session, data)
