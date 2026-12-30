@@ -24,8 +24,8 @@ from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
 from capitalguard.application.display_presentation import (
-    arabic_event_label, arabic_mode_label, is_plan_event, plan_event_clock,
-    qualified_display_ref,
+    arabic_event_label, arabic_mode_label, is_owner_only_event, is_plan_event,
+    plan_event_clock, qualified_display_ref,
 )
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
@@ -2699,6 +2699,10 @@ async def get_signal_details(rec_id: int, request: Request, *, actor_telegram_id
         # Format Timeline
         timeline = []
         for e in rec.events:
+            # Owner-only system events never reach the analyst's Web
+            # timeline (2026-12-30 08:04); the durable row stays.
+            if is_owner_only_event(e.event_type):
+                continue
             ts_str = e.event_timestamp.strftime("%H:%M")
             # Arabic event name from the one dictionary, never a raw
             # title-cased internal type (items 20/18).
