@@ -52,6 +52,9 @@ def test_23_new_preview_strips_superseded_card_buttons():
 
 def test_23_shares_choice_syncs_duplicate_tracked_card():
     preview = _preview()
+    # Complete preview: approve stands only with no blockers (cc524792
+    # re-check); new_preview_state leaves order_type unset by design.
+    preview["order_type"] = "LIMIT"
     preview["card_message_id"] = 99  # tracked duplicate, pressed is 2
     ctx = SimpleNamespace(
         user_data={tsh.PREVIEW_KEY: preview},

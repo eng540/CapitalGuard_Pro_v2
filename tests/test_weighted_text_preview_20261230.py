@@ -268,3 +268,88 @@ def test_stop_and_targets_edit_clear_only_their_unread_numbers():
     edited = tsh.apply_preview_value_fields(preview, {
         "stop": "47000", "targets": "49400@50% 51000@50%"})
     assert edited["unread_numbers"] == ["48450"]
+
+
+# --- reviewer live re-check on cc524792: one-line MARKET silent LIMIT ---
+
+def test_one_line_labelled_market_reaches_reader_as_multiline():
+    # The multiline form was held by the blocker live; the one-line pipe
+    # form was not canonicalised (labelled selector in the headline and
+    # the Average field are outside the typed-draft grammar), so the AI
+    # read a different layout and the gate depended on that reading.
+    # Formatting only: every segment survives verbatim, one per line.
+    from capitalguard.application.services.signal_text_facts import (
+        typed_draft_reader_text)
+    out = typed_draft_reader_text(PIPE_TEXT)
+    assert out.splitlines() == [
+        "BTCUSDT LONG Futures order_type=MARKET",
+        "Entry: 48500 @50, 48400 @50",
+        "Average: 48450",
+        "Stop: 47800",
+        "TP1: 49400 @50%",
+        "TP2: 49900 @50%",
+    ]
+    segment = PIPE_TEXT.replace("Futures order_type=MARKET |",
+                                "Futures | order_type=MARKET |")
+    assert "order_type=MARKET" in typed_draft_reader_text(segment).splitlines()
+
+
+def test_explicit_market_vs_limit_reading_blocked_even_if_legs_collapsed():
+    # Determinant gate must not depend on the AI carrying both legs:
+    # stated MARKET read as LIMIT is a named conflict on its own, never
+    # a silent LIMIT card. The gate names it; it never rewrites the
+    # reading's order_type.
+    preview = _preview(raw_text=PIPE_TEXT,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    blockers = tsh.preview_blockers(preview)
+    assert any("MARKET" in b and "LIMIT" in b for b in blockers)
+    assert preview["order_type"] == "LIMIT"
+
+
+def test_no_approve_button_while_blockers_stand():
+    preview = _preview(raw_text=PIPE_TEXT)
+    assert tsh.preview_blockers(preview)
+    buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
+               for b in row]
+    assert not any("اعتماد واختيار القنوات" in t for t in buttons)
+    clean = _preview()
+    buttons = [b.text for row in tsh.preview_keyboard(clean).inline_keyboard
+               for b in row]
+    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+
+
+def test_replacement_card_strips_old_card_buttons():
+    # After a text edit whose card edit fails, the replacement card is
+    # sent but the old card kept its approve/edit buttons live; pressing
+    # them answered with no instructions. The old card must be stripped.
+    import asyncio
+    from types import SimpleNamespace
+
+    preview = _preview(card_message_id=111)
+    changed = _preview()
+    calls = []
+
+    class Bot:
+        async def edit_message_text(self, **kw):
+            raise RuntimeError("card cannot be edited")
+
+        async def edit_message_reply_markup(self, **kw):
+            calls.append(kw)
+
+    async def replacement(body, reply_markup=None):
+        return SimpleNamespace(message_id=222)
+
+    user_data = {tsh.PREVIEW_KEY: preview}
+    ok = asyncio.run(tsh.save_preview_values(
+        user_data, Bot(), 999, preview, changed, replacement=replacement))
+    assert ok is True
+    assert preview["card_message_id"] == 222
+    assert calls == [{"chat_id": 999, "message_id": 111, "reply_markup": None}]
+
+
+def test_analyst_chosen_order_type_settles_stated_conflict():
+    preview = _preview(raw_text=PIPE_TEXT,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    assert any("يخالف" in b for b in tsh.preview_blockers(preview))
+    edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
+    assert not any("يخالف" in b for b in tsh.preview_blockers(edited))

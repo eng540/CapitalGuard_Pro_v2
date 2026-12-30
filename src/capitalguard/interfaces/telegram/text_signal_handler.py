@@ -377,6 +377,27 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
     _terms = preview.get("entry_terms") or []
     _market_multi_named = False
+    if not _is_forward(preview) and not preview.get("order_type_chosen"):
+        # Stated selector vs reading conflict, independent of how many
+        # legs the reading carried: explicit MARKET read as LIMIT (the
+        # one-line pipe form live on cc524792) must never stand as a
+        # silent LIMIT card. Logic gate only — it names the conflict
+        # for the analyst to settle in «تعديل القيم», never rewrites
+        # the AI reading's order_type.
+        try:
+            from capitalguard.application.services.signal_text_facts import (
+                explicit_market_and_order_type)
+            _stated_order = explicit_market_and_order_type(
+                str(preview.get("raw_text") or ""))[1]
+        except Exception:
+            _stated_order = None
+        _reading_order = str(preview.get("order_type") or "").upper()
+        if _stated_order and _reading_order and _stated_order != _reading_order \
+                and not (len(_terms) > 1 and _stated_order == "MARKET"):
+            blockers.append(
+                f"نوع الطلب المكتوب صراحة {_stated_order} يخالف قراءة المعاينة "
+                f"{_reading_order}؛ لم يُحوّل صامتاً. حسّم نوع الطلب من «تعديل القيم» "
+                "أو صحّح النص قبل الاعتماد.")
     if len(_terms) > 1 and not _is_forward(preview):
         # Explicit MARKET cannot carry multiple entry levels: a market
         # order fills once at the current price. Name the incompatibility
@@ -1180,7 +1201,8 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
                                                       and not manual_shares_complete(preview))) \
         and not shares_choice_satisfied(preview)
     actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
-        if not shares_incomplete and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
+        if not shares_incomplete and not preview_blockers(preview) \
+        and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
     retry_rows = [[InlineKeyboardButton("🔁 إعادة قراءة الذكاء", callback_data=f"txtrec:ai:{pid}")]] \
         if preview.get("reader_failure") else []
     return InlineKeyboardMarkup(retry_rows + edit_rows + share_rows + actions + [[cancel_btn]])
@@ -1458,7 +1480,7 @@ def _parse_cb(data: str):
 async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
     preview = get_preview(context)
     if not pid_matches(preview, pid):
-        await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+        await query.answer("⚠️ هذه بطاقة سابقة لم تعد صالحة. استخدم أحدث بطاقة معاينة أسفل المحادثة، أو أعد إرسال النص.", show_alert=True)
         return None
     if preview.get("review_only") is True and not _review_actor_matches(preview, query.from_user, query.message):
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
@@ -2250,12 +2272,14 @@ def apply_preview_value_fields(preview, parts):
     # confirmation of those values even when unchanged: reapplying them
     # clears only the unread evidence those entered values themselves
     # resolve, never every unread number.
-    for key in ("entry", "targets", "stop"):
+    for key in ("entry", "targets", "stop", "order_type"):
         if parts.get(key):
             changes.setdefault(key, parts[key])
     if not changes:
         raise ValueError("لا توجد قيم جديدة.")
     result = dict(preview, values_edited=True)
+    if "order_type" in changes:
+        result["order_type_chosen"] = True
     resolved_unread_values: List[Decimal] = []
     for key, val in changes.items():
         if key == "market":
@@ -2379,7 +2403,7 @@ async def _open_values_prompt(update, context, db_user, preview):
         await query.answer("⚠️ التعديل للمحلّل النشط في محادثته الخاصة فقط.", show_alert=True)
         return
     if not preview.get("card_message_id") or query.message.message_id != preview["card_message_id"]:
-        await query.answer("⚠️ افتح التعديل من بطاقة المعاينة الحالية.", show_alert=True)
+        await query.answer("⚠️ هذه بطاقة سابقة. افتح «تعديل القيم نصياً» من أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
         return
     values = _value_terms(preview)
     template = "\n".join(f"{key}={_template_value(val)}" for key, val in values.items())
@@ -2420,6 +2444,16 @@ async def save_preview_values(user_data, bot, actor, preview, changed, *, replac
             log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
             if replacement is None or user_data.get(PREVIEW_KEY) is not preview:
                 raise
+            # The replacement is the only live card: strip the old
+            # card's approve/edit buttons first, or they stay pressable
+            # and answer with no instructions (live re-check cc524792).
+            try:
+                await bot.edit_message_reply_markup(
+                    chat_id=actor, message_id=preview["card_message_id"],
+                    reply_markup=None)
+            except Exception as strip_exc:
+                log.debug("old preview card strip failed: error_type=%s",
+                          type(strip_exc).__name__)
             sent = await replacement(body, reply_markup=keyboard)
             changed["card_message_id"] = sent.message_id
         if user_data.get(PREVIEW_KEY) is not preview or not pid_matches(preview, old_pid):

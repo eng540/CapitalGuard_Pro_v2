@@ -239,9 +239,13 @@ _PIPE = re.compile(r"[|｜│]")
 _DISPLAY_HEADER = re.compile(rf"#?\w+\s+(?P<market>{_MARKET_TOKEN.pattern})", re.I)
 _SIDE_TOKEN = re.compile(r"LONG|SHORT", re.I)
 _TYPED_DRAFT_HEADER = re.compile(
-    rf"#?\w+\s+(?:LONG|SHORT)\s+(?:{_MARKET_TOKEN.pattern})\s+(?:{_ORDER_TOKEN.pattern})", re.I,
+    rf"#?\w+\s+(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?"
+    rf"(?:\s+(?:{_ORDER_TOKEN.pattern})"
+    rf"|\s+(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*(?:{_ORDER_TOKEN.pattern}))?",
+    re.I,
 )
-_DRAFT_PIPE_FIELD = re.compile(r"(?:entry\s*\d*|stop(?:\s*loss)?|sl|tp\s*\d*|targets?)\s*[:：]\s*\S.*", re.I)
+_DRAFT_PIPE_FIELD = re.compile(
+    r"(?:entry\s*\d*|average|avg|stop(?:\s*loss)?|sl|tp\s*\d*|targets?)\s*[:：]\s*\S.*", re.I)
 
 
 def typed_draft_reader_text(text: str) -> str:
