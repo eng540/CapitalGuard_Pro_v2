@@ -724,6 +724,11 @@ class AlertService:
                 continue
             existing = held.get(identity)
             if existing is None:
+                # A new hold episode for this identity: cover from a
+                # previous episode's durable write no longer applies
+                # (that hold was cleared and removed durably).
+                self.__dict__.get(
+                    "_hold_persist_saved", {}).pop(identity, None)
                 held[identity] = dict(record)
                 changed.append(dict(record))
             else:
@@ -740,6 +745,48 @@ class AlertService:
         with session_scope() as session:
             add_holds(session, records)
 
+
+    @staticmethod
+    def _hold_identity(record):
+        return (record.get("key"), record.get("item_type"),
+                record.get("id"))
+
+    def _hold_covered_by_saved(self, record) -> bool:
+        """True when a durable write already landed covering every
+        bound of ``record`` for its identity. A persist that started
+        before that write and fails after it is stale: it must not
+        re-queue a retry or re-block the symbol for a hold that is
+        already durable (CI 2026-12-30 12:49 duplicates)."""
+        saved = self.__dict__.get("_hold_persist_saved", {}).get(
+            self._hold_identity(record))
+        if saved is None:
+            return False
+        for field in ("watermark_agg_id", "window_start_ms",
+                      "declared_at_ms", "replay_from_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(saved.get(field)) is not int
+                    or value < saved[field]):
+                return False
+        for field in ("observed_head_agg_id", "window_end_ms",
+                      "cancel_stamp_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(saved.get(field)) is not int
+                    or value > saved[field]):
+                return False
+        return True
+
+    def _note_holds_saved(self, records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        saved = self.__dict__.setdefault("_hold_persist_saved", {})
+        for record in records or ():
+            identity = self._hold_identity(record)
+            prior = saved.get(identity)
+            saved[identity] = merge_hold(prior, dict(record)) \
+                if prior is not None else dict(record)
+
     async def _persist_evidence_holds(self, records) -> bool:
         """Durably save holds before live evaluation resumes.
 
@@ -749,6 +796,7 @@ class AlertService:
         if not records:
             return True
         store = self.__dict__.get("_evidence_hold_store")
+        wrote = False
         try:
             if store is not None:
                 await asyncio.wait_for(store(records), timeout=10)
@@ -761,6 +809,8 @@ class AlertService:
             # retry re-persist (resurrect) holds already cleared
             # after replay, or re-block the symbol on a transient
             # failure of a write that already succeeded.
+            wrote = True
+            self._note_holds_saved(records)
             pending = self.__dict__.get("_hold_persist_pending")
             if pending:
                 done = {(r.get("key"), r.get("item_type"), r.get("id"))
@@ -773,12 +823,29 @@ class AlertService:
             self._schedule_held_replay(records)
             return True
         except Exception as _exc:
+            # A failure that lands after a concurrent durable write
+            # already covered these bounds is stale, not a new
+            # unpersisted hold: never resurrect its retry or gate.
+            if wrote:
+                # The write landed but unblock/scheduling failed:
+                # keep the old recovery (retry re-persists
+                # idempotently, then unblocks) instead of claiming
+                # success with the gate still shut.
+                saved = self.__dict__.get("_hold_persist_saved", {})
+                for record in records or ():
+                    saved.pop(self._hold_identity(record), None)
+                uncovered = list(records or ())
+            else:
+                uncovered = [r for r in records or ()
+                             if not self._hold_covered_by_saved(r)]
+                if not uncovered:
+                    return True
             log.error(
                 "AlertService: evidence-gap hold persist failed (%s); "
                 "symbol held until the durable write succeeds.",
                 type(_exc).__name__)
-            self._block_hold_symbols(records)
-            self._schedule_hold_persist_retry(records)
+            self._block_hold_symbols(uncovered)
+            self._schedule_hold_persist_retry(uncovered)
             return False
 
     def _block_hold_symbols(self, records) -> None:
@@ -858,10 +925,23 @@ class AlertService:
                 self._worker_degraded.discard(worker_key)
 
     def _schedule_hold_persist_retry(self, records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
         pending = self.__dict__.setdefault("_hold_persist_pending", [])
         for record in records or ():
-            if record not in pending:
-                pending.append(record)
+            if self._hold_covered_by_saved(record):
+                continue
+            identity = self._hold_identity(record)
+            for index, queued in enumerate(pending):
+                if self._hold_identity(queued) == identity:
+                    # One queued retry per hold identity, in union
+                    # form: the same hold re-declared with extra
+                    # descriptive fields (router symbol/market) is
+                    # the same retry, never a duplicate entry.
+                    pending[index] = merge_hold(queued, dict(record))
+                    break
+            else:
+                pending.append(dict(record))
         task = self.__dict__.get("_evidence_hold_retry_task")
         if task is not None and not task.done():
             return
@@ -884,6 +964,10 @@ class AlertService:
                                r.get("id")) in held]
                 if not current:
                     self.__dict__["_hold_persist_pending"] = []
+                    saved = self.__dict__.get(
+                        "_hold_persist_saved", {})
+                    for queued in batch:
+                        saved.pop(self._hold_identity(queued), None)
                     await self._unblock_hold_symbols(batch)
                     self._schedule_held_replay(batch)
                     return
@@ -900,6 +984,7 @@ class AlertService:
                                    _exc, level=logging.WARNING)
                     delay = min(delay * 2, 300.0)
                     continue
+                self._note_holds_saved(batch)
                 done = {(r.get("key"), r.get("item_type"), r.get("id"))
                         for r in batch}
                 self.__dict__["_hold_persist_pending"] = [
@@ -1607,6 +1692,14 @@ class AlertService:
         await asyncio.to_thread(_remove)
         for identity in clearable:
             held.pop(identity, None)
+        cleared = set(clearable)
+        if self.__dict__.get("_hold_persist_pending"):
+            self.__dict__["_hold_persist_pending"] = [
+                r for r in self.__dict__["_hold_persist_pending"]
+                if self._hold_identity(r) not in cleared]
+        saved = self.__dict__.get("_hold_persist_saved", {})
+        for identity in clearable:
+            saved.pop(identity, None)
         # Lift each cleared scope's live gate in the same
         # synchronous step that empties its holds: gate state must
         # never depend on the replay task being rescheduled after

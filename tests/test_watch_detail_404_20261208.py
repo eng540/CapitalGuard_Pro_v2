@@ -17,7 +17,11 @@ from capitalguard.interfaces.api.routers import webapp
 def setup(db_session, monkeypatch):
     monkeypatch.setattr(webapp, "require_core_service_key", lambda _h: None)
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
-    monkeypatch.setattr(webapp, "_serialize_trade_read_model", lambda t: {"public_ref": t.public_ref, "kind": t.tracking_kind})
+    admin_flags = []
+    def _fake_serialize(t, *, is_admin=False):
+        admin_flags.append(is_admin)
+        return {"public_ref": t.public_ref, "kind": t.tracking_kind, "is_admin": is_admin}
+    monkeypatch.setattr(webapp, "_serialize_trade_read_model", _fake_serialize)
     user = UserRepository(db_session).find_or_create(telegram_id=97001, first_name="D", is_active=True)
     other = UserRepository(db_session).find_or_create(telegram_id=97002, first_name="O", is_active=True)
     rows = {}
@@ -31,7 +35,7 @@ def setup(db_session, monkeypatch):
     db_session.add(UserTrade(user_id=other.id, asset="BTCUSDT", side="LONG", entry=D("100"), stop_loss=D("90"), targets=[],
                              status=UserTradeStatus.ACTIVATED, tracking_kind=None, public_ref="TR-OTHER"))
     db_session.commit()
-    return SimpleNamespace(req=SimpleNamespace(headers={"authorization": "x"}))
+    return SimpleNamespace(req=SimpleNamespace(headers={"authorization": "x"}), admin_flags=admin_flags)
 
 
 def _get(setup, ref, tg=97001):
@@ -40,7 +44,12 @@ def _get(setup, ref, tg=97001):
 
 @pytest.mark.parametrize("ref", ["TR-D0", "TR-D1"])
 def test_a_personal_trade_is_served(setup, ref):
-    assert _get(setup, ref)["item"]["public_ref"] == ref
+    item = _get(setup, ref)["item"]
+    assert item["public_ref"] == ref
+    # The detail read passes is_admin explicitly; this actor (97001)
+    # is not the configured admin, so the serializer must see False.
+    assert item["is_admin"] is False
+    assert setup.admin_flags == [False]
 
 
 @pytest.mark.parametrize("ref", ["TR-D2", "TR-D3", "TR-D4"])

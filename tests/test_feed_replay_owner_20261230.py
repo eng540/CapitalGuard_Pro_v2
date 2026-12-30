@@ -782,6 +782,74 @@ async def test_persist_failure_gate_survives_control_then_replay(registry):
         await env.stop()
 
 
+async def test_hold_persist_pending_one_entry_per_identity():
+    """CI 2026-12-30 12:49: the same hold re-declared with extra
+    descriptive fields queued a duplicate retry entry (dedup was by
+    whole-dict equality), and a stale failure landing after a
+    durable write could resurrect the retry/gate. One identity =
+    one queued retry in union form; covered stale failures do not
+    re-queue; a genuinely extended hold still blocks."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 7,
+              "reason": "EVIDENCE_MISSING",
+              "watermark_agg_id": 10, "observed_head_agg_id": 12}
+
+    async def failing_store(records):
+        raise RuntimeError("db down")
+    svc._evidence_hold_store = failing_store
+    try:
+        svc._hold_evidence_gap([record])
+        assert await svc._persist_evidence_holds([record]) is False
+        # Router re-declaration of the same hold, merged form with
+        # symbol/market: same identity, not a second retry entry.
+        changed = svc._hold_evidence_gap([{
+            **record, "symbol": "BTCUSDT", "market": "Futures"}])
+        assert changed
+        assert await svc._persist_evidence_holds(changed) is False
+        pending = svc.__dict__.get("_hold_persist_pending") or []
+        assert len(pending) == 1, pending
+        assert pending[0]["symbol"] == "BTCUSDT"
+        assert pending[0]["watermark_agg_id"] == 10
+        assert pending[0]["observed_head_agg_id"] == 12
+
+        async def ok_store(records):
+            return True
+        svc._evidence_hold_store = ok_store
+        merged = list(svc._held_map().values())
+        assert await svc._persist_evidence_holds(merged) is True
+        assert not svc.__dict__.get("_hold_persist_pending")
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+
+        # Stale failure for bounds already durable: no resurrection
+        # of the retry queue or the symbol gate.
+        svc._evidence_hold_store = failing_store
+        assert await svc._persist_evidence_holds([record]) is True
+        assert not svc.__dict__.get("_hold_persist_pending")
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+
+        # A genuinely extended hold is not covered: it blocks and
+        # queues exactly one retry entry with the new bound.
+        extended = svc._hold_evidence_gap([{
+            **record, "observed_head_agg_id": 20}])
+        assert extended
+        assert await svc._persist_evidence_holds(extended) is False
+        pending = svc.__dict__.get("_hold_persist_pending") or []
+        assert len(pending) == 1, pending
+        assert pending[0]["observed_head_agg_id"] == 20
+        assert "BTCUSDT" in svc._hold_persist_blocked_symbols
+    finally:
+        task = svc.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+        for replay in list(
+                svc.__dict__.get("_held_replay_tasks", {}).values()):
+            replay.cancel()
+
+
 async def test_stop_origin_from_first_edit_old_crossing(registry):
     """Blocker 4 (10:44): after restart with no snapshot, the first
     edit's replaced stop is the origin; a pre-edit crossing of the
