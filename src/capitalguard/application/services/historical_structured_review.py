@@ -149,7 +149,10 @@ def _target_share_evidence(text: str, reading: dict) -> dict:
                     raw_pct = None  # a risk percent is never this target's share
                 if raw_pct and _TARGET_SHARE.search(clause):
                     raw_pct = None  # "TP2 47300 / 50% each": the each-claim binds, not a per-row share
-                if raw_pct and "📦" not in clause:
+                # The @N form is an explicit share marker like 📦: a share
+                # equal to the price move stays a share (HOLD 19168).
+                at_share = bool(pct_groups and pct_groups[-1])
+                if raw_pct and "📦" not in clause and not at_share:
                     # A percent equal to the price MOVE from the reading's entry
                     # ("TP2: 0.20000 (50.9%)") states the gain, never the close
                     # share. Deterministic arithmetic on reading values only;

@@ -65,6 +65,10 @@ def _derived_average(record: dict) -> Decimal | None:
         return None
     if all(w is not None and w > 0 for w in weights):
         return sum(p * w for p, w in zip(prices, weights)) / sum(weights)
+    if any(w is not None for w in weights):
+        # Partial weights: the derived average is unknowable; never fall
+        # back to the simple mean and call a stated average derived.
+        return None
     return sum(prices) / len(prices)
 
 

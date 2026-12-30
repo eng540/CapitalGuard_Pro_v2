@@ -375,6 +375,25 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("اختر السوق (Futures أو Spot)")
     if not preview.get("order_type") and not _is_forward(preview):
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
+    _terms = preview.get("entry_terms") or []
+    if len(_terms) > 1 and not _is_forward(preview):
+        # Explicit MARKET cannot carry multiple entry levels: a market
+        # order fills once at the current price. Name the incompatibility
+        # instead of silently showing the plan as LIMIT (HOLD 19168).
+        # No order type is inferred from the level count itself.
+        _explicit_order = None
+        try:
+            from capitalguard.application.services.signal_text_facts import (
+                explicit_market_and_order_type)
+            _explicit_order = explicit_market_and_order_type(
+                str(preview.get("raw_text") or ""))[1]
+        except Exception:
+            _explicit_order = None
+        if _explicit_order == "MARKET" or str(preview.get("order_type") or "").upper() == "MARKET":
+            blockers.append(
+                "نوع الطلب MARKET لا يتوافق مع أكثر من مستوى دخول: "
+                "التنفيذ السوقي يملأ مرة واحدة بالسعر الحالي، فإما مستوى "
+                "واحد مع MARKET أو نوع طلب محدد للمستويات الموزونة.")
     if _is_spot(preview) and str(preview.get("side") or "").upper() == "SHORT":
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):

@@ -463,8 +463,12 @@ def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
         marked = value in each_values
         if not marked:
             for line in lines:
-                if not any(float(m.group(1)) == value for m in re.finditer(
-                        r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", line)):
+                # 📦N% and the @N share syntax are explicit share markers:
+                # a marked share equal to the move stays a share (19168).
+                if not any(float(m.group(1) or m.group(2)) == value
+                           for m in re.finditer(
+                               r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%"
+                               r"|@\s*([0-9]+(?:\.[0-9]+)?)(?!\s*%)", line)):
                     continue
                 numbers = [float(n.replace(",", "")) for n in
                            re.findall(r"(?<![\w.])[0-9][0-9,]*(?:\.[0-9]+)?", line)]

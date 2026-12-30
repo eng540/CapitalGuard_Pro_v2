@@ -216,7 +216,7 @@ def fix_units(raw: str, data: dict) -> tuple[dict, list]:
 
 
 # Explicit fields in the analyst's typed creation path, not mentions in prose.
-_MARKET_LABEL = re.compile(r"(?:market|السوق|سوق)\s*[:：]\s*(.+)", re.I)
+_MARKET_LABEL = re.compile(r"(?:market|السوق|سوق)\s*[:：=]\s*(.+)", re.I)
 # A standalone market label line needs no colon: "🪙 السوق Spot." / "السوق فوري" /
 # "Market Spot" state the market as plainly as the colon form. The whole line
 # must be the label and its value (an optional same-kind bilingual pair, as in
@@ -229,7 +229,7 @@ _MARKET_LABEL_LINE = re.compile(
     rf"(?:(?P<spot>{_SPOT_VALUE})(?:[^\w]+{_SPOT_VALUE})?"
     rf"|(?P<futures>{_FUTURES_VALUE})(?:[^\w]+{_FUTURES_VALUE})?)"
     rf"[^\w]*", re.I)
-_ORDER_LABEL = re.compile(r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：]\s*(.+)", re.I)
+_ORDER_LABEL = re.compile(r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*(.+)", re.I)
 _MARKET_TOKEN = re.compile(r"spot|futures|سبوت|فوري|فيوتشر", re.I)
 _ORDER_TOKEN = re.compile(r"stop[ _-]+market|limit|market|breakout|ستوب +ماركت|محدّد|محدد", re.I)
 _HEADER = re.compile(r"(?:(?:#?\w+)\s+(?:LONG|SHORT)\s+)?"
