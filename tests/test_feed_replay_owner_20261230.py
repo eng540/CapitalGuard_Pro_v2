@@ -974,6 +974,427 @@ async def test_clear_holds_lifts_gate_and_stale_failure_cannot_reblock(
             replay.cancel()
 
 
+class _FakeHoldStore:
+    """Durable hold rows with the production merge/remove semantics,
+    so gated races assert on the durable state itself."""
+
+    def __init__(self):
+        self.rows = {}
+        self.remove_calls = 0
+        self.replace_calls = 0
+
+    @staticmethod
+    def _identity(record):
+        return (record["key"], record["item_type"], record["id"])
+
+    async def add(self, records):
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        for record in records or ():
+            identity = self._identity(record)
+            prior = self.rows.get(identity)
+            self.rows[identity] = merge_hold(prior, dict(record)) \
+                if prior is not None else dict(record)
+        return True
+
+    async def remove(self, identities):
+        self.remove_calls += 1
+        for identity in identities or ():
+            self.rows.pop(tuple(identity), None)
+        return True
+
+    async def replace(self, records):
+        self.replace_calls += 1
+        for record in records or ():
+            self.rows[self._identity(record)] = dict(record)
+        return True
+
+    def install(self, svc):
+        svc._evidence_hold_store = self.add
+        svc._evidence_hold_remove_store = self.remove
+        svc._evidence_hold_replace_store = self.replace
+
+
+def _hold_svc():
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._held_replay_retry_seconds = 60.0
+    svc._hold_persist_retry_seconds = 60.0
+    return svc
+
+
+def _cancel_hold_tasks(svc):
+    task = svc.__dict__.get("_evidence_hold_retry_task")
+    if task is not None:
+        task.cancel()
+    for replay in list(svc.__dict__.get("_held_replay_tasks", {}).values()):
+        replay.cancel()
+    for cleanup in list(
+            svc.__dict__.get("_hold_cleanup_tasks", {}).values()):
+        cleanup.cancel()
+
+
+_HOLD_RECORD = {"key": "BTCUSDT:Futures",
+                "item_type": "recommendation", "id": 7,
+                "reason": "EVIDENCE_MISSING",
+                "watermark_agg_id": 10, "observed_head_agg_id": 12}
+_HOLD_IDENTITY = ("BTCUSDT:Futures", "recommendation", 7)
+
+
+async def test_clear_holds_extension_during_remove_survives(registry):
+    """HOLD 19026 (1): the hold extends while the durable remove
+    is in flight. The clear must not delete the wider merged
+    entry: the extension stands, is re-persisted durably (the
+    remove may have deleted its row), and only a later clear of
+    the union removes it."""
+    svc = _hold_svc()
+    store = _FakeHoldStore()
+    store.install(svc)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": 7}]}
+
+    async def failing_rest(symbol, from_id, limit):
+        raise RuntimeError("evidence unavailable")
+    svc._held_replay_rest = failing_rest
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    real_remove = store.remove
+
+    async def gated_remove(identities):
+        entered.set()
+        await release.wait()
+        return await real_remove(identities)
+    svc._evidence_hold_remove_store = gated_remove
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        assert await svc._persist_evidence_holds(
+            [dict(_HOLD_RECORD)]) is True
+        assert store.rows[_HOLD_IDENTITY]["observed_head_agg_id"] == 12
+        clear = asyncio.ensure_future(
+            svc._clear_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered.wait(), 5)
+        # Extension merges into the same episode (no generation
+        # bump) and its own write lands while the remove waits.
+        extended = svc._hold_evidence_gap(
+            [{**_HOLD_RECORD, "observed_head_agg_id": 20}])
+        assert extended
+        assert await svc._persist_evidence_holds(extended) is True
+        release.set()
+        assert await asyncio.wait_for(clear, 5) == 0
+        held = svc._held_map()[_HOLD_IDENTITY]
+        assert held["observed_head_agg_id"] == 20
+        # The remove deleted the row; the clear re-persisted the
+        # standing union before returning.
+        assert store.rows[_HOLD_IDENTITY]["observed_head_agg_id"] == 20
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+        # A clear of the proven union still clears fully.
+        svc._evidence_hold_remove_store = real_remove
+        assert await svc._clear_holds([dict(held)]) == 1
+        assert not svc.evidence_gap_held()
+        assert _HOLD_IDENTITY not in store.rows
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+async def test_stale_write_after_clear_leaves_no_durable_row(registry):
+    """HOLD 19026 (2): a write that started before the clear and
+    commits after the durable remove must not resurrect the row.
+    Generation checked only after commit is too late without a
+    compensating remove."""
+    svc = _hold_svc()
+    store = _FakeHoldStore()
+    store.install(svc)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_add(records):
+        entered.set()
+        await release.wait()
+        return await store.add(records)
+    svc._evidence_hold_store = gated_add
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        write = asyncio.ensure_future(
+            svc._persist_evidence_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await svc._clear_holds([dict(_HOLD_RECORD)]) == 1
+        assert not svc.evidence_gap_held()
+        release.set()
+        assert await asyncio.wait_for(write, 5) is True
+        assert _HOLD_IDENTITY not in store.rows
+        assert not svc.evidence_gap_held()
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+        assert not svc.__dict__.get("_hold_persist_pending")
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+async def test_stale_write_does_not_widen_new_episode_row(registry):
+    """HOLD 19026 (2) with a successor: the stale write merges
+    into the new episode's durable row; the row must end as the
+    standing hold exactly, never the stale union."""
+    svc = _hold_svc()
+    store = _FakeHoldStore()
+    store.install(svc)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": 7}]}
+
+    async def failing_rest(symbol, from_id, limit):
+        raise RuntimeError("evidence unavailable")
+    svc._held_replay_rest = failing_rest
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"n": 0}
+
+    async def gated_first_add(records):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            await release.wait()
+        return await store.add(records)
+    svc._evidence_hold_store = gated_first_add
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        write = asyncio.ensure_future(
+            svc._persist_evidence_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await svc._clear_holds([dict(_HOLD_RECORD)]) == 1
+        successor = {**_HOLD_RECORD, "watermark_agg_id": 30,
+                     "observed_head_agg_id": 32}
+        svc._hold_evidence_gap([successor])
+        assert await svc._persist_evidence_holds([successor]) is True
+        assert store.rows[_HOLD_IDENTITY]["watermark_agg_id"] == 30
+        release.set()
+        assert await asyncio.wait_for(write, 5) is True
+        row = store.rows[_HOLD_IDENTITY]
+        assert row["watermark_agg_id"] == 30, row
+        assert row["observed_head_agg_id"] == 32, row
+        held = svc._held_map()[_HOLD_IDENTITY]
+        assert held["watermark_agg_id"] == 30
+        assert held["observed_head_agg_id"] == 32
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+async def test_stale_cleanup_failure_blocks_until_retry(registry):
+    """A compensating remove that fails must not be forgotten:
+    the scope stays blocked (fail closed) until the cleanup
+    retry removes the stale row."""
+    svc = _hold_svc()
+    svc._hold_persist_retry_seconds = 0.05
+    store = _FakeHoldStore()
+    store.install(svc)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_add(records):
+        entered.set()
+        await release.wait()
+        return await store.add(records)
+    svc._evidence_hold_store = gated_add
+    attempts = {"n": 0}
+    real_remove = store.remove
+
+    async def flaky_remove(identities):
+        attempts["n"] += 1
+        if attempts["n"] == 2:  # first compensation attempt
+            raise RuntimeError("db down")
+        return await real_remove(identities)
+    svc._evidence_hold_remove_store = flaky_remove
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        write = asyncio.ensure_future(
+            svc._persist_evidence_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await svc._clear_holds([dict(_HOLD_RECORD)]) == 1
+        release.set()
+        assert await asyncio.wait_for(write, 5) is True
+        # Cleanup is owed: blocked until the retry lands it.
+        assert await _wait_until(
+            lambda: _HOLD_IDENTITY not in store.rows
+            and "BTCUSDT" not in svc._hold_persist_blocked_symbols)
+        assert attempts["n"] >= 3
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+async def test_replay_never_clears_while_persist_in_flight(registry):
+    """CI 19027 mechanism: held replay scheduled while the hold
+    write is still in flight (router-start schedule reading the
+    standing hold) must not clear the hold before the write
+    outcome is known; when the write then fails, the symbol
+    stays blocked until save + replay complete."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    try:
+        now_ms = int(__import__("time").time() * 1000)
+
+        async def rest(symbol, from_id, limit):
+            return [{"a": i, "p": "102", "T": now_ms - 1000 + i}
+                    for i in range(from_id, 14)]
+        env.svc._held_replay_rest = rest
+        env.svc._held_replay_retry_seconds = 0.05
+
+        async def gated_failing_store(records):
+            entered.set()
+            await release.wait()
+            raise RuntimeError("db down")
+        env.svc._evidence_hold_store = gated_failing_store
+        record = {"key": "BTCUSDT:Futures",
+                  "item_type": "recommendation", "id": env.rec_id,
+                  "reason": "EVIDENCE_MISSING",
+                  "watermark_agg_id": 10, "observed_head_agg_id": 12}
+        env.svc._hold_evidence_gap([record])
+        write = asyncio.ensure_future(
+            env.svc._persist_evidence_holds([record]))
+        await asyncio.wait_for(entered.wait(), 5)
+        # Replay starts before the failure (and its block) lands.
+        env.svc._schedule_held_replay()
+        await asyncio.sleep(0.3)
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        release.set()
+        assert await asyncio.wait_for(write, 5) is False
+        await asyncio.sleep(0.2)
+        assert "BTCUSDT" in env.svc._hold_persist_blocked_symbols
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        await env.feed(80, 80, 80)
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert env.events() == []
+
+        async def ok_store(records):
+            return True
+        env.svc._evidence_hold_store = ok_store
+        merged = list(env.svc._held_map().values())
+        assert await env.svc._persist_evidence_holds(merged) is True
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()
+            and "BTCUSDT:Futures" not in env.svc._worker_degraded)
+    finally:
+        release.set()
+        task = env.svc.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+        await env.stop()
+
+
+async def test_late_write_after_timeout_is_reconciled(registry):
+    """A persist that times out may still commit in its thread.
+    Its late landing is reconciled: after a clear it leaves no
+    durable row; while the hold stands it unblocks the symbol
+    instead of leaving the failure gate shut until retry."""
+    svc = _hold_svc()
+    svc._hold_persist_timeout_seconds = 0.05
+    store = _FakeHoldStore()
+    store.install(svc)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_add(records):
+        entered.set()
+        await release.wait()
+        return await store.add(records)
+    svc._evidence_hold_store = gated_add
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        write = asyncio.ensure_future(
+            svc._persist_evidence_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered.wait(), 5)
+        assert await asyncio.wait_for(write, 5) is False
+        assert "BTCUSDT" in svc._hold_persist_blocked_symbols
+        assert await svc._clear_holds([dict(_HOLD_RECORD)]) == 1
+        release.set()  # the timed-out write commits late
+        assert await _wait_until(
+            lambda: _HOLD_IDENTITY not in store.rows
+            and "BTCUSDT" not in svc._hold_persist_blocked_symbols)
+        assert not svc.evidence_gap_held()
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+    svc2 = _hold_svc()
+    svc2._hold_persist_timeout_seconds = 0.05
+    store2 = _FakeHoldStore()
+    store2.install(svc2)
+    svc2.active_triggers = {"BTCUSDT:Futures": [{"id": 7}]}
+
+    async def failing_rest(symbol, from_id, limit):
+        raise RuntimeError("evidence unavailable")
+    svc2._held_replay_rest = failing_rest
+    entered2 = asyncio.Event()
+    release2 = asyncio.Event()
+
+    async def gated_add2(records):
+        entered2.set()
+        await release2.wait()
+        return await store2.add(records)
+    svc2._evidence_hold_store = gated_add2
+    try:
+        svc2._hold_evidence_gap([dict(_HOLD_RECORD)])
+        write2 = asyncio.ensure_future(
+            svc2._persist_evidence_holds([dict(_HOLD_RECORD)]))
+        await asyncio.wait_for(entered2.wait(), 5)
+        assert await asyncio.wait_for(write2, 5) is False
+        assert "BTCUSDT" in svc2._hold_persist_blocked_symbols
+        release2.set()
+        assert await _wait_until(
+            lambda: "BTCUSDT" not in svc2._hold_persist_blocked_symbols
+            and not svc2.__dict__.get("_hold_persist_pending"))
+        assert store2.rows[_HOLD_IDENTITY]["observed_head_agg_id"] == 12
+        assert svc2.evidence_gap_held() == ["BTCUSDT:Futures#7"]
+    finally:
+        release2.set()
+        _cancel_hold_tasks(svc2)
+
+
+async def test_retry_writes_union_of_queued_and_held():
+    """Queued debt wider than the standing hold must be writable
+    by the retry (union form), never loop writing the narrower
+    held record while the wider entry stays queued forever."""
+    svc = _hold_svc()
+    svc._hold_persist_retry_seconds = 0.05
+    store = _FakeHoldStore()
+    store.install(svc)
+    svc.active_triggers = {"BTCUSDT:Futures": [{"id": 7}]}
+
+    async def failing_rest(symbol, from_id, limit):
+        raise RuntimeError("evidence unavailable")
+    svc._held_replay_rest = failing_rest
+    try:
+        svc._hold_evidence_gap([dict(_HOLD_RECORD)])
+        assert await svc._persist_evidence_holds(
+            [dict(_HOLD_RECORD)]) is True
+
+        async def failing_store(records):
+            raise RuntimeError("db down")
+        svc._evidence_hold_store = failing_store
+        wider = {**_HOLD_RECORD, "observed_head_agg_id": 20}
+        assert await svc._persist_evidence_holds([wider]) is False
+        pending = svc.__dict__.get("_hold_persist_pending") or []
+        assert len(pending) == 1
+        assert pending[0]["observed_head_agg_id"] == 20
+        assert "BTCUSDT" in svc._hold_persist_blocked_symbols
+        svc._evidence_hold_store = store.add
+        assert await _wait_until(
+            lambda: not svc.__dict__.get("_hold_persist_pending")
+            and "BTCUSDT" not in svc._hold_persist_blocked_symbols)
+        assert store.rows[_HOLD_IDENTITY]["observed_head_agg_id"] == 20
+    finally:
+        _cancel_hold_tasks(svc)
+
+
 async def test_stop_origin_from_first_edit_old_crossing(registry):
     """Blocker 4 (10:44): after restart with no snapshot, the first
     edit's replaced stop is the origin; a pre-edit crossing of the

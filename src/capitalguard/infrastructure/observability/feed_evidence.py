@@ -323,6 +323,33 @@ def merge_hold(existing: Dict[str, Any],
     return merged
 
 
+def _save_holds(session, holds) -> list:
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
+    row = _holds_row(session)
+    if row is None:
+        session.add(TelegramPersistenceEntry(
+            namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
+    else:
+        row.payload = payload
+    session.flush()
+    return holds
+
+
+def ensure_holds_store(session) -> list:
+    """Create the durable hold row if absent; never rewrite it.
+
+    The legacy-migration marker must not load-modify-write the
+    list: a marker write racing a clear could write the loaded
+    list back after the remove committed and resurrect cleared
+    holds."""
+    if _holds_row(session) is None:
+        return _save_holds(session, [])
+    return load_holds(session)
+
+
 def add_holds(session, new_holds) -> list:
     """Merge new holds into the durable set (idempotent per identity).
 
@@ -330,10 +357,10 @@ def add_holds(session, new_holds) -> list:
     the write is flushed here so a commit failure is visible to the
     caller instead of silently losing the hold. Over capacity or an
     invalid record raises HoldStoreError and writes nothing -- holds
-    are never silently truncated away."""
-    from capitalguard.infrastructure.db.models.telegram_persistence import (
-        TelegramPersistenceEntry,
-    )
+    are never silently truncated away. An empty write only ensures
+    the store exists (see ensure_holds_store)."""
+    if not new_holds:
+        return ensure_holds_store(session)
     holds = load_holds(session)
     seen = {(h["key"], h["item_type"], h["id"]) for h in holds}
     for record in new_holds or ():
@@ -354,15 +381,7 @@ def add_holds(session, new_holds) -> list:
         holds.append(clean)
     if len(holds) > _MAX_HOLDS:
         raise HoldStoreError("evidence-gap holds over capacity")
-    payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
-    row = _holds_row(session)
-    if row is None:
-        session.add(TelegramPersistenceEntry(
-            namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
-    else:
-        row.payload = payload
-    session.flush()
-    return holds
+    return _save_holds(session, holds)
 
 
 def remove_holds(session, identities) -> list:
@@ -371,21 +390,36 @@ def remove_holds(session, identities) -> list:
     Only ever called after the held period was re-simulated in true
     event order, or the item is no longer active. Returns the
     remaining durable list."""
-    from capitalguard.infrastructure.db.models.telegram_persistence import (
-        TelegramPersistenceEntry,
-    )
     drop = {tuple(i) for i in (identities or ())}
     holds = [h for h in load_holds(session)
              if (h["key"], h["item_type"], h["id"]) not in drop]
-    payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
-    row = _holds_row(session)
-    if row is None:
-        session.add(TelegramPersistenceEntry(
-            namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
-    else:
-        row.payload = payload
-    session.flush()
-    return holds
+    return _save_holds(session, holds)
+
+
+def replace_holds(session, records) -> list:
+    """Set the durable record for each identity to exactly the
+    standing hold, in one transaction.
+
+    Compensates a stale write that merged a previous episode's
+    bounds into a successor's row (reviewer HOLD 19026): merging
+    can only widen, so shrinking back to the standing hold needs
+    an atomic replace -- never a remove-then-add window in which
+    a crash would lose the standing hold entirely."""
+    by_identity = {}
+    for record in records or ():
+        clean = _clean_hold(record)
+        if clean is None:
+            raise HoldStoreError("evidence-gap hold record invalid")
+        by_identity[(clean["key"], clean["item_type"],
+                     clean["id"])] = clean
+    cleaned = list(by_identity.values())
+    replace = {(h["key"], h["item_type"], h["id"]) for h in cleaned}
+    holds = [h for h in load_holds(session)
+             if (h["key"], h["item_type"], h["id"]) not in replace]
+    holds.extend(cleaned)
+    if len(holds) > _MAX_HOLDS:
+        raise HoldStoreError("evidence-gap holds over capacity")
+    return _save_holds(session, holds)
 
 
 def holds_store_exists(session) -> bool:

@@ -733,11 +733,19 @@ class AlertService:
                 generations = self.__dict__.setdefault(
                     "_hold_episode_generation", {})
                 generations[identity] = generations.get(identity, 0) + 1
+                self._bump_hold_version(identity)
                 held[identity] = dict(record)
                 changed.append(dict(record))
             else:
                 merged = merge_hold(existing, dict(record))
                 if merged != existing:
+                    # An extension merges into the same episode (no
+                    # generation bump), so every in-flight snapshot
+                    # of this hold is versioned: a clear or cleanup
+                    # that captured the narrower record must see
+                    # the change after its durable operation lands
+                    # (reviewer HOLD 19026).
+                    self._bump_hold_version(identity)
                     held[identity] = merged
                     changed.append(dict(merged))
         return changed
@@ -750,6 +758,42 @@ class AlertService:
             add_holds(session, records)
 
     @staticmethod
+    def _remove_holds_sync(identities) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            remove_holds)
+        with session_scope() as session:
+            remove_holds(session, identities)
+
+    @staticmethod
+    def _replace_holds_sync(records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            replace_holds)
+        with session_scope() as session:
+            replace_holds(session, records)
+
+    async def _add_holds_durable(self, records) -> None:
+        store = self.__dict__.get("_evidence_hold_store")
+        if store is not None:
+            await store(records)
+        else:
+            await asyncio.to_thread(self._persist_holds_sync, records)
+
+    async def _remove_holds_durable(self, identities) -> None:
+        store = self.__dict__.get("_evidence_hold_remove_store")
+        if store is not None:
+            await store(identities)
+        else:
+            await asyncio.to_thread(
+                self._remove_holds_sync, identities)
+
+    async def _replace_holds_durable(self, records) -> None:
+        store = self.__dict__.get("_evidence_hold_replace_store")
+        if store is not None:
+            await store(records)
+        else:
+            await asyncio.to_thread(self._replace_holds_sync, records)
+
+    @staticmethod
     def _hold_identity(record):
         return (record.get("key"), record.get("item_type"),
                 record.get("id"))
@@ -757,6 +801,37 @@ class AlertService:
     def _hold_generation(self, identity) -> int:
         return self.__dict__.get(
             "_hold_episode_generation", {}).get(identity, 0)
+
+    def _hold_version(self, identity) -> int:
+        return self.__dict__.get("_hold_versions", {}).get(identity, 0)
+
+    def _bump_hold_version(self, identity) -> None:
+        versions = self.__dict__.setdefault("_hold_versions", {})
+        versions[identity] = versions.get(identity, 0) + 1
+
+    @staticmethod
+    def _hold_extends_beyond(snapshot, current) -> bool:
+        """True when ``current`` declares a period bound outside
+        ``snapshot`` (earlier start or later end, incl. a bound
+        the snapshot lacks). Declared-at metadata is not a period
+        bound and never blocks a clear by itself."""
+        if snapshot is None or current is None:
+            return current is not None
+        for field in ("watermark_agg_id", "window_start_ms",
+                      "replay_from_ms"):
+            value = current.get(field)
+            if type(value) is int and (
+                    type(snapshot.get(field)) is not int
+                    or value < snapshot[field]):
+                return True
+        for field in ("observed_head_agg_id", "window_end_ms",
+                      "cancel_stamp_ms"):
+            value = current.get(field)
+            if type(value) is int and (
+                    type(snapshot.get(field)) is not int
+                    or value > snapshot[field]):
+                return True
+        return False
 
     @classmethod
     def _hold_record_covers(cls, cover, record) -> bool:
@@ -816,18 +891,28 @@ class AlertService:
                 and self._scope_of_key(queued["key"]) == scope
                 and not self._hold_covered_by_saved(queued)]
 
+    def _hold_cleanup_debt(self, scope) -> bool:
+        """Stale-write cleanup still owed on ``scope``: a durable
+        row a pre-clear write resurrected (or widened) has not yet
+        been removed/replaced, so the scope stays blocked."""
+        return any(self._scope_of_key(identity[0]) == scope
+                   for identity in
+                   self.__dict__.get("_hold_cleanup_pending") or ())
+
     def _reconcile_hold_persist_blocked(self, scope) -> bool:
         """Make the blocked-scope set match queued write debt.
 
-        A scope with uncovered queued debt stays blocked (degraded
-        + worker gate); a blocked scope with no debt left is an
-        orphan of a queue entry already removed and must not
-        refuse the gate lift forever (CI 19023: queue empty, hold
-        cleared, worker still degraded). Returns True on debt."""
+        A scope with uncovered queued debt (or stale-write cleanup
+        still owed) stays blocked (degraded + worker gate); a
+        blocked scope with no debt left is an orphan of a queue
+        entry already removed and must not refuse the gate lift
+        forever (CI 19023: queue empty, hold cleared, worker
+        still degraded). Returns True on debt."""
         self._drop_covered_hold_pending()
         blocked = self.__dict__.setdefault(
             "_hold_persist_blocked_symbols", set())
-        if self._hold_persist_debt(scope):
+        if self._hold_persist_debt(scope) \
+                or self._hold_cleanup_debt(scope):
             blocked.add(scope)
             self._degraded_symbols.add(scope)
             for worker_key in list(self._symbol_queues):
@@ -847,6 +932,242 @@ class AlertService:
             saved[identity] = merge_hold(prior, dict(record)) \
                 if prior is not None else dict(record)
 
+    def _hold_generations(self, records) -> dict:
+        return {self._hold_identity(r): self._hold_generation(
+            self._hold_identity(r)) for r in records or ()}
+
+    def _partition_hold_write(self, records, generations):
+        """Split a landed write into current vs stale records.
+
+        The episode generation is the marker: clearing bumps it
+        and a successor declaration bumps it again, so a write
+        whose generation still matches belongs to the standing
+        episode (or to a direct persist never merged into the
+        mirror, whose failure must still block). A generation
+        mismatch means the episode ended while the write was in
+        flight -- its durable merge already committed, so it
+        needs cleanup, not queue/gate movement for the standing
+        episode."""
+        current, stale = [], []
+        for record in records or ():
+            identity = self._hold_identity(record)
+            if self._hold_generation(identity) \
+                    == generations.get(identity):
+                current.append(record)
+            else:
+                stale.append(record)
+        return current, stale
+
+    def _start_hold_store_write(self, records):
+        """Start a tracked durable hold write.
+
+        In-flight identities are visible from write start, not
+        only from failure: held replay must never clear a hold
+        whose write outcome is not yet known (CI 19027 -- replay
+        scheduled while the write was in flight cleared the hold
+        before the failure block landed)."""
+        records = [dict(r) for r in records or ()]
+        inflight = self.__dict__.setdefault(
+            "_hold_persist_inflight", {})
+        identities = [self._hold_identity(r) for r in records]
+        for identity in identities:
+            inflight[identity] = inflight.get(identity, 0) + 1
+        task = asyncio.ensure_future(self._add_holds_durable(records))
+
+        def _done(_task, _identities=identities):
+            counts = self.__dict__.get("_hold_persist_inflight", {})
+            for identity in _identities:
+                if counts.get(identity, 0) <= 1:
+                    counts.pop(identity, None)
+                else:
+                    counts[identity] -= 1
+        task.add_done_callback(_done)
+        return task
+
+    def _hold_write_inflight_for_key(self, key) -> bool:
+        return any(identity[0] == key for identity in
+                   self.__dict__.get("_hold_persist_inflight") or ())
+
+    async def _await_hold_store_write(self, task, records,
+                                      generations) -> None:
+        """Await a tracked write with the persist timeout.
+
+        A timed-out (or caller-cancelled) write may still commit
+        in its thread: its late landing is reconciled by callback
+        instead of being forgotten, so it can neither resurrect a
+        cleared hold's row nor leave a standing hold's gate shut
+        after it actually saved."""
+        timeout = self.__dict__.get(
+            "_hold_persist_timeout_seconds", 10.0)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            def _late(done_task):
+                if done_task.cancelled() \
+                        or done_task.exception() is not None:
+                    return
+                late = asyncio.ensure_future(
+                    self._reconcile_late_hold_write(
+                        records, generations))
+                pending = self.__dict__.setdefault(
+                    "_hold_late_write_tasks", set())
+                pending.add(late)
+                late.add_done_callback(pending.discard)
+            task.add_done_callback(_late)
+            raise
+
+    async def _reconcile_late_hold_write(self, records,
+                                         generations) -> None:
+        current, stale = self._partition_hold_write(
+            records, generations)
+        if stale:
+            await self._cleanup_stale_hold_writes(stale)
+        if current:
+            try:
+                await self._apply_hold_write_success(current)
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:late_hold_write",
+                               _exc, level=logging.WARNING)
+                saved = self.__dict__.get("_hold_persist_saved", {})
+                for record in current:
+                    saved.pop(self._hold_identity(record), None)
+                self._block_hold_symbols(current)
+                self._schedule_hold_persist_retry(current)
+
+    async def _apply_hold_write_success(self, current) -> None:
+        """Queue/gate movement for a landed current write: drop
+        queued retries only where covered (reviewer HOLD 19022),
+        then unblock and schedule ordered replay."""
+        self._note_holds_saved(current)
+        self._drop_covered_hold_pending(current)
+        for scope in {self._scope_of_key(r["key"])
+                      for r in current if r.get("key")}:
+            self._reconcile_hold_persist_blocked(scope)
+        await self._unblock_hold_symbols(current)
+        self._schedule_held_replay(current)
+
+    def _request_hold_cleanup(self, identity):
+        """Register stale-write cleanup owed for one identity and
+        return its single owner task (created if needed)."""
+        pending = self.__dict__.setdefault(
+            "_hold_cleanup_pending", set())
+        pending.add(identity)
+        seqs = self.__dict__.setdefault("_hold_cleanup_seq", {})
+        seqs[identity] = seqs.get(identity, 0) + 1
+        # Block the scope at once: cleanup debt is gate debt.
+        self._reconcile_hold_persist_blocked(
+            self._scope_of_key(identity[0]))
+        tasks = self.__dict__.setdefault("_hold_cleanup_tasks", {})
+        task = tasks.get(identity)
+        if task is None or task.done():
+            task = asyncio.ensure_future(
+                self._hold_cleanup_owner(identity))
+            tasks[identity] = task
+        return task
+
+    async def _cleanup_stale_hold_writes(self, stale_records) -> None:
+        """Compensate stale writes that already committed.
+
+        The generation check after commit cannot unwrite the row
+        (reviewer HOLD 19026): a cleared identity's row is
+        removed, a successor episode's row is replaced with the
+        standing hold exactly. One owner per identity retries
+        until the durable state is stable; the caller waits only
+        up to the persist timeout, after which the owner keeps
+        owning the cleanup with the scope blocked."""
+        identities = []
+        for record in stale_records or ():
+            identity = self._hold_identity(record)
+            if identity[0] and identity not in identities:
+                identities.append(identity)
+        if not identities:
+            return
+        owners = [self._request_hold_cleanup(i) for i in identities]
+        timeout = self.__dict__.get(
+            "_hold_persist_timeout_seconds", 10.0)
+        try:
+            # Shielded: the caller's timeout must never cancel the
+            # cleanup owners themselves.
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(
+                    *owners, return_exceptions=True)),
+                timeout)
+        except asyncio.TimeoutError:
+            log.warning(
+                "AlertService: stale hold cleanup still owed; "
+                "scope stays blocked until it lands.")
+
+    async def _hold_cleanup_owner(self, identity) -> None:
+        delay = self.__dict__.get("_hold_persist_retry_seconds", 5.0)
+        try:
+            while True:
+                seq = self.__dict__.get(
+                    "_hold_cleanup_seq", {}).get(identity, 0)
+                try:
+                    while True:
+                        held = self._held_map()
+                        current = held.get(identity)
+                        state = (self._hold_generation(identity),
+                                 self._hold_version(identity),
+                                 dict(current)
+                                 if current is not None else None)
+                        if current is None:
+                            await self._remove_holds_durable(
+                                [identity])
+                            self.__dict__.get(
+                                "_hold_persist_saved", {}).pop(
+                                    identity, None)
+                        else:
+                            await self._replace_holds_durable(
+                                [dict(current)])
+                            # Durable row is now exactly the
+                            # standing snapshot: cover is exact,
+                            # never a stale wider union.
+                            saved = self.__dict__.setdefault(
+                                "_hold_persist_saved", {})
+                            saved[identity] = dict(current)
+                            self._drop_covered_hold_pending(
+                                [dict(current)])
+                        now = self._held_map().get(identity)
+                        if state == (self._hold_generation(identity),
+                                     self._hold_version(identity),
+                                     dict(now)
+                                     if now is not None else None) \
+                                and seq == self.__dict__.get(
+                                    "_hold_cleanup_seq", {}).get(
+                                        identity, 0):
+                            break
+                    # Stable: release cleanup debt, then unblock.
+                    # A cleanup request arriving during the unblock
+                    # bumps the sequence and is owned by the next
+                    # pass of this same owner, never dropped.
+                    self.__dict__.get(
+                        "_hold_cleanup_pending", set()).discard(
+                            identity)
+                    current = self._held_map().get(identity)
+                    record = dict(current) if current is not None else {
+                        "key": identity[0], "item_type": identity[1],
+                        "id": identity[2]}
+                    await self._unblock_hold_symbols([record])
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(identity[0]))
+                    if seq == self.__dict__.get(
+                            "_hold_cleanup_seq", {}).get(identity, 0) \
+                            and identity not in self.__dict__.get(
+                                "_hold_cleanup_pending", ()):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:hold_cleanup",
+                                   _exc, level=logging.WARNING)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 300.0)
+        finally:
+            tasks = self.__dict__.get("_hold_cleanup_tasks", {})
+            if tasks.get(identity) is asyncio.current_task():
+                tasks.pop(identity, None)
+
     async def _persist_evidence_holds(self, records) -> bool:
         """Durably save holds before live evaluation resumes.
 
@@ -855,46 +1176,26 @@ class AlertService:
         the retry never gives up. Never raises."""
         if not records:
             return True
-        # Episode generation per identity at write start: a write
-        # that lands after its hold was cleared (or a new episode
-        # began) is stale and must not move queue/gate state for
-        # the episode that replaced it.
-        generations = {self._hold_identity(r): self._hold_generation(
-            self._hold_identity(r)) for r in records or ()}
-
-        def _current(batch):
-            return [r for r in batch or ()
-                    if self._hold_generation(
-                        self._hold_identity(r))
-                    == generations.get(self._hold_identity(r))]
-
-        store = self.__dict__.get("_evidence_hold_store")
+        records = [dict(r) for r in records]
+        generations = self._hold_generations(records)
         wrote = False
+        current = []
         try:
-            if store is not None:
-                await asyncio.wait_for(store(records), timeout=10)
-            else:
-                await asyncio.wait_for(
-                    asyncio.to_thread(self._persist_holds_sync, records),
-                    timeout=10)
-            # The durable write landed: drop queued retries only
-            # where this write (or the saved union) covers the
-            # queued bounds. A wider queued extension stays queued
-            # and the symbol stays blocked until it is saved
-            # (reviewer HOLD 19022); identity alone never clears
-            # the queue.
+            task = self._start_hold_store_write(records)
+            await self._await_hold_store_write(
+                task, records, generations)
             wrote = True
-            current = _current(records)
-            if not current:
-                return True
-            self._note_holds_saved(current)
-            self._drop_covered_hold_pending(current)
-            for scope in {self._scope_of_key(r["key"])
-                          for r in current if r.get("key")}:
-                self._reconcile_hold_persist_blocked(scope)
-            await self._unblock_hold_symbols(current)
-            self._schedule_held_replay(current)
+            current, stale = self._partition_hold_write(
+                records, generations)
+            if stale:
+                # The write committed after its episode ended:
+                # remove/replace the row it left behind.
+                await self._cleanup_stale_hold_writes(stale)
+            if current:
+                await self._apply_hold_write_success(current)
             return True
+        except asyncio.CancelledError:
+            raise
         except Exception as _exc:
             # A failure that lands after a concurrent durable write
             # already covered these bounds -- or after the hold
@@ -905,14 +1206,16 @@ class AlertService:
                 # keep the old recovery (retry re-persists
                 # idempotently, then unblocks) instead of claiming
                 # success with the gate still shut.
-                uncovered = _current(records)
+                uncovered = current
                 saved = self.__dict__.get("_hold_persist_saved", {})
                 for record in uncovered:
                     saved.pop(self._hold_identity(record), None)
                 if not uncovered:
                     return True
             else:
-                uncovered = [r for r in _current(records)
+                landed, _stale = self._partition_hold_write(
+                    records, generations)
+                uncovered = [r for r in landed
                              if not self._hold_covered_by_saved(r)]
                 if not uncovered:
                     return True
@@ -1043,43 +1346,47 @@ class AlertService:
                 batch = list(self.__dict__.get("_hold_persist_pending") or [])
                 if not batch:
                     return
-                generations = {
-                    self._hold_identity(r): self._hold_generation(
-                        self._hold_identity(r)) for r in batch}
-                # Only holds still standing may be (re-)persisted,
-                # in their current merged form: a stale batch must
-                # never resurrect a hold cleared after replay.
+                # Only holds still standing may be (re-)persisted:
+                # a stale batch must never resurrect a hold cleared
+                # after replay. The write is the union of the
+                # standing hold and the queued entry, so queued
+                # debt wider than the standing record is writable
+                # and cannot loop forever writing the narrower form.
                 held = self._held_map()
-                current = [dict(held[self._hold_identity(r)])
-                           for r in batch
-                           if self._hold_identity(r) in held]
-                if not current:
-                    # Every queued hold was cleared: drop only the
-                    # stale batch entries, reconcile the gate, and
-                    # keep owning any debt queued meanwhile.
-                    stale = {self._hold_identity(r) for r in batch}
+                current, gone = [], []
+                for queued in batch:
+                    identity = self._hold_identity(queued)
+                    standing = held.get(identity)
+                    if standing is None:
+                        gone.append(queued)
+                    else:
+                        current.append(merge_hold(
+                            dict(standing), dict(queued)))
+                if gone:
+                    stale = {self._hold_identity(r) for r in gone}
                     self.__dict__["_hold_persist_pending"] = [
                         r for r in
                         self.__dict__.get("_hold_persist_pending") or ()
                         if self._hold_identity(r) not in stale]
                     saved = self.__dict__.get(
                         "_hold_persist_saved", {})
-                    for queued in batch:
+                    for queued in gone:
                         saved.pop(self._hold_identity(queued), None)
-                    await self._unblock_hold_symbols(batch)
-                    self._schedule_held_replay(batch)
+                    await self._unblock_hold_symbols(gone)
+                    self._schedule_held_replay(gone)
+                if not current:
                     if not self.__dict__.get("_hold_persist_pending"):
                         return
                     delay = base_delay
                     continue
                 batch = current
+                generations = self._hold_generations(batch)
                 try:
-                    store = self.__dict__.get("_evidence_hold_store")
-                    if store is not None:
-                        await store(batch)
-                    else:
-                        await asyncio.to_thread(
-                            self._persist_holds_sync, batch)
+                    task = self._start_hold_store_write(batch)
+                    await self._await_hold_store_write(
+                        task, batch, generations)
+                except asyncio.CancelledError:
+                    raise
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:hold_persist_retry",
                                    _exc, level=logging.WARNING)
@@ -1096,22 +1403,19 @@ class AlertService:
                 # Drop queued retries by coverage only: an
                 # extension queued while this write was in flight
                 # is wider than the batch and stays queued for
-                # the next pass (reviewer HOLD 19022).
-                current = [r for r in batch
-                           if self._hold_generation(
-                               self._hold_identity(r))
-                           == generations.get(self._hold_identity(r))]
+                # the next pass (reviewer HOLD 19022). A batch
+                # whose episode ended during the write committed
+                # stale bounds: clean its row up instead of moving
+                # the standing episode's gate (HOLD 19026).
+                current, stale = self._partition_hold_write(
+                    batch, generations)
+                if stale:
+                    await self._cleanup_stale_hold_writes(stale)
                 if current:
-                    self._note_holds_saved(current)
-                    self._drop_covered_hold_pending(current)
-                    for scope in {self._scope_of_key(r["key"])
-                                  for r in current if r.get("key")}:
-                        self._reconcile_hold_persist_blocked(scope)
                     log.warning(
                         "AlertService: evidence-gap holds persisted "
                         "on retry.")
-                    await self._unblock_hold_symbols(current)
-                    self._schedule_held_replay(current)
+                    await self._apply_hold_write_success(current)
                 if not self.__dict__.get("_hold_persist_pending"):
                     return
                 delay = base_delay
@@ -1611,11 +1915,40 @@ class AlertService:
         while not getattr(self, "_stopping", False):
             # Never clear a hold whose durable write has not landed
             # (blocker 3): a crash between clear and write would
-            # lose the hold entirely.
-            while self._scope_of_key(key) in self.__dict__.get(
-                    "_hold_persist_blocked_symbols", ()) \
-                    and not getattr(self, "_stopping", False):
+            # lose the hold entirely. The block alone is not the
+            # signal -- it is only set when a write fails, so a
+            # replay pass starting while the write is still in
+            # flight (CI 19027: router-start schedule reading a
+            # just-declared hold) cleared the hold before the
+            # failure landed. Wait on the write itself, queued
+            # debt, and stale-write cleanup alike; reconcile each
+            # pass so an orphaned block with no debt cannot stall
+            # replay forever, and re-own queued debt if the retry
+            # task is gone.
+            scope = self._scope_of_key(key)
+            while not getattr(self, "_stopping", False):
+                debt = self._reconcile_hold_persist_blocked(scope)
+                if debt and self._hold_persist_debt(scope):
+                    retry = self.__dict__.get(
+                        "_evidence_hold_retry_task")
+                    if retry is None or retry.done():
+                        self._schedule_hold_persist_retry([])
+                if debt and self._hold_cleanup_debt(scope):
+                    owners = self.__dict__.get(
+                        "_hold_cleanup_tasks", {})
+                    for identity in list(self.__dict__.get(
+                            "_hold_cleanup_pending") or ()):
+                        if self._scope_of_key(identity[0]) != scope:
+                            continue
+                        owner = owners.get(identity)
+                        if owner is None or owner.done():
+                            self._request_hold_cleanup(identity)
+                if not debt \
+                        and not self._hold_write_inflight_for_key(key):
+                    break
                 await asyncio.sleep(0.05)
+            if getattr(self, "_stopping", False):
+                return
             try:
                 # Wait for the trigger index: absence before the first
                 # build proves nothing.
@@ -1639,6 +1972,12 @@ class AlertService:
                 if ended:
                     await self._clear_holds(ended)
                 if not active:
+                    if any(k == key for k, _t, _i
+                           in self._held_map()):
+                        # An ended hold extended (or a successor
+                        # began) during its clear and still stands:
+                        # this task remains its replay owner.
+                        continue
                     self._maybe_lift_symbol_gate(
                         self._scope_of_key(key))
                     return
@@ -1769,68 +2108,73 @@ class AlertService:
 
         A hold extended by a newer gap since the replay snapshot is
         NOT cleared (blocker 1): its union period is not yet proven.
-        Returns how many were actually cleared."""
+        The extension check runs again after the durable remove
+        lands (reviewer HOLD 19026): an extension merging into the
+        same episode while the remove was in flight must not be
+        deleted with the narrower snapshot -- it stands, is
+        re-persisted before this returns (the remove may have
+        deleted its row), and only a clear of the union removes
+        it. A successor episode begun during the remove is
+        likewise never touched. Returns how many were actually
+        cleared."""
         held = self._held_map()
         clearable = []
+        snapshots = {}
+        generations = {}
         for record in records:
             identity = (record["key"], record["item_type"],
                         record["id"])
             current = held.get(identity)
-            if current is None:
+            if current is None or identity in snapshots:
                 continue
-            extended = (
-                (type(current.get("observed_head_agg_id")) is int
-                 and type(record.get("observed_head_agg_id")) is int
-                 and current["observed_head_agg_id"]
-                 > record["observed_head_agg_id"])
-                or (type(current.get("window_end_ms")) is int
-                    and type(record.get("window_end_ms")) is int
-                    and current["window_end_ms"]
-                    > record["window_end_ms"])
-                or (type(current.get("watermark_agg_id")) is int
-                    and type(record.get("watermark_agg_id")) is int
-                    and current["watermark_agg_id"]
-                    < record["watermark_agg_id"])
-                or (type(current.get("window_start_ms")) is int
-                    and type(record.get("window_start_ms")) is int
-                    and current["window_start_ms"]
-                    < record["window_start_ms"]))
-            if not extended:
+            if not self._hold_extends_beyond(record, current):
                 clearable.append(identity)
+                snapshots[identity] = dict(current)
+                generations[identity] = self._hold_generation(identity)
         if not clearable:
             return 0
-
-        def _remove():
-            from capitalguard.infrastructure.observability.feed_evidence import (
-                remove_holds)
-            with session_scope() as session:
-                remove_holds(session, clearable)
-        snapshots = [dict(held[identity]) for identity in clearable]
-        await asyncio.to_thread(_remove)
+        await self._remove_holds_durable(clearable)
+        cleared, standing = [], []
         for identity in clearable:
-            held.pop(identity, None)
+            current = held.get(identity)
+            if current is None:
+                cleared.append(identity)
+            elif self._hold_generation(identity) \
+                    == generations[identity] \
+                    and not self._hold_extends_beyond(
+                        snapshots[identity], current):
+                held.pop(identity, None)
+                cleared.append(identity)
+            else:
+                standing.append(dict(current))
         # Drop queued retries by coverage only (reviewer HOLD
         # 19022): a queued entry wider than the cleared snapshot
         # is an unproven extension -- it stays queued, the hold
         # stands again in its wider form, and the scope stays
         # blocked until that write lands and replay proves it.
-        remaining = self._drop_covered_hold_pending(snapshots)
-        cleared = set(clearable)
+        # Queued debt for a standing extension is left for its
+        # re-persist below to cover or keep blocked.
+        remaining = self._drop_covered_hold_pending(
+            [snapshots[identity] for identity in cleared])
+        cleared_set = set(cleared)
         reheld = [queued for queued in remaining
-                  if self._hold_identity(queued) in cleared]
+                  if self._hold_identity(queued) in cleared_set]
+        reheld_ids = {self._hold_identity(r) for r in reheld}
         saved = self.__dict__.get("_hold_persist_saved", {})
-        generations = self.__dict__.setdefault(
+        episode_generations = self.__dict__.setdefault(
             "_hold_episode_generation", {})
         fully_cleared = 0
-        for identity in clearable:
-            if any(self._hold_identity(r) == identity
-                   for r in reheld):
+        for identity in cleared:
+            if identity in reheld_ids:
                 continue
             fully_cleared += 1
             saved.pop(identity, None)
             # End the episode: a write still in flight from it
-            # lands stale and cannot re-block/re-queue the gate.
-            generations[identity] = generations.get(identity, 0) + 1
+            # lands stale and is cleaned up, never re-blocking or
+            # re-queueing the gate for a successor.
+            episode_generations[identity] = \
+                episode_generations.get(identity, 0) + 1
+            self._bump_hold_version(identity)
         if reheld:
             from capitalguard.infrastructure.observability.feed_evidence import (
                 merge_hold)
@@ -1839,18 +2183,29 @@ class AlertService:
                 prior = held.get(identity)
                 held[identity] = merge_hold(prior, dict(queued)) \
                     if prior is not None else dict(queued)
+                self._bump_hold_version(identity)
             self._schedule_hold_persist_retry(reheld)
             self._schedule_held_replay(reheld)
+        if standing:
+            # The remove may have deleted the standing hold's
+            # durable row (its own write landed before the remove
+            # committed): cover from before the remove no longer
+            # proves durability, so re-persist synchronously --
+            # failure blocks and queues by the usual path, success
+            # schedules replay of the union.
+            for record in standing:
+                saved.pop(self._hold_identity(record), None)
+            await self._persist_evidence_holds(standing)
         # Lift each cleared scope's live gate in the same
         # synchronous step that empties its holds: gate state must
         # never depend on the replay task being rescheduled after
         # the clear (dirty-flag pass, task starvation under load)
         # while the hold is already gone. _maybe_lift_symbol_gate
-        # reconciles blocked scope against queued debt first, so
-        # an orphaned blocked scope cannot refuse the lift, and
-        # still refuses while uncovered debt, a legacy migration,
-        # a saturation drop, or another hold stands -- no early
-        # opening before the durable write.
+        # reconciles blocked scope against queued/cleanup debt
+        # first, so an orphaned blocked scope cannot refuse the
+        # lift, and still refuses while uncovered debt, a legacy
+        # migration, a saturation drop, or another hold stands --
+        # no early opening before the durable write.
         for scope in {self._scope_of_key(identity[0])
                       for identity in clearable}:
             self._maybe_lift_symbol_gate(scope)
