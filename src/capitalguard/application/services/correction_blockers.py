@@ -69,8 +69,11 @@ def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Dec
             if not hit:
                 continue
             rest = line.replace(",", "")[hit.end():]
-            m = (re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]", rest)
-                 or re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])", rest))
+            # The @N form is this system's share syntax and wins over any
+            # other percent on the row (a gain percent beside it is not
+            # the share); a bare N% counts only when no @ share is written.
+            m = (re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])", rest)
+                 or re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]", rest))
             if m:
                 share = Decimal(m.group(1))
                 break

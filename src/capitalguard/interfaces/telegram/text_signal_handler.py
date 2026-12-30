@@ -385,7 +385,12 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("حصة دخول غير مذكورة: اذكر حصة كل مستوى من «تعديل القيم» "
                             "(مثل 100@40 95@35 90@25، والمجموع لا يتجاوز 100% والباقي معلن غير ممول). "
                             "غير المذكورة ليست صفراً ولن تُستبدل.")
-        else:
+        elif not (preview.get("entry_unread") or preview.get("unread_numbers")
+                  or preview.get("stop_condition_unread")):
+            # The evidence label names only a truly unavailable source.
+            # When a named unread blocker below already says why the plan
+            # cannot be approved, the generic label would misstate the
+            # cause (free text showed it, the structured template did not).
             blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
         if preview.get("entry_unread"):
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")

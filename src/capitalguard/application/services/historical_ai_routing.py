@@ -323,6 +323,10 @@ NO_LOCAL = _NoLocalReading()
 
 _CARRY_KEYS = ("exit_price", "reported_pnl_pct")   # facts of a closing post, not a reading of a recommendation
 _PCT_IN_TEXT = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%")
+# The @N share syntax on a target row ("TP1: 49400 @50.0") is a printed
+# share exactly like "50%"; entry-leg @weights never count here.
+_AT_SHARE_IN_TARGET_ROW = re.compile(
+    r"(?im)^[^\n]*(?:\bTP\s*\d|\btarget\b|هدف)[^\n]*?@\s*([0-9]+(?:\.[0-9]+)?)(?!\s*%)\s*$")
 
 
 def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> dict[str, Any]:
@@ -394,6 +398,7 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
             t["pct_observed"] = False
         return {**hydrated, "targets": targets}
     printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
+    printed.update(float(m.group(1)) for m in _AT_SHARE_IN_TARGET_ROW.finditer(str(text or "")))
     stated = False
     if abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)

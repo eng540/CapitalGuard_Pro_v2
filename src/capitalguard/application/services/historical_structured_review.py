@@ -74,9 +74,11 @@ _TARGET_INDEX = re.compile(r"^" + _TARGET_PREFIX + r"(?=[ \t:.–\-/]|$)", re.IG
 _TARGET_ROW = re.compile(
     rf"^{_TARGET_PREFIX}(?:[ \t]+TP\1(?![0-9]))?(?:[ \t]*[:.–\-][ \t]*|[ \t]+)(?:~~|\*\*|`)?\$?({_PRICE})(?:~~|\*\*|`)?"
     # Share evidence forms only (flag/block, never copied in): "(gain%) 📦30%",
-    # "(gain%) 30%", "📦30%", "(30%)", bare "30%".
+    # "(gain%) 30%", "📦30%", "(30%)", bare "30%", and the @N share syntax
+    # ("TP1: 49400 @50.0", % optional) this system itself prints.
     rf"(?:[ \t]*(?:/|\||·|[-–])?[ \t]*(?:\((?:{_NUMBER})[ \t]*%\)[ \t]*(?:📦[ \t]*)?({_NUMBER})[ \t]*%"
-    rf"|📦[ \t]*({_NUMBER})[ \t]*%|\(({_NUMBER})[ \t]*%\)|(?:الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%))?"
+    rf"|📦[ \t]*({_NUMBER})[ \t]*%|\(({_NUMBER})[ \t]*%\)|(?:الحصة[ \t]*:[ \t]*)?({_NUMBER})[ \t]*%"
+    rf"|(?:\((?:{_NUMBER})[ \t]*%\)[ \t]*)?@[ \t]*({_NUMBER})[ \t]*%?))?"
     rf"(?:[ \t]+(?:each|per[ \t]+target|لكل[ \t]+هدف))?[ \t]*$",
     re.IGNORECASE,
 )

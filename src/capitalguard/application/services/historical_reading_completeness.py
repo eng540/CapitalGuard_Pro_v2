@@ -35,11 +35,37 @@ def _carried(record: dict) -> set[Decimal]:
         v = _d(t.get("price") if isinstance(t, dict) else t)
         if v is not None:
             out.add(v)
-    for t in record.get("entry_levels") or record.get("entries") or []:
+    for t in record.get("entry_levels") or record.get("entries") or record.get("entry_terms") or []:
         v = _d(t.get("price") if isinstance(t, dict) else t)
         if v is not None:
             out.add(v)
     return out
+
+
+_AVERAGE_LINE = re.compile(r"average|avg|متوسط", re.IGNORECASE)
+
+
+def _derived_average(record: dict) -> Decimal | None:
+    """The weighted average of the carried entry legs (simple mean when no
+    weights are stated), or None with fewer than two legs. A labelled
+    average line stating exactly this value is derived from legs the
+    reading already carries, never an unread level."""
+    legs = record.get("entry_levels") or record.get("entries") or record.get("entry_terms") or []
+    prices, weights = [], []
+    for leg in legs:
+        if not isinstance(leg, dict):
+            return None
+        price = _d(leg.get("price"))
+        if price is None:
+            return None
+        prices.append(price)
+        weight = leg.get("weight_pct", leg.get("weight", leg.get("pct")))
+        weights.append(_d(weight) if weight not in (None, "") else None)
+    if len(prices) < 2:
+        return None
+    if all(w is not None and w > 0 for w in weights):
+        return sum(p * w for p, w in zip(prices, weights)) / sum(weights)
+    return sum(prices) / len(prices)
 
 
 def _median(values: set[Decimal]) -> Decimal | None:
@@ -120,6 +146,10 @@ def unread_numbers(text: str, record: dict | None) -> list[str]:
         _line = t[_ls:(len(t) if _le < 0 else _le)]
         if _QUOTE_LINE.match(_line) and not _LEVEL_WORD.search(_line):
             continue  # the live quote of a status post ("Price: 0.09424 (+13.5%)"): a price, never a trade level
+        if _AVERAGE_LINE.search(_line):
+            derived = _derived_average(record)
+            if derived is not None and _d(raw) == derived:
+                continue  # labelled average of the carried legs: derived, not an unread level
         whole = "." not in raw
         if whole and (mid < 10 or t[m.end():m.end() + 1] in {")", "."}):
             continue
