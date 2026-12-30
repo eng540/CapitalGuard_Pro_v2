@@ -308,6 +308,12 @@ class BinanceWSClient:
         # queue yet, so it is unevaluated by construction), counted
         # because emits for one symbol may overlap.
         self._emit_inflight: Dict[str, Dict[int, int]] = {}
+        # Minimal durable seed per symbol (first emitted agg id - 1),
+        # set at the first emission of an episode (HOLD 19073): a
+        # tick accepted into the consumer queue but not yet routed
+        # or evaluated still leaves a recovery point a crash can
+        # replay from. Never advances; cleared on unsubscribe.
+        self._seed_watermarks: Dict[str, int] = {}
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -415,7 +421,8 @@ class BinanceWSClient:
         if name == "_removed_symbols":
             value: Any = set()
         elif name in ("_sync_gen", "_backfill_task_by_symbol",
-                      "_restored_watermarks", "_emit_inflight"):
+                      "_restored_watermarks", "_emit_inflight",
+                      "_seed_watermarks"):
             value = {}
         else:
             raise AttributeError(name)
@@ -606,6 +613,9 @@ class BinanceWSClient:
             "emit_inflight": {
                 k: int(min(v)) for k, v in sorted(
                     getattr(self, "_emit_inflight", {}).items()) if v},
+            "seed_watermarks": {
+                k: int(v) for k, v in sorted(
+                    getattr(self, "_seed_watermarks", {}).items())},
             "observed_heads": {k: int(v) for k, v in sorted(self._observed_head.items())},
             "backfill_running": sorted(self._backfill_running),
             "backfill_failures": dict(sorted(self._backfill_failures.items())),
@@ -660,6 +670,7 @@ class BinanceWSClient:
                 continue
             self._last_agg_id[key] = watermark
             self._restored_watermarks[key] = watermark
+            self._seed_watermarks.pop(key, None)
             self._observed_head.setdefault(key, watermark)
             if key in {str(s).upper() for s in (degraded or ())}:
                 self._degraded.add(key)
@@ -1033,6 +1044,7 @@ class BinanceWSClient:
         self._removed_symbols.add(key)
         self._last_agg_id.pop(key, None)
         self._restored_watermarks.pop(key, None)
+        self._seed_watermarks.pop(key, None)
         self._observed_head.pop(key, None)
         self._degraded.discard(key)
         self._resync_buffers.pop(key, None)
@@ -2065,6 +2077,13 @@ class BinanceWSClient:
                 and window > 0 else agg_id
             starts = self._emit_inflight.setdefault(symbol, {})
             starts[start] = starts.get(start, 0) + 1
+            # Minimal seed from the first emission (HOLD 19073),
+            # before the handler accepts the payload: even if the
+            # process dies with it queued and unrouted, the saved
+            # mark claims first-id - 1 and replay covers it.
+            if symbol not in self._seed_watermarks \
+                    and symbol not in self._restored_watermarks:
+                self._seed_watermarks[symbol] = start - 1
         try:
             if self.handler:
                 await self.handler(payload)

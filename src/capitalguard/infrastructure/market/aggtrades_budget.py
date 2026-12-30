@@ -59,8 +59,14 @@ queueing past it.
 from __future__ import annotations
 
 import asyncio
+import logging
 import threading
 import time
+
+from capitalguard.infrastructure.observability.swallow import (
+    log_swallowed as _log_swallowed)
+
+log = logging.getLogger(__name__)
 
 # Declared budget arithmetic (Binance docs, re-verified 2026-12-29).
 FUTURES_AGGTRADES_WEIGHT = 20
@@ -106,8 +112,10 @@ class _Reservation:
         if self.wake_async is not None and self.loop is not None:
             try:
                 self.loop.call_soon_threadsafe(self.wake_async.set)
-            except RuntimeError:
-                pass  # waiter's loop closed; its deadline still governs
+            except RuntimeError as _exc:
+                # Waiter's loop closed; its deadline still governs.
+                _log_swallowed(log, "aggtrades_budget:wake_closed_loop",
+                               _exc, level=logging.DEBUG)
 
 
 class AggTradesBudget:
@@ -249,14 +257,20 @@ class AggTradesBudget:
                     reservation.wake_async.clear()
                 if remaining <= 0:
                     break
+                # asyncio.wait, not wait_for: deadline expiry is the
+                # normal path, not an exception to swallow (CI
+                # 19074 silent-handler guard). Cancellation still
+                # propagates to the refund below.
+                wait_task = asyncio.ensure_future(
+                    reservation.wake_async.wait())
                 try:
-                    if remaining == float("inf"):
-                        await reservation.wake_async.wait()
-                    else:
-                        await asyncio.wait_for(
-                            reservation.wake_async.wait(), remaining)
-                except TimeoutError:
-                    pass
+                    await asyncio.wait(
+                        {wait_task},
+                        timeout=None if remaining == float("inf")
+                        else remaining)
+                finally:
+                    if not wait_task.done():
+                        wait_task.cancel()
         except asyncio.CancelledError:
             self._refund(reservation, reserved=reserved)
             raise

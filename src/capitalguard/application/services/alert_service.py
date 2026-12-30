@@ -1063,6 +1063,18 @@ class AlertService:
         queued retries only where covered (reviewer HOLD 19022),
         then unblock and schedule ordered replay."""
         self._note_holds_saved(current)
+        # A landed gap hold is the durable disposition the frontier
+        # was waiting for (HOLD 19073): settle its connected bounds
+        # now, including when this write is the retry of a failed
+        # first attempt whose control the workers already consumed.
+        for record in current or ():
+            if record.get("reason") in ("EVIDENCE_MISSING",
+                                        "LEGACY_EVIDENCE_GAP") \
+                    and record.get("key"):
+                self._note_gap_declared(
+                    record["key"],
+                    record.get("observed_head_agg_id"),
+                    record.get("watermark_agg_id"), persisted=True)
         self._drop_covered_hold_pending(current)
         for scope in {self._scope_of_key(r["key"])
                       for r in current if r.get("key")}:
@@ -2643,6 +2655,7 @@ class AlertService:
                 if isinstance(transport, dict) and transport:
                     market = client.get("market") or "Futures"
                     restored = client.get("restored_watermarks") or {}
+                    seeds = client.get("seed_watermarks") or {}
                     inflight = client.get("emit_inflight") or {}
                     capped = {}
                     for sym, mark in transport.items():
@@ -2651,6 +2664,13 @@ class AlertService:
                         cap = self._evaluated_frontier(f"{sym}:{market}")
                         if cap is None and type(restored.get(sym)) is int:
                             cap = restored[sym]
+                        if cap is None and type(seeds.get(sym)) is int:
+                            # First tick accepted but not yet routed
+                            # (HOLD 19073): the minimal seed (first
+                            # id - 1) is the durable recovery point;
+                            # omitting the symbol would leave a crash
+                            # with nothing to replay from.
+                            cap = seeds[sym]
                         flying = inflight.get(sym)
                         if type(flying) is int:
                             cap = flying - 1 if cap is None else min(
@@ -3031,6 +3051,7 @@ class AlertService:
                             await self._dispatch_to_symbol(target, payload)
                     elif ctrl in ("resync_done", "unsubscribed",
                                   "resync_gap_unrecovered") and sym:
+                        gap_holds_persisted = False
                         if ctrl == "resync_gap_unrecovered":
                             # The stream declared this gap unrecovered
                             # after its total cap: degradation clears in
@@ -3104,12 +3125,21 @@ class AlertService:
                                                 "symbol": k.partition(":")[0],
                                                 "market": k.partition(":")[2] or "Futures",
                                                 "reason": "EVIDENCE_MISSING",
+                                                "watermark_agg_id": payload.get("watermark_agg_id"),
+                                                "observed_head_agg_id": payload.get("observed_head_agg_id"),
+                                                "declared_at_ms": int(time.time() * 1000),
                                             })
                             new_holds = self._hold_evidence_gap(records)
                             log.error(
                                 "AlertService: %s evidence gap declared; %d trigger(s) held from live evaluation (no invented result).",
                                 sym, len(self._held_map()))
-                            await self._persist_evidence_holds(new_holds)
+                            # The frontier may pass this gap only
+                            # over a durable hold (HOLD 19073): carry
+                            # the write result into the control the
+                            # workers consume; a failed write keeps
+                            # the saved mark behind the gap.
+                            gap_holds_persisted = await \
+                                self._persist_evidence_holds(new_holds)
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -3119,13 +3149,16 @@ class AlertService:
                             completion = set(keys)
                             self._pending_resync_completion[sym] = completion
                             for k in keys:
-                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion})
+                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion, "_gap_holds_persisted": gap_holds_persisted})
                         else:
                             self._clear_symbol_resync_state(sym)
                             _key = sym if ":" in sym else f"{sym}:Futures"
                             if ctrl == "resync_gap_unrecovered":
                                 self._note_gap_declared(
-                                    _key, payload.get("observed_head_agg_id"))
+                                    _key,
+                                    payload.get("observed_head_agg_id"),
+                                    payload.get("watermark_agg_id"),
+                                    persisted=gap_holds_persisted)
                             elif ctrl == "unsubscribed":
                                 self._reset_evaluated(_key)
                     self.price_queue.task_done()
@@ -3336,6 +3369,29 @@ class AlertService:
             _log_swallowed(log, "alert_service:evaluated_routed", _exc,
                            level=logging.WARNING)
 
+    @staticmethod
+    def _merge_evaluated_interval(entry, start: int, end: int) -> None:
+        """Merge a settled interval into [frontier, pending]; the
+        frontier advances only contiguously, so a later completion
+        can never jump an unevaluated gap. Caller holds the lock."""
+        frontier, pending = entry
+        if end <= frontier:
+            return
+        start = max(start, frontier + 1)
+        for s0, e0 in list(pending.items()):
+            if s0 <= end + 1 and start <= e0 + 1:
+                start = min(start, s0)
+                end = max(end, e0)
+                del pending[s0]
+        pending[start] = end
+        while True:
+            nxt = [s0 for s0 in pending if s0 <= frontier + 1]
+            if not nxt:
+                break
+            s0 = min(nxt)
+            frontier = max(frontier, pending.pop(s0))
+        entry[0] = frontier
+
     def _note_evaluated_interval(self, key: str, start: Any,
                                  end: Any) -> None:
         """Record a completed disposition interval; the frontier
@@ -3350,23 +3406,7 @@ class AlertService:
                 entry = state.get(key)
                 if entry is None:
                     entry = state[key] = [start - 1, {}]
-                frontier, pending = entry
-                if end <= frontier:
-                    return
-                start = max(start, frontier + 1)
-                for s0, e0 in list(pending.items()):
-                    if s0 <= end + 1 and start <= e0 + 1:
-                        start = min(start, s0)
-                        end = max(end, e0)
-                        del pending[s0]
-                pending[start] = end
-                while True:
-                    nxt = [s0 for s0 in pending if s0 <= frontier + 1]
-                    if not nxt:
-                        break
-                    s0 = min(nxt)
-                    frontier = max(frontier, pending.pop(s0))
-                entry[0] = frontier
+                self._merge_evaluated_interval(entry, start, end)
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_interval", _exc,
                            level=logging.WARNING)
@@ -3381,29 +3421,32 @@ class AlertService:
             return  # old held ids never create the live frontier
         self._note_evaluated_interval(key, interval[0], interval[1])
 
-    def _note_gap_declared(self, key: str, head: Any) -> None:
-        """A declared unrecovered gap is a final disposition (triggers
-        held durably before the control): the frontier may pass the
-        declared head, and pending intervals inside it are settled."""
-        if type(head) is not int:
+    def _note_gap_declared(self, key: str, head: Any,
+                           watermark: Any = None,
+                           persisted: bool = False) -> None:
+        """A declared unrecovered gap is a final disposition only
+        over a durable, connected hold (HOLD 19073): the hold write
+        must have landed (``persisted``) and the declared bounds
+        must connect to the previous mark -- the settled interval
+        is (watermark, head], merged like any evaluated interval,
+        so an unevaluated interval before the watermark keeps the
+        frontier behind until it is evaluated, and a failed hold
+        write leaves the frontier (and the saved mark) behind the
+        gap entirely. Unbounded declarations settle nothing."""
+        if not persisted or type(head) is not int \
+                or type(watermark) is not int or watermark > head:
             return
         try:
             with self._evaluated_lock_get():
                 state = self.__dict__.setdefault("_evaluated_state", {})
                 entry = state.get(key)
                 if entry is None:
-                    state[key] = [head, {}]
-                    return
-                entry[0] = max(entry[0], head)
-                entry[1] = {s0: e0 for s0, e0 in entry[1].items()
-                            if e0 > entry[0]}
-                while True:
-                    nxt = [s0 for s0 in entry[1]
-                           if s0 <= entry[0] + 1]
-                    if not nxt:
-                        break
-                    s0 = min(nxt)
-                    entry[0] = max(entry[0], entry[1].pop(s0))
+                    # No routed tick this process: the declaration's
+                    # watermark is the previous durable mark.
+                    entry = state[key] = [watermark, {}]
+                if head > watermark:
+                    self._merge_evaluated_interval(
+                        entry, watermark + 1, head)
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_gap", _exc,
                            level=logging.WARNING)
@@ -4326,16 +4369,25 @@ class AlertService:
                     from_legs and not payload.get("_window_last_leg")) \
                     else queue.task_done
                 _done_payload, _done_replaying = payload, replaying
+                # A swallowed evaluation/hold-persist failure during
+                # this payload flips this off (HOLD 19073): the tick
+                # was not evaluated, so its interval must not complete
+                # however clean the rest of the disposition was.
+                _interval_complete = [True]
 
                 def done(complete: bool = True):
-                    if complete:
+                    if complete and _interval_complete[0]:
                         if isinstance(_done_payload, dict) and \
                                 _done_payload.get("control"):
                             _ctrl = str(_done_payload.get("control"))
                             if _ctrl == "resync_gap_unrecovered":
                                 self._note_gap_declared(
                                     key, _done_payload.get(
-                                        "observed_head_agg_id"))
+                                        "observed_head_agg_id"),
+                                    _done_payload.get(
+                                        "watermark_agg_id"),
+                                    persisted=bool(_done_payload.get(
+                                        "_gap_holds_persisted")))
                             elif _ctrl == "unsubscribed":
                                 self._reset_evaluated(key)
                         else:
@@ -4348,6 +4400,11 @@ class AlertService:
                             if _first is not None and _through is not None:
                                 self._note_evaluated_interval(
                                     key, _first, _through)
+                    elif _done_replaying:
+                        # Incomplete disposition: the pause range was
+                        # not proven evaluated; never let a later
+                        # payload claim it.
+                        pause_range[0] = None
                     if _queue_done is not None:
                         _queue_done()
 
@@ -4611,8 +4668,13 @@ class AlertService:
                                     t["stop_loss"] = eff
                             substituted.append(t)
                         triggers_for_key = substituted
-                    if _window_new_holds:
-                        await self._persist_evidence_holds(_window_new_holds)
+                    if _window_new_holds and not await \
+                            self._persist_evidence_holds(
+                                _window_new_holds):
+                        # Hold not durable yet (HOLD 19073 family):
+                        # completing this interval could save a mark
+                        # past a hold a restart would never see.
+                        _interval_complete[0] = False
                 else:
                     triggers_for_key = current
 
@@ -4691,6 +4753,12 @@ class AlertService:
                     except Exception as _e:
                         if handoff:
                             raise
+                        # Swallowed for liveness, never for proof
+                        # (HOLD 19073): this tick is unevaluated for
+                        # this trigger, so its interval must not
+                        # complete and the saved watermark must stay
+                        # below it until replay covers it.
+                        _interval_complete[0] = False
                         log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 all_actions = strategy_actions + core_actions
@@ -4698,7 +4766,8 @@ class AlertService:
                 if not all_actions:
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
-                    self._note_held_replay_complete(payload)
+                    if _interval_complete[0]:
+                        self._note_held_replay_complete(payload)
                     done()
                     continue
 
@@ -4724,7 +4793,8 @@ class AlertService:
                         fence = None
                 finally:
                     self._mark_tick_finished(key)
-                    self._note_held_replay_complete(payload)
+                    if _interval_complete[0]:
+                        self._note_held_replay_complete(payload)
 
                 done()
 

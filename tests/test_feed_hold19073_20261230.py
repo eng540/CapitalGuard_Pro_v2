@@ -186,8 +186,7 @@ async def test_gap_declared_persist_failure_keeps_frontier(monkeypatch):
             lambda: svc._persist_evidence_holds.await_count == 1)
         await asyncio.sleep(0.1)  # worker consumes the control
         await svc._dispatch_to_symbol(KEY, _live(21))
-        assert await _wait_until(lambda: len(svc.core_eval_calls) == 2)
-        await asyncio.sleep(0.05)
+        await asyncio.sleep(0.1)  # held trigger: no live evaluation
         # The hold write failed: neither the declared head (20) nor
         # the clean live tick (21) may be claimed durable.
         assert _saved(svc) == 10, _saved(svc)
