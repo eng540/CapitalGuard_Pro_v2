@@ -231,3 +231,124 @@ async def test_repeated_eval_failure_mid_catchup_recovers():
     # clears: the stuck wait must still end in a re-fetch from
     # the failed interval, never sleep forever.
     await _run_catchup_with_transient_eval_failure(fail_attempts=2)
+
+
+# ── HOLD 19143: a stall retry must not re-send over a parked copy.
+#    The previous attempt's windows sit parked in the router /
+#    symbol queue / dispatch-pending while a slow worker is behind;
+#    re-fetching the same span on every 30s stall cycle stacked up
+#    to 60,000 duplicate ids per cycle -- the memory pressure that
+#    restarted the live process. Recovery payloads therefore carry
+#    an attempt generation, and a newer generation drops the parked
+#    copy it re-fetches, so parked ids stay under the bound however
+#    often evaluation fails. ─────────────────────────────────────
+
+async def test_recovery_attempts_carry_increasing_generation():
+    emitted = []
+
+    async def handler(payload):
+        emitted.append(payload)
+
+    async def rest_get(symbol, from_id, limit):
+        return _rows(from_id, limit)
+
+    client = BinanceWSClient(rest_get=rest_get)
+    client.handler = handler
+    client._acquire_rest_budget = AsyncMock(return_value=None)
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 0
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    client._last_agg_id["BTCUSDT"] = 0
+    client._observed_head["BTCUSDT"] = 2000
+    client._resync_buffers["BTCUSDT"] = []
+    client._degraded.add("BTCUSDT")
+    await client._backfill_symbol("BTCUSDT")
+    # Retry of the same span (frontier rewound after a failure).
+    client._last_agg_id["BTCUSDT"] = 0
+    client._resync_buffers["BTCUSDT"] = []
+    client._degraded.add("BTCUSDT")
+    await client._backfill_symbol("BTCUSDT")
+
+    starts = [p for p in emitted if p.get("control") == "resync_start"]
+    windows = [p for p in emitted if p.get("replay")]
+    assert [p.get("replay_gen") for p in starts] == [1, 2]
+    assert [p.get("replay_from") for p in starts] == [1, 1]
+    assert {p.get("replay_gen") for p in windows} == {1, 2}
+
+
+async def test_slow_worker_repeated_failure_parked_stays_under_bound():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        async def close_recommendation_async(self, **kw):
+            return None
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    svc._evaluate_core_triggers = AsyncMock(return_value=[])
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [{
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": "ACTIVE", "side": "LONG", "entry": Decimal("100"),
+        "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("105"), "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "processed_events": {"ACTIVATED"},
+        "profit_stop_mode": "NONE", "profit_stop_active": False}]}
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(
+            request_resync=MagicMock(return_value="launched")),
+        replay_snapshot={})
+
+    def window(gen, end):
+        return {"symbol": "BTCUSDT", "market": "Futures", "low": 99,
+                "high": 99, "close": 99, "agg_id": end, "window": 1000,
+                "replay": True, "replay_gen": gen}
+
+    # Slow worker: its queue is full and never drains in this test,
+    # so every routed window parks in dispatch-pending.
+    queue = asyncio.Queue(maxsize=1)
+    queue.put_nowait(window(1, 1000))
+    svc._symbol_queues[key] = queue
+
+    def parked():
+        items = list(queue._queue)
+        items += list(svc.__dict__.get("_dispatch_pending", {})
+                      .get(key, ()))
+        replay = [p for p in items
+                  if isinstance(p, dict) and p.get("replay")]
+        return replay, sum(p.get("window", 1) for p in replay)
+
+    router = asyncio.ensure_future(svc._route_ticks())
+    try:
+        for gen in (1, 2, 3):
+            await svc.price_queue.put({
+                "control": "resync_start", "symbol": "BTCUSDT",
+                "market": "Futures", "replay_gen": gen,
+                "replay_from": 1})
+            for end in range(2000 if gen == 1 else 1000,
+                             60_001, 1000):
+                await svc.price_queue.put(window(gen, end))
+            assert await _wait_for(
+                lambda: any(p.get("replay_gen") == gen
+                            and p.get("agg_id") == 60_000
+                            for p in parked()[0]), timeout=10)
+            replay, parked_ids = parked()
+            # One generation's span (60,000) plus at most the
+            # in-flight window -- never a duplicate span per retry.
+            assert parked_ids <= 61_000, (gen, parked_ids)
+            assert {p.get("replay_gen") for p in replay} == {gen}
+    finally:
+        router.cancel()
+        workers = list(svc._symbol_workers.values())
+        for worker in workers:
+            worker.cancel()
+        await asyncio.gather(router, *workers,
+                             return_exceptions=True)
