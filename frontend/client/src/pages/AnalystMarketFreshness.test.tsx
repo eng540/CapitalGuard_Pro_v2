@@ -803,3 +803,75 @@ it("leaves an explicit stop and target price unchanged, and preserves a valid re
   expect(target.value).toBe("115");
   expect(stop.value).toBe("90");
 });
+
+function openZone(side: "LONG" | "SHORT") {
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
+  if (side === "SHORT") fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
+  fireEvent.click(screen.getByRole("radio", {name:"منطقة دخول"}));
+  fireEvent.change(screen.getByPlaceholderText("مثال 77K أو ٧٧٠٠٠"), {target:{value: side === "LONG" ? "48500" : "48000"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"الحد الثاني لمنطقة الدخول"}), {target:{value: side === "LONG" ? "48000" : "48500"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value: side === "LONG" ? "49500" : "47000"}});
+}
+
+it("zone LONG stop percent is computed from the far (lower) edge and preview works", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("47520");
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("zone SHORT stop percent is computed from the far (upper) edge and preview works", () => {
+  openZone("SHORT");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("48985");
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("zone preview works with the reported valid typed stop 47000", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"47000"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("a typed stop inside the zone is refused with a named reason, never a silent disabled preview", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"48200"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(true);
+  expect(document.body.textContent).toContain("داخل منطقة الدخول");
+});
+
+it("zone preview works when the target is entered by percent", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"47000"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:""}});
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الهدف 1"}), {target:{value:"2"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("editing the far zone edge rebases the stop percent price", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("47520");
+  fireEvent.change(screen.getByRole("textbox", {name:"الحد الثاني لمنطقة الدخول"}), {target:{value:"47000"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("46530");
+});
+
+it("leaving LIMIT zone for MARKET or STOP_MARKET drops the far-edge stop label", () => {
+  openZone("LONG");
+  // LIMIT + zone: the far-edge basis label is truthful and stays.
+  expect(screen.getByText("المسافة من الحافة البعيدة %")).toBeTruthy();
+  // MARKET computes the stop percent from the live price, never the zone.
+  fireEvent.click(screen.getByRole("radio", {name:"MARKET"}));
+  expect(screen.queryByText("المسافة من الحافة البعيدة %")).toBeNull();
+  expect(screen.getByText("المسافة من الدخول %")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("الحافة البعيدة");
+  // STOP_MARKET computes it from the trigger price, never the zone.
+  fireEvent.click(screen.getByRole("radio", {name:"STOP_MARKET"}));
+  expect(screen.queryByText("المسافة من الحافة البعيدة %")).toBeNull();
+  expect(screen.getByText("المسافة من الدخول %")).toBeTruthy();
+  expect(document.body.textContent).not.toContain("الحافة البعيدة");
+  // Returning to LIMIT restores the retained zone and its truthful label.
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
+  expect(screen.getByText("المسافة من الحافة البعيدة %")).toBeTruthy();
+});

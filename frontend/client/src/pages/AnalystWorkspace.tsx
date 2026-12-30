@@ -309,6 +309,17 @@ export default function AnalystWorkspace() {
   // then; later quote snapshots never move it. Slippage band edges are
   // validation bounds only, never the percent basis.
   const referencePrice = isMarket ? Number(liveExact) : normalizeFinancialNumber(entry);
+  // Zone stop percent is measured from the far edge (LONG: the lower edge,
+  // SHORT: the upper edge) so a small percent can never land inside the zone.
+  // entryMode survives an order-type switch (returning to LIMIT restores the
+  // plan), so every zone wording must re-check LIMIT: MARKET measures from
+  // the live price and STOP_MARKET from the trigger, never the far edge.
+  const zoneEntryActive = orderType === "LIMIT" && entryMode === "zone";
+  const zoneFarEdge = zoneEntryActive
+    ? (side === "LONG" ? Math.min(normalizeFinancialNumber(entry), normalizeFinancialNumber(zoneTo))
+       : Math.max(normalizeFinancialNumber(entry), normalizeFinancialNumber(zoneTo)))
+    : NaN;
+  const stopReferencePrice = Number.isFinite(zoneFarEdge) && zoneFarEdge > 0 ? zoneFarEdge : referencePrice;
   const bandEdge = (level: "stop" | "target") => isMarket
     ? Number(level === "stop" ? (side === "LONG" ? estimate?.min : estimate?.max) : (side === "LONG" ? estimate?.max : estimate?.min))
     : referencePrice;
@@ -331,8 +342,8 @@ export default function AnalystWorkspace() {
   // usable reference; after that snapshots never move it.
   useEffect(() => {
     if (!usableBasis(referencePrice)) return;
-    if (relativeStop?.raw && !relativeStop.price) {
-      const frozen = freezePendingRelativeLevel(relativeStop, referencePrice, side, "stop-percent");
+    if (relativeStop?.raw && !relativeStop.price && usableBasis(stopReferencePrice)) {
+      const frozen = freezePendingRelativeLevel(relativeStop, stopReferencePrice, side, "stop-percent");
       if (frozen !== relativeStop) setRelativeStop(frozen);
     }
     if (targets.some(t => t.relative?.raw && !t.relative.price)) {
@@ -348,20 +359,20 @@ export default function AnalystWorkspace() {
       });
       if (changed) setTargets(next);
     }
-  }, [referencePrice, relativeStop, targets, side, stopValue]);
+  }, [referencePrice, stopReferencePrice, relativeStop, targets, side, stopValue]);
   // Typed-entry orders: percent levels follow the typed entry/trigger.
   // Editing LIMIT entry 100 -> 105 moves a 10% target 110 -> 115.5 and a 5%
   // stop 95 -> 99.75. MARKET keeps its entry-time frozen basis; R levels and
   // typed prices never move on an entry edit.
   useEffect(() => {
     if (isMarket || !usableBasis(referencePrice)) return;
-    if (relativeStop?.raw && relativeStop.basis !== referencePrice) {
-      setRelativeStop(rebaseRelativeLevel(relativeStop, referencePrice, side, "stop-percent"));
+    if (relativeStop?.raw && usableBasis(stopReferencePrice) && relativeStop.basis !== stopReferencePrice) {
+      setRelativeStop(rebaseRelativeLevel(relativeStop, stopReferencePrice, side, "stop-percent"));
     }
     if (targets.some(t => t.relative?.kind === "percent" && t.relative.basis !== referencePrice)) {
       setTargets(items => items.map(item => rebasePercentTarget(item, referencePrice, side)));
     }
-  }, [isMarket, referencePrice, relativeStop, targets, side]);
+  }, [isMarket, referencePrice, stopReferencePrice, relativeStop, targets, side]);
   const changeOrderType = (next: AnalystOrderType) => {
     // Switching to MARKET freezes percent levels from the live price now;
     // switching to a typed entry rebases them once that entry is present.
@@ -379,7 +390,7 @@ export default function AnalystWorkspace() {
     const denominator = kind === "percent" ? basis / 100 : -signedDistance(stopValue, basis, side);
     return usableBasis(denominator) ? draftDisplay(distance / denominator) : "";
   };
-  const stopPercentBasis = relativeStop?.basis ?? referencePrice;
+  const stopPercentBasis = relativeStop?.basis ?? stopReferencePrice;
   const stopPercent = relativeStop?.raw ?? (usableBasis(stopPercentBasis) ? draftDisplay(-100 * signedDistance(stopValue, stopPercentBasis, side) / stopPercentBasis) : "");
   const parsedTargets = targets.map(target => ({ price: normalizeFinancialNumber(targetPrice(target)), percent: normalizeFinancialNumber(target.percent) }));
   // Exact hundredths from the literal strings: 0.01+64.04+35.95 is 100,
@@ -411,14 +422,14 @@ export default function AnalystWorkspace() {
     const want = (side === "LONG") === (direction === "stop") ? -1 : 1;
     return comparisons.every(cmp => cmp === want);
   };
-  const stopInvalid = stopLoss !== '' && (planGeometryActive && !relativeStop && canonicalDecimalLiteral(stopLoss) !== null
+  const stopInvalid = stopLoss !== '' && (planGeometryActive && canonicalDecimalLiteral(stopLoss) !== null
     ? exactBeyondLegs(stopLoss, "stop") !== true
     : (!Number.isFinite(stopValue) || stopValue <= 0 || (Number.isFinite(reference) &&
       (side === 'LONG' ? stopValue >= reference : stopValue <= reference))));
   const targetError = (index: number) => {
     const value = parsedTargets[index];
-    if ((targets[index].relative?.raw ?? targets[index].price) && (planGeometryActive && !targets[index].relative && canonicalDecimalLiteral(targets[index].price) !== null
-        ? exactBeyondLegs(targets[index].price, "target") !== true
+    if ((targets[index].relative?.raw ?? targets[index].price) && (planGeometryActive && canonicalDecimalLiteral(targetPrice(targets[index])) !== null
+        ? exactBeyondLegs(targetPrice(targets[index]), "target") !== true
         : (!Number.isFinite(value.price) || value.price <= 0 ||
           (Number.isFinite(targetReference) && (side === 'LONG' ? value.price <= targetReference : value.price >= targetReference)))))
       return `هدف ${index + 1}: أدخل سعراً موجباً ${side === 'LONG' ? 'فوق' : 'تحت'} ${isMarket ? 'نطاق الانزلاق' : 'الدخول'}.`;
@@ -433,12 +444,12 @@ export default function AnalystWorkspace() {
     ? { mode: "zone" as const, price: canonicalDecimalLiteral(entry) ?? "", priceTo: canonicalDecimalLiteral(zoneTo) ?? "" }
     : { mode: "weighted" as const, rows: entryRows.map(row => ({ price: canonicalDecimalLiteral(row.price) ?? "", share: row.share.trim() ? canonicalShareLiteral(row.share) : null })) };
   const entryShareHundredths = entryRows.reduce((sum, row) => sum + (shareHundredths(row.share) ?? 0), 0);
-  const planExactStop = planActive && !relativeStop ? canonicalDecimalLiteral(stopLoss) : null;
-  const planExactTargets = planActive && targets.every(target => !target.relative && canonicalDecimalLiteral(target.price) !== null
+  const planExactStop = planActive ? canonicalDecimalLiteral(stopLoss) : null;
+  const planExactTargets = planActive && targets.every(target => canonicalDecimalLiteral(targetPrice(target)) !== null
     && (!target.percent.trim() || canonicalShareLiteral(target.percent) !== null))
     ? targets.map(target => target.percent.trim()
-        ? `${canonicalDecimalLiteral(target.price)}@${canonicalShareLiteral(target.percent)}`
-        : `${canonicalDecimalLiteral(target.price)}`).join(" ")
+        ? `${canonicalDecimalLiteral(targetPrice(target))}@${canonicalShareLiteral(target.percent)}`
+        : `${canonicalDecimalLiteral(targetPrice(target))}`).join(" ")
     : null;
   const payload = () => ({ ...(isMarket ? {marketSlippagePct:slippage.trim()} : {}), ...(entryPlan ? { entryPlan } : {}), ...(planExactStop ? { stopLossExact: planExactStop } : {}), asset: symbol, side, market, orderType, entry: isMarket ? 0 : normalizeFinancialNumber(planActive && entryMode === "weighted" ? entryRows[0]?.price ?? "" : entry), stopLoss: normalizeFinancialNumber(stopLoss), targetsRaw: planExactTargets ?? parsedTargets.map((target, i) => targets[i].percent.trim() ? `${target.price}@${targets[i].percent.trim()}` : `${target.price}`).join(" "), notes, ...(market === "Futures" && leverage.trim() ? { leverage: leverage.trim() } : {}), ...(!isMarket && validUntil ? { validUntil: new Date(validUntil).toISOString() } : {}), channelIds: selectedChannelIds });
   const entryIsValid = isMarket ? Boolean(liveExact) && slippageValid
@@ -454,15 +465,38 @@ export default function AnalystWorkspace() {
   // Name the exact missing piece instead of a generic «قيد التحقق» state:
   // the analyst must see whether the blocker is the venue quote, the
   // slippage, a field, or the publication channel selection.
+  const stopInsideZone = entryMode === "zone" && planGeometryActive && stopLoss !== ""
+    && planLegsExact && exactBeyondLegs(stopLoss, "stop") !== true
+    && Number.isFinite(stopValue) && stopValue > 0
+    && stopValue >= Math.min(...planLegPrices.map(leg => Number(leg)))
+    && stopValue <= Math.max(...planLegPrices.map(leg => Number(leg)));
   const previewBlocker = isMarket && !priceView?.timed
     ? "بانتظار سعر منصة مؤرّخ وحديث"
     : isMarket && !slippageValid
       ? "عدّل نسبة الانزلاق المسموح"
-      : !canPreview
-        ? "أكمل الحقول المطلوبة"
-        : selectedChannelIds.length === 0
-          ? "اختر قناة نشر واحدة على الأقل"
-          : null;
+      : symbol.length < 3
+        ? "أدخل رمز الأصل"
+        : !entryIsValid
+          ? zoneEntryActive ? "أدخل حافتي منطقة مختلفتين موجبتين" : orderType === "LIMIT" && entryMode === "weighted" ? "أكمل مستويات الدخول الموزون وحصصها" : "أدخل سعر دخول موجباً"
+          : stopInsideZone
+            ? "وقف الخسارة داخل منطقة الدخول؛ ضعه خارج الحافة البعيدة للمنطقة"
+            : stopInvalid || !(Number.isFinite(stopValue) && stopValue > 0)
+              ? `أدخل وقف خسارة موجباً ${side === "LONG" ? "تحت" : "فوق"} ${zoneEntryActive ? "الحافة البعيدة للمنطقة" : "الدخول"}`
+              : targets.some((_, i) => targetError(i))
+                ? targets.map((_, i) => targetError(i)).find(Boolean) ?? "صحّح الأهداف"
+                : targetTotal > 100
+                  ? "مجموع حصص الأهداف يتجاوز 100%"
+                  : !canPreview
+                    ? "أكمل الحقول المطلوبة"
+                    : selectedChannelIds.length === 0
+                      ? "اختر قناة نشر واحدة على الأقل"
+                      : hasUnavailableSelectedChannels
+                        ? "قناة مختارة لم تعد متاحة للنشر؛ صحّح الاختيار"
+                        : recoveryBlocked
+                          ? "تحقق من نتيجة التأكيد السابق قبل معاينة جديدة"
+                          : pendingConfirm
+                            ? "تأكيد سابق قيد المعالجة"
+                            : null;
   const inputKey = JSON.stringify(payload());
   useLayoutEffect(() => {
     if (currentInput.current.key === inputKey) return;
@@ -601,9 +635,9 @@ export default function AnalystWorkspace() {
     </section>
     <section className="cg-create-card cg-create-stop" aria-labelledby="cg-create-stop-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>
-      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">المسافة من الدخول %</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(referencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : "الدخول"}، وتأكد من توافر مرجع النسبة.</span> : null}
-      <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(referencePrice)} onClick={()=>setRelativeStop(freezeRelativeLevel(referencePrice, side, raw, "stop-percent"))}><bdi>{raw}%</bdi></Button>)}</div>
-      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
+      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">{zoneEntryActive ? "المسافة من الحافة البعيدة %" : "المسافة من الدخول %"}</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(stopReferencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">{stopInsideZone ? "وقف الخسارة داخل منطقة الدخول؛ ضعه خارج الحافة البعيدة للمنطقة." : <>وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : zoneEntryActive ? "الحافة البعيدة للمنطقة" : "الدخول"}، وتأكد من توافر مرجع النسبة.</>}</span> : null}
+      <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(stopReferencePrice)} onClick={()=>setRelativeStop(freezeRelativeLevel(stopReferencePrice, side, raw, "stop-percent"))}><bdi>{raw}%</bdi></Button>)}</div>
+      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : zoneEntryActive ? "الحافة البعيدة للمنطقة وتتحدث أسعارها مع تعديل الحافتين، حتى لا يقع الوقف داخل المنطقة" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
     </section>
     <section className="cg-create-card cg-create-settings" aria-labelledby="cg-create-settings-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-settings-heading">إعدادات الصفقة</h2><span className="cg-create-status">حسب السوق</span></header>
