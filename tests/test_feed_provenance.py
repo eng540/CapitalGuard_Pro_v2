@@ -414,7 +414,7 @@ async def test_degraded_symbol_skips_evaluation_until_resync_done(monkeypatch):
         {"control": "resync_start", "symbol": "BTCUSDT", "gap_started_mono": 1.0},
         dict(tick),  # suspended: behind resync_start in the worker queue
     ])
-    assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+    assert svc.degraded_symbols() == ["BTCUSDT"]
     assert len(svc.core_eval_calls) == 1
     assert svc.streamer.replay_snapshot.get("BTCUSDT:Futures") == {1}  # horizon id set
 
@@ -463,7 +463,7 @@ async def test_queued_replay_cycles_keep_their_own_horizon_until_worker_catches_
         # next start. It stays out-of-band even while both episodes are queued.
         await _run_router(svc, [first, replay(11, 91), done, replay(12, 93),
                                 second, replay(13, 92), done], drain_workers=False)
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         release.set()
         await _run_router(svc, [])
         assert [(i, price) for i, price, _ in evaluated[3:]] == [
@@ -529,7 +529,7 @@ async def test_worker_with_no_remaining_triggers_drains_queued_resync_ack(monkey
         await _run_router(svc, [live, {**live, "control": "resync_start"},
                                 {**live, "control": "resync_done"}], drain_workers=False)
         svc.active_triggers.clear()
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         release.set()
         joined = asyncio.create_task(queue.join())
         done, _ = await asyncio.wait({task, joined}, return_when=asyncio.FIRST_COMPLETED, timeout=2)
@@ -579,13 +579,13 @@ async def test_cancelled_waiting_worker_transfers_queued_resync_ack_to_new_worke
         assert bool(svc._pending_resync_completion) is completion_already_routed
         states = []
         svc._evaluate_core_triggers.side_effect = lambda *args, **kwargs: states.append(svc.degraded_symbols()) or []
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         retired.cancel()
         await asyncio.gather(retired, return_exceptions=True)
         assert svc._symbol_workers[key] is not retired
         assert svc._symbol_queues[key] is queue
         if not completion_already_routed:
-            assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+            assert svc.degraded_symbols() == ["BTCUSDT"]
             await _run_router(svc, [done])
         await asyncio.wait_for(queue.join(), 2)
         assert states == [["BTCUSDT"], ["BTCUSDT"]]  # only the latest ack may clear
@@ -631,7 +631,7 @@ async def test_cancelled_inflight_worker_does_not_ack_or_repeat_uncertain_evalua
     stop.assert_called_once_with()
     assert svc._symbol_workers[key] is worker
     assert svc._evaluate_core_triggers.await_count == 1
-    assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+    assert svc.degraded_symbols() == ["BTCUSDT"]
     assert svc._pending_resync_completion == ({"BTCUSDT": {key}} if completion_already_routed else {})
     # Let the off-loop evaluation thread finish so teardown does not wait on it.
     release.set()
@@ -682,7 +682,7 @@ async def test_queue_saturation_marks_symbol_degraded():
     svc._symbol_queues[key] = q
     with pytest.raises(asyncio.QueueFull):
         await svc._dispatch_to_symbol(key, {"symbol": "BTCUSDT", "market": "Futures", "low": 1, "high": 1, "close": 1})
-    assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+    assert svc.degraded_symbols() == ["BTCUSDT"]
 
 
 async def test_queue_saturation_requests_stream_resync_from_dropped_id():
@@ -728,7 +728,7 @@ async def test_repeated_saturation_keeps_pending_completion_and_covers_later_dro
         await _run_router(svc, [{**live, "control": "resync_start"},
                                 {**live, "control": "resync_done"}], drain_workers=False)
         completion = svc._pending_resync_completion["BTCUSDT"]
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         queue = svc._symbol_queues[key]
         while not queue.full():
             queue.put_nowait(live)
@@ -777,7 +777,7 @@ async def test_saturation_first_request_failure_is_retried_and_lifts_degraded(mo
     try:
         with pytest.raises(asyncio.QueueFull):
             await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         assert svc._saturation_pending()["BTCUSDT"][1] == 42
         with pytest.raises(asyncio.QueueFull):
             await svc._dispatch_to_symbol(key, {**live, "agg_id": 43})
@@ -828,13 +828,13 @@ async def test_saturation_pending_until_real_client_explicitly_accepts(monkeypat
             with pytest.raises(asyncio.QueueFull):
                 await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
             # No exception, but no acceptance either: still pending.
-            assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"], setup
+            assert svc.degraded_symbols() == ["BTCUSDT"], setup
             assert svc._saturation_pending()["BTCUSDT"][1] == 42, setup
             # An old episode's resync_done must not lift degraded early.
             del svc._symbol_queues[key]
             await _run_router(svc, [live, {**live, "control": "resync_start"},
                                     {**live, "control": "resync_done"}])
-            assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"], setup
+            assert svc.degraded_symbols() == ["BTCUSDT"], setup
             assert svc._saturation_pending()["BTCUSDT"][1] == 42, setup
             # The client becomes able to accept; the next dispatch retries
             # and launches a covering cycle. The pending drop remains,
@@ -924,7 +924,7 @@ async def test_saturation_drop_without_id_retried_on_next_dispatch_with_id(monke
     try:
         with pytest.raises(asyncio.QueueFull):
             await svc._dispatch_to_symbol(key, live)  # no agg_id
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         assert svc._saturation_pending()["BTCUSDT"][1] is None
         del svc._symbol_queues[key]
         await svc._dispatch_to_symbol(key, {**live, "agg_id": 42})
@@ -983,7 +983,7 @@ async def test_saturation_drop_during_resync_done_emit_stays_pending(monkeypatch
             await svc._dispatch_to_symbol(key, {**live, "agg_id": 12})
         # Not accepted by the finishing episode: still pending.
         assert svc._saturation_pending()["BTCUSDT"][1] == 12
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         release.set()
         await _drain(client)
         # The queued resync_done must not lift degraded over the drop.
@@ -992,7 +992,7 @@ async def test_saturation_drop_during_resync_done_emit_stays_pending(monkeypatch
         del svc._symbol_queues[key]
         marker = len(seen.payloads)
         await _run_router(svc, [live, {**live, "control": "resync_done"}])
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         assert svc._saturation_pending()["BTCUSDT"][1] == 12
         # Next dispatch retries; a fresh cycle accepts and replays 12.
         await svc._dispatch_to_symbol(key, {**live, "agg_id": 14})
@@ -1069,7 +1069,7 @@ async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch)
         marker = len(seen.payloads)
         await _run_router(svc, [live, {**live, "control": "resync_gap_unrecovered",
                                        "observed_head_agg_id": 13}])
-        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
+        assert svc.degraded_symbols() == ["BTCUSDT"]
         assert svc._saturation_pending()["BTCUSDT"][1] == 14
         # A fresh cycle covering 14 starts and completes; only then lift.
         await svc._dispatch_to_symbol(key, {**live, "agg_id": 15})
