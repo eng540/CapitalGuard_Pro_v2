@@ -69,11 +69,14 @@ jobs:
         run: python scripts/generate_channel_audit_limits.py --check
 
       - name: G6 and Core tests
-        # faulthandler dumps the hanging test's stack after 5m and
-        # --durations names the slowest tests; step cap 20m < job cap 25m
-        # so failure annotation + junit upload below always execute.
+        # Diagnostic head (reviewer HOLD, Core rerun hang 2026-12-31):
+        # -v prints each test name as it starts so the CI log itself names
+        # the hanging test, and faulthandler_timeout=120 dumps its stack
+        # after 2m instead of 5m. --durations names the slowest tests;
+        # step cap 20m < job cap 25m so failure annotation + junit upload
+        # below always execute.
         timeout-minutes: 20
-        run: pytest -q -p no:cacheprovider -o faulthandler_timeout=300 --durations=20 --junitxml=core-junit.xml
+        run: pytest -v -p no:cacheprovider -o faulthandler_timeout=120 --durations=20 --junitxml=core-junit.xml
 
       - name: Annotate failed Core test names
         if: failure()
