@@ -472,3 +472,153 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
                 t.cancel()
         await asyncio.gather(task, router, worker, *extra,
                              return_exceptions=True)
+
+
+# ── HOLD 19152: breaking the pause deadlock must not spend the
+#    evidence. Replay ticks collected into a trailing DB pause
+#    are rejected by TrailingPoint.from_payload (replay=True), so
+#    the pause cursor retains only first/through; on DB return
+#    the frontier must not advance over that interval until it
+#    is re-simulated in true order or durably held owner-visible.
+#    Actual trailing stop, production 60,000 bound, stop crossed
+#    inside the paused interval. ───────────────────────────────
+
+async def test_trailing_pause_replay_interval_resimulated_not_skipped():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+
+    head = 130_000
+    crossing_id = 2_000
+    db_up = {"value": False}
+    moves, closes, durable_holds = [], [], []
+    trigger = {
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+        "entry": Decimal("100"), "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("130"), "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "processed_events": {"ACTIVATED"},
+        "profit_stop_mode": "TRAILING", "profit_stop_active": True,
+        "profit_stop_trailing_value": Decimal("5"),
+        "profit_stop_trailing_unit": "price_distance"}
+
+    class _Life:
+        async def update_sl_for_user_async(self, rec_id, user_id,
+                                           new_sl, **kw):
+            moves.append(Decimal(str(new_sl)))
+            trigger["stop_loss"] = Decimal(str(new_sl))
+
+        async def close_recommendation_async(self, **kw):
+            closes.append(kw)
+            svc.active_triggers[key] = []
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    svc._index_built_at = 1
+    svc._held_replay_retry_seconds = 0.05
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [trigger]}
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(
+            request_resync=MagicMock(return_value="launched")),
+        replay_snapshot={})
+
+    async def build_index():
+        return db_up["value"]
+
+    svc.build_triggers_index_preserving_state = build_index
+
+    async def hold_store(records):
+        durable_holds.extend(dict(r) for r in records)
+
+    async def hold_remove(identities):
+        pass
+
+    svc._evidence_hold_store = hold_store
+    svc._evidence_hold_remove_store = hold_remove
+
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    svc._evaluated_state[key] = [0, {}]
+    pause = svc._pause_trailing_db(key, queue)
+    assert queue.trailing_db_pause is pause
+
+    def price_at(agg_id):
+        if agg_id < 1_000:
+            return "100"
+        if agg_id < crossing_id:
+            return "120"  # peak: trailing stop ratchets to 115
+        return "114"      # crosses the ratcheted stop inside
+
+    async def rest_get(symbol, from_id, limit):
+        return [{"a": from_id + i, "T": 1000 + from_id + i,
+                 "p": price_at(from_id + i)}
+                for i in range(limit)]
+
+    svc._held_replay_rest = rest_get
+    client = BinanceWSClient(rest_get=rest_get)
+    client.handler = svc.price_queue.put
+    client._acquire_rest_budget = AsyncMock(return_value=None)
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 0
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    client._BACKFILL_RETRY_SECONDS = 0.05
+    client._BACKFILL_EXHAUSTED_COOLDOWN = 0.2
+    client._REPLAY_FRONTIER_STALL_SECONDS = 0.3
+    assert client._REPLAY_UNEVALUATED_MAX_IDS == 60_000
+    client.set_evaluated_frontier_provider(svc._backpressure_frontier)
+    client._last_agg_id["BTCUSDT"] = 0
+    client._observed_head["BTCUSDT"] = head
+    client._resync_buffers["BTCUSDT"] = []
+    client._degraded.add("BTCUSDT")
+
+    router = asyncio.ensure_future(svc._route_ticks())
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    client._backfill_running.add("BTCUSDT")
+    task = asyncio.ensure_future(client._backfill_symbol("BTCUSDT"))
+    client._backfill_task_by_symbol["BTCUSDT"] = task
+    client._backfill_tasks.add(task)
+    try:
+        await asyncio.wait_for(task, timeout=6)
+        assert await _wait_for(lambda: pause.through == head)
+        assert pause.market_busy is False
+        # Nothing evaluated yet: frontier still behind the interval.
+        assert svc._evaluated_frontier(key) == 0
+        assert not moves and not closes
+        # DB returns: the paused replay interval is durably held
+        # and re-simulated in order -- the trailing stop ratchets
+        # on the in-interval peak and closes on the in-interval
+        # crossing, instead of the frontier jumping the interval
+        # and the result being invented from a later price.
+        db_up["value"] = True
+        assert await _wait_for(lambda: bool(closes), timeout=10), (
+            moves, svc._evaluated_frontier(key), durable_holds)
+        assert moves and max(moves) == Decimal("115"), moves
+        assert durable_holds, "pause interval was not durably held"
+        assert any(r.get("observed_head_agg_id") == head
+                   for r in durable_holds), durable_holds
+        # Frontier advanced only through evaluated replay, never
+        # jumped straight to the pause head on resume.
+        assert svc._evaluated_frontier(key) < head
+    finally:
+        for handle in list(client._retry_timers.values()):
+            handle.cancel()
+        held_tasks = [t for t in svc.__dict__.get(
+            "_held_replay_tasks", {}).values()
+            if isinstance(t, asyncio.Task)]
+        extra = [t for t in client._backfill_tasks if t is not task]
+        for t in (task, router, worker, *extra, *held_tasks):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(task, router, worker, *extra,
+                             *held_tasks, return_exceptions=True)
