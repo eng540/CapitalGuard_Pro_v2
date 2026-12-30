@@ -594,6 +594,14 @@ export type CoreRecommendationRecord = z.infer<typeof recommendationRecordSchema
   record: Record<string, unknown> & {
     asset?: string; side?: string; market?: string; leverage?: string | null;
     status_label?: string; order_type?: string; entry?: string | null;
+    // D36: the whole written entry plan (weighted legs with shares and
+    // the completion average, or both zone edges); null for a single
+    // entry, whose scalar entry above is the complete face.
+    entry_plan?: { kind: "weighted" | "zone" | "unavailable"; label_ar: string;
+      legs: Array<{ n: number; label: string; price: string | null;
+        price_to: string | null; share: string | null }>;
+      average_entry: string | null; planned_share: string | null;
+      unfunded_share: string | null } | null;
     stop_loss?: string | null; targets?: z.infer<typeof recordTarget>[];
     final_target_note_ar?: string | null;
     remaining?: string | null; result?: z.infer<typeof recordResult>;

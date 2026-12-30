@@ -43,6 +43,7 @@ from capitalguard.application.display_presentation import (
     arabic_event_label, arabic_mode_label, face_status_label, is_plan_event,
     plan_event_clock,
 )
+from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.domain.financial_metrics import effective_entry
 from capitalguard.domain.result_contract import COSTS_LABEL_AR
 from capitalguard.domain.value_objects import stored_open_after_shares
@@ -131,6 +132,62 @@ def _targets(raw):
             items.append({"n": index, "label": f"TP{index}", "price": _num(price),
                           "share": _share(share) if share not in (None, 0, "0") else None})
     return items
+
+
+def _entry_plan_view(row, *, require_plan_kind):
+    """Planned entry terms for the record face (D36).
+
+    The scalar ``entry`` of a weighted plan is only its first level, so
+    presenting it alone misstates the plan the signed preview and the
+    channel card show. This view carries every written leg with its
+    share plus the same completion average the card derives
+    (``sum(price * share) / planned_share``); a zone carries both edges
+    and no average, and a single entry returns ``None`` so the existing
+    single-entry face is unchanged. Terms that exist but cannot be read
+    as the stored plan are declared unavailable, never silently reduced
+    to the first level. Unstated weights stay unstated: no average is
+    invented for them, and a planned total below 100% declares its
+    unfunded remainder instead of normalizing."""
+    terms = getattr(row, "entry_plan_terms", None)
+    kind = getattr(row, "native_order_kind", None)
+    if terms is None and kind != "PLAN":
+        return None
+    unavailable = {"kind": "unavailable",
+                   "label_ar": "تفاصيل خطة الدخول غير متاحة",
+                   "legs": [], "average_entry": None,
+                   "planned_share": None, "unfunded_share": None}
+    if require_plan_kind and kind != "PLAN":
+        return unavailable
+    if not isinstance(terms, dict):
+        return unavailable
+    try:
+        plan = EntryPlan.from_terms(
+            terms["legs"], terms.get("close_interval_ms"),
+            terms.get("close_inclusive", True))
+    except (ArithmeticError, KeyError, TypeError, ValueError):
+        return unavailable
+    if not plan.is_weighted and not plan.is_zone:
+        return None
+    planned = plan.planned_share
+    average = None
+    if plan.is_weighted and plan.weights_stated and planned:
+        average = _num(sum((leg.price * leg.share for leg in plan.legs),
+                           Decimal(0)) / planned)
+    return {
+        "kind": "weighted" if plan.is_weighted else "zone",
+        "label_ar": ("خطة دخول موزونة · Weighted" if plan.is_weighted
+                     else "منطقة الدخول · Zone"),
+        "legs": [{"n": index,
+                  "label": f"Entry {index}" if plan.is_weighted else "Entry",
+                  "price": _num(leg.price),
+                  "price_to": _num(leg.price_to),
+                  "share": _share(leg.share) if leg.share is not None else None}
+                 for index, leg in enumerate(plan.legs, 1)],
+        "average_entry": average,
+        "planned_share": _share(planned) if planned is not None else None,
+        "unfunded_share": (_share(Decimal(100) - planned)
+                           if planned is not None and planned < 100 else None),
+    }
 
 
 def _status_face(rec, events):
@@ -410,6 +467,7 @@ def _follower_layer(session, rec, events, scope_channels):
         "status_label": status_label,
         "order_type": getattr(rec.order_type, "value", rec.order_type),
         "entry": _num(effective_entry(rec)),
+        "entry_plan": _entry_plan_view(rec, require_plan_kind=True),
         "stop_loss": _num(rec.stop_loss),
         "targets": _targets(rec.targets),
         "final_target_note_ar": _final_target_note(rec, events),
@@ -450,6 +508,9 @@ def _trader_layer(trade):
              "WATCHLIST": "PENDING"}.get(getattr(trade.status, "value", trade.status),
                                          getattr(trade.status, "value", trade.status))) or "Active",
         "entry": _num(trade.entry),
+        # A tracked copy of a plan carries the same written terms; its
+        # record shows the whole plan, not only the first level.
+        "entry_plan": _entry_plan_view(trade, require_plan_kind=False),
         "stop_loss": _num(trade.stop_loss),
         "targets": _targets(trade.targets),
         "remaining": _share(trade.open_size_percent),
