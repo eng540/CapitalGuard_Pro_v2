@@ -302,6 +302,11 @@ def explicit_market_reader_input(text: str) -> str:
     return '\n'.join((head, 'Entry: MARKET', *terms))
 
 
+_PIPE_HEADLINE = re.compile(
+    rf"#?[A-Z0-9]{{3,24}}\s+(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?",
+    re.I | re.ASCII)
+
+
 def _selector_segments(line: str):
     parts = [field.strip() for field in _PIPE.split(line)]
     if len(parts) == 1:
@@ -313,6 +318,18 @@ def _selector_segments(line: str):
             _SIDE_TOKEN.fullmatch(parts[1]) and _ORDER_TOKEN.fullmatch(parts[2])):
         # The printed compact form: BTCUSDT Spot | LONG | BREAKOUT.
         head, tail = [market['market'], parts[2]], parts[3:]
+    elif (headline := _PIPE_HEADLINE.match(parts[0])) and (
+            headline.end() == len(parts[0])
+            or _ORDER_LABEL.fullmatch(parts[0][headline.end():].strip())
+            or _MARKET_LABEL.fullmatch(parts[0][headline.end():].strip())):
+        # The one-line weighted template: "BTCUSDT LONG Futures
+        # order_type=MARKET | Entry: ... | TP1: ... @50%" or the same
+        # selector as its own pipe segment. The explicit label is a
+        # stated value for the logic gate only; it never writes the
+        # AI reading's order_type (owner principle 2026-12-31).
+        rest = parts[0][headline.end():].strip()
+        head = [parts[0][:headline.end()]] + ([rest] if rest else [])
+        tail = parts[1:]
     else:
         return [line]  # do not turn loose words in prose into selectors
     return [*head, *(field for field in tail

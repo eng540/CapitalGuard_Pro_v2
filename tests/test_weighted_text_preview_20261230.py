@@ -162,3 +162,55 @@ def test_explicit_market_with_multiple_levels_blocked_named():
 def test_reading_market_with_multiple_levels_blocked_named():
     blockers = tsh.preview_blockers(_preview(order_type="MARKET"))
     assert any("MARKET" in b and "مستوى" in b for b in blockers)
+
+PIPE_TEXT = (
+    "BTCUSDT LONG Futures order_type=MARKET | Entry: 48500 @50, 48400 @50 | "
+    "Average: 48450 | Stop: 47800 | TP1: 49400 @50% | TP2: 49900 @50%"
+)
+
+
+def test_pipe_headline_explicit_market_is_logic_gate_not_silent_limit():
+    from capitalguard.application.services.signal_text_facts import (
+        explicit_market_and_order_type)
+    assert explicit_market_and_order_type(PIPE_TEXT) == ("Futures", "MARKET")
+    blockers = tsh.preview_blockers(_preview(raw_text=PIPE_TEXT))
+    # Held for the owner's MARKET-first + LIMIT-additions decision, named
+    # in both paths; never silently shown as plain LIMIT, never a final
+    # rejection of that design.
+    assert any("MARKET" in b and "مستوى" in b for b in blockers)
+    assert not any("مصدر الأدلة غير متاح" in b for b in blockers)
+
+
+def test_pipe_segment_explicit_market_same_as_multiline():
+    from capitalguard.application.services.signal_text_facts import (
+        explicit_market_and_order_type)
+    segment = PIPE_TEXT.replace("Futures order_type=MARKET |", "Futures | order_type=MARKET |")
+    assert explicit_market_and_order_type(segment) == ("Futures", "MARKET")
+
+
+def test_weighted_average_shown_on_preview_card():
+    card = tsh.render_preview_card(_preview(raw_text=PIPE_TEXT))
+    assert "متوسط الدخول الموزون" in card and "48450" in card
+
+
+def test_edit_confirmation_of_unchanged_entry_and_targets_clears_stale_warnings():
+    preview = _preview(
+        raw_text=PIPE_TEXT, unread_numbers=["48450"],
+        targets=[{"price": 49400, "close_percent": None, "pct_observed": True},
+                 {"price": 49900, "close_percent": None, "pct_observed": True}])
+    edited = tsh.apply_preview_value_fields(preview, {
+        "entry": "48500@50 48400@50", "targets": "49400@50% 49900@50%"})
+    blockers = tsh.preview_blockers(edited)
+    assert not any("لم تحملها القراءة" in b for b in blockers)
+    assert not any("حصص الأهداف مكتوبة" in b for b in blockers)
+    assert not any("مصدر الأدلة غير متاح" in b for b in blockers)
+
+
+def test_long_limit_levels_above_observed_price_warn_named():
+    preview = _preview(
+        entry=49500,
+        entry_terms=[{"price": 49500, "weight": 50}, {"price": 49200, "weight": 50}],
+        entry_market_source={"price": 48600, "source": "Binance", "asset": "BTCUSDT",
+                             "market": "Futures", "at": "2026-12-31T01:22:00+03:00"})
+    blockers = tsh.preview_blockers(preview)
+    assert any("فوق السعر المرصود" in b and "48600" in b for b in blockers)
