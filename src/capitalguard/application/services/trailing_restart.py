@@ -109,6 +109,10 @@ class TrailingDBPause:
     # never settle the frontier over it.
     replay_first: int | None = None
     replay_through: int | None = None
+    # Resync episode identity captured when the pause detaches
+    # for disposition (HOLD 19204): its deferred clear may only
+    # delete state still owned by that episode.
+    clear_episode: object = None
 
     def collect(self, key, payload):
         if isinstance(payload, dict) and payload.get('control'):

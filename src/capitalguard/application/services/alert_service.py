@@ -301,6 +301,11 @@ class AlertService:
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
         # End of the latest routed episode, awaiting its own worker acknowledgments.
         self._pending_resync_completion: Dict[str, set] = {}
+        # Resync episode generation per scope, bumped by the
+        # router on every routed resync_start (HOLD 19204). A
+        # deferred clear captures the generation it belongs to
+        # and must never delete a newer episode's state.
+        self._resync_episode_generation: Dict[str, int] = {}
         # Saturation drops not yet covered by a routed resync cycle:
         # symbol -> (key, earliest dropped agg_id, failure already logged,
         # accepted awaiting resync_start). While an entry exists the
@@ -3048,6 +3053,8 @@ class AlertService:
                         continue
                     sym = self._scope(str(payload.get("symbol") or "").upper(), payload.get("market"))
                     if ctrl == "resync_start" and sym:
+                        _episodes = self._resync_episodes()
+                        _episodes[sym] = _episodes.get(sym, 0) + 1
                         _gen = payload.get("replay_gen")
                         if type(_gen) is int:
                             _gens = self._replay_generations()
@@ -4001,7 +4008,47 @@ class AlertService:
         for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
 
-    def _clear_symbol_resync_state(self, symbol: str) -> None:
+    def _resync_episodes(self) -> Dict[str, int]:
+        return self.__dict__.setdefault(
+            "_resync_episode_generation", {})
+
+    def _resync_episode_token(self, symbol: str):
+        """Identity of the resync episode currently owning the
+        scope's degraded state: (generation, pending completion
+        object, saturation entry object). Captured when a pause
+        disposition detaches, so its deferred clear can prove it
+        still owns the state it is about to delete (HOLD 19204).
+        """
+        return (self._resync_episodes().get(symbol, 0),
+                self._pending_resync_completion.get(symbol),
+                self._saturation_pending().get(symbol))
+
+    def _clear_symbol_resync_state(self, symbol: str,
+                                   episode=None) -> None:
+        if episode is not None:
+            generation, pending, saturation = episode
+            if self._resync_episodes().get(symbol, 0) != generation:
+                # A newer resync_start was routed after this
+                # disposition detached: its degraded state,
+                # horizon and pending completion are not ours
+                # to delete. The newer episode lifts degradation
+                # through its own resync_done identity check.
+                return
+            if self._pending_resync_completion.get(symbol) \
+                    is not pending \
+                    and self._pending_resync_completion.get(
+                        symbol) is not None:
+                # A completion registered after capture belongs
+                # to a later disposition; leave it (and the
+                # degraded state it will lift) untouched.
+                return
+            if self._saturation_pending().get(symbol) \
+                    is not saturation \
+                    and self._saturation_pending().get(
+                        symbol) is not None:
+                # A saturation drop recorded after capture is
+                # not covered by this disposition.
+                return
         self._clear_routed_horizon(symbol)
         self._pending_resync_completion.pop(symbol, None)
         self._saturation_pending().pop(symbol, None)
@@ -4233,6 +4280,12 @@ class AlertService:
                 return False, None, [], False
             first, through = pause.first, pause.through
         queue.trailing_db_pause = None
+        # HOLD 19204: capture the episode identity this
+        # disposition owns before any wait (lock, hold write,
+        # tape evaluation) during which a newer resync_start
+        # may be routed. Every clear below is bound to it.
+        pause.clear_episode = self._resync_episode_token(
+            self._scope_of_key(key))
         # HOLD 19193: detach the pause for routing, but do NOT
         # clear the symbol degraded state yet. On the replay-hold
         # path below the bounded triggers-lock wait (and the hold
@@ -4345,7 +4398,8 @@ class AlertService:
                     raise
                 if pause.transport_started:
                     self._clear_symbol_resync_state(
-                        self._scope_of_key(key))
+                        self._scope_of_key(key),
+                        episode=pause.clear_episode)
                 log.warning(
                     "TRAILING_PAUSE_REPLAY_HELD scope=%s first=%s "
                     "through=%s triggers=%d: interval durably held "
@@ -4354,7 +4408,9 @@ class AlertService:
                 return True, None, [], False
         # No replay result or use of a previously held point under new terms.
         if pause.transport_started:
-            self._clear_symbol_resync_state(self._scope_of_key(key))
+            self._clear_symbol_resync_state(
+                self._scope_of_key(key),
+                episode=pause.clear_episode)
         return True, None, [], True
 
     async def _timed_window_points(self, key, payload):
@@ -4687,7 +4743,7 @@ class AlertService:
         # HOLD 19196: a proven tape from a transport-started pause
         # keeps the symbol degraded until the tape drains
         # evaluated; only then is the resync state cleared.
-        pause_clear_pending = [False]
+        pause_clear_pending = [None]
         # Proven-tape payload expanded into ordered legs: the
         # last leg's completion claims the pause range instead.
         pause_tape_legs = [False]
@@ -4709,8 +4765,9 @@ class AlertService:
                         pause_replay_through = pause.through if tape else None
                         if tape:
                             pause_range[0] = (pause.first, pause.through)
-                            pause_clear_pending[0] = bool(
-                                pause.transport_started)
+                            pause_clear_pending[0] = (
+                                pause.clear_episode
+                                if pause.transport_started else None)
                         elif settled and pause.first is not None \
                                 and pause.through is not None:
                             # Resumed with no tape and a settled
@@ -4869,10 +4926,12 @@ class AlertService:
                             # HOLD 19196: the proven tape has now
                             # drained evaluated; only here may the
                             # degraded state lift.
-                            if pause_clear_pending[0]:
-                                pause_clear_pending[0] = False
+                            if pause_clear_pending[0] is not None:
+                                _episode = pause_clear_pending[0]
+                                pause_clear_pending[0] = None
                                 self._clear_symbol_resync_state(
-                                    self._scope_of_key(key))
+                                    self._scope_of_key(key),
+                                    episode=_episode)
                     elif _done_replaying or _done_in_tape_legs:
                         # Incomplete disposition: the pause range was
                         # not proven evaluated; never let a later
@@ -4880,7 +4939,7 @@ class AlertService:
                         # stands for the recovery that covers it.
                         pause_range[0] = None
                         pause_tape_legs[0] = False
-                        pause_clear_pending[0] = False
+                        pause_clear_pending[0] = None
                     if _queue_done is not None:
                         _queue_done()
 
@@ -5335,19 +5394,20 @@ class AlertService:
                 if not refreshed or self._paused_symbol(key) is not None:
                     self._pause_trailing_db(key, queue, pending_live, replay=unresolved)
                     pending_live = None
-                    if pause_clear_pending[0] \
+                    if pause_clear_pending[0] is not None \
                             and queue.trailing_db_pause is not None:
                         # HOLD 19196: the transport episode stays
                         # open across the re-pause; its final
                         # disposition clears the degraded state.
                         queue.trailing_db_pause.transport_started = True
-                        pause_clear_pending[0] = False
-                elif pause_clear_pending[0]:
+                        pause_clear_pending[0] = None
+                elif pause_clear_pending[0] is not None:
                     # Gap declared settled by the abandon above:
                     # final disposition, degraded state may lift.
-                    pause_clear_pending[0] = False
+                    _episode = pause_clear_pending[0]
+                    pause_clear_pending[0] = None
                     self._clear_symbol_resync_state(
-                        self._scope_of_key(key))
+                        self._scope_of_key(key), episode=_episode)
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 if self._stopping:
@@ -5369,14 +5429,16 @@ class AlertService:
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
                         pending_live = None
-                        if pause_clear_pending[0] \
+                        if pause_clear_pending[0] is not None \
                                 and queue.trailing_db_pause is not None:
                             queue.trailing_db_pause.transport_started = True
-                            pause_clear_pending[0] = False
-                    elif pause_clear_pending[0]:
-                        pause_clear_pending[0] = False
+                            pause_clear_pending[0] = None
+                    elif pause_clear_pending[0] is not None:
+                        _episode = pause_clear_pending[0]
+                        pause_clear_pending[0] = None
                         self._clear_symbol_resync_state(
-                            self._scope_of_key(key))
+                            self._scope_of_key(key),
+                            episode=_episode)
                     if handoff and not paused:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         self._note_evaluated_payload(key, payload)

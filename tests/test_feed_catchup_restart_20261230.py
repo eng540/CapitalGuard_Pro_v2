@@ -1095,6 +1095,11 @@ async def test_newer_episode_survives_hold_persist_clear():
     router = asyncio.ensure_future(svc._route_ticks())
     try:
         await asyncio.wait_for(persisting.wait(), timeout=5)
+        # A second, unheld trigger so the newer episode's
+        # replay evidence actually evaluates (the held one is
+        # filtered from live evaluation by design).
+        svc.active_triggers[key].append(
+            dict(svc.active_triggers[key][0], id=2))
         # Newer episode through the router while the hold write
         # is still in flight: start, replay evidence, done.
         await _route_control(svc, "resync_start")
