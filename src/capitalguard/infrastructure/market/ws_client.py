@@ -47,7 +47,7 @@ from capitalguard.infrastructure.market.aggtrades_budget import (
     FUTURES_BUDGET_CALLS_PER_MINUTE, FUTURES_WEIGHT_LIMIT_PER_MINUTE,
     SPOT_AGGTRADES_WEIGHT, SPOT_BUDGET_BURST_CALLS,
     SPOT_BUDGET_CALLS_PER_MINUTE, SPOT_WEIGHT_LIMIT_PER_MINUTE,
-    aggtrades_budget)
+    AggTradesBudgetWaitRefused, aggtrades_budget)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -297,6 +297,23 @@ class BinanceWSClient:
 
         # Per-symbol stream integrity state.
         self._last_agg_id: Dict[str, int] = {}
+        # Durable watermark seed restored after a restart, per symbol:
+        # the saved mark the consumer may keep claiming until its own
+        # evaluated frontier passes it (HOLD 19065: the saved mark
+        # must never exceed what was evaluated; the transport mark
+        # above advances on queue acceptance alone).
+        self._restored_watermarks: Dict[str, int] = {}
+        # Agg interval starts currently inside _emit per symbol
+        # (handler not yet returned: the payload is in no consumer
+        # queue yet, so it is unevaluated by construction), counted
+        # because emits for one symbol may overlap.
+        self._emit_inflight: Dict[str, Dict[int, int]] = {}
+        # Minimal durable seed per symbol (first emitted agg id - 1),
+        # set at the first emission of an episode (HOLD 19073): a
+        # tick accepted into the consumer queue but not yet routed
+        # or evaluated still leaves a recovery point a crash can
+        # replay from. Never advances; cleared on unsubscribe.
+        self._seed_watermarks: Dict[str, int] = {}
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -373,14 +390,25 @@ class BinanceWSClient:
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
-    async def _acquire_rest_budget(self) -> None:
+    async def _acquire_rest_budget(
+            self, max_wait: float | None = None) -> None:
         """Admit one aggTrades REST call under the venue budget.
 
         The budget is the ONE process-wide executor for this venue
         (aggtrades_budget.py), shared across symbols and with the
         non-WS aggTrades callers (timed Spot price, historical
-        fetch_agg_trades) -- never a per-client bucket."""
-        await aggtrades_budget(self.MARKET).acquire()
+        fetch_agg_trades) -- never a per-client bucket. With
+        ``max_wait`` set, a longer queue refuses admission (nothing
+        reserved, AggTradesBudgetWaitRefused) instead of parking the
+        caller behind backfill paging: the window-expansion refetch
+        is an exactness optimisation with an ordered-legs fallback,
+        never a reason to stall a symbol worker or burn a token on
+        a timeout cancellation."""
+        admitted = await aggtrades_budget(self.MARKET).acquire(
+            max_wait=max_wait)
+        if not admitted:
+            raise AggTradesBudgetWaitRefused(
+                "aggTrades budget wait exceeds the caller bound")
 
     def __getattr__(self, name: str) -> Any:
         # The sync-guard state above is also lazily created for a
@@ -392,7 +420,9 @@ class BinanceWSClient:
         # and never reaches here.
         if name == "_removed_symbols":
             value: Any = set()
-        elif name in ("_sync_gen", "_backfill_task_by_symbol"):
+        elif name in ("_sync_gen", "_backfill_task_by_symbol",
+                      "_restored_watermarks", "_emit_inflight",
+                      "_seed_watermarks"):
             value = {}
         else:
             raise AttributeError(name)
@@ -577,6 +607,15 @@ class BinanceWSClient:
             "pending_unsubscribe": sorted(s.upper() for s in self._pending_unsubscribe),
             "degraded_symbols": sorted(self._degraded),
             "watermarks": {k: int(v) for k, v in sorted(self._last_agg_id.items())},
+            "restored_watermarks": {
+                k: int(v) for k, v in sorted(
+                    getattr(self, "_restored_watermarks", {}).items())},
+            "emit_inflight": {
+                k: int(min(v)) for k, v in sorted(
+                    getattr(self, "_emit_inflight", {}).items()) if v},
+            "seed_watermarks": {
+                k: int(v) for k, v in sorted(
+                    getattr(self, "_seed_watermarks", {}).items())},
             "observed_heads": {k: int(v) for k, v in sorted(self._observed_head.items())},
             "backfill_running": sorted(self._backfill_running),
             "backfill_failures": dict(sorted(self._backfill_failures.items())),
@@ -630,6 +669,8 @@ class BinanceWSClient:
             if key in self._removed_symbols or key in self._last_agg_id:
                 continue
             self._last_agg_id[key] = watermark
+            self._restored_watermarks[key] = watermark
+            self._seed_watermarks.pop(key, None)
             self._observed_head.setdefault(key, watermark)
             if key in {str(s).upper() for s in (degraded or ())}:
                 self._degraded.add(key)
@@ -1002,6 +1043,8 @@ class BinanceWSClient:
         self._sync_gen[key] = self._sync_gen.get(key, 0) + 1
         self._removed_symbols.add(key)
         self._last_agg_id.pop(key, None)
+        self._restored_watermarks.pop(key, None)
+        self._seed_watermarks.pop(key, None)
         self._observed_head.pop(key, None)
         self._degraded.discard(key)
         self._resync_buffers.pop(key, None)
@@ -2020,8 +2063,39 @@ class BinanceWSClient:
             self._start_resync(symbol)
 
     async def _emit(self, payload: dict) -> None:
-        if self.handler:
-            await self.handler(payload)
+        # Track the oldest in-flight agg interval per symbol: while
+        # the handler has not returned, the payload sits in no
+        # consumer queue and is unevaluated, so the durable saved
+        # watermark must stay below it (HOLD 19065). A collapsed
+        # window's interval starts at agg_id - window + 1.
+        symbol = str(payload.get("symbol") or "").upper()
+        agg_id = payload.get("agg_id")
+        start = None
+        if symbol and type(agg_id) is int:
+            window = payload.get("window")
+            start = agg_id - window + 1 if type(window) is int \
+                and window > 0 else agg_id
+            starts = self._emit_inflight.setdefault(symbol, {})
+            starts[start] = starts.get(start, 0) + 1
+            # Minimal seed from the first emission (HOLD 19073),
+            # before the handler accepts the payload: even if the
+            # process dies with it queued and unrouted, the saved
+            # mark claims first-id - 1 and replay covers it.
+            if symbol not in self._seed_watermarks \
+                    and symbol not in self._restored_watermarks:
+                self._seed_watermarks[symbol] = start - 1
+        try:
+            if self.handler:
+                await self.handler(payload)
+        finally:
+            if start is not None:
+                starts = self._emit_inflight.get(symbol) or {}
+                if starts.get(start, 0) > 1:
+                    starts[start] -= 1
+                else:
+                    starts.pop(start, None)
+                if not starts:
+                    self._emit_inflight.pop(symbol, None)
 
     # Venue hooks. Futures keeps today's behaviour (no gate, payloads unchanged).
     async def _rest_gate(self) -> None:
@@ -2035,14 +2109,18 @@ class BinanceWSClient:
     # ─────────────────────────────────────────────────────────────
 
     async def fetch_agg_trades_from(self, symbol: str, from_id: int,
-                                    limit: int = 1000) -> List[dict]:
+                                    limit: int = 1000,
+                                    max_wait: float | None = None
+                                    ) -> List[dict]:
         """Budget-admitted aggTrades page from an agg id (held replay)."""
-        await self._acquire_rest_budget()
+        await self._acquire_rest_budget(max_wait=max_wait)
         return await self._rest_get(symbol, from_id, limit)
 
     async def fetch_timed_agg_trades(self, symbol: str, start_ms: int,
                                      end_ms: int,
-                                     limit: int = 1000) -> List[dict]:
+                                     limit: int = 1000,
+                                     max_wait: float | None = None
+                                     ) -> List[dict]:
         """Budget-admitted timed aggTrades page.
 
         Binance documented bounds: Futures aggTrades retention is
@@ -2054,7 +2132,7 @@ class BinanceWSClient:
         if type(start_ms) is not int or type(end_ms) is not int \
                 or end_ms < start_ms or end_ms - start_ms >= 3_600_000:
             raise ValueError("timed aggTrades window must be < 1h")
-        await self._acquire_rest_budget()
+        await self._acquire_rest_budget(max_wait=max_wait)
         getter = getattr(self, "_rest_get_timed", None)
         if getter is not None:
             return await getter(symbol, start_ms, end_ms, limit)

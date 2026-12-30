@@ -1006,6 +1006,32 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 f"آخر ملء REST ({market_face}): لا ملء مسجل في هذه العملية"
                 + (f" · جارٍ الآن لـ {_feed_names(running, cap=name_cap, char_budget=name_budget)}" if running else "")
                 + f"{failure_face}.")
+        # Watermark distance: how far each degraded/running symbol's
+        # proven cursor trails the newest live agg id seen. This is
+        # the number that says whether recovery is catching up; it
+        # lives only on this owner face, never on the public /ready.
+        # Recovery distance is judged on the transport mark; the
+        # capped "watermarks" are the durable evaluated mark.
+        watermarks = client.get("transport_watermarks") or client.get(
+            "watermarks")
+        heads = client.get("observed_heads")
+        if isinstance(watermarks, Mapping) and isinstance(heads, Mapping):
+            distance_entries = []
+            for sym in sorted(set(watermarks) & set(heads)):
+                mark, head = watermarks.get(sym), heads.get(sym)
+                if (type(mark) is int and type(head) is int
+                        and head > mark
+                        and _FEED_NAME_RE.match(str(sym))):
+                    distance_entries.append(
+                        f"{escape(str(sym))} {_number_face(head - mark)}")
+            if distance_entries:
+                shown = distance_entries[:name_cap] if name_cap else distance_entries[:1]
+                line = (f"مسافة الاسترداد ({market_face}): "
+                        + "، ".join(shown)
+                        + " معرّفاً خلف الرأس الحي")
+                if len(distance_entries) > len(shown):
+                    line += f" و{len(distance_entries) - len(shown)} أخرى"
+                lines.append(line + ".")
         unrecovered = client.get("last_unrecovered_gap")
         if isinstance(unrecovered, Mapping):
             # Declared, never hidden: the gap was not recovered, the
