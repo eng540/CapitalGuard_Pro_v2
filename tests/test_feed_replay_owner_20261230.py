@@ -515,8 +515,11 @@ async def test_hold_store_fail_closed_capacity_and_symbol_block(registry):
 
 
 async def test_legacy_snapshot_hold_migrates_and_replays(registry):
-    """Blocker 1 migration: d2e in-memory holds recorded only as
-    snapshot strings become durable and replay timed aggTrades."""
+    """Blocker 5 (10:44): d2e holds were memory-only and its
+    snapshot never wrote them; the persisted declared gap is the
+    evidence. With no durable store, migration fail-closed holds
+    every active trigger on the gap scope and re-simulates it
+    from recorded history."""
     from capitalguard.infrastructure.db.models import (
         RecommendationStatusEnum)
     from capitalguard.infrastructure.observability.feed_evidence import (
@@ -533,24 +536,35 @@ async def test_legacy_snapshot_hold_migrates_and_replays(registry):
         event_timestamp=datetime.now(timezone.utc) - timedelta(minutes=5)))
     env.s.commit()
     with registry() as session:
-        persist_snapshot(session, {
-            "evidence_gap_held": [f"BTCUSDT:Futures#{env.rec_id}"]})
+        persist_snapshot(session, {"streamer": {"clients": [{
+            "market": "Futures",
+            "last_unrecovered_gap": {
+                "symbol": "BTCUSDT", "market": "Futures",
+                "reason_code": "EVIDENCE_MISSING"}}]}})
         session.commit()
     await env.start()
     try:
         assert env.svc._restore_held_and_history() is True
+        assert "BTCUSDT" in env.svc._legacy_gap_scopes
+        now_ms = int(__import__("time").time() * 1000)
+
+        state = {"available": False}
+
+        async def timed(symbol, start_ms, end_ms, limit):
+            if not state["available"]:
+                return []
+            return [{"a": 11, "p": "106", "T": now_ms - 1000}]
+        env.svc._held_replay_timed_rest = timed
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._schedule_legacy_migration()
+        assert await _wait_until(
+            lambda: not env.svc._legacy_gap_scopes)
         assert env.svc.evidence_gap_held() == [
             f"BTCUSDT:Futures#{env.rec_id}"]
         with registry() as session:
             durable = load_holds(session)
         assert durable and durable[0]["reason"] == "LEGACY_EVIDENCE_GAP"
-        now_ms = int(__import__("time").time() * 1000)
-
-        async def timed(symbol, start_ms, end_ms, limit):
-            return [{"a": 11, "p": "106", "T": now_ms - 1000}]
-        env.svc._held_replay_timed_rest = timed
-        env.svc._held_replay_retry_seconds = 0.05
-        env.svc._schedule_held_replay()
+        state["available"] = True
         assert await _wait_until(
             lambda: not env.svc.evidence_gap_held()), env.events()
         assert env.rec().status == RecommendationStatusEnum.CLOSED
@@ -594,3 +608,430 @@ async def test_timed_window_recovery_observed_crossing(registry):
         assert observed and observed[0]["agg_trade_id"] == "4242", crossings
     finally:
         await env.stop()
+
+
+async def test_second_gap_extends_hold_union_replay(registry):
+    """Blocker 1 (10:44): a second gap on a held rec extends the
+    marker; clearing requires re-simulating the union of both
+    periods, and a live price never judges it meanwhile."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        now_ms = int(__import__("time").time() * 1000)
+        rows = {i: {"a": i, "p": "102", "T": now_ms - (30 - i) * 1000}
+                for i in range(11, 23)}
+        rows[21] = {"a": 21, "p": "107", "T": now_ms - 9000}  # TP in 2nd gap
+        state = {"second_available": False}
+
+        async def rest(symbol, from_id, limit):
+            if not state["second_available"]:
+                if from_id > 12:
+                    return [{"a": 99, "p": "102", "T": now_ms}]
+                return [rows[i] for i in sorted(rows)
+                        if from_id <= i <= 12]
+            return [rows[i] for i in sorted(rows) if i >= from_id]
+        env.svc._held_replay_rest = rest
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._hold_evidence_gap([{
+            "key": "BTCUSDT:Futures", "item_type": "recommendation",
+            "id": env.rec_id, "reason": "EVIDENCE_MISSING",
+            "watermark_agg_id": 10, "observed_head_agg_id": 12}])
+        changed = env.svc._hold_evidence_gap([{
+            "key": "BTCUSDT:Futures", "item_type": "recommendation",
+            "id": env.rec_id, "reason": "EVIDENCE_MISSING",
+            "watermark_agg_id": 19, "observed_head_agg_id": 22}])
+        assert changed and changed[0]["watermark_agg_id"] == 10
+        assert changed[0]["observed_head_agg_id"] == 22
+        env.svc._schedule_held_replay()
+        await asyncio.sleep(0.3)
+        # First period alone proven is not enough: hold stands.
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        await env.feed(80, 80, 80)
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        state["second_available"] = True
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), env.events()
+        assert any(t == "TP1_HIT" for t, _r in env.events())
+        assert env.rec().status == RecommendationStatusEnum.CLOSED
+    finally:
+        await env.stop()
+
+
+async def test_mixed_cursor_and_window_holds_union(registry):
+    """Blocker 1 mixed group: window-only holds are not dropped
+    when a cursor hold exists; segments merge in agg order."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    now_ms = int(__import__("time").time() * 1000)
+
+    async def rest(symbol, from_id, limit):
+        return [{"a": i, "p": "102", "T": now_ms - 5000 + i}
+                for i in range(from_id, 14)]
+
+    async def timed(symbol, start_ms, end_ms, limit):
+        return [{"a": 20, "p": "103", "T": start_ms + 1},
+                {"a": 21, "p": "104", "T": start_ms + 2}]
+    svc._held_replay_rest = rest
+    svc._held_replay_timed_rest = timed
+    records = [
+        {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+         "id": 1, "watermark_agg_id": 10, "observed_head_agg_id": 13},
+        {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+         "id": 2, "window_start_ms": now_ms - 2000,
+         "window_end_ms": now_ms - 1000},
+    ]
+    ids = []
+    async for page in svc._iter_held_pages("BTCUSDT:Futures", records):
+        ids.extend(row["a"] for row in page)
+    assert ids == [11, 12, 13, 20, 21]
+
+
+async def test_persist_failure_gate_survives_control_then_replay(registry):
+    """Blocker 3 (10:44): hold-write failure, then the
+    resync_gap_unrecovered control, then a live tick -- the gate
+    stays until the write succeeds AND replay completes."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        now_ms = int(__import__("time").time() * 1000)
+
+        async def rest(symbol, from_id, limit):
+            return [{"a": i, "p": "102", "T": now_ms - 1000 + i}
+                    for i in range(from_id, 14)]
+        env.svc._held_replay_rest = rest
+        env.svc._held_replay_retry_seconds = 0.05
+
+        async def failing_store(records):
+            raise RuntimeError("db down")
+        env.svc._evidence_hold_store = failing_store
+        record = {"key": "BTCUSDT:Futures",
+                  "item_type": "recommendation", "id": env.rec_id,
+                  "reason": "EVIDENCE_MISSING",
+                  "watermark_agg_id": 10, "observed_head_agg_id": 12}
+        env.svc._hold_evidence_gap([record])
+        assert await env.svc._persist_evidence_holds([record]) is False
+        await env.svc.price_queue.put({
+            "control": "resync_gap_unrecovered", "symbol": "BTCUSDT",
+            "market": "Futures", "watermark_agg_id": 10,
+            "observed_head_agg_id": 12})
+        await asyncio.sleep(0.2)
+        assert "BTCUSDT" in env.svc._hold_persist_blocked_symbols
+        assert "BTCUSDT" in env.svc._degraded_symbols
+        await env.feed(80, 80, 80)  # live beyond stop: gate holds
+        assert "BTCUSDT:Futures" in env.svc._worker_degraded
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert env.events() == []
+        # Write succeeds: gate still stands until replay completes.
+        async def ok_store(records):
+            return True
+        env.svc._evidence_hold_store = ok_store
+        merged = list(env.svc._held_map().values())
+        assert await env.svc._persist_evidence_holds(merged) is True
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), (
+                env.events(), env.svc.evidence_gap_hold_records(),
+                env.svc._worker_degraded,
+                {k: t.done() for k, t in
+                 env.svc.__dict__.get("_held_replay_tasks", {}).items()})
+        assert "BTCUSDT:Futures" not in env.svc._worker_degraded
+        await env.feed(106, 106, 106)
+        assert await _wait_until(
+            lambda: env.rec().status
+            == RecommendationStatusEnum.CLOSED)
+    finally:
+        task = env.svc.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+        await env.stop()
+
+
+async def test_stop_origin_from_first_edit_old_crossing(registry):
+    """Blocker 4 (10:44): after restart with no snapshot, the first
+    edit's replaced stop is the origin; a pre-edit crossing of the
+    old stop closes at the old stop, not judged by the new one."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        RecommendationEvent, RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "93", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    edit_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    env.s.add(RecommendationEvent(
+        recommendation_id=env.rec_id, event_type="SL_UPDATED",
+        event_data={"old": "95", "new": "93", "mode": "MANUAL"},
+        event_timestamp=edit_at))
+    env.s.commit()
+    fresh = AlertService(None, None, None,
+                         StrategyEngine(lifecycle_service=None))
+    assert fresh._restore_held_and_history() is True
+    pts = fresh._stop_edits[("recommendation", env.rec_id)]
+    assert pts[0] == (0, Decimal("95"))
+    await env.start()
+    try:
+        env.svc._stop_edits = fresh._stop_edits
+        before_edit_ms = int(edit_at.timestamp() * 1000) - 60_000
+        await env.svc.price_queue.put({
+            "symbol": "BTCUSDT", "market": "Futures", "low": "94",
+            "high": "94", "close": "94", "replay": True,
+            "venue_ts": before_edit_ms,
+            "scalar_source_market": "Futures"})
+        assert await _wait_until(
+            lambda: env.rec().status
+            == RecommendationStatusEnum.CLOSED), env.events()
+        assert any(r == "SL_HIT" for _t, r in env.events())
+    finally:
+        await env.stop()
+
+
+async def test_stop_origin_unknown_holds_never_new_stop(registry):
+    """Blocker 4 legacy: an edit event without its replaced stop
+    leaves the origin unknown; pre-edit replay holds instead of
+    judging with the new stop."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        RecommendationEvent, RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "93", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    edit_at = datetime.now(timezone.utc) - timedelta(minutes=5)
+    env.s.add(RecommendationEvent(
+        recommendation_id=env.rec_id, event_type="SL_UPDATED",
+        event_data={"new": "93", "mode": "MANUAL"},
+        event_timestamp=edit_at))
+    env.s.commit()
+    fresh = AlertService(None, None, None,
+                         StrategyEngine(lifecycle_service=None))
+    assert fresh._restore_held_and_history() is True
+    assert fresh._stop_edits[("recommendation", env.rec_id)][0][1] is None
+    await env.start()
+    try:
+        env.svc._stop_edits = fresh._stop_edits
+        env.svc._held_replay_retry_seconds = 60.0
+        before_edit_ms = int(edit_at.timestamp() * 1000) - 60_000
+        await env.svc.price_queue.put({
+            "symbol": "BTCUSDT", "market": "Futures", "low": "94",
+            "high": "94", "close": "94", "replay": True,
+            "venue_ts": before_edit_ms,
+            "scalar_source_market": "Futures"})
+        assert await _wait_until(
+            lambda: bool(env.svc.evidence_gap_held()))
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert not any(r == "SL_HIT" for _t, r in env.events())
+    finally:
+        await env.stop()
+
+
+@pytest.fixture(scope='module')
+def plan_pg_session(tmp_path_factory):
+    pgserver = pytest.importorskip('pgserver')
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import Session
+    from capitalguard.infrastructure.db.models.base import Base
+    server = pgserver.get_server(
+        tmp_path_factory.mktemp('cg_feed_plan_pg'), cleanup_mode='stop')
+    engine = create_engine(
+        server.get_uri().replace('postgresql://',
+                                 'postgresql+psycopg://', 1))
+    Base.metadata.create_all(engine)
+    try:
+        with Session(engine) as session:
+            yield session
+    finally:
+        engine.dispose()
+        server.cleanup()
+
+
+async def test_plan_restart_rebind_zone_tp1_half_then_tp2(plan_pg_session):
+    """Blocker 2 (10:44) item-26 shape: activated zone plan
+    (entry 1568, TP1 1576 half, TP2 1582) survives restart via
+    durable fence/checkpoint rebind; TP1 records half, TP2 only
+    from a later price."""
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.lifecycle_service import (
+        LifecycleService)
+    from capitalguard.application.services.native_stage_b_recovery import (
+        BoundedLivePlanEvidence)
+    from capitalguard.domain.entry_plan import EntryPlan
+    from capitalguard.infrastructure.db.models import (
+        Recommendation, RecommendationEvent, RecommendationStatusEnum)
+    from capitalguard.infrastructure.db.repository import (
+        RecommendationRepository, UserRepository)
+    db = plan_pg_session
+    user = UserRepository(db).find_or_create(
+        telegram_id=7912, first_name="Plan")
+    plan = EntryPlan.from_terms(
+        [{'price': '1560', 'price_to': '1568', 'weight': '100'}])
+    rev = 'telegram-plan:restart-test'
+    rec = Recommendation(
+        analyst_id=user.id, asset='ETHUSDT', side='LONG',
+        entry=Decimal('1568'), stop_loss=Decimal('1540'),
+        targets=[{'price': '1576', 'close_percent': 50},
+                 {'price': '1582', 'close_percent': 50}],
+        status=RecommendationStatusEnum.PENDING, market='Futures',
+        native_order_kind='PLAN', native_price_policy='ENGINE_PLAN',
+        native_acceptance_revision=rev, entry_plan_terms=plan.as_terms())
+    db.add(rec)
+    db.flush()
+    db.add(RecommendationEvent(
+        recommendation_id=rec.id, event_type='CREATED_PENDING',
+        event_data={'revision': rev, 'reviewed_entry_plan': True}))
+    db.commit()
+    rec_id = rec.id
+    service = LifecycleService.__new__(LifecycleService)
+    service.repo = RecommendationRepository()
+    service.outbox_service = None
+    service.notifier = MagicMock()
+    t0 = int(__import__("time").time() * 1000) - 60_000
+
+    def point(owner, seq, price):
+        owner.observe_point('Futures', {
+            'symbol': 'ETHUSDT', 'agg_id': seq,
+            'venue_ts': t0 + seq * 1000, 'plan_price': str(price),
+            'plan_first_trade_id': seq * 2,
+            'plan_last_trade_id': seq * 2 + 1})
+
+    async def consume(owner):
+        evidence = await owner.recover_slice(rec_id, rev)
+        assert evidence is not None
+        _id, stored, window, points, bars, checkpoint = evidence
+        changed = await service.stage_native_stage_b(
+            db, rec_id, revision=rev, evidence_item_id=_id,
+            stored=stored, window=window, points=points,
+            plan_checkpoint=checkpoint, final_candle=bars)
+        db.commit()
+        progress = db.get(Recommendation, rec_id).native_entry_progress
+        if progress.get('checkpoint') == \
+                service._native_stage_b_point_record(points[-1]):
+            owner.acknowledge_slice(rec_id, stored, points[-1])
+        return changed
+
+    owner = BoundedLivePlanEvidence('Futures', 'ETHUSDT', '1m')
+    point(owner, 1, '1570')
+    binding = service.bind_live_plan_fence(db, rec_id, rev, owner)
+    db.commit()
+    assert binding is not None
+    assert owner.adopt_live_fence(rec_id, rev, *binding)
+    point(owner, 2, '1569')
+    point(owner, 3, '1568')  # zone edge touch
+    point(owner, 4, '1567')
+    assert not await consume(owner)  # cut bind
+    await consume(owner)             # fill staged, checkpoint seq4
+    row = db.get(Recommendation, rec_id)
+    assert row.status == RecommendationStatusEnum.ACTIVE, row.status
+
+    # Restart: fresh registry/owner, rebind from durable checkpoint.
+    owner2 = BoundedLivePlanEvidence('Futures', 'ETHUSDT', '1m')
+    assert service.rebind_live_plan_evidence(db, rec_id, rev, owner2)
+    point(owner2, 5, '1579.09')  # TP1 crossed, TP2 untouched
+    await consume(owner2)
+    row = db.get(Recommendation, rec_id)
+    types = [ev.event_type for ev in row.events]
+    assert row.status == RecommendationStatusEnum.ACTIVE
+    assert Decimal(str(row.open_size_percent)) == Decimal('50'), types
+
+    # Second restart: TP2 only from a later price.
+    owner3 = BoundedLivePlanEvidence('Futures', 'ETHUSDT', '1m')
+    assert service.rebind_live_plan_evidence(db, rec_id, rev, owner3)
+    point(owner3, 6, '1580')
+    await consume(owner3)
+    row = db.get(Recommendation, rec_id)
+    assert row.status == RecommendationStatusEnum.ACTIVE
+    point(owner3, 7, '1583')
+    await consume(owner3)
+    row = db.get(Recommendation, rec_id)
+    assert row.status == RecommendationStatusEnum.CLOSED
+
+
+async def test_futures_natural_individual_jump_no_hold():
+    """Appendage 18992/18993: Futures aggTrade omits insurance/ADL
+    ids by design; a forward individual jump with contiguous agg
+    sequence is natural, not missing evidence. Spot (every trade
+    carried) and a real agg discontinuity still hold."""
+    from capitalguard.application.services.native_stage_b_recovery import (
+        BoundedLivePlanEvidence)
+    t0 = 1_700_000_000_000
+    owner = BoundedLivePlanEvidence('Futures', 'BTCUSDT', '1m')
+    for seq, first in ((1, 10), (2, 25), (3, 40)):  # natural jumps
+        owner.observe_point('Futures', {
+            'symbol': 'BTCUSDT', 'agg_id': seq, 'venue_ts': t0 + seq,
+            'plan_price': '48400', 'plan_first_trade_id': first,
+            'plan_last_trade_id': first + 1})
+    assert owner.held_reason is None
+    assert owner.retained_tail_seq == 3
+    # Real gap: agg discontinuity holds.
+    owner.observe_point('Futures', {
+        'symbol': 'BTCUSDT', 'agg_id': 9, 'venue_ts': t0 + 9,
+        'plan_price': '48400', 'plan_first_trade_id': 50,
+        'plan_last_trade_id': 51})
+    assert owner.held_reason == 'PLAN_STREAM_DISCONTINUITY'
+    spot = BoundedLivePlanEvidence('Spot', 'BTCUSDT', '1m')
+    for seq, first in ((1, 10), (2, 25)):
+        spot.observe_point('Spot', {
+            'symbol': 'BTCUSDT', 'agg_id': seq, 'venue_ts': t0 + seq,
+            'plan_price': '48400', 'plan_first_trade_id': first,
+            'plan_last_trade_id': first + 1})
+    assert spot.held_reason == 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
+
+
+async def test_plan_hold_owner_only_no_notice(registry):
+    """Appendage: a plan evidence hold records durably for the
+    owner and enqueues no channel/analyst notice; even a queued
+    legacy operation renders no user text."""
+    from unittest.mock import MagicMock
+    from capitalguard.application.services.lifecycle_service import (
+        LifecycleService)
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.infrastructure.db.models import (
+        Recommendation, RecommendationEvent, RecommendationStatusEnum)
+    from capitalguard.infrastructure.db.repository import (
+        RecommendationRepository, UserRepository)
+    db = registry()
+    user = UserRepository(db).find_or_create(
+        telegram_id=7913, first_name="Held")
+    rev = 'telegram-plan:held-test'
+    rec = Recommendation(
+        analyst_id=user.id, asset='BTCUSDT', side='LONG',
+        entry=Decimal('48400'), stop_loss=Decimal('47000'),
+        targets=[{'price': '49500', 'close_percent': 100}],
+        status=RecommendationStatusEnum.PENDING, market='Futures',
+        native_order_kind='PLAN', native_price_policy='ENGINE_PLAN',
+        native_acceptance_revision=rev)
+    db.add(rec)
+    db.commit()
+    service = LifecycleService.__new__(LifecycleService)
+    service.repo = RecommendationRepository()
+    service.outbox_service = MagicMock()
+    assert service.record_plan_evidence_hold(
+        db, rec.id, rev, 'PLAN_STREAM_DISCONTINUITY')
+    db.commit()
+    service.outbox_service.enqueue_operation.assert_not_called()
+    db.expire_all()
+    held = db.query(RecommendationEvent).filter_by(
+        recommendation_id=rec.id,
+        event_type='PLAN_EVIDENCE_HELD').all()
+    assert held and held[0].event_data['owner_only'] is True
+    assert 'action_ar' not in held[0].event_data
+    text = PublicationOutboxService._plan_notice_text(
+        db, rec.id, rev, {'plan_event_id': held[0].id},
+        f'plan-event:{held[0].id}')
+    assert text is None

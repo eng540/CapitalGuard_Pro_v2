@@ -1371,6 +1371,13 @@ class AlertService:
 
     async def _replay_held_group(self, key, records) -> None:
         while not getattr(self, "_stopping", False):
+            # Never clear a hold whose durable write has not landed
+            # (blocker 3): a crash between clear and write would
+            # lose the hold entirely.
+            while self._scope_of_key(key) in self.__dict__.get(
+                    "_hold_persist_blocked_symbols", ()) \
+                    and not getattr(self, "_stopping", False):
+                await asyncio.sleep(0.05)
             try:
                 # Wait for the trigger index: absence before the first
                 # build proves nothing.
@@ -5100,11 +5107,19 @@ class AlertService:
                             # Restart: registry starts empty; rebind
                             # from the durable fence/checkpoint
                             # before judging anything (blocker 2).
-                            def _rebind():
-                                with session_scope() as session:
-                                    return self.lifecycle_service.rebind_live_plan_evidence(
-                                        session, item_id, revision, owner)
-                            await asyncio.to_thread(_rebind)
+                            # Throttled: a pre-fence plan has nothing
+                            # durable to rebind yet.
+                            attempts = self.__dict__.setdefault(
+                                '_plan_rebind_attempts', {})
+                            now_mono = time.monotonic()
+                            if now_mono - attempts.get(item_id, 0) >= 30:
+                                attempts[item_id] = now_mono
+                                def _rebind():
+                                    with session_scope() as session:
+                                        return self.lifecycle_service.rebind_live_plan_evidence(
+                                            session, item_id, revision,
+                                            owner)
+                                await asyncio.to_thread(_rebind)
                         held_reason = getattr(owner, 'held_reason', None)
                         if runtime_plan and held_reason:
                             # Pure DB segment: worker thread, never this loop.
