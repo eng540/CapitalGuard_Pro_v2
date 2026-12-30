@@ -2878,8 +2878,8 @@ class AlertService:
                 if hasattr(self.streamer,
                            "set_evaluated_frontier_provider"):
                     self.streamer.set_evaluated_frontier_provider(
-                        lambda sym, market: self._evaluated_frontier(
-                            f"{sym}:{market}"))
+                        lambda sym, market: self._backpressure_frontier(
+                            sym, market))
 
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
@@ -3674,6 +3674,29 @@ class AlertService:
         with self._evaluated_lock_get():
             entry = self.__dict__.get("_evaluated_state", {}).get(key)
             return entry[0] if entry is not None else None
+
+    def _backpressure_frontier(self, symbol: str, market: str):
+        """Frontier recovery delivery backpressures against, or
+        None while this key's trailing DB pause is active
+        (HOLD 19147). The router intercepts resync controls
+        into the pause: resync_start sets market_busy, replay
+        collects into the bounded pause cursor, and the pause
+        cannot resume while market_busy -- only resync_done
+        clears it. A catch-up longer than the unevaluated
+        bound would therefore wait at the bound for a frontier
+        the pause itself freezes, resync_done would never
+        issue, and the symbol would stay degraded even after
+        the DB returns. The bound exists to cap parked
+        payloads; a pause parks none (first/through/newest
+        only), so delivery into it needs no bound. Once the
+        pause resumes, its range is noted and the bound
+        re-engages against the true frontier. The saved-mark
+        cap keeps reading _evaluated_frontier directly and
+        stays truthful throughout."""
+        key = f"{symbol}:{market}"
+        if self._paused_symbol(key) is not None:
+            return None
+        return self._evaluated_frontier(key)
 
     def _dispatch_parked(self) -> Dict[str, Any]:
         return self.__dict__.setdefault("_dispatch_pending", {})

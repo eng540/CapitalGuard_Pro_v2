@@ -352,3 +352,123 @@ async def test_slow_worker_repeated_failure_parked_stays_under_bound():
             worker.cancel()
         await asyncio.gather(router, *workers,
                              return_exceptions=True)
+
+
+# ── HOLD 19147: trailing DB pause must not deadlock catch-up.
+#    The router intercepts resync controls into the pause before
+#    replay-generation handling: resync_start sets market_busy and
+#    replay collects into the bounded pause cursor without the
+#    frontier advancing. _check_paused_trailing_db cannot resume
+#    while market_busy, and only resync_done clears it -- but with
+#    a catch-up longer than the 60,000 bound the fetch waits at
+#    the bound for a frontier the pause itself freezes, so
+#    resync_done never issues and /ready stays red even after the
+#    DB returns. The bound protects parked payloads; a pause
+#    parks none (bounded cursor), so it must not wait on a
+#    paused frontier. ──────────────────────────────────────────
+
+async def test_trailing_db_pause_catchup_over_bound_completes():
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        async def close_recommendation_async(self, **kw):
+            return None
+
+    head = 130_000
+    db_up = {"value": False}
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    svc._evaluate_core_triggers = AsyncMock(return_value=[])
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [{
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": "ACTIVE", "side": "LONG", "entry": Decimal("100"),
+        "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("105"), "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "processed_events": {"ACTIVATED"},
+        "profit_stop_mode": "NONE", "profit_stop_active": False}]}
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(
+            request_resync=MagicMock(return_value="launched")),
+        replay_snapshot={})
+
+    async def build_index():
+        return db_up["value"]
+
+    svc.build_triggers_index_preserving_state = build_index
+
+    # Active trailing DB pause on a real _SymbolQueue, with an
+    # evaluated frontier already established at 0 (the bound
+    # only engages against a known frontier).
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    svc._evaluated_state[key] = [0, {}]
+    pause = svc._pause_trailing_db(key, queue)
+    assert queue.trailing_db_pause is pause
+
+    async def rest_get(symbol, from_id, limit):
+        return _rows(from_id, limit)
+
+    client = BinanceWSClient(rest_get=rest_get)
+    client.handler = svc.price_queue.put
+    client._acquire_rest_budget = AsyncMock(return_value=None)
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 0
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    client._BACKFILL_RETRY_SECONDS = 0.05
+    client._BACKFILL_EXHAUSTED_COOLDOWN = 0.2
+    client._REPLAY_FRONTIER_STALL_SECONDS = 0.3
+    assert client._REPLAY_UNEVALUATED_MAX_IDS == 60_000
+    # Production wiring: backpressure frontier, not the raw
+    # evaluated frontier the saved-mark cap reads.
+    assert svc._backpressure_frontier("BTCUSDT", "Futures") is None
+    assert svc._evaluated_frontier(key) == 0
+    client.set_evaluated_frontier_provider(svc._backpressure_frontier)
+    client._last_agg_id["BTCUSDT"] = 0
+    client._observed_head["BTCUSDT"] = head
+    client._resync_buffers["BTCUSDT"] = []
+    client._degraded.add("BTCUSDT")
+
+    router = asyncio.ensure_future(svc._route_ticks())
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    client._backfill_running.add("BTCUSDT")
+    task = asyncio.ensure_future(client._backfill_symbol("BTCUSDT"))
+    client._backfill_task_by_symbol["BTCUSDT"] = task
+    client._backfill_tasks.add(task)
+    try:
+        # Catch-up longer than the bound completes into the pause
+        # cursor while the DB is still down: resync_done issues
+        # and clears market_busy instead of the fetch sleeping
+        # at the bound forever.
+        await asyncio.wait_for(task, timeout=6)
+        assert client._last_agg_id["BTCUSDT"] == head
+        assert "BTCUSDT" not in client._degraded
+        assert await _wait_for(lambda: pause.through == head)
+        assert pause.market_busy is False
+        assert queue.qsize() == 0  # bounded cursor, nothing parked
+        # DB returns: the pause resumes and clears.
+        db_up["value"] = True
+        assert await _wait_for(
+            lambda: queue.trailing_db_pause is None, timeout=5)
+        # Bound re-engages against the true frontier on resume.
+        assert svc._backpressure_frontier(
+            "BTCUSDT", "Futures") == svc._evaluated_frontier(key)
+    finally:
+        for handle in list(client._retry_timers.values()):
+            handle.cancel()
+        extra = [t for t in client._backfill_tasks if t is not task]
+        for t in (task, router, worker, *extra):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(task, router, worker, *extra,
+                             return_exceptions=True)
