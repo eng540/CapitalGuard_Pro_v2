@@ -756,6 +756,19 @@ class AlertService:
                 await asyncio.wait_for(
                     asyncio.to_thread(self._persist_holds_sync, records),
                     timeout=10)
+            # The durable write landed: any queued retry for these
+            # identities is stale. Leaving it would let a later
+            # retry re-persist (resurrect) holds already cleared
+            # after replay, or re-block the symbol on a transient
+            # failure of a write that already succeeded.
+            pending = self.__dict__.get("_hold_persist_pending")
+            if pending:
+                done = {(r.get("key"), r.get("item_type"), r.get("id"))
+                        for r in records or ()}
+                self.__dict__["_hold_persist_pending"] = [
+                    r for r in pending
+                    if (r.get("key"), r.get("item_type"),
+                        r.get("id")) not in done]
             await self._unblock_hold_symbols(records)
             self._schedule_held_replay(records)
             return True
@@ -859,6 +872,22 @@ class AlertService:
                 batch = list(self.__dict__.get("_hold_persist_pending") or [])
                 if not batch:
                     return
+                # Only holds still standing may be (re-)persisted,
+                # in their current merged form: a stale batch must
+                # never resurrect a hold cleared after replay.
+                held = self._held_map()
+                current = [dict(held[(r.get("key"),
+                                       r.get("item_type"),
+                                       r.get("id"))])
+                           for r in batch
+                           if (r.get("key"), r.get("item_type"),
+                               r.get("id")) in held]
+                if not current:
+                    self.__dict__["_hold_persist_pending"] = []
+                    await self._unblock_hold_symbols(batch)
+                    self._schedule_held_replay(batch)
+                    return
+                batch = current
                 try:
                     store = self.__dict__.get("_evidence_hold_store")
                     if store is not None:
@@ -871,12 +900,20 @@ class AlertService:
                                    _exc, level=logging.WARNING)
                     delay = min(delay * 2, 300.0)
                     continue
-                self.__dict__["_hold_persist_pending"] = []
+                done = {(r.get("key"), r.get("item_type"), r.get("id"))
+                        for r in batch}
+                self.__dict__["_hold_persist_pending"] = [
+                    r for r in
+                    (self.__dict__.get("_hold_persist_pending") or [])
+                    if (r.get("key"), r.get("item_type"),
+                        r.get("id")) not in done]
                 log.warning(
                     "AlertService: evidence-gap holds persisted on retry.")
                 await self._unblock_hold_symbols(batch)
                 self._schedule_held_replay(batch)
-                return
+                if not self.__dict__.get("_hold_persist_pending"):
+                    return
+                delay = 5.0
         try:
             self.__dict__["_evidence_hold_retry_task"] = \
                 asyncio.ensure_future(_retry())
@@ -1570,6 +1607,17 @@ class AlertService:
         await asyncio.to_thread(_remove)
         for identity in clearable:
             held.pop(identity, None)
+        # Lift each cleared scope's live gate in the same
+        # synchronous step that empties its holds: gate state must
+        # never depend on the replay task being rescheduled after
+        # the clear (dirty-flag pass, task starvation under load)
+        # while the hold is already gone. _maybe_lift_symbol_gate
+        # still refuses while a hold write is unpersisted, a legacy
+        # migration is pending, a saturation drop is uncovered, or
+        # another hold stands on the scope -- no early opening.
+        for scope in {self._scope_of_key(identity[0])
+                      for identity in clearable}:
+            self._maybe_lift_symbol_gate(scope)
         return len(clearable)
 
     def _note_held_replay_complete(self, payload) -> None:

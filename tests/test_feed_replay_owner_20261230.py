@@ -310,8 +310,19 @@ async def test_held_replay_recovers_target_partial_then_live(registry):
         now_ms = int(__import__("time").time() * 1000)
         rows = [{"a": 11, "p": "102", "T": now_ms - 2000},
                 {"a": 12, "p": "107", "T": now_ms - 1000}]  # TP1 crossed
+        # Gate the replay source until the live assertion is done.
+        # The router legitimately schedules held replay at start
+        # (proven 2026-12-30: with no explicit schedule call the
+        # replay still records TP1_HIT+PARTIAL, never TP2, and the
+        # rec stays ACTIVE), so an ungated source races the live
+        # assertion under load -- CI #8472 saw exactly that replay
+        # signature, not a live leak (111 live would hit TP2 and
+        # close fully). Gating isolates the live path without
+        # weakening the zero-events expectation.
+        replay_gate = asyncio.Event()
 
         async def rest(symbol, from_id, limit):
+            await replay_gate.wait()
             return [r for r in rows if r["a"] >= from_id]
         env.svc._held_replay_rest = rest
         env.svc._held_replay_retry_seconds = 0.05
@@ -322,6 +333,9 @@ async def test_held_replay_recovers_target_partial_then_live(registry):
         # Live price beyond TP2 must not judge the held rec first.
         await env.feed(111, 111, 111)
         assert env.events() == []
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        replay_gate.set()
         env.svc._schedule_held_replay()
         assert await _wait_until(
             lambda: not env.svc.evidence_gap_held()), env.events()
@@ -740,8 +754,18 @@ async def test_persist_failure_gate_survives_control_then_replay(registry):
         env.svc._evidence_hold_store = ok_store
         merged = list(env.svc._held_map().values())
         assert await env.svc._persist_evidence_holds(merged) is True
+        # A landed write leaves no stale retry behind: a later
+        # retry must never re-persist a cleared hold or re-block
+        # the symbol for a write that already succeeded.
+        assert not env.svc.__dict__.get("_hold_persist_pending")
+        # Gate lifts only after save + completed replay + hold
+        # gone; poll the designed end state (hold and gate
+        # together), not the hold alone -- lift is part of the
+        # same clear step, and under load the replay task's
+        # completion is the thing being waited on (CI #8472).
         assert await _wait_until(
-            lambda: not env.svc.evidence_gap_held()), (
+            lambda: not env.svc.evidence_gap_held()
+            and "BTCUSDT:Futures" not in env.svc._worker_degraded), (
                 env.events(), env.svc.evidence_gap_hold_records(),
                 env.svc._worker_degraded,
                 {k: t.done() for k, t in

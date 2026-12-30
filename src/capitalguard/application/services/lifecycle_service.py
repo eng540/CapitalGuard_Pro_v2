@@ -2674,12 +2674,17 @@ class LifecycleService:
             _info_mode["cg_stop_mode"] = _sl_mode
         before = effective_terms(rec)
         rec.stop_loss = new_sl
-        # Carry the replaced stop: after a restart with no snapshot
-        # the first edit's "old" is the origin point, so replay
-        # never judges pre-edit prints with the new stop.
-        sl_event_data = {"new": str(new_sl),
-                         "old": str(before.get('stop_loss'))
-                         if before.get('stop_loss') is not None else None}
+        # Carry the replaced stop on committed stop edits only:
+        # after a restart with no snapshot the first edit's "old" is
+        # the origin point, so replay never judges pre-edit prints
+        # with the new stop. Engine moves (TRAILING/BREAK_EVEN) are
+        # excluded from stop history by design, so their exact
+        # event data stays {"new", "mode"} with no "old".
+        sl_event_data = {"new": str(new_sl)}
+        if _sl_mode not in _ENGINE_SL_MODES:
+            sl_event_data["old"] = (
+                str(before.get('stop_loss'))
+                if before.get('stop_loss') is not None else None)
         durable_data = {**sl_event_data, 'mode': _sl_mode}
         if certify and (trailing_point.market, trailing_point.symbol) == (index_market(rec.market), str(rec.asset).upper()):
             # Assign before the audit lookup can autoflush the recommendation.
