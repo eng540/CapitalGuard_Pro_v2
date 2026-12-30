@@ -839,11 +839,17 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
 
     evaluating = asyncio.Event()
     release = asyncio.Event()
+    newer_evaluating = asyncio.Event()
+    newer_release = asyncio.Event()
     evaluated = []
 
     async def evaluate_strategy(key_, triggers, tick):
-        evaluating.set()
-        await release.wait()
+        if tick["agg_id"] == 20:
+            newer_evaluating.set()
+            await newer_release.wait()
+        else:
+            evaluating.set()
+            await release.wait()
         evaluated.append(tick["agg_id"])
         return []
 
@@ -891,3 +897,235 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
         release.set()
         worker.cancel()
         await asyncio.gather(worker, return_exceptions=True)
+
+
+def _overlap_service():
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    key = "BTCUSDT:Futures"
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    svc._degraded_symbols.add("BTCUSDT")
+    svc._worker_degraded.add(key)
+
+    async def build_index():
+        return True
+
+    svc.build_triggers_index_preserving_state = build_index
+    return svc, key, queue
+
+
+async def _route_control(svc, ctrl):
+    await svc.price_queue.put(
+        {"control": ctrl, "symbol": "BTCUSDT",
+         "market": "Futures"})
+
+
+async def test_newer_episode_survives_proven_tape_clear():
+    # HOLD 19204: the pending clear after tape evaluation had no
+    # episode identity. A newer resync_start routed during tape
+    # evaluation registered its own pending completion; the old
+    # tape's clear popped that completion, so the newer done
+    # could never lift degradation -- stuck degraded forever.
+    from decimal import Decimal
+
+    from capitalguard.application.services.trailing_restart import (
+        TrailingRecoveryFence)
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+
+    svc, key, queue = _overlap_service()
+    trigger = {
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+        "entry": Decimal("100"), "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("130"),
+                     "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "native_order_kind": None,
+        "profit_stop_mode": "TRAILING", "profit_stop_active": True}
+    svc.active_triggers = {key: [trigger]}
+    fence = TrailingRecoveryFence(1, 7, 9)
+    tape = [{"symbol": "BTCUSDT", "market": "Futures",
+             "scalar_source_market": "Futures",
+             "low": "100", "high": "100", "close": "100",
+             "replay": True, "venue_ts": 1009, "agg_id": 9}]
+
+    async def prepare(key_, point, not_after=None):
+        return None, fence, list(tape)
+
+    svc._prepare_trailing_restart = prepare
+    evaluating = asyncio.Event()
+    release = asyncio.Event()
+    newer_evaluating = asyncio.Event()
+    newer_release = asyncio.Event()
+    evaluated = []
+
+    async def evaluate_strategy(key_, triggers, tick):
+        if tick["agg_id"] == 20:
+            newer_evaluating.set()
+            await newer_release.wait()
+        else:
+            evaluating.set()
+            await release.wait()
+        evaluated.append(tick["agg_id"])
+        return []
+
+    async def evaluate_core(trig, high, low, close=None, **kw):
+        return []
+
+    svc._evaluate_strategy_actions = evaluate_strategy
+    svc._evaluate_core_triggers = evaluate_core
+    pause = svc._pause_trailing_db(key, queue)
+    pause.collect(key, {"symbol": "BTCUSDT", "market": "Futures",
+                        "scalar_source_market": "Futures",
+                        "low": "100", "high": "100", "close": "100",
+                        "agg_id": 10, "venue_ts": 1010})
+    pause.collect(key, {"control": "resync_done",
+                        "symbol": "BTCUSDT", "market": "Futures"})
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    router = asyncio.ensure_future(svc._route_ticks())
+    try:
+        await asyncio.wait_for(evaluating.wait(), timeout=5)
+        # Newer episode through the router while the old tape is
+        # still evaluating: start, its replay evidence, done.
+        await _route_control(svc, "resync_start")
+        await svc.price_queue.put(
+            {"symbol": "BTCUSDT", "market": "Futures",
+             "scalar_source_market": "Futures",
+             "low": "100", "high": "100", "close": "100",
+             "replay": True, "venue_ts": 1020, "agg_id": 20})
+        await _route_control(svc, "resync_done")
+        assert await _wait_for(
+            lambda: "BTCUSDT" in svc._pending_resync_completion,
+            timeout=5), svc._pending_resync_completion
+        release.set()
+        # Old tape drains; the worker then consumes the newer
+        # start and blocks evaluating its replay evidence. The
+        # old clear must not have deleted the newer episode's
+        # degraded state or pending completion.
+        await asyncio.wait_for(newer_evaluating.wait(), timeout=5)
+        assert evaluated == [9, 10], evaluated
+        assert svc.degraded_symbols() == ["BTCUSDT"], (
+            svc.degraded_symbols())
+        assert "BTCUSDT" in svc._pending_resync_completion
+        newer_release.set()
+        assert await _wait_for(
+            lambda: svc.degraded_symbols() == [], timeout=5), (
+            svc.degraded_symbols(),
+            svc._pending_resync_completion)
+        assert "BTCUSDT" not in svc._pending_resync_completion
+    finally:
+        release.set()
+        newer_release.set()
+        worker.cancel()
+        router.cancel()
+        await asyncio.gather(worker, router,
+                             return_exceptions=True)
+
+
+async def test_newer_episode_survives_hold_persist_clear():
+    # HOLD 19204, second path: the same identity-less clear ran
+    # after the durable hold write landed. A newer episode routed
+    # during the lock wait / hold write lost its pending
+    # completion to the old clear and stayed degraded forever.
+    from decimal import Decimal
+
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+
+    svc, key, queue = _overlap_service()
+    svc.active_triggers = {key: [{
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+        "entry": Decimal("100"), "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("130"),
+                     "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "native_order_kind": None,
+        "profit_stop_mode": "TRAILING",
+        "profit_stop_active": True}]}
+    newer_evaluating = asyncio.Event()
+    newer_release = asyncio.Event()
+
+    async def evaluate_strategy(key_, triggers, tick):
+        if tick["agg_id"] == 20:
+            newer_evaluating.set()
+            await newer_release.wait()
+        return []
+
+    async def evaluate_core(trig, high, low, close=None, **kw):
+        return []
+
+    svc._evaluate_strategy_actions = evaluate_strategy
+    svc._evaluate_core_triggers = evaluate_core
+    persisting = asyncio.Event()
+    release = asyncio.Event()
+
+    persisted = []
+
+    async def persist(records):
+        persisting.set()
+        await release.wait()
+        persisted.append(records)
+        return True
+
+    svc._persist_evidence_holds = persist
+    pause = svc._pause_trailing_db(key, queue)
+    pause.collect(key, {"symbol": "BTCUSDT", "market": "Futures",
+                        "low": "114", "high": "114", "close": "114",
+                        "agg_id": 10, "venue_ts": 1010,
+                        "replay": True})
+    pause.collect(key, {"control": "resync_done",
+                        "symbol": "BTCUSDT", "market": "Futures"})
+    assert pause.transport_started and not pause.market_busy
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    router = asyncio.ensure_future(svc._route_ticks())
+    try:
+        await asyncio.wait_for(persisting.wait(), timeout=5)
+        # Newer episode through the router while the hold write
+        # is still in flight: start, replay evidence, done.
+        await _route_control(svc, "resync_start")
+        await svc.price_queue.put(
+            {"symbol": "BTCUSDT", "market": "Futures",
+             "scalar_source_market": "Futures",
+             "low": "100", "high": "100", "close": "100",
+             "replay": True, "venue_ts": 1020, "agg_id": 20})
+        await _route_control(svc, "resync_done")
+        assert await _wait_for(
+            lambda: "BTCUSDT" in svc._pending_resync_completion,
+            timeout=5), svc._pending_resync_completion
+        release.set()
+        # Hold lands; the worker then consumes the newer start
+        # and blocks evaluating its replay evidence. The landed
+        # hold's clear must not have deleted the newer state.
+        await asyncio.wait_for(newer_evaluating.wait(), timeout=5)
+        assert persisted
+        assert svc.degraded_symbols() == ["BTCUSDT"], (
+            svc.degraded_symbols())
+        assert "BTCUSDT" in svc._pending_resync_completion
+        newer_release.set()
+        assert await _wait_for(
+            lambda: svc.degraded_symbols() == [], timeout=5), (
+            svc.degraded_symbols(),
+            svc._pending_resync_completion)
+        assert "BTCUSDT" not in svc._pending_resync_completion
+    finally:
+        release.set()
+        newer_release.set()
+        worker.cancel()
+        router.cancel()
+        await asyncio.gather(worker, router,
+                             return_exceptions=True)
