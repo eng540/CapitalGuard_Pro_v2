@@ -4202,7 +4202,15 @@ class AlertService:
             return False, None, [], False
         through, first = pause.through, pause.first
         point = TrailingPoint.from_payload(pause.newest_live, key)
-        if pause.unsequenced or point is None or first is None or point.sequence != through:
+        if pause.replay_first is not None:
+            # HOLD 19156: replay evidence in the cursor was never
+            # evaluated, so a live point after it (e.g. a straggler
+            # collected after resync_done, before the DB returns)
+            # must not settle the interval on a proven prefix that
+            # ends at its start. Force the durable hold below,
+            # live point or not.
+            reason, fence, tape = 'REPLAY_EVIDENCE_IN_PAUSE', None, []
+        elif pause.unsequenced or point is None or first is None or point.sequence != through:
             reason, fence, tape = 'SOURCE_BOUNDARY_UNPROVEN', None, []
         else:
             reason, fence, tape = await self._prepare_trailing_restart(key, point, not_after=first)
@@ -4227,12 +4235,21 @@ class AlertService:
         queue.trailing_db_pause = None
         if pause.transport_started:
             self._clear_symbol_resync_state(self._scope_of_key(key))
-        if reason is None and fence is not None:
+        if reason is None and fence is not None \
+                and pause.replay_first is None:
             # The last paused venue point is known from its original live ingress;
             # after pause it is an ordered recovered observation, not a fresh live one.
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
             return True, fence, tape, True
+        if reason is None:
+            # Replay evidence reached the cursor while the prefix
+            # was being proven (bounds unchanged): same HOLD 19156
+            # disposition -- discard the restored memory and hold
+            # the interval instead of settling over it.
+            if fence is not None:
+                self._discard_trailing_memory(fence)
+            reason = 'REPLAY_EVIDENCE_IN_PAUSE'
         self._trailing_gap(key, reason, bounds=(first, through))
         # HOLD 19152: replay evidence collected into this pause
         # was never evaluated (the cursor retains no prices), so
