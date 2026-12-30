@@ -122,7 +122,18 @@ async def test_stop_missing_or_collapsed_proof_is_explicit_never_synthesized(reg
         await send_print(env, market, 0, 89, missing=shape == 'missing', window=shape == 'window')
         (row,) = event_rows(env)
         assert row.event_type == 'FINAL_CLOSE' and row.event_data['reason'] == 'SL_HIT'
-        assert row.event_data.get('venue_crossing') == {'status': 'UNAVAILABLE', 'reason': reason}
+        crossing = row.event_data.get('venue_crossing')
+        if reason == 'COLLAPSED_WINDOW':
+            # Interval evidence from the venue window (reviewer HOLD
+            # 2026-12-30); the exact print stays unproven and no
+            # processing time is substituted. Timed aggTrades
+            # recovery upgrades this to OBSERVED when recoverable.
+            assert crossing['status'] == 'UNAVAILABLE'
+            assert crossing['reason'] == 'COLLAPSED_WINDOW'
+            assert crossing['window_start_utc'] < crossing['window_end_utc']
+            assert 'observed_at_utc' not in crossing
+        else:
+            assert crossing == {'status': 'UNAVAILABLE', 'reason': reason}
         body = assert_anchored_notice(env, row)
         assert 'عند الوقف' in body and 'لا يثبت تنفيذ صفقة' in body
         assert 'وقت المكان' not in body and 'aggTrade' not in body and '2026-12-16T' not in body

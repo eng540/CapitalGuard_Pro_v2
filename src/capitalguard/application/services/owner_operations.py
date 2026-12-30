@@ -661,6 +661,8 @@ _FEED_NAME_RE = re.compile(r"^[A-Za-z0-9_:\.\-]{1,40}$")
 _FEED_REASON_AR = {
     "CONTINUITY": "انقطاع استمرارية التسلسل",
     "PAGE_GUARD": "تجاوز حد صفحات الملء",
+    "BACKFILL_DEADLINE": "تجاوز حد زمن حلقة الاسترداد المعلن",
+    "BACKFILL_DISTANCE": "تجاوز حد مسافة الاسترداد المعلن",
     "INVALID_SEQUENCE": "تسلسل استرداد غير صالح",
     "INVALID_TIMESTAMP": "طابع زمني غير صالح في الاسترداد",
     "UNEXPECTED_RESPONSE_SHAPE": "شكل رد REST غير متوقع",

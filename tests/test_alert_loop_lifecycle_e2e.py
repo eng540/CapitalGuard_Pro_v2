@@ -9,6 +9,7 @@ the live Binance feed, the live process, Telegram delivery, or the thread/loop h
 - deliveries stay PENDING rows (no outbox worker, no Telegram).
 """
 import asyncio
+from datetime import datetime, timedelta, timezone
 import threading
 import types
 from decimal import Decimal
@@ -39,12 +40,16 @@ D = Decimal
 
 
 class _Env:
-    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild, real_scheduler=False, market="Futures", created_active=False, order_type=None):
+    def __init__(self, registry, side, status, entry, sl, targets, honour_rebuild, real_scheduler=False, market="Futures", created_active=False, order_type=None, created_days_ago=0):
         self.s = registry()
         self.repo = RecommendationRepository()
         user = UserRepository(self.s).find_or_create(telegram_id=7911, first_name="A")
+        # The recommendation predates any replay window built before
+        # this fixture runs (SQLite created_at is second-precision;
+        # a window stamped before creation correctly excludes it).
         rec = Recommendation(analyst_id=user.id, asset="BTCUSDT", side=side, entry=D(entry), stop_loss=D(sl),
                              targets=targets, status=status, market=market,
+                             created_at=datetime.now(timezone.utc) - timedelta(days=created_days_ago),
                              order_type=order_type or (OrderType.MARKET if created_active else OrderType.LIMIT))
         self.s.add(rec)
         self.s.commit()

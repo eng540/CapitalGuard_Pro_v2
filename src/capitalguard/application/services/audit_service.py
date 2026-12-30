@@ -16,7 +16,9 @@ from datetime import timezone
 from decimal import Decimal, InvalidOperation
 from types import SimpleNamespace
 from typing import List, Dict, Any
-from capitalguard.application.display_presentation import is_plan_event, plan_event_clock
+from capitalguard.application.display_presentation import (
+    OWNER_ONLY_EVENT_TYPES, is_owner_only_event, is_plan_event, plan_event_clock,
+)
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.infrastructure.db.uow import session_scope
 from capitalguard.infrastructure.db.repository import UserRepository
@@ -64,15 +66,15 @@ class AuditService:
         self.rec_repo = rec_repo
         self.user_repo_class = user_repo_class
 
-    def get_recommendation_events_for_user(self, rec_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
+    def get_recommendation_events_for_user(self, rec_id: int, user_telegram_id: str, session=None, *, is_admin=False) -> List[Dict[str, Any]]:
         """Retrieve the owning analyst's event log."""
-        return self._read_recommendation_events(rec_id, user_telegram_id, session)[0]
+        return self._read_recommendation_events(rec_id, user_telegram_id, session, is_admin=is_admin)[0]
 
-    def get_recommendation_events_with_basis_for_user(self, rec_id: int, user_telegram_id: str, session=None, *, paper_proof=False):
+    def get_recommendation_events_with_basis_for_user(self, rec_id: int, user_telegram_id: str, session=None, *, paper_proof=False, is_admin=False):
         """Read events and diagnostic flags from the same owner-scoped snapshot."""
-        return self._read_recommendation_events(rec_id, user_telegram_id, session, include_basis=True, paper_proof=paper_proof)
+        return self._read_recommendation_events(rec_id, user_telegram_id, session, include_basis=True, paper_proof=paper_proof, is_admin=is_admin)
 
-    def _read_recommendation_events(self, rec_id, user_telegram_id, session, *, include_basis=False, paper_proof=False):
+    def _read_recommendation_events(self, rec_id, user_telegram_id, session, *, include_basis=False, paper_proof=False, is_admin=False):
         with _use_session(session) as session:
             # Instantiate the UserRepository using the class reference
             user_repo = self.user_repo_class(session)
@@ -94,6 +96,14 @@ class AuditService:
             events_orm = self.rec_repo.get_events_for_recommendation(session, rec_id)
             formatted_events = []
             for event in events_orm:
+                # Owner-only system events (2026-12-30 08:04) never reach
+                # the analyst — /events and its proof mode included. The
+                # row is dropped before serialization (no type, data or
+                # time leaves), so it cannot consume a display slot; the
+                # durable row stays and basis/paper derivations below
+                # still read the full list. Only the owner (admin) sees it.
+                if not is_admin and is_owner_only_event(event.event_type):
+                    continue
                 item = {
                     "timestamp": event.event_timestamp.strftime("%Y-%m-%d %H:%M:%S") if event.event_timestamp else "N/A",
                     "type": event.event_type,
@@ -125,7 +135,7 @@ class AuditService:
                 flags['paper_proof'] = paper_acceptance_details(rec, events_orm, flags['paper_horizon'])
             return formatted_events, flags
 
-    def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str, session=None) -> List[Dict[str, Any]]:
+    def get_user_trade_events_for_user(self, trade_id: int, user_telegram_id: str, session=None, *, is_admin=False) -> List[Dict[str, Any]]:
         """Retrieve a trader's own UserTrade event history for transparent tracking."""
         with _use_session(session) as session:
             user = self.user_repo_class(session).find_by_telegram_id(int(user_telegram_id))
@@ -137,9 +147,16 @@ class AuditService:
             ).first()
             if not trade:
                 raise ValueError(f"UserTrade #{trade_id} not found.")
-            events = session.query(UserTradeEvent).filter(
+            query = session.query(UserTradeEvent).filter(
                 UserTradeEvent.user_trade_id == trade.id,
-            ).order_by(UserTradeEvent.event_timestamp.asc(), UserTradeEvent.id.asc()).all()
+            )
+            if not is_admin:
+                # Same owner-only rule as the recommendation log above,
+                # excluded in the query before any serialization.
+                query = query.filter(UserTradeEvent.event_type.notin_(
+                    sorted(OWNER_ONLY_EVENT_TYPES)))
+            events = query.order_by(
+                UserTradeEvent.event_timestamp.asc(), UserTradeEvent.id.asc()).all()
             formatted = []
             for event in events:
                 item = {

@@ -18,12 +18,14 @@
 from __future__ import annotations
 
 import logging
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from decimal import Decimal, InvalidOperation
 from typing import Optional, Dict, ClassVar
 
 import httpx
+from capitalguard.infrastructure.market.aggtrades_budget import aggtrades_budget
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.infrastructure.market.market_venue import FUTURES, SPOT
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
@@ -127,7 +129,29 @@ class BinancePricing:
         """Reuse the Binance client, but read a real executed Spot print, not its untimed ticker."""
         symbol = symbol.upper()
         try:
-            response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=timeout)
+            # aggTrades REST draws from the ONE Spot venue budget,
+            # shared with Spot backfill paging and fetch_agg_trades
+            # (reviewer HOLD 2026-12-29, cause 2) -- never a side path
+            # around the weight limit. The read draws on the budget's
+            # RESERVED lane, which bulk backfill reservations cannot
+            # spend, and waits BOUNDED inside its own timeout (half
+            # of it; the rest is the HTTP call's): a running backfill
+            # can no longer starve it past the 4s the caller allowed,
+            # and a refused wait fails fast as None, the existing
+            # no-quote outcome, instead of queueing unbounded.
+            started = time.monotonic()
+            waited = await aggtrades_budget("SPOT").acquire_reserved(
+                max_wait=max(0.0, timeout / 2.0))
+            if waited is None:
+                return None
+            # No-wait admission passes the caller's timeout through
+            # unchanged; a waited admission deducts the actual elapsed
+            # wait (sleep overshoot included) from the HTTP timeout.
+            remaining = timeout if waited == 0 else \
+                timeout - (time.monotonic() - started)
+            if remaining <= 0:
+                return None
+            response = await cls._get_client().get(BINANCE_SPOT_AGGTRADE, params={'symbol': symbol, 'limit': 1}, timeout=remaining)
             if not response.is_success:
                 return None
             rows = response.json()

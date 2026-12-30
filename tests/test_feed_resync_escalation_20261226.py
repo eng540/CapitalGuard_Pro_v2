@@ -79,78 +79,25 @@ async def _wait_for(predicate, timeout=5.0):
     return predicate()
 
 
-async def test_repeated_connect_timeout_escalates_once_and_resumes_live():
-    """ConnectTimeout on every backfill attempt: after two exhausted
-    budgets (6 attempts) exactly one escalation declares the gap
-    unrecovered, degradation clears, no in-gap tick was ever emitted,
-    a tick inside the gap stays dropped, and the next live tick after
-    the observed head passes and evaluates as live."""
+async def test_repeated_connect_timeout_never_abandons_recovery():
+    """Owner 2026-12-30: transport failure is not missing evidence.
+    Repeated ConnectTimeout keeps the symbol degraded and retrying;
+    no gap is declared and no in-gap tick is emitted."""
     calls = {"n": 0}
-
     async def failing_rest(symbol, from_id, limit):
         calls["n"] += 1
         raise httpx.ConnectTimeout("connect timed out")
-
     client, seen = _fast_client(rest_get=failing_rest)
     try:
-        await client._route_tick(_tick(agg_id=10))          # live, watermark 10
-        await client._route_tick(_tick(agg_id=12))          # gap: 11 missing
-        # Live ticks keep arriving while backfill keeps failing; each is
-        # buffered/observed, none may be emitted inside the gap.
-        head = 12
-        escalated = False
-        for _ in range(200):
-            await asyncio.sleep(0.02)
-            if any(p.get("control") == "resync_gap_unrecovered"
-                   for p in seen.controls()):
-                escalated = True
-                break
-            head += 1
-            await client._route_tick(_tick(agg_id=head))
-        assert escalated, "escalation never fired"
-        # Let any stray retry fire: escalation must happen exactly once
-        # and no further backfill attempt may follow it.
-        calls_at_escalation = calls["n"]
-        await asyncio.sleep(0.15)
-        assert calls["n"] == calls_at_escalation == 6
-        gaps = [p for p in seen.controls()
-                if p.get("control") == "resync_gap_unrecovered"]
-        assert len(gaps) == 1
-        assert not any(p.get("control") == "resync_done"
-                       for p in seen.controls())  # no invented recovery
-        assert "BTCUSDT" not in client._degraded
-        assert client.is_degraded("BTCUSDT") is False
-
-        record = client.diagnostics()["last_unrecovered_gap"]
-        assert record["symbol"] == "BTCUSDT"
-        assert record["market"] == "Futures"
-        assert record["watermark_agg_id"] == 10
-        assert record["observed_head_agg_id"] >= 12
-        assert record["attempts"] == 6
-        assert record["error_type"] == "ConnectTimeout"
-        assert isinstance(record["at"], datetime)
-        assert record["at"].utcoffset() is not None
-        # The control the consumer receives carries the same facts.
-        assert gaps[0]["watermark_agg_id"] == 10
-        assert gaps[0]["observed_head_agg_id"] == record["observed_head_agg_id"]
-        assert gaps[0]["error_type"] == "ConnectTimeout"
-
-        # Nothing inside the gap was emitted: only the pre-gap live tick.
+        await client._route_tick(_tick(agg_id=10))
+        await client._route_tick(_tick(agg_id=12))
+        assert await _wait_for(lambda: calls["n"] >= 6)
+        await asyncio.sleep(0.1)
+        assert not any(p.get("control") == "resync_gap_unrecovered"
+                       for p in seen.controls())
+        assert "BTCUSDT" in client._degraded
+        assert client.diagnostics()["last_unrecovered_gap"] is None
         assert [p["agg_id"] for p in seen.ticks()] == [10]
-        observed_head = record["observed_head_agg_id"]
-        assert client._last_agg_id["BTCUSDT"] == observed_head
-
-        # A tick inside the declared gap is dropped, never evaluated
-        # retroactively; the next live tick after the head passes live.
-        await client._route_tick(_tick(agg_id=observed_head))       # in-gap
-        await client._route_tick(_tick(agg_id=observed_head - 1))   # in-gap
-        assert [p["agg_id"] for p in seen.ticks()] == [10]
-        await client._route_tick(_tick(price=101.0,
-                                       agg_id=observed_head + 1))
-        live = seen.ticks()[-1]
-        assert live["agg_id"] == observed_head + 1
-        assert live["replay"] is False
-        assert client._last_agg_id["BTCUSDT"] == observed_head + 1
     finally:
         await client.stop()
 
@@ -202,66 +149,46 @@ async def test_success_before_cap_never_escalates_and_records_no_gap():
         await client.stop()
 
 
-async def test_episode_age_cap_escalates_after_one_failed_budget():
-    """Slow attempts: once the episode is older than the age bound and
-    one full budget (3 attempts) has failed, escalation fires without
-    waiting for a second budget. The bound is shrunk on the instance,
-    like the retry constants, to stand in for elapsed episode time."""
+async def test_episode_age_never_abandons_recovery():
+    """Elapsed episode age declares nothing (owner 2026-12-30)."""
     calls = {"n": 0}
-
     async def failing_rest(symbol, from_id, limit):
         calls["n"] += 1
         raise httpx.ConnectTimeout("connect timed out")
-
     client, seen = _fast_client(rest_get=failing_rest)
-    client._BACKFILL_ESCALATION_MAX_SECONDS = 0.0  # episode already old
+    client._BACKFILL_ESCALATION_MAX_SECONDS = 0.0
     try:
         await client._route_tick(_tick(agg_id=10))
         await client._route_tick(_tick(agg_id=12))
-        assert await _wait_for(
-            lambda: any(p.get("control") == "resync_gap_unrecovered"
-                        for p in seen.controls()))
+        assert await _wait_for(lambda: calls["n"] >= 3)
         await asyncio.sleep(0.1)
-        assert calls["n"] == BinanceWSClient._BACKFILL_MAX_FAILURES
-        record = client.diagnostics()["last_unrecovered_gap"]
-        assert record["attempts"] == BinanceWSClient._BACKFILL_MAX_FAILURES
-        assert "BTCUSDT" not in client._degraded
+        assert not any(p.get("control") == "resync_gap_unrecovered"
+                       for p in seen.controls())
+        assert "BTCUSDT" in client._degraded
     finally:
         await client.stop()
 
 
 async def test_spot_and_futures_episodes_are_independent():
-    """The same symbol degrading on both markets: Futures exhausts its
-    cap and escalates; Spot (its backfill still within budget) stays
-    degraded and untouched, and vice versa the Futures record names
-    Futures only."""
+    """One market recovering/failing never touches the other."""
     async def failing_rest(symbol, from_id, limit):
         raise httpx.ConnectTimeout("connect timed out")
-
-    futures, fut_seen = _fast_client(BinanceWSClient, failing_rest)
+    async def ok_rest(symbol, from_id, limit):
+        return [{"a": 11, "p": "101", "T": 1001},
+                {"a": 12, "p": "102", "T": 1002}]
+    futures, fut_seen = _fast_client(BinanceWSClient, ok_rest)
     spot, spot_seen = _fast_client(BinanceSpotWSClient, failing_rest)
-    # Spot retries stay inside its first budget for this test's span.
     spot._BACKFILL_RETRY_SECONDS = 3600
     try:
         for client in (futures, spot):
             await client._route_tick(_tick(agg_id=10))
             await client._route_tick(_tick(agg_id=12))
-        assert await _wait_for(
-            lambda: any(p.get("control") == "resync_gap_unrecovered"
-                        for p in fut_seen.controls()))
+        assert await _wait_for(lambda: any(
+            p.get("control") == "resync_done" for p in fut_seen.controls()))
         assert "BTCUSDT" not in futures._degraded
-        assert futures.diagnostics()["last_unrecovered_gap"]["market"] == "Futures"
-        # Spot: still degraded, no escalation, no gap record, and its
-        # payloads carry the Spot market label as before.
         assert "BTCUSDT" in spot._degraded
         assert spot.diagnostics()["last_unrecovered_gap"] is None
-        assert not any(p.get("control") == "resync_gap_unrecovered"
-                       for p in spot_seen.controls())
         assert all(p.get("market") == "Spot" for p in spot_seen.payloads)
-        # Futures resumes live; Spot's watermark did not move.
-        head = futures.diagnostics()["last_unrecovered_gap"]["observed_head_agg_id"]
-        await futures._route_tick(_tick(agg_id=head + 1))
-        assert fut_seen.ticks()[-1]["agg_id"] == head + 1
         assert spot._last_agg_id["BTCUSDT"] == 10
     finally:
         await futures.stop()
@@ -350,6 +277,13 @@ async def test_gap_unrecovered_clears_degradation_and_resumes_evaluation(monkeyp
     ])
     assert svc.degraded_symbols() == []
     assert svc.streamer.replay_snapshot == {}
+    # Owner 2026-12-30: the affected recommendation is held -- the
+    # post-return live price must not close it; no result invented.
+    assert len(svc.core_eval_calls) == 1
+    assert svc.evidence_gap_held() == ["BTCUSDT:Futures#1"]
+    # A recommendation created after the gap evaluates normally.
+    svc.active_triggers["BTCUSDT:Futures"].append({**_trig(), "id": 2})
+    await _run_router(svc, [dict(tick)])
     assert len(svc.core_eval_calls) == 2
 
 

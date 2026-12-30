@@ -99,18 +99,27 @@ def test_futures_plan_evidence_supported_with_individual_id_continuity():
                                         "plan_first_trade_id": first,
                                         "plan_last_trade_id": first + 1})
     assert owner.held_reason is None and owner.accepting_new
-    # An omitted trade class consuming ids gaps the interval: hold, no guess.
+    # Futures aggTrade omits insurance/ADL classes by design: a
+    # forward individual-id jump with contiguous agg sequence is
+    # natural, not missing evidence (2026-12-30 appendage).
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 3,
                                     "venue_ts": 1_700_000_000_003,
                                     "plan_price": "1490",
                                     "plan_first_trade_id": 20,
                                     "plan_last_trade_id": 21})
-    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    assert owner.held_reason is None and owner.accepting_new
+    # A real agg discontinuity holds, no guess.
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 5,
+                                    "venue_ts": 1_700_000_000_005,
+                                    "plan_price": "1480",
+                                    "plan_first_trade_id": 24,
+                                    "plan_last_trade_id": 25})
+    assert owner.held_reason == "PLAN_STREAM_DISCONTINUITY"
     assert not owner.accepting_new
-    # Governed recovery: exact resync backfill contiguous from the stored
-    # tail clears the hold; a second gap re-arms it.
+    # Governed recovery: exact resync backfill contiguous from the
+    # stored tail clears the hold.
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
-    for seq, price, first in ((3, "1490", 14), (4, "1485", 16)):
+    for seq, price, first in ((4, "1485", 22), (5, "1480", 24)):
         owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": seq,
                                         "venue_ts": 1_700_000_000_000 + seq,
                                         "plan_price": price, "replay": True,
@@ -118,20 +127,14 @@ def test_futures_plan_evidence_supported_with_individual_id_continuity():
                                         "plan_first_trade_id": first,
                                         "plan_last_trade_id": first + 1})
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
-                                    "plan_resync_through": 4})
+                                    "plan_resync_through": 5})
     assert owner.held_reason is None
-    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 5,
-                                    "venue_ts": 1_700_000_000_005,
-                                    "plan_price": "1480",
-                                    "plan_first_trade_id": 18,
-                                    "plan_last_trade_id": 19})
-    assert owner.accepting_new
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 6,
                                     "venue_ts": 1_700_000_000_006,
                                     "plan_price": "1475",
                                     "plan_first_trade_id": 30,
                                     "plan_last_trade_id": 31})
-    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    assert owner.held_reason is None and owner.accepting_new
 
 
 def test_bot_preview_futures_weighted_three_legs_and_partial():
@@ -256,23 +259,26 @@ def test_cancelled_legs_and_held_evidence_render_on_face():
     face = build_channel_face_text(rec)
     assert "Cancelled" in face and "Pending" not in face
     assert "Cancelled 45%" in face and "Unallocated 15%" in face
-    assert "Evidence held" in face
+    assert "Evidence held" not in face  # gaps are owner-only (2026-12-30)
 
 
 def test_empty_resync_cannot_claim_recovery_after_gap():
+    # A real agg discontinuity holds; an empty resync cannot claim
+    # recovery. (A forward individual-id jump alone on Futures is
+    # the documented insurance/ADL omission, not a gap -- 2026-12-30.)
     from capitalguard.application.services.native_stage_b_recovery import BoundedLivePlanEvidence
     owner = BoundedLivePlanEvidence("Futures", "ETHUSDT", "1m")
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 1,
                                     "venue_ts": 1_700_000_000_001, "plan_price": "1500",
                                     "plan_first_trade_id": 10, "plan_last_trade_id": 11})
-    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 2,
-                                    "venue_ts": 1_700_000_000_002, "plan_price": "1495",
+    owner.observe_point("Futures", {"symbol": "ETHUSDT", "agg_id": 3,
+                                    "venue_ts": 1_700_000_000_003, "plan_price": "1495",
                                     "plan_first_trade_id": 20, "plan_last_trade_id": 21})
-    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    assert owner.held_reason == "PLAN_STREAM_DISCONTINUITY"
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_done",
                                     "plan_resync_through": 1})
-    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    assert owner.held_reason == "PLAN_STREAM_DISCONTINUITY"
 
 
 def test_conflicting_replay_attempt_is_not_sealed_successful():
@@ -285,8 +291,8 @@ def test_conflicting_replay_attempt_is_not_sealed_successful():
                                         "plan_first_trade_id": first,
                                         "plan_last_trade_id": first + 1, **kw})
     point(1, "100", 10)
-    point(2, "95", 20)  # individual gap -> held, head 2
-    assert owner.held_reason == "PLAN_INDIVIDUAL_SEQUENCE_GAP"
+    point(3, "90", 14)  # agg discontinuity -> held, head 3
+    assert owner.held_reason == "PLAN_STREAM_DISCONTINUITY"
     owner.observe_point("Futures", {"symbol": "ETHUSDT", "control": "resync_start"})
     point(2, "95", 12, replay=True, plan_exact_replay=True)
     point(2, "50", 12, replay=True, plan_exact_replay=True)  # conflict

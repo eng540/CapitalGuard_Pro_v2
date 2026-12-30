@@ -28,7 +28,9 @@ Requesting a layer the caller does not own is an Arabic refusal with no
 data from any other layer. Times in this record are Asia/Aden, declared
 once by the surface (``timezone`` below); the channel card face stays
 UTC by the owner's 2026-12-23 decision. Nothing internal is deleted by
-being hidden from a user face.
+being hidden from a user face. Owner-only system events (feed/evidence
+gaps, degradation, recovery — 2026-12-30 08:04) are filtered out of
+every non-owner layer server-side; only the admin (owner) sees them.
 """
 from __future__ import annotations
 
@@ -40,8 +42,8 @@ from types import SimpleNamespace
 from sqlalchemy import and_, select
 
 from capitalguard.application.display_presentation import (
-    arabic_event_label, arabic_mode_label, face_status_label, is_plan_event,
-    plan_event_clock,
+    arabic_event_label, arabic_mode_label, face_status_label,
+    is_owner_only_event, is_plan_event, plan_event_clock,
 )
 from capitalguard.domain.entry_plan import EntryPlan
 from capitalguard.domain.financial_metrics import effective_entry
@@ -436,7 +438,7 @@ def _notes(rec):
     return clean or None
 
 
-def _follower_layer(session, rec, events, scope_channels):
+def _follower_layer(session, rec, events, scope_channels, display_events=None):
     status_label, partial = _status_face(rec, events)
     status = getattr(rec.status, "value", rec.status)
     result = _closed_result(rec, events) if status == "CLOSED" else partial
@@ -482,7 +484,8 @@ def _follower_layer(session, rec, events, scope_channels):
         "activated_at": _utc(rec.activated_at),
         "closed_at": _utc(rec.closed_at),
         "exit_price": _num(rec.exit_price),
-        "events": [_event_view(event) for event in events],
+        "events": [_event_view(event) for event in
+                   (events if display_events is None else display_events)],
         "deleted_channel_notices": _deleted_channel_notices(session, rec.id, scope_channels),
         "costs_label_ar": COSTS_LABEL_AR,
     }
@@ -645,8 +648,15 @@ def read_recommendation_record(session, public_ref, *, layer="follower",
         .order_by(RecommendationEvent.event_timestamp, RecommendationEvent.id)
     ).scalars().all()
 
+    # Owner-only system events (2026-12-30 08:04) never reach a
+    # follower, trader or analyst feed; only the owner (admin) sees
+    # them, in the follower and admin layers alike. The durable rows
+    # stay for owner/audit and still feed result derivations above.
+    visible_events = events if is_admin else [
+        event for event in events if not is_owner_only_event(event.event_type)]
     body = {
-        "follower": lambda: _follower_layer(session, rec, events, scope_channels),
+        "follower": lambda: _follower_layer(
+            session, rec, events, scope_channels, display_events=visible_events),
         "trader": lambda: _trader_layer(own_trade),
         "analyst": lambda: _analyst_layer(session, rec, actor),
         "admin": lambda: _admin_layer(session, rec, events),

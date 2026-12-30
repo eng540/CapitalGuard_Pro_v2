@@ -1360,6 +1360,10 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
     record_ref = display_ref_or_unavailable(_stored_ref)
     try:
         basis_flags = None
+        # Owner-only system events reach only the owner (admin), as in
+        # the Web record; an analyst/trader log drops them server-side.
+        is_admin = str(db_user.telegram_user_id) == str(
+            getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
         if db_user.user_type == UserType.ANALYST:
             chat = getattr(update, "effective_chat", None)
             if getattr(chat, 'type', None) == 'private':
@@ -1368,13 +1372,14 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
                          and getattr(chat, 'id', None) == db_user.telegram_user_id)
                 events, basis_flags = audit_service.get_recommendation_events_with_basis_for_user(
                     record_id, str(db_user.telegram_user_id), session=db_session,
+                    is_admin=is_admin,
                     **({'paper_proof': True} if proof else {}),
                 )
             else:
-                events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
+                events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session, is_admin=is_admin)
             title = f"📜 سجل أحداث التوصية · {_h(record_ref)}"
         else:
-            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
+            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session, is_admin=is_admin)
             title = f"📜 سجل أحداث الصفقة · {_h(record_ref)}"
         basis_line = _basis_flags_line(basis_flags) if basis_flags else None
         if not events:

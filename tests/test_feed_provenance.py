@@ -1034,16 +1034,19 @@ async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch)
 
     async def rest(symbol, from_id, limit):
         attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("provider down")
+        if attempts["n"] <= 3:
+            # Venue-proven missing evidence (owner 2026-12-30): the
+            # first available row is past the watermark, three times.
+            return [{"a": 500, "p": "100", "T": 1500}]
         return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 16)]
 
     client = BinanceWSClient(rest_get=rest)
     client.handler = handler
-    client._resync_total_failures["BTCUSDT"] = 5  # next failure escalates
+    client._BACKFILL_RETRY_SECONDS = 0.01
+    client._BACKFILL_COOLDOWN_SECONDS = 0.01
     await client._route_tick(_tick(agg_id=10))
     await client._route_tick(_tick(agg_id=13))  # gap; failure declares head 13
-    assert await asyncio.to_thread(entered.wait, 2)
+    assert await asyncio.to_thread(entered.wait, 5)
     notice = next(p for p in seen.payloads if p.get("control") == "resync_gap_unrecovered")
     assert notice["observed_head_agg_id"] == 13
 
@@ -1051,6 +1054,12 @@ async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch)
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
     svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    # Durable hold write succeeds in this fixture (no DB here); the
+    # subject is saturation pending, not hold persistence.
+    async def _hold_store(records):
+        return True
+    svc._evidence_hold_store = _hold_store
+    svc._schedule_held_replay = lambda records=None: None
     live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     q = asyncio.Queue(maxsize=1)
     q.put_nowait(live)
@@ -1180,22 +1189,22 @@ async def test_bad_price_is_logged_between_ordered_recovery_points(client_class,
         await client._route_tick(_tick(agg_id=10))
         await client._route_tick(_tick(price=104, agg_id=14))
         await _drain(client)
-        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
+        # Reviewer HOLD 2026-12-30: the invalid print may be the one
+        # that crossed the stop, so the watermark never advances past
+        # it, later points are not emitted, and no resync_done is
+        # claimed; the period stays unresolved (degraded) until valid
+        # evidence from the same source arrives or repeated venue
+        # proof declares the gap and holds the recommendations.
+        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11]
         replayed = [p for p in seen.payloads if p.get("replay")]
-        assert [p["price"] for p in replayed] == [101, 103, 104]
+        assert [p["price"] for p in replayed] == [101]
         if collapsed:
-            assert [(p["low"], p["high"], p["window"]) for p in replayed if "window" in p] == [(101, 101, 1), (103, 103, 1)]
-        assert client._last_agg_id["BTCUSDT"] == 14
+            assert [(p["low"], p["high"], p["window"]) for p in replayed if "window" in p] == [(101, 101, 1)]
+        assert client._last_agg_id["BTCUSDT"] == 11
         assert client._recovery_price_rejects["BTCUSDT"] == 1
         assert f"market={client.MARKET} symbol=BTCUSDT agg_id=12 venue_ts=1002 total=1" in caplog.text
-        assert "BTCUSDT" not in client._degraded
-        assert seen.payloads[-1].get("control") == "resync_done"
-
-        # Even an overlapping provider response on re-recovery cannot repeat a print or rejection.
-        await client._backfill_symbol("BTCUSDT")
-        assert [call.args[1] for call in rest.call_args_list] == [11, 15]
-        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
-        assert client._recovery_price_rejects["BTCUSDT"] == 1
+        assert "BTCUSDT" in client._degraded
+        assert not any(p.get("control") == "resync_done" for p in seen.payloads)
     finally:
         await client.stop()
 
@@ -1263,10 +1272,15 @@ async def test_bad_backfill_price_cannot_mutate_a_live_recommendation(monkeypatc
         await _run_router(svc, [], key=f"BTCUSDT:{market}")
         for handler in vars(svc.lifecycle_service).values():
             handler.assert_not_awaited()
-        assert svc.degraded_symbols() == []  # bad print was documented, not retried forever
+        # Reviewer HOLD 2026-12-30: the invalid print may have crossed
+        # the level, so the period stays unresolved/degraded -- never
+        # documented-and-skipped.
+        assert svc.degraded_symbols() == ["BTCUSDT" if market == "Futures" else "BTCUSDT:Spot"]
 
-        rest.return_value = [{"a": 13, "p": "94", "T": 1003}]
-        await client._route_tick(_tick(agg_id=14))
+        # Valid evidence for the same id from the same source resolves it.
+        rest.return_value = [{"a": 11, "p": "94", "T": 1001},
+                             {"a": 12, "p": "100", "T": 1002}]
+        await client._backfill_symbol("BTCUSDT")
         await _drain(client)
         await _run_router(svc, [], key=f"BTCUSDT:{market}")
         assert sum(handler.await_count for handler in vars(svc.lifecycle_service).values()) == 1
@@ -1282,7 +1296,7 @@ async def test_bad_backfill_price_cannot_mutate_a_live_recommendation(monkeypatc
         await client._backfill_symbol("BTCUSDT")  # same provider page, no duplicated action
         await _run_router(svc, [], key=f"BTCUSDT:{market}")
         assert sum(handler.await_count for handler in vars(svc.lifecycle_service).values()) == 1
-        assert [call.args[1] for call in rest.call_args_list] == [11, 13, 15]
+        assert [call.args[1] for call in rest.call_args_list] == [11, 11, 13]
         assert svc.degraded_symbols() == []
     finally:
         await client.stop()
@@ -1445,7 +1459,10 @@ async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
         await _drain(client)
     finally:
         wc.asyncio.sleep = orig
-    pace = [d for d in sleeps if d == 1.0]
+    # Pace is a minimum interval between page starts: REST latency
+    # counts toward it, so each wait is at most the pace, never
+    # pace+latency added serially.
+    pace = [d for d in sleeps if 0.9 < d <= 1.0]
     assert len(pace) >= 3            # every collapsed page waits; the exact page does not
     # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
     assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2
