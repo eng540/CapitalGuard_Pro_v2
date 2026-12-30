@@ -3397,6 +3397,13 @@ class AlertService:
                 entry[0] = max(entry[0], head)
                 entry[1] = {s0: e0 for s0, e0 in entry[1].items()
                             if e0 > entry[0]}
+                while True:
+                    nxt = [s0 for s0 in entry[1]
+                           if s0 <= entry[0] + 1]
+                    if not nxt:
+                        break
+                    s0 = min(nxt)
+                    entry[0] = max(entry[0], entry[1].pop(s0))
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_gap", _exc,
                            level=logging.WARNING)

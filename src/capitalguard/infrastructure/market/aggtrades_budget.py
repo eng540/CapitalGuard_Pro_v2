@@ -250,8 +250,11 @@ class AggTradesBudget:
                 if remaining <= 0:
                     break
                 try:
-                    await asyncio.wait_for(
-                        reservation.wake_async.wait(), remaining)
+                    if remaining == float("inf"):
+                        await reservation.wake_async.wait()
+                    else:
+                        await asyncio.wait_for(
+                            reservation.wake_async.wait(), remaining)
                 except TimeoutError:
                     pass
         except asyncio.CancelledError:
@@ -268,7 +271,10 @@ class AggTradesBudget:
                 reservation.wake_sync.clear()
             if remaining <= 0:
                 break
-            reservation.wake_sync.wait(remaining)
+            if remaining == float("inf"):
+                reservation.wake_sync.wait()
+            else:
+                reservation.wake_sync.wait(remaining)
         self._finish(reservation, reserved=reserved)
 
     async def acquire(self, max_wait: float | None = None) -> bool:

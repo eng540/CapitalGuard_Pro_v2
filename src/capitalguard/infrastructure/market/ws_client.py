@@ -1032,6 +1032,7 @@ class BinanceWSClient:
         self._sync_gen[key] = self._sync_gen.get(key, 0) + 1
         self._removed_symbols.add(key)
         self._last_agg_id.pop(key, None)
+        self._restored_watermarks.pop(key, None)
         self._observed_head.pop(key, None)
         self._degraded.discard(key)
         self._resync_buffers.pop(key, None)
