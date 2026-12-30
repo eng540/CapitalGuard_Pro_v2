@@ -719,11 +719,9 @@ class AlertService:
     async def _persist_evidence_holds(self, records) -> bool:
         """Durably save holds before live evaluation resumes.
 
-        Bounded wait: a hung DB must not stall the router for every
-        symbol. On failure/timeout the in-process hold still protects
-        this process and a retry task keeps trying; only a restart
-        before the DB returns could lose it, and then the index build
-        itself cannot read triggers either. Never raises."""
+        Fail closed (blocker 3): on failure/timeout/capacity the whole
+        symbol is held (worker gate) until the write succeeds, and
+        the retry never gives up. Never raises."""
         if not records:
             return True
         store = self.__dict__.get("_evidence_hold_store")
@@ -734,39 +732,109 @@ class AlertService:
                 await asyncio.wait_for(
                     asyncio.to_thread(self._persist_holds_sync, records),
                     timeout=10)
+            await self._unblock_hold_symbols(records)
+            self._schedule_held_replay(records)
             return True
         except Exception as _exc:
             log.error(
                 "AlertService: evidence-gap hold persist failed (%s); "
-                "hold kept in process, retrying in background.",
+                "symbol held until the durable write succeeds.",
                 type(_exc).__name__)
+            self._block_hold_symbols(records)
             self._schedule_hold_persist_retry(records)
             return False
 
+    def _block_hold_symbols(self, records) -> None:
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        for record in records or ():
+            key = record.get("key")
+            if not key:
+                continue
+            scope = self._scope_of_key(key)
+            blocked.add(scope)
+            self._degraded_symbols.add(scope)
+            for worker_key in list(self._symbol_queues):
+                if self._scope_of_key(worker_key) == scope:
+                    self._worker_degraded.add(worker_key)
+
+    async def _unblock_hold_symbols(self, records) -> None:
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        for record in records or ():
+            key = record.get("key")
+            if not key:
+                continue
+            scope = self._scope_of_key(key)
+            if scope not in blocked:
+                continue
+            blocked.discard(scope)
+            dropped = self.__dict__.setdefault(
+                "_hold_blocked_dropped", {}).pop(scope, None)
+            if dropped is not None:
+                # Live ticks were dropped while held: hold every
+                # active trigger on the symbol over that range and
+                # re-simulate it in order before live resumes for them.
+                extra = []
+                for worker_key, triggers in list(
+                        self.active_triggers.items()):
+                    if self._scope_of_key(worker_key) != scope:
+                        continue
+                    for trigger in triggers:
+                        extra.append({
+                            "key": worker_key,
+                            "item_type": trigger.get("item_type")
+                            or "recommendation",
+                            "id": trigger.get("id"),
+                            "symbol": worker_key.partition(":")[0],
+                            "market": worker_key.partition(":")[2]
+                            or "Futures",
+                            "reason": "HOLD_PERSIST_BLOCKED",
+                            "watermark_agg_id": dropped[0] - 1,
+                            "observed_head_agg_id": dropped[1],
+                            "declared_at_ms": int(time.time() * 1000)})
+                new_holds = self._hold_evidence_gap(extra)
+                if new_holds:
+                    await self._persist_evidence_holds(new_holds)
+            if scope not in self._saturation_pending():
+                self._degraded_symbols.discard(scope)
+                for worker_key in list(self._worker_degraded):
+                    if self._scope_of_key(worker_key) == scope:
+                        self._worker_degraded.discard(worker_key)
+
     def _schedule_hold_persist_retry(self, records) -> None:
+        pending = self.__dict__.setdefault("_hold_persist_pending", [])
+        for record in records or ():
+            if record not in pending:
+                pending.append(record)
         task = self.__dict__.get("_evidence_hold_retry_task")
         if task is not None and not task.done():
             return
         async def _retry():
-            pending = list(records)
-            for delay in (5, 15, 30, 60, 120):
+            delay = 5.0
+            while True:
                 await asyncio.sleep(delay)
+                batch = list(self.__dict__.get("_hold_persist_pending") or [])
+                if not batch:
+                    return
                 try:
                     store = self.__dict__.get("_evidence_hold_store")
                     if store is not None:
-                        await store(pending)
+                        await store(batch)
                     else:
                         await asyncio.to_thread(
-                            self._persist_holds_sync, pending)
-                    log.warning(
-                        "AlertService: evidence-gap holds persisted on retry.")
-                    return
+                            self._persist_holds_sync, batch)
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:hold_persist_retry",
                                    _exc, level=logging.WARNING)
-            log.error(
-                "AlertService: evidence-gap holds still unpersisted after "
-                "retries; they protect this process only.")
+                    delay = min(delay * 2, 300.0)
+                    continue
+                self.__dict__["_hold_persist_pending"] = []
+                log.warning(
+                    "AlertService: evidence-gap holds persisted on retry.")
+                await self._unblock_hold_symbols(batch)
+                self._schedule_held_replay(batch)
+                return
         try:
             self.__dict__["_evidence_hold_retry_task"] = \
                 asyncio.ensure_future(_retry())
@@ -778,19 +846,6 @@ class AlertService:
         return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
                 for (it, iid), pts in list(
                     (getattr(self, "_stop_edits", None) or {}).items())}
-
-    def _persist_stop_history(self) -> None:
-        """Immediate durable save of stop-edit history (holds have
-        their own single durable path: add_holds/load_holds).
-        Never raises into evaluation."""
-        try:
-            from capitalguard.infrastructure.observability.feed_evidence import (
-                save_stop_history)
-            with session_scope() as session:
-                save_stop_history(session, self._stop_history_snapshot())
-        except Exception as _exc:
-            _log_swallowed(log, "alert_service:persist_stop_history", _exc,
-                           level=logging.WARNING)
 
     def _restore_held_and_history(self) -> bool:
         """Restore durable holds/history before any live evaluation.
@@ -880,13 +935,16 @@ class AlertService:
             for row in rows:
                 data = row.event_data if isinstance(row.event_data, dict) else {}
                 stamp = row.event_timestamp
-                if stamp is None or data.get("new") is None:
+                if stamp is None or data.get("new") is None \
+                        or data.get("mode") in ("TRAILING", "BREAK_EVEN"):
                     continue
                 if stamp.tzinfo is None:
                     stamp = stamp.replace(tzinfo=timezone.utc)
                 try:
                     stop = Decimal(str(data["new"]))
-                except (InvalidOperation, ValueError, TypeError):
+                except (InvalidOperation, ValueError, TypeError) as _exc:
+                    _log_swallowed(log, "alert_service:stop_history_event",
+                                   _exc, level=logging.WARNING)
                     continue
                 out.setdefault(("recommendation", row.recommendation_id),
                                []).append((int(stamp.timestamp() * 1000), stop))
@@ -902,17 +960,356 @@ class AlertService:
             for row in rows:
                 data = row.event_data if isinstance(row.event_data, dict) else {}
                 stamp = row.event_timestamp
-                if stamp is None or data.get("stop_loss") is None:
+                if stamp is None or data.get("stop_loss") is None \
+                        or data.get("mode") in ("TRAILING", "BREAK_EVEN"):
                     continue
                 if stamp.tzinfo is None:
                     stamp = stamp.replace(tzinfo=timezone.utc)
                 try:
                     stop = Decimal(str(data["stop_loss"]))
-                except (InvalidOperation, ValueError, TypeError):
+                except (InvalidOperation, ValueError, TypeError) as _exc:
+                    _log_swallowed(log, "alert_service:stop_history_event",
+                                   _exc, level=logging.WARNING)
                     continue
                 out.setdefault(("user_trade", row.user_trade_id),
                                []).append((int(stamp.timestamp() * 1000), stop))
         return out
+
+    # ── Held replay consumer (reviewer HOLD 2026-12-30, blocker 1) ──
+    # A declared hold is not a dead end: the durable pre-gap cursor
+    # (or, for legacy/window holds, timed aggTrades) is re-pulled and
+    # every held active trigger is re-simulated in true event order
+    # before any live price may judge it. Only a complete, contiguous
+    # replay clears the hold; an unresolved tail stays held.
+
+    def _held_client(self, market):
+        streamer = getattr(self, "streamer", None)
+        pick = getattr(streamer, "client_for_market", None)
+        if callable(pick):
+            return pick(market)
+        return getattr(streamer, "client", None)
+
+    def _schedule_held_replay(self, records=None) -> None:
+        records = list(records) if records is not None else \
+            list(self._held_map().values())
+        by_key: Dict[str, list] = {}
+        for record in records:
+            if record.get("key"):
+                by_key.setdefault(record["key"], []).append(record)
+        tasks = self.__dict__.setdefault("_held_replay_tasks", {})
+        for key, group in by_key.items():
+            task = tasks.get(key)
+            if task is not None and not task.done():
+                continue
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                loop = getattr(self, "_bg_loop", None)
+                if loop is not None and loop.is_running():
+                    tasks[key] = asyncio.run_coroutine_threadsafe(
+                        self._replay_held_group(key, group), loop)
+                    continue
+                log.warning(
+                    "AlertService: held replay for %s deferred until "
+                    "the alert loop runs.", key)
+                continue
+            tasks[key] = asyncio.ensure_future(
+                self._replay_held_group(key, group))
+
+    async def _iter_held_pages(self, key, records):
+        """Ordered aggTrade rows covering the held period, or raise.
+
+        Cursor holds page by agg id from the durable pre-gap cursor to
+        the observed head. Window/legacy holds page timed aggTrades
+        in <1h windows (Binance documented bound; Futures retention
+        24h -- older than that raises and the hold stands)."""
+        symbol = key.partition(":")[0]
+        market = key.partition(":")[2] or "Futures"
+        client = self._held_client(market)
+        fetcher = self.__dict__.get("_held_replay_rest")
+        timed = self.__dict__.get("_held_replay_timed_rest")
+        cursors = [r["watermark_agg_id"] for r in records
+                   if type(r.get("watermark_agg_id")) is int]
+        heads = [r["observed_head_agg_id"] for r in records
+                 if type(r.get("observed_head_agg_id")) is int]
+        if cursors and heads:
+            cursor, head = min(cursors), max(heads)
+            expected = cursor + 1
+            while expected <= head:
+                if fetcher is not None:
+                    page = await fetcher(symbol, expected, 1000)
+                elif client is not None:
+                    page = await client.fetch_agg_trades_from(
+                        symbol, expected, 1000)
+                else:
+                    raise RuntimeError("held replay client unavailable")
+                if not page:
+                    raise RuntimeError("held replay evidence missing")
+                page_rows = []
+                for row in page:
+                    agg_id = row.get("a") if isinstance(row, dict) else None
+                    if type(agg_id) is not int or agg_id != expected:
+                        raise RuntimeError("held replay evidence missing")
+                    page_rows.append(row)
+                    expected += 1
+                    if expected > head:
+                        break
+                yield page_rows
+            return
+        starts = [r["window_start_ms"] for r in records
+                  if type(r.get("window_start_ms")) is int]
+        ends = [r["window_end_ms"] for r in records
+                if type(r.get("window_end_ms")) is int]
+        if starts and ends:
+            start_ms, end_ms = min(starts), max(ends)
+        else:
+            # Legacy hold: no cursor was ever stored. Re-pull from the
+            # item's own creation (bounded by venue retention below).
+            start_ms = await asyncio.to_thread(
+                self._held_replay_start_ms, records)
+            end_ms = int(time.time() * 1000)
+        if market == "Futures":
+            retention_floor = int(time.time() * 1000) - 24 * 3600 * 1000
+            if start_ms < retention_floor:
+                # Older than Futures aggTrades retention: the part
+                # before the floor is unprovable from this source.
+                # Replay what remains only if the item itself started
+                # inside retention; otherwise stay held.
+                raise RuntimeError(
+                    "held replay beyond Futures aggTrades retention")
+        expected = None
+        yielded = False
+        window_start = start_ms
+        while window_start <= end_ms:
+            window_end = min(end_ms, window_start + 3_599_999)
+            page_start = window_start
+            while True:
+                if timed is not None:
+                    page = await timed(symbol, page_start, window_end, 1000)
+                elif client is not None:
+                    page = await client.fetch_timed_agg_trades(
+                        symbol, page_start, window_end, 1000)
+                else:
+                    raise RuntimeError("held replay client unavailable")
+                if not page:
+                    break
+                page_rows = []
+                for row in page:
+                    agg_id = row.get("a") if isinstance(row, dict) else None
+                    if type(agg_id) is not int:
+                        raise RuntimeError("held replay evidence missing")
+                    if expected is not None and agg_id != expected:
+                        if agg_id < expected:
+                            continue
+                        raise RuntimeError("held replay evidence missing")
+                    page_rows.append(row)
+                    expected = agg_id + 1
+                if page_rows:
+                    yielded = True
+                    yield page_rows
+                if len(page) < 1000:
+                    break
+                last_ts = page[-1].get("T")
+                if type(last_ts) is not int or last_ts <= page_start:
+                    raise RuntimeError("held replay evidence missing")
+                page_start = last_ts
+            window_start = window_end + 1
+        if not yielded:
+            raise RuntimeError("held replay evidence missing")
+
+    def _held_replay_start_ms(self, records) -> int:
+        """Earliest creation time of held items (legacy timed replay)."""
+        from capitalguard.infrastructure.db.models import (
+            RecommendationEvent, UserTradeEvent)
+        starts = []
+        with session_scope() as session:
+            for record in records:
+                model = Recommendation if record.get("item_type") == \
+                    "recommendation" else UserTrade
+                row = session.get(model, record.get("id"))
+                created = getattr(row, "created_at", None)
+                if isinstance(created, datetime):
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    starts.append(int(created.timestamp() * 1000))
+                # Points before the last recorded event were already
+                # judged; replay only needs to cover what followed it.
+                event_model = RecommendationEvent if record.get(
+                    "item_type") == "recommendation" else UserTradeEvent
+                fk = "recommendation_id" if record.get(
+                    "item_type") == "recommendation" else "user_trade_id"
+                last = (session.query(event_model.event_timestamp)
+                        .filter(getattr(event_model, fk) == record.get("id"))
+                        .order_by(event_model.id.desc()).first())
+                if last and isinstance(last[0], datetime):
+                    stamp = last[0]
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    starts[-1:] = [max(starts[-1],
+                                       int(stamp.timestamp() * 1000))] \
+                        if starts else [int(stamp.timestamp() * 1000)]
+        if not starts:
+            raise RuntimeError("held replay start unknown")
+        return min(starts)
+
+    async def _replay_held_group(self, key, records) -> None:
+        while not getattr(self, "_stopping", False):
+            try:
+                # Wait for the trigger index: absence before the first
+                # build proves nothing.
+                while getattr(self, "_index_built_at", None) is None \
+                        and not getattr(self, "_stopping", False):
+                    await asyncio.sleep(0.05)
+                held = [r for r in records
+                        if (r.get("key"), r.get("item_type"), r.get("id"))
+                        in self._held_map()]
+                if not held:
+                    return
+                triggers = {t.get("id"): t for t in
+                            self.active_triggers.get(key, ())}
+                active = [r for r in held if r.get("id") in triggers]
+                ended = [r for r in held if r.get("id") not in triggers]
+                if ended:
+                    await self._clear_holds(ended)
+                if not active:
+                    return
+                head = await self._stream_held_replay(key, active)
+                if await self._held_replay_proven(key, active, head):
+                    await self._clear_holds(active)
+                    log.warning(
+                        "AlertService: held replay complete for %s; "
+                        "%d hold(s) cleared after ordered re-simulation.",
+                        key, len(active))
+                    return
+                log.warning(
+                    "AlertService: held replay for %s not yet proven "
+                    "applied; holds stand.", key)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _exc:
+                log.warning(
+                    "AlertService: held replay for %s unresolved (%s: %s); "
+                    "holds stand, retrying.", key, type(_exc).__name__,
+                    _exc if isinstance(_exc, RuntimeError) else "")
+            await asyncio.sleep(
+                self.__dict__.get("_held_replay_retry_seconds", 30.0))
+
+    async def _stream_held_replay(self, key, records):
+        """Fetch and emit page by page (bounded memory/queues);
+        returns the replay head agg id."""
+        market = key.partition(":")[2] or "Futures"
+        symbol = key.partition(":")[0]
+        streamer = getattr(self, "streamer", None)
+        owner = getattr(streamer, "plan_evidence", None)
+        if owner is not None:
+            owner.observe_point(market, {
+                "control": "resync_start", "symbol": symbol,
+                "market": market})
+        head = None
+        async for page in self._iter_held_pages(key, records):
+            head = page[-1].get("a")
+            await self._emit_held_points(key, records, page)
+        if owner is not None and head is not None:
+            owner.observe_point(market, {
+                "control": "resync_done", "symbol": symbol,
+                "market": market, "plan_resync_through": head})
+        return head
+
+    async def _emit_held_points(self, key, records, rows) -> None:
+        symbol = key.partition(":")[0]
+        market = key.partition(":")[2] or "Futures"
+        ids = frozenset(r["id"] for r in records)
+        streamer = getattr(self, "streamer", None)
+        owner = getattr(streamer, "plan_evidence", None)
+        event = asyncio.Event()
+        token = (key, ids, rows[-1].get("a") if rows else None)
+        self.__dict__.setdefault("_held_replay_events", {})[token] = event
+        try:
+            for index, row in enumerate(rows):
+                price = row.get("p")
+                payload = {
+                    "symbol": symbol, "market": market,
+                    "low": price, "high": price, "close": price,
+                    "venue_ts": row.get("T"), "agg_id": row.get("a"),
+                    "replay": True, "scalar_source_market": market,
+                    "_held_replay_ids": ids,
+                    "_routed_replay_horizon": ids,
+                }
+                if index == len(rows) - 1:
+                    payload["_held_replay_complete"] = token
+                if owner is not None and type(row.get("f")) is int \
+                        and type(row.get("l")) is int:
+                    owner.observe_point(market, {
+                        "symbol": symbol, "market": market,
+                        "price": price, "venue_ts": row.get("T"),
+                        "agg_id": row.get("a"), "replay": True,
+                        "plan_price": str(price),
+                        "plan_first_trade_id": row.get("f"),
+                        "plan_last_trade_id": row.get("l"),
+                        "plan_exact_replay": True})
+                await self.price_queue.put(payload)
+            await asyncio.wait_for(event.wait(), timeout=120)
+        finally:
+            self.__dict__.get("_held_replay_events", {}).pop(token, None)
+
+    async def _held_replay_proven(self, key, records, head) -> bool:
+        """Scalar holds: ordered emission evaluated = proven. Plan
+        holds: the durable plan checkpoint must cover the replay
+        head (or the plan closed); otherwise the hold stands."""
+        triggers = {t.get("id"): t for t in
+                    self.active_triggers.get(key, ())}
+        for record in records:
+            trigger = triggers.get(record.get("id"))
+            if trigger is None:
+                continue  # ended during replay
+            if trigger.get("native_order_kind") != "PLAN":
+                continue
+            # Prompt once more past the plan write throttle, then
+            # check the durable checkpoint.
+            await asyncio.sleep(1.05)
+            proven = await asyncio.to_thread(
+                self._plan_checkpoint_covers, record.get("id"), head)
+            if not proven:
+                return False
+        return True
+
+    @staticmethod
+    def _plan_checkpoint_covers(rec_id, head) -> bool:
+        if type(head) is not int:
+            return False
+        with session_scope() as session:
+            row = session.get(Recommendation, rec_id)
+            if row is None or row.status == RecommendationStatusEnum.CLOSED:
+                return True
+            marker = row.native_entry_progress
+            checkpoint = marker.get("checkpoint") if isinstance(
+                marker, dict) else None
+            sequence = checkpoint.get("sequence") if isinstance(
+                checkpoint, dict) else None
+            return type(sequence) is int and sequence >= head
+
+    async def _clear_holds(self, records) -> None:
+        """Clear holds durably first, then in memory."""
+        identities = [(r["key"], r["item_type"], r["id"]) for r in records]
+
+        def _remove():
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                remove_holds)
+            with session_scope() as session:
+                remove_holds(session, identities)
+        await asyncio.to_thread(_remove)
+        held = self._held_map()
+        for identity in identities:
+            held.pop(identity, None)
+
+    def _note_held_replay_complete(self, payload) -> None:
+        if isinstance(payload, dict):
+            token = payload.get("_held_replay_complete")
+            if token is not None:
+                event = self.__dict__.get(
+                    "_held_replay_events", {}).get(token)
+                if event is not None:
+                    event.set()
 
     def unverified_windows(self) -> int:
         """Count of collapsed replay windows whose stop judgment was skipped."""
@@ -1284,6 +1681,8 @@ class AlertService:
             "active_trigger_count": trigger_count,
             "degraded_symbols": self.degraded_symbols(),
             "evidence_gap_held": self.evidence_gap_held(),
+            "evidence_hold_persist_blocked": sorted(
+                self.__dict__.get("_hold_persist_blocked_symbols", ())),
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -1426,7 +1825,10 @@ class AlertService:
                 log.info("AlertService: queues and locks created.")
 
                 # Durable holds/stop history first: no live tick may
-                # evaluate before they are restored.
+                # evaluate before they are restored. Fail closed:
+                # if unreadable, the router holds its queue and
+                # retries the read; nothing evaluates meanwhile.
+                self._holds_ready = False
                 self._restore_held_and_history()
                 # ── PriceStreamer ──────────────────────────────────────────
                 self.streamer = self._build_price_streamer()
@@ -1490,6 +1892,9 @@ class AlertService:
 
                 # A post-commit rebuild that could not be scheduled before the loop ran is honoured as soon as it runs.
                 loop.create_task(self._rebuild_if_missed())
+                # Held recommendations re-simulate from their durable
+                # cursor before any live price may judge them.
+                self._schedule_held_replay()
 
                 log.info(
                     "AlertService v30 started — "
@@ -1549,6 +1954,14 @@ class AlertService:
         log.info("AlertService: Tick Router started.")
         while True:
             try:
+                while not getattr(self, "_holds_ready", True):
+                    # Fail closed: hold the queue (backpressure), never
+                    # evaluate before durable holds are read.
+                    await asyncio.to_thread(self._restore_held_and_history)
+                    if getattr(self, "_holds_ready", True):
+                        self._schedule_held_replay()
+                    else:
+                        await asyncio.sleep(5)
                 payload = await self.price_queue.get()
                 self._last_pull_at = time.monotonic()
                 self._router_pulled = getattr(self, "_router_pulled", 0) + 1
@@ -1663,6 +2076,7 @@ class AlertService:
                                             "reason": "EVIDENCE_MISSING",
                                             "watermark_agg_id": payload.get("watermark_agg_id"),
                                             "observed_head_agg_id": payload.get("observed_head_agg_id"),
+                                            "declared_at_ms": int(time.time() * 1000),
                                         })
                             if not captured:
                                 for k, trigs in list(self.active_triggers.items()):
@@ -1749,7 +2163,10 @@ class AlertService:
                 try:
                     if is_replay:
                         snapshot = self._replay_snapshot_map()
-                        horizon = snapshot.get(key)
+                        horizon = payload.get("_held_replay_ids") \
+                            if isinstance(payload, dict) else None
+                        if horizon is None:
+                            horizon = snapshot.get(key)
                         scope = self._scope_of_key(key)
                         canonical = scope if ":" in scope else f"{scope}:Futures"
                         if horizon is None and canonical in snapshot:
@@ -2216,6 +2633,106 @@ class AlertService:
         # No replay result or use of a previously held point under new terms.
         return True, None, []
 
+    async def _timed_window_points(self, key, payload):
+        """Recover timed aggTrade points for a collapsed window.
+
+        Within Binance's documented bounds (Futures retention 24h,
+        timed windows <1h) the exact crossing print is recoverable
+        from the same aggTrades source the backfill already uses --
+        no parallel system. Returns point payloads in order, or None
+        when recovery is unavailable/incomplete; the caller then
+        falls back to ordered legs with the venue interval as
+        evidence (crossing time unproven, never invented)."""
+        market = key.partition(":")[2] or "Futures"
+        symbol = key.partition(":")[0]
+        client = self._held_client(market)
+        fetcher = self.__dict__.get("_held_replay_rest")
+        timed = self.__dict__.get("_held_replay_timed_rest")
+        if client is None and fetcher is None and timed is None:
+            return None
+        rows = []
+        try:
+            agg_id = payload.get("agg_id")
+            window = payload.get("window")
+            if type(agg_id) is int and type(window) is int and window > 0:
+                expected = agg_id - window + 1
+                while expected <= agg_id:
+                    if fetcher is not None:
+                        page = await asyncio.wait_for(
+                            fetcher(symbol, expected, 1000), timeout=15)
+                    else:
+                        page = await asyncio.wait_for(
+                            client.fetch_agg_trades_from(
+                                symbol, expected, 1000), timeout=15)
+                    if not page:
+                        return None
+                    for row in page:
+                        if not isinstance(row, dict) \
+                                or row.get("a") != expected:
+                            return None
+                        rows.append(row)
+                        expected += 1
+                        if expected > agg_id:
+                            break
+            else:
+                start = payload.get("venue_ts_start", payload.get("venue_ts"))
+                end = payload.get("venue_ts_end")
+                if type(start) is not int or type(end) is not int \
+                        or end < start or end - start >= 3_600_000:
+                    return None
+                if market == "Futures" and start < \
+                        int(time.time() * 1000) - 24 * 3600 * 1000:
+                    return None
+                page_start, expected = start, None
+                while True:
+                    if timed is not None:
+                        page = await asyncio.wait_for(
+                            timed(symbol, page_start, end, 1000), timeout=15)
+                    elif client is not None:
+                        page = await asyncio.wait_for(
+                            client.fetch_timed_agg_trades(
+                                symbol, page_start, end, 1000), timeout=15)
+                    else:
+                        return None
+                    if not page:
+                        break
+                    for row in page:
+                        if not isinstance(row, dict) \
+                                or type(row.get("a")) is not int:
+                            return None
+                        if expected is not None and row["a"] != expected:
+                            if row["a"] < expected:
+                                continue
+                            return None
+                        rows.append(row)
+                        expected = row["a"] + 1
+                    if len(page) < 1000:
+                        break
+                    last_ts = page[-1].get("T")
+                    if type(last_ts) is not int or last_ts <= page_start:
+                        return None
+                    page_start = last_ts
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:timed_window_recovery",
+                           _exc, level=logging.WARNING)
+            return None
+        if not rows:
+            return None
+        points = []
+        for row in rows:
+            item = {k: v for k, v in payload.items()
+                    if k not in ("legs", "window", "venue_ts_end",
+                                 "venue_ts_start")}
+            item.update(low=row.get("p"), high=row.get("p"),
+                        close=row.get("p"), venue_ts=row.get("T"),
+                        agg_id=row.get("a"), replay=True,
+                        scalar_source_market=market)
+            points.append(item)
+        points[-1]["_window_last_leg"] = True
+        for point in points[:-1]:
+            point.pop("_held_replay_complete", None)
+        return points
+
     async def _expand_window_legs(self, key: str, payload: dict):
         """Ordered legs of a collapsed replay window, when order matters.
 
@@ -2332,6 +2849,10 @@ class AlertService:
                         _exc, level=logging.DEBUG)
         if not needed and not any(low <= level <= high for level in levels):
             return None
+        # Exact timed prints beat folded legs when recoverable.
+        points = await self._timed_window_points(key, payload)
+        if points:
+            return points
         expanded = []
         prev_close = None
         running_peak = None    # highest leg high up to current leg
@@ -2415,6 +2936,8 @@ class AlertService:
                 expanded.append(item)
         if expanded:
             expanded[-1]["_window_last_leg"] = True
+            for item in expanded[:-1]:
+                item.pop("_held_replay_complete", None)
         return expanded or None
 
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
@@ -2538,6 +3061,14 @@ class AlertService:
                     if expanded:
                         legs_pending.extend(expanded)
                         continue
+                if not from_legs and isinstance(payload, dict) \
+                        and not payload.get("control") \
+                        and payload.get("venue_ts_end") is not None \
+                        and payload.get("low") != payload.get("high"):
+                    points = await self._timed_window_points(key, payload)
+                    if points:
+                        legs_pending.extend(points)
+                        continue
 
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
@@ -2568,7 +3099,9 @@ class AlertService:
                                 # has not yet succeeded is outside this
                                 # episode's window: stay degraded until
                                 # the retry's own resync_done arrives.
-                                if sym not in self._saturation_pending():
+                                if sym not in self._saturation_pending() \
+                                        and sym not in self.__dict__.get(
+                                            "_hold_persist_blocked_symbols", ()):
                                     self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
@@ -2634,6 +3167,22 @@ class AlertService:
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
 
                 if not is_replay and key in self._worker_degraded:
+                    if self._scope_of_key(key) in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ()):
+                        # Live tick dropped while the symbol is held
+                        # for an unpersisted hold write: remember the
+                        # dropped agg range so every active trigger
+                        # re-simulates it after the write succeeds.
+                        agg_id = payload.get("agg_id") \
+                            if isinstance(payload, dict) else None
+                        if type(agg_id) is int:
+                            dropped = self.__dict__.setdefault(
+                                "_hold_blocked_dropped", {})
+                            scope = self._scope_of_key(key)
+                            prior = dropped.get(scope)
+                            dropped[scope] = (
+                                min(prior[0], agg_id) if prior else agg_id,
+                                max(prior[1], agg_id) if prior else agg_id)
                     # Ordered gating: a non-replay tick behind a resync_start is
                     # suspended until this worker consumes the resync_done.
                     done()
@@ -2722,9 +3271,15 @@ class AlertService:
 
                 _held = self._held_map()
                 if _held:
-                    triggers_for_key = [t for t in triggers_for_key
-                                        if not self._is_evidence_held(key, t)]
+                    _held_replay_ids = payload.get("_held_replay_ids") \
+                        if isinstance(payload, dict) else None
+                    triggers_for_key = [
+                        t for t in triggers_for_key
+                        if not self._is_evidence_held(key, t)
+                        or (is_replay and _held_replay_ids is not None
+                            and t.get("id") in _held_replay_ids)]
                 if not triggers_for_key:
+                    self._note_held_replay_complete(payload)
                     done()
                     if is_replay or _held:
                         continue  # held/empty horizon: skip, keep the worker
@@ -2796,6 +3351,7 @@ class AlertService:
                 if not all_actions:
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
+                    self._note_held_replay_complete(payload)
                     done()
                     continue
 
@@ -2821,6 +3377,7 @@ class AlertService:
                         fence = None
                 finally:
                     self._mark_tick_finished(key)
+                    self._note_held_replay_complete(payload)
 
                 done()
 
@@ -3529,7 +4086,8 @@ class AlertService:
                 with self._diag_lock:
                     self._rebuild_pending -= 1
 
-    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any) -> bool:
+    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any,
+                             mode: Any = None) -> bool:
         """Synchronous, thread-safe, loop-independent patch of the cached stop for a stop edit that is ALREADY COMMITTED.
 
         The scheduled rebuild still runs afterwards and realigns everything else; this only closes the window in which
@@ -3557,6 +4115,7 @@ class AlertService:
                                 # the window it happens inside.
                                 patched = True
                                 continue
+                            _prior_stop = t.get("stop_loss")
                             # Stamp the ACTUAL edit time (reviewer HOLD
                             # 2026-12-30, blocker 2): stamping the last
                             # pre-gap venue tick hid edits made during
@@ -3564,11 +4123,18 @@ class AlertService:
                             # history comes from the SL_UPDATED event
                             # committed with the edit itself.
                             stamp = int(time.time() * 1000)
-                            pts = self._stop_edits.setdefault((item_type, item_id), [])
-                            if not pts:
-                                pts.append((0, t["stop_loss"]))  # stop in force before the first edit
                             t["stop_loss"] = stop
-                            pts.append((max(stamp, pts[-1][0]), stop))
+                            if mode not in ("TRAILING", "BREAK_EVEN"):
+                                # Engine moves are judged by the
+                                # strategy engine/checkpoint, never by
+                                # manual stop-edit history: recording
+                                # them would substitute the pre-ratchet
+                                # stop back into replay segments.
+                                pts = self._stop_edits.setdefault(
+                                    (item_type, item_id), [])
+                                if not pts:
+                                    pts.append((0, _prior_stop))
+                                pts.append((max(stamp, pts[-1][0]), stop))
                             # _trigger_loaded keeps its ORIGINAL stamp: an edit must
                             # not empty replay horizons computed for an open gap.
                             patched = True

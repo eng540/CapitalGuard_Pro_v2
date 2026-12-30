@@ -450,17 +450,19 @@ class LifecycleService:
         mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
         instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
         entries = []
+        info0 = getattr(session, "info", None)
+        mode = info0.pop("cg_stop_mode", None) if isinstance(info0, dict) else None
         try:
             item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
             if item_type is not None:
-                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None), mode))
         except Exception as _e:
             logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
         info = getattr(session, "info", None)
         if isinstance(info, dict):
             latest = {}
             for ent in info.pop("cg_follower_stops", []):
-                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+                latest[(ent[0], ent[1])] = ent if len(ent) > 3 else (*ent, mode)  # a retried edit in the same session: the last one wins
             entries.extend(latest.values())
         return entries or None
 
@@ -1787,9 +1789,9 @@ class LifecycleService:
         for trade in followers:
             trailing_notice_suppressed = False
             _trailing_old_stop = getattr(trade, 'stop_loss', None)
-            follower_event_data = ({**event_data, 'stop_loss': str(event_data['stop_loss'])}
+            follower_event_data = ({**event_data, 'stop_loss': str(event_data['stop_loss']), 'mode': mode}
                                    if isinstance(event_data.get('stop_loss'), Decimal)
-                                   else event_data)
+                                   else {**event_data, 'mode': mode})
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
                 # position owned by the follower; cancelling the source must not liquidate or rewrite
@@ -1905,7 +1907,7 @@ class LifecycleService:
                     trade.stop_loss = event_data["stop_loss"]
                     _info = getattr(session, "info", None)
                     if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
-                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss, mode))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
@@ -2667,6 +2669,9 @@ class LifecycleService:
                    and trailing_state.get('rec_id') == rec.id and trailing_state.get('last_trailing_sl') == str(new_sl)
                    and (trailing_fence is not None or latest_event_id(db_session, rec.id) == trailing_expected_version))
         _sl_mode = engine_mode if engine_mode in _ENGINE_SL_MODES else "MANUAL"
+        _info_mode = getattr(db_session, "info", None)
+        if isinstance(_info_mode, dict):
+            _info_mode["cg_stop_mode"] = _sl_mode
         before = effective_terms(rec)
         rec.stop_loss = new_sl
         sl_event_data = {"new": str(new_sl)}
@@ -3093,6 +3098,9 @@ class LifecycleService:
         self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
         before = effective_terms(rec)
         rec.stop_loss = new_sl
+        _info_mode = getattr(db_session, "info", None)
+        if isinstance(_info_mode, dict):
+            _info_mode["cg_stop_mode"] = "BREAK_EVEN"
         stage_terms_amendment(db_session, rec, before, "BREAK_EVEN")
         db_session.add(RecommendationEvent(
             recommendation_id=rec.id, 

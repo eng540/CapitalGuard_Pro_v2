@@ -237,27 +237,34 @@ class PriceStreamer:
         # Restore durable watermarks BEFORE subscribing: a restart during
         # an outage resumes replay of the outage period instead of
         # seeding from the post-restart price (owner decision 2026-12-30).
-        try:
-            from capitalguard.infrastructure.observability.feed_evidence import load_evidence
-            with session_scope() as _session:
-                _evidence = load_evidence(_session) or {}
-            _snapshot = (_evidence.get("previous_snapshot")
-                         or _evidence.get("snapshot") or {})
-            for _client in (self.client, self.spot_client):
-                if _client is None:
-                    continue
-                for _entry in (_snapshot.get("clients") or []):
-                    if isinstance(_entry, dict) and _entry.get("market") == _client.MARKET:
-                        _n = _client.restore_watermarks(
-                            _entry.get("watermarks") or {},
-                            _entry.get("degraded_symbols") or ())
-                        if _n:
-                            log.warning(
-                                "PriceStreamer: restored %d %s watermark(s) after restart; degraded symbols re-enter replay.",
-                                _n, _client.MARKET)
-        except Exception as _exc:
-            _log_swallowed(log, "price_streamer:restore_watermarks", _exc,
-                           level=logging.WARNING)
+        # Fail closed: unreadable evidence retries here; subscribing
+        # (and thus live evaluation) does not start without it.
+        while self._running:
+            try:
+                from capitalguard.infrastructure.observability.feed_evidence import load_evidence
+                with session_scope() as _session:
+                    _evidence = load_evidence(_session) or {}
+                _snapshot = (_evidence.get("previous_snapshot")
+                             or _evidence.get("snapshot") or {})
+                for _client in (self.client, self.spot_client):
+                    if _client is None:
+                        continue
+                    for _entry in (_snapshot.get("clients") or []):
+                        if isinstance(_entry, dict) and _entry.get("market") == _client.MARKET:
+                            _n = _client.restore_watermarks(
+                                _entry.get("watermarks") or {},
+                                _entry.get("degraded_symbols") or ())
+                            if _n:
+                                log.warning(
+                                    "PriceStreamer: restored %d %s watermark(s) after restart; degraded symbols re-enter replay.",
+                                    _n, _client.MARKET)
+                break
+            except Exception as _exc:
+                log.error(
+                    "PriceStreamer: durable feed evidence unreadable (%s); "
+                    "subscriptions held until it is read.",
+                    type(_exc).__name__)
+                await asyncio.sleep(5)
 
         # Initial Load من DB
         await self._load_initial_symbols()
@@ -737,6 +744,8 @@ class PriceStreamer:
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
             "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,
+            "_held_replay_ids": payload.get("_held_replay_ids"),
+            "_held_replay_complete": payload.get("_held_replay_complete"),
             "enq_mono": time.monotonic(),  # diagnostic: lets the router measure its own lag
         })
 

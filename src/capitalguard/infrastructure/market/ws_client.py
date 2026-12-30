@@ -2034,14 +2034,51 @@ class BinanceWSClient:
     # REST backfill transport (fapi aggTrades; public market data)
     # ─────────────────────────────────────────────────────────────
 
-    async def _http_get_agg_trades(self, symbol: str, from_id: int, limit: int) -> List[dict]:
-        import httpx  # local import: keeps the module importable without httpx in minimal envs
+    async def fetch_agg_trades_from(self, symbol: str, from_id: int,
+                                    limit: int = 1000) -> List[dict]:
+        """Budget-admitted aggTrades page from an agg id (held replay)."""
+        await self._acquire_rest_budget()
+        return await self._rest_get(symbol, from_id, limit)
 
+    async def fetch_timed_agg_trades(self, symbol: str, start_ms: int,
+                                     end_ms: int,
+                                     limit: int = 1000) -> List[dict]:
+        """Budget-admitted timed aggTrades page.
+
+        Binance documented bounds: Futures aggTrades retention is the
+        last 24h and a startTime/endTime window must be < 1h; callers
+        page in <1h windows and treat anything older as unproven
+        (held), never invented."""
+        if type(start_ms) is not int or type(end_ms) is not int \
+                or end_ms < start_ms or end_ms - start_ms >= 3_600_000:
+            raise ValueError("timed aggTrades window must be < 1h")
+        await self._acquire_rest_budget()
+        getter = getattr(self, "_rest_get_timed", None)
+        if getter is not None:
+            return await getter(symbol, start_ms, end_ms, limit)
+        return await self._http_get_agg_trades_timed(
+            symbol, start_ms, end_ms, limit)
+
+    async def _http_get_agg_trades_timed(self, symbol: str, start_ms: int,
+                                         end_ms: int,
+                                         limit: int) -> List[dict]:
+        await self._rest_gate()
+        url = (
+            f"{self.AGGTRADES_REST}?symbol={symbol}"
+            f"&startTime={start_ms}&endTime={end_ms}&limit={limit}"
+        )
+        return await self._http_get_agg_url(url)
+
+    async def _http_get_agg_trades(self, symbol: str, from_id: int, limit: int) -> List[dict]:
         await self._rest_gate()
         url = (
             f"{self.AGGTRADES_REST}?symbol={symbol}"
             f"&fromId={from_id}&limit={limit}"
         )
+        return await self._http_get_agg_url(url)
+
+    async def _http_get_agg_url(self, url: str) -> List[dict]:
+        import httpx  # local import: keeps the module importable without httpx in minimal envs
         # One keep-alive client per venue client, not TCP+TLS per page
         # (a collapsed gap can page thousands of times), and at most
         # two concurrent page fetches across symbols so a reconnect

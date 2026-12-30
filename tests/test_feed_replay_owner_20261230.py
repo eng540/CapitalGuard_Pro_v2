@@ -282,3 +282,315 @@ async def test_cancel_between_crossings_never_replayed(registry):
         assert not any(r == "SL_HIT" for _t, r in env.events())
     finally:
         await env.stop()
+
+
+async def _wait_until(predicate, timeout=5.0):
+    for _ in range(int(timeout / 0.02)):
+        if predicate():
+            return True
+        await asyncio.sleep(0.02)
+    return predicate()
+
+
+async def test_held_replay_recovers_target_partial_then_live(registry):
+    """Blocker 1 / ETHUSDT item-26 shape: active zone plan, TP1 for
+    half crossed during the outage with no partial recorded, TP2
+    untouched. Ordered replay from the durable pre-gap cursor records
+    TP1 partial, clears the hold, and only then live judges TP2."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90",
+               [{"price": "105", "close_percent": 50},
+                {"price": "110", "close_percent": 50}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        now_ms = int(__import__("time").time() * 1000)
+        rows = [{"a": 11, "p": "102", "T": now_ms - 2000},
+                {"a": 12, "p": "107", "T": now_ms - 1000}]  # TP1 crossed
+
+        async def rest(symbol, from_id, limit):
+            return [r for r in rows if r["a"] >= from_id]
+        env.svc._held_replay_rest = rest
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._hold_evidence_gap([{
+            "key": "BTCUSDT:Futures", "item_type": "recommendation",
+            "id": env.rec_id, "reason": "EVIDENCE_MISSING",
+            "watermark_agg_id": 10, "observed_head_agg_id": 12}])
+        # Live price beyond TP2 must not judge the held rec first.
+        await env.feed(111, 111, 111)
+        assert env.events() == []
+        env.svc._schedule_held_replay()
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), env.events()
+        types = [t for t, _r in env.events()]
+        assert "TP1_HIT" in types, env.events()
+        assert "TP2_HIT" not in types, env.events()
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        # Hold cleared only after ordered replay: live now judges TP2.
+        await env.feed(111, 111, 111)
+        assert await _wait_until(
+            lambda: env.rec().status == RecommendationStatusEnum.CLOSED)
+    finally:
+        await env.stop()
+
+
+async def test_held_unresolved_tail_stays_held_no_live_close(registry):
+    """Blocker 1: venue evidence still missing -> hold stands, no
+    live close invented; when evidence appears, replay clears it."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        state = {"available": False}
+        now_ms = int(__import__("time").time() * 1000)
+
+        async def rest(symbol, from_id, limit):
+            if not state["available"]:
+                return [{"a": 99, "p": "106", "T": now_ms}]  # gap: 11 absent
+            return [{"a": 11, "p": "106", "T": now_ms - 1000},
+                    {"a": 12, "p": "106", "T": now_ms}]
+        env.svc._held_replay_rest = rest
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._hold_evidence_gap([{
+            "key": "BTCUSDT:Futures", "item_type": "recommendation",
+            "id": env.rec_id, "reason": "EVIDENCE_MISSING",
+            "watermark_agg_id": 10, "observed_head_agg_id": 12}])
+        env.svc._schedule_held_replay()
+        await asyncio.sleep(0.3)
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        await env.feed(80, 80, 80)  # live beyond stop: never closes held
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert env.events() == []
+        state["available"] = True
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), env.events()
+        assert env.rec().status == RecommendationStatusEnum.CLOSED
+        assert any(t == "TP1_HIT" for t, _r in env.events())
+    finally:
+        await env.stop()
+
+
+async def test_stop_edit_during_gap_actual_time_then_timed_replay(
+        registry, monkeypatch):
+    """Blocker 2 through the real path: apply_committed_stop during
+    the outage stamps the actual edit time (not the pre-gap
+    watermark), the collapsed window holds, timed aggTrades replay
+    then judges each print against the stop in force and clears."""
+    import capitalguard.application.services.alert_service as alerts
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    path = await _collapsed_window_payload([100.0, 94.0])
+    start = path["legs"][0][3]
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        env.svc._symbol_last_venue_ts["BTCUSDT"] = start - 10_000
+        monkeypatch.setattr(alerts.time, "time",
+                            lambda: (start + 1) / 1000)
+        assert env.svc.apply_committed_stop(
+            "recommendation", env.rec_id, "93")
+        pts = env.svc._stop_edits[("recommendation", env.rec_id)]
+        assert pts[-1][0] == start + 1  # actual edit, inside window
+        monkeypatch.undo()
+        env.svc._held_replay_retry_seconds = 0.05
+        await env.svc.price_queue.put({**path, "market": "Futures"})
+        await asyncio.wait_for(env.svc.price_queue.join(), 5)
+        queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), 5)
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+
+        async def timed(symbol, start_ms, end_ms, limit):
+            return [{"a": 11, "p": "100", "T": start},
+                    {"a": 12, "p": "94", "T": start + 1}]
+        env.svc._held_replay_timed_rest = timed
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._schedule_held_replay()
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), env.events()
+        # 94 crossed the old stop 95 but not the edited stop 93 in
+        # force at that print: no close invented.
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert not any(r == "SL_HIT" for _t, r in env.events())
+    finally:
+        await env.stop()
+
+
+async def test_stop_history_restored_from_durable_sl_updated(registry):
+    """Blocker 2 after restart: history derives from the SL_UPDATED
+    event committed with the edit (actual time), no extra write."""
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        Recommendation, RecommendationEvent, RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    stamp = datetime.now(timezone.utc) - timedelta(minutes=5)
+    env.s.add(RecommendationEvent(
+        recommendation_id=env.rec_id, event_type="SL_UPDATED",
+        event_data={"new": "93", "mode": "MANUAL"},
+        event_timestamp=stamp))
+    env.s.commit()
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    assert svc._restore_held_and_history() is True
+    pts = svc._stop_edits[("recommendation", env.rec_id)]
+    assert pts[-1][1] == Decimal("93")
+    assert abs(pts[-1][0] - int(stamp.timestamp() * 1000)) < 1000
+
+
+async def test_hold_store_fail_closed_capacity_and_symbol_block(registry):
+    """Blocker 3: corrupt holds never read as empty, capacity never
+    truncates silently, write failure holds the symbol."""
+    import json as _json
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry)
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        HoldStoreError, add_holds, load_holds)
+    with registry() as session:
+        session.add(TelegramPersistenceEntry(
+            namespace="ops_feed", entry_key="evidence_gap_holds",
+            payload="{corrupt"))
+        session.commit()
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    assert svc._restore_held_and_history() is False
+    assert svc._holds_ready is False
+    with registry() as session:
+        with pytest.raises(HoldStoreError):
+            load_holds(session)
+        session.query(TelegramPersistenceEntry).delete()
+        session.commit()
+        many = [{"key": "BTCUSDT:Futures", "item_type": "recommendation",
+                 "id": i} for i in range(512)]
+        add_holds(session, many)
+        session.commit()
+        with pytest.raises(HoldStoreError):
+            add_holds(session, [{"key": "ETHUSDT:Futures",
+                                 "item_type": "recommendation", "id": 9999}])
+        session.rollback()
+        assert len(load_holds(session)) == 512  # nothing truncated away
+    # Write failure blocks the symbol until the durable write succeeds.
+    svc2 = AlertService(None, None, None,
+                        StrategyEngine(lifecycle_service=None))
+    svc2._triggers_lock = asyncio.Lock()
+    svc2._workers_lock = asyncio.Lock()
+    record = {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+              "id": 7, "reason": "EVIDENCE_MISSING"}
+
+    async def failing_store(records):
+        raise RuntimeError("db down")
+    svc2._evidence_hold_store = failing_store
+    assert await svc2._persist_evidence_holds([record]) is False
+    assert "BTCUSDT" in svc2._hold_persist_blocked_symbols
+    assert "BTCUSDT" in svc2._degraded_symbols
+
+    async def ok_store(records):
+        return True
+    svc2._evidence_hold_store = ok_store
+    svc2._held_replay_retry_seconds = 0.05
+    assert await svc2._persist_evidence_holds([record]) is True
+    assert "BTCUSDT" not in svc2._hold_persist_blocked_symbols
+    task = svc2.__dict__.get("_evidence_hold_retry_task")
+    if task is not None:
+        task.cancel()
+
+
+async def test_legacy_snapshot_hold_migrates_and_replays(registry):
+    """Blocker 1 migration: d2e in-memory holds recorded only as
+    snapshot strings become durable and replay timed aggTrades."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        load_holds, persist_snapshot)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "105", "close_percent": 100}],
+               True, created_days_ago=2)
+    from datetime import datetime, timedelta, timezone
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    env.s.add(RecommendationEvent(
+        recommendation_id=env.rec_id, event_type="ACTIVATED",
+        event_data={},
+        event_timestamp=datetime.now(timezone.utc) - timedelta(minutes=5)))
+    env.s.commit()
+    with registry() as session:
+        persist_snapshot(session, {
+            "evidence_gap_held": [f"BTCUSDT:Futures#{env.rec_id}"]})
+        session.commit()
+    await env.start()
+    try:
+        assert env.svc._restore_held_and_history() is True
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        with registry() as session:
+            durable = load_holds(session)
+        assert durable and durable[0]["reason"] == "LEGACY_EVIDENCE_GAP"
+        now_ms = int(__import__("time").time() * 1000)
+
+        async def timed(symbol, start_ms, end_ms, limit):
+            return [{"a": 11, "p": "106", "T": now_ms - 1000}]
+        env.svc._held_replay_timed_rest = timed
+        env.svc._held_replay_retry_seconds = 0.05
+        env.svc._schedule_held_replay()
+        assert await _wait_until(
+            lambda: not env.svc.evidence_gap_held()), env.events()
+        assert env.rec().status == RecommendationStatusEnum.CLOSED
+    finally:
+        await env.stop()
+
+
+async def test_timed_window_recovery_observed_crossing(registry):
+    """Reviewer question: collapsed-window crossing recovers the
+    exact timed aggTrade print within documented bounds."""
+    from capitalguard.infrastructure.db.models import (
+        Recommendation, RecommendationEvent, RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "90", [{"price": "110", "close_percent": 100}],
+               True, created_days_ago=2)
+    await env.start()
+    try:
+        now_ms = int(__import__("time").time() * 1000)
+
+        async def timed(symbol, start_ms, end_ms, limit):
+            return [{"a": 4242, "p": "89", "T": now_ms - 500}]
+        env.svc._held_replay_timed_rest = timed
+        await env.svc.price_queue.put({
+            "symbol": "BTCUSDT", "market": "Futures", "low": "89",
+            "high": "91", "close": "89", "replay": True,
+            "venue_ts": now_ms - 1000, "venue_ts_end": now_ms,
+            "scalar_source_market": "Futures"})
+        await asyncio.wait_for(env.svc.price_queue.join(), 5)
+        queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), 5)
+        assert env.rec().status == RecommendationStatusEnum.CLOSED
+        with registry() as session:
+            rows = session.query(RecommendationEvent).filter_by(
+                recommendation_id=env.rec_id).all()
+        crossings = [(r.event_data or {}).get("venue_crossing")
+                     for r in rows]
+        observed = [c for c in crossings if isinstance(c, dict)
+                    and c.get("status") == "OBSERVED"]
+        assert observed and observed[0]["agg_trade_id"] == "4242", crossings
+    finally:
+        await env.stop()

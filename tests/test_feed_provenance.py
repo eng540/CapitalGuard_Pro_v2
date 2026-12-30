@@ -1054,6 +1054,12 @@ async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch)
     key = "BTCUSDT:Futures"
     svc.active_triggers[key] = [_trig()]
     svc.streamer = SimpleNamespace(client=client, replay_snapshot={})
+    # Durable hold write succeeds in this fixture (no DB here); the
+    # subject is saturation pending, not hold persistence.
+    async def _hold_store(records):
+        return True
+    svc._evidence_hold_store = _hold_store
+    svc._schedule_held_replay = lambda records=None: None
     live = {"symbol": "BTCUSDT", "market": "Futures", "low": 99, "high": 99, "close": 99}
     q = asyncio.Queue(maxsize=1)
     q.put_nowait(live)
