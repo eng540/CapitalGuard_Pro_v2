@@ -4196,10 +4196,10 @@ class AlertService:
     async def _check_paused_trailing_db(self, key, queue, pause):
         self._drain_paused_symbol(key, queue, pause)
         if not await self.build_triggers_index_preserving_state():
-            return False, None, []
+            return False, None, [], False
         self._drain_paused_symbol(key, queue, pause)
         if pause.market_busy:
-            return False, None, []
+            return False, None, [], False
         through, first = pause.through, pause.first
         point = TrailingPoint.from_payload(pause.newest_live, key)
         if pause.unsequenced or point is None or first is None or point.sequence != through:
@@ -4207,7 +4207,7 @@ class AlertService:
         else:
             reason, fence, tape = await self._prepare_trailing_restart(key, point, not_after=first)
             if reason == 'DB_UNVERIFIED':
-                return False, None, []
+                return False, None, [], False
         self._drain_paused_symbol(key, queue, pause)
         changed = (first, through) != (pause.first, pause.through) or (pause.unsequenced and fence is not None)
         if pause.market_busy or changed:
@@ -4215,14 +4215,14 @@ class AlertService:
             if fence is not None:
                 self._discard_trailing_memory(fence)
             if pause.market_busy:
-                return False, None, []
+                return False, None, [], False
             reason, fence, tape = 'INGRESS_ADVANCED_OUTSIDE_PROOF', None, []
         if reason is not None:
             if not await self.build_triggers_index_preserving_state():
-                return False, None, []
+                return False, None, [], False
             self._drain_paused_symbol(key, queue, pause)
             if pause.market_busy:
-                return False, None, []
+                return False, None, [], False
             first, through = pause.first, pause.through
         queue.trailing_db_pause = None
         if pause.transport_started:
@@ -4232,10 +4232,55 @@ class AlertService:
             # after pause it is an ordered recovered observation, not a fresh live one.
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
-            return True, fence, tape
+            return True, fence, tape, True
         self._trailing_gap(key, reason, bounds=(first, through))
+        # HOLD 19152: replay evidence collected into this pause
+        # was never evaluated (the cursor retains no prices), so
+        # the frontier must not settle over the interval. Hold
+        # every active trigger on the key durably (owner-visible)
+        # over the whole paused interval; the landed hold write
+        # schedules ordered re-simulation, and the frontier
+        # advances only as that replay evaluates. A failed write
+        # gates the symbol and retries -- it never settles here.
+        # Live-only pause gaps keep their declared-gap disposition.
+        if pause.replay_first is not None and first is not None \
+                and through is not None:
+            async with self._triggers_lock:
+                triggers = list(self.active_triggers.get(key, ()))
+            records = [{
+                "key": key,
+                "item_type": t.get("item_type") or "recommendation",
+                "id": t.get("id"),
+                "symbol": key.partition(":")[0],
+                "market": key.partition(":")[2] or "Futures",
+                "reason": "TRAILING_PAUSE_REPLAY_UNEVALUATED",
+                "watermark_agg_id": first - 1,
+                "observed_head_agg_id": through,
+                "declared_at_ms": int(time.time() * 1000),
+            } for t in triggers if type(t.get("id")) is int]
+            if triggers and not records:
+                # Nothing holdable: stay paused (owner-visible
+                # degraded) rather than settle unevaluated.
+                queue.trailing_db_pause = pause
+                return False, None, [], False
+            if records:
+                changed = self._hold_evidence_gap(records)
+                if not changed:
+                    held = self._held_map()
+                    changed = [dict(held[(r["key"], r["item_type"],
+                                          r["id"])])
+                               for r in records
+                               if (r["key"], r["item_type"], r["id"])
+                               in held]
+                await self._persist_evidence_holds(changed)
+                log.warning(
+                    "TRAILING_PAUSE_REPLAY_HELD scope=%s first=%s "
+                    "through=%s triggers=%d: interval durably held "
+                    "for ordered re-simulation, frontier not settled",
+                    key, first, through, len(records))
+                return True, None, [], False
         # No replay result or use of a previously held point under new terms.
-        return True, None, []
+        return True, None, [], True
 
     async def _timed_window_points(self, key, payload):
         """Recover timed aggTrade points for a collapsed window.
@@ -4574,7 +4619,7 @@ class AlertService:
                 if pause is not None:
                     quiet = _TRAILING_DB_RECHECK.set(True)
                     try:
-                        resumed, fence, tape = await self._check_paused_trailing_db(key, queue, pause)
+                        resumed, fence, tape, settled = await self._check_paused_trailing_db(key, queue, pause)
                     finally:
                         _TRAILING_DB_RECHECK.reset(quiet)
                     if resumed:
@@ -4582,10 +4627,15 @@ class AlertService:
                         pause_replay_through = pause.through if tape else None
                         if tape:
                             pause_range[0] = (pause.first, pause.through)
-                        elif pause.first is not None \
+                        elif settled and pause.first is not None \
                                 and pause.through is not None:
-                            # Resumed with no tape: the paused range
-                            # was declared a gap -- a final disposition.
+                            # Resumed with no tape and a settled
+                            # disposition (declared live-only gap, or
+                            # nothing to judge): note the interval.
+                            # An unsettled interval (HOLD 19152) is
+                            # durably held for re-simulation; its
+                            # replay notes the frontier as it
+                            # evaluates, never here.
                             self._note_evaluated_interval(
                                 key, pause.first, pause.through)
                     else:

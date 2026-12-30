@@ -101,6 +101,14 @@ class TrailingDBPause:
     market_busy: bool = False
     unsequenced: bool = False
     transport_started: bool = False
+    # Replay evidence collected into the cursor (HOLD 19152):
+    # TrailingPoint.from_payload rejects replay ticks, so the
+    # cursor retains none of their prices -- only that the
+    # interval arrived as recovered evidence and was never
+    # evaluated. Resume must re-simulate or durably hold it,
+    # never settle the frontier over it.
+    replay_first: int | None = None
+    replay_through: int | None = None
 
     def collect(self, key, payload):
         if isinstance(payload, dict) and payload.get('control'):
@@ -122,8 +130,21 @@ class TrailingDBPause:
             return
         seq = payload.get('agg_id') if isinstance(payload, dict) else None
         if type(seq) is int and seq >= 0:
-            self.first = seq if self.first is None else min(seq, self.first)
+            # A collapsed window covers [agg_id - window + 1, agg_id]:
+            # the cursor bounds the whole interval, not only its
+            # closing id, or re-simulation would start after the
+            # window's first ids (HOLD 19152).
+            window = payload.get('window')
+            start = seq - window + 1 if type(window) is int \
+                and window > 0 else seq
+            start = max(start, 0)
+            self.first = start if self.first is None else min(start, self.first)
             self.through = seq if self.through is None else max(seq, self.through)
+            if payload.get('replay'):
+                self.replay_first = start if self.replay_first is None \
+                    else min(start, self.replay_first)
+                self.replay_through = seq if self.replay_through is None \
+                    else max(seq, self.replay_through)
         else:
             self.unsequenced = True
         candidate = TrailingPoint.from_payload(payload, key)
