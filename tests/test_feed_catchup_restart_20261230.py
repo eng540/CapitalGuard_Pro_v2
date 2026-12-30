@@ -123,3 +123,111 @@ async def test_restart_mid_catchup_regresses_at_most_the_bound():
     finally:
         task.cancel()
         await asyncio.gather(task, return_exceptions=True)
+
+
+# ── HOLD 19139: backpressure wait must not deadlock on a failed
+#    interval. The fetch is the only producer of the replay copy;
+#    if evaluation of an early interval fails transiently and the
+#    frontier sticks behind it while delivery waits at the bound,
+#    the wait must end by re-fetching from the failed interval
+#    (degraded stays owner-visible, frontier never jumps it), so
+#    once the transient error clears the catch-up completes with
+#    no restart and no unsubscribe. ─────────────────────────────
+
+async def _run_catchup_with_transient_eval_failure(fail_attempts):
+    """130,000-id catch-up (real 60,000 bound); the first window
+    [1..1000] fails evaluation ``fail_attempts`` times. The
+    consumer mirrors AlertService._note_core_eval_failure: it
+    requests a resync from the failed interval only on the first
+    failure (a repeat failure records no new request)."""
+    head = 130_000
+    frontier = {"value": 0}
+    completed = set()
+    attempts = {"first_window": 0}
+    queue = asyncio.Queue()
+
+    async def handler(payload):
+        await queue.put(payload)
+
+    async def rest_get(symbol, from_id, limit):
+        return _rows(from_id, limit)
+
+    client = BinanceWSClient(rest_get=rest_get)
+    client.handler = handler
+    client._acquire_rest_budget = AsyncMock(return_value=None)
+    client._BACKFILL_COLLAPSE_AFTER_PAGES = 0
+    client._BACKFILL_COLLAPSED_PAGE_PACE = 0
+    client._BACKFILL_RETRY_SECONDS = 0.05
+    client._BACKFILL_EXHAUSTED_COOLDOWN = 0.2
+    client._REPLAY_FRONTIER_STALL_SECONDS = 0.3
+    # Real bound: delivery may run 60,000 ids ahead of frontier.
+    assert client._REPLAY_UNEVALUATED_MAX_IDS == 60_000
+    client.set_evaluated_frontier_provider(
+        lambda symbol, market: frontier["value"])
+    client._last_agg_id["BTCUSDT"] = 0
+    client._observed_head["BTCUSDT"] = head
+    client._resync_buffers["BTCUSDT"] = []
+    client._degraded.add("BTCUSDT")
+
+    async def consumer():
+        while True:
+            payload = await queue.get()
+            try:
+                if not isinstance(payload, dict) \
+                        or payload.get("control"):
+                    continue
+                end = payload["agg_id"]
+                start = end - payload.get("window", 1) + 1
+                if start == 1:
+                    attempts["first_window"] += 1
+                    if attempts["first_window"] == 1:
+                        # Note the failure only once delivery is
+                        # parked at the bound ahead of the stuck
+                        # frontier -- the deadlock posture.
+                        assert await _wait_for(
+                            lambda: client._last_agg_id["BTCUSDT"]
+                            >= 60_000)
+                        assert frontier["value"] == 0
+                        assert "BTCUSDT" in client._degraded
+                        client.request_resync("BTCUSDT", 1)
+                    if attempts["first_window"] <= fail_attempts:
+                        continue  # transient failure: not evaluated
+                completed.add((start, end))
+                while (frontier["value"] + 1,
+                       frontier["value"] + 1000) in completed:
+                    frontier["value"] += 1000
+            finally:
+                queue.task_done()
+
+    consumer_task = asyncio.ensure_future(consumer())
+    # Production launches via _launch_backfill, which registers
+    # the running task: a resync request during the episode then
+    # reports "running" instead of launching a parallel fetch.
+    client._backfill_running.add("BTCUSDT")
+    task = asyncio.ensure_future(client._backfill_symbol("BTCUSDT"))
+    client._backfill_task_by_symbol["BTCUSDT"] = task
+    client._backfill_tasks.add(task)
+    try:
+        await asyncio.wait_for(task, timeout=6)
+        assert await _wait_for(lambda: frontier["value"] == head)
+        assert client._last_agg_id["BTCUSDT"] == head
+        assert "BTCUSDT" not in client._degraded
+        assert attempts["first_window"] == fail_attempts + 1
+    finally:
+        for t in (task, consumer_task):
+            if not t.done():
+                t.cancel()
+        await asyncio.gather(task, consumer_task,
+                             return_exceptions=True)
+
+
+async def test_transient_eval_failure_mid_catchup_recovers():
+    await _run_catchup_with_transient_eval_failure(fail_attempts=1)
+
+
+async def test_repeated_eval_failure_mid_catchup_recovers():
+    # The re-fetched interval fails once more (no new resync
+    # request is recorded for a repeat failure) and only then
+    # clears: the stuck wait must still end in a re-fetch from
+    # the failed interval, never sleep forever.
+    await _run_catchup_with_transient_eval_failure(fail_attempts=2)
