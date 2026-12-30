@@ -12,6 +12,7 @@ text, URLs or secrets.
 from __future__ import annotations
 
 import json
+import threading
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
@@ -76,6 +77,79 @@ def _clean_counts(value: Any) -> Dict[str, int]:
             if type(v) is int}
 
 
+# ── Write serialization (reviewer HOLD 19030, blocker 2) ─────────────
+# Both rows in this namespace are single JSON documents updated
+# read-modify-write. Without serialization two writers interleaved
+# (replace of identity A reading [A], add of identity B committing
+# [A, B], replace then writing [A']) silently lose B's durable
+# hold. Every writer therefore takes one lock before its read and
+# holds it until the caller's transaction ends -- releasing at
+# function return would reopen the window between flush and
+# commit. In-process writers (asyncio.to_thread) serialize on the
+# threading lock; a second process serializes on a PostgreSQL
+# advisory transaction lock plus SELECT ... FOR UPDATE on the row.
+# Re-entrant per session: one session may write both rows, or one
+# row repeatedly, before committing.
+_WRITE_LOCK = threading.Lock()
+_WRITE_LOCK_HELD = "capitalguard_feed_evidence_write_lock_held"
+_WRITE_LOCK_LISTENER = "capitalguard_feed_evidence_write_lock_listener"
+_WRITE_LOCK_ADVISORY_KEY = "capitalguard:ops_feed:feed_evidence_writes"
+
+
+def _release_write_lock(session, transaction) -> None:
+    # Root transaction end only: commit, rollback and close all end
+    # it; a savepoint (nested) end must not release while the outer
+    # transaction still carries the write.
+    if transaction.parent is not None:
+        return
+    if session.info.pop(_WRITE_LOCK_HELD, False):
+        _WRITE_LOCK.release()
+
+
+def _acquire_write_lock(session) -> None:
+    if session.info.get(_WRITE_LOCK_HELD):
+        return
+    _WRITE_LOCK.acquire()
+    session.info[_WRITE_LOCK_HELD] = True
+    if not session.info.get(_WRITE_LOCK_LISTENER):
+        from sqlalchemy import event
+        event.listen(session, "after_transaction_end",
+                     _release_write_lock)
+        session.info[_WRITE_LOCK_LISTENER] = True
+    bind = None
+    try:
+        bind = session.get_bind()
+    except Exception:
+        bind = None
+    if bind is not None and bind.dialect.name == "postgresql":
+        from sqlalchemy import text
+        # Covers the row-absent case a row lock cannot, and any
+        # writer in another process; released by the database at
+        # transaction end, exactly like the in-process lock.
+        session.execute(
+            text("SELECT pg_advisory_xact_lock(hashtext(:key))"),
+            {"key": _WRITE_LOCK_ADVISORY_KEY})
+
+
+def _entry_query(session, entry_key):
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    # populate_existing: a session that read the row before taking
+    # the write lock must re-read the committed payload after
+    # waiting, never write back its identity-map copy.
+    return (session.query(TelegramPersistenceEntry)
+            .filter_by(namespace=NAMESPACE, entry_key=entry_key)
+            .populate_existing())
+
+
+def _locked_entry_row(session, entry_key):
+    """Take the write lock, then read the row FOR UPDATE."""
+    _acquire_write_lock(session)
+    return _entry_query(session, entry_key).with_for_update() \
+        .one_or_none()
+
+
 def sanitize_snapshot(feed: Any) -> Dict[str, Any]:
     """Bounded degradation facts from a feed_diagnostics snapshot."""
     if not isinstance(feed, Mapping):
@@ -128,15 +202,10 @@ def sanitize_snapshot(feed: Any) -> Dict[str, Any]:
 
 
 def _row(session):
-    from capitalguard.infrastructure.db.models.telegram_persistence import (
-        TelegramPersistenceEntry,
-    )
-    return (session.query(TelegramPersistenceEntry)
-            .filter_by(namespace=NAMESPACE, entry_key=KEY).one_or_none())
+    return _entry_query(session, KEY).one_or_none()
 
 
-def load_evidence(session) -> Optional[Dict[str, Any]]:
-    row = _row(session)
+def _parse_evidence_row(row) -> Optional[Dict[str, Any]]:
     if row is None:
         return None
     try:
@@ -146,12 +215,19 @@ def load_evidence(session) -> Optional[Dict[str, Any]]:
     return data if isinstance(data, dict) else None
 
 
-def _save(session, data: Dict[str, Any]) -> None:
+def load_evidence(session) -> Optional[Dict[str, Any]]:
+    return _parse_evidence_row(_row(session))
+
+
+def _save(session, data: Dict[str, Any], row=None) -> None:
     from capitalguard.infrastructure.db.models.telegram_persistence import (
         TelegramPersistenceEntry,
     )
     payload = json.dumps(data, ensure_ascii=False, sort_keys=True)
-    row = _row(session)
+    if row is None:
+        row = _locked_entry_row(session, KEY)
+    else:
+        _acquire_write_lock(session)
     if row is None:
         session.add(TelegramPersistenceEntry(
             namespace=NAMESPACE, entry_key=KEY, payload=payload))
@@ -165,7 +241,8 @@ def record_process_start(session, *, build_commit: Optional[str] = None,
     """Name why this process replaced the previous one, preserving the
     previous process's last degradation snapshot as evidence."""
     now = now or _now()
-    previous = load_evidence(session)
+    row = _locked_entry_row(session, KEY)
+    previous = _parse_evidence_row(row)
     if not previous:
         reason = REASON_FIRST
         previous_process = None
@@ -189,30 +266,32 @@ def record_process_start(session, *, build_commit: Optional[str] = None,
         "snapshot": None,
         "snapshot_at": None,
     }
-    _save(session, data)
+    _save(session, data, row=row)
     return data
 
 
 def persist_snapshot(session, feed: Any,
                      now: Optional[datetime] = None) -> None:
     """Store the latest degradation snapshot; restart facts survive."""
-    data = load_evidence(session) or {
+    row = _locked_entry_row(session, KEY)
+    data = _parse_evidence_row(row) or {
         "restart_reason": REASON_FIRST,
         "current_process": {"started_at": (now or _now()).isoformat()},
         "graceful_shutdown": False,
     }
     data["snapshot"] = sanitize_snapshot(feed)
     data["snapshot_at"] = (now or _now()).isoformat()
-    _save(session, data)
+    _save(session, data, row=row)
 
 
 def mark_graceful_shutdown(session) -> None:
-    data = load_evidence(session)
+    row = _locked_entry_row(session, KEY)
+    data = _parse_evidence_row(row)
     if data is None:
         return
     data["graceful_shutdown"] = True
     data["shutdown_at"] = _now().isoformat()
-    _save(session, data)
+    _save(session, data, row=row)
 
 
 # ── Declared-gap holds (durable, owner-only) ─────────────────────────
@@ -254,12 +333,7 @@ def _clean_hold(record: Any) -> Optional[Dict[str, Any]]:
 
 
 def _holds_row(session):
-    from capitalguard.infrastructure.db.models.telegram_persistence import (
-        TelegramPersistenceEntry,
-    )
-    return (session.query(TelegramPersistenceEntry)
-            .filter_by(namespace=NAMESPACE, entry_key=HOLDS_KEY)
-            .one_or_none())
+    return _entry_query(session, HOLDS_KEY).one_or_none()
 
 
 def load_holds(session) -> list:
@@ -268,7 +342,10 @@ def load_holds(session) -> list:
     An unreadable/corrupt/over-capacity payload raises HoldStoreError:
     the caller must not evaluate live prices until holds are read
     (fail closed), never treat corruption as "no holds"."""
-    row = _holds_row(session)
+    return _parse_holds_row(_holds_row(session))
+
+
+def _parse_holds_row(row) -> list:
     if row is None:
         return []
     try:
@@ -323,12 +400,15 @@ def merge_hold(existing: Dict[str, Any],
     return merged
 
 
-def _save_holds(session, holds) -> list:
+def _save_holds(session, holds, row=None) -> list:
     from capitalguard.infrastructure.db.models.telegram_persistence import (
         TelegramPersistenceEntry,
     )
     payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
-    row = _holds_row(session)
+    if row is None:
+        row = _locked_entry_row(session, HOLDS_KEY)
+    else:
+        _acquire_write_lock(session)
     if row is None:
         session.add(TelegramPersistenceEntry(
             namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
@@ -344,10 +424,12 @@ def ensure_holds_store(session) -> list:
     The legacy-migration marker must not load-modify-write the
     list: a marker write racing a clear could write the loaded
     list back after the remove committed and resurrect cleared
-    holds."""
-    if _holds_row(session) is None:
-        return _save_holds(session, [])
-    return load_holds(session)
+    holds. Serialized like every holds-row write (HOLD 19030):
+    the existence check itself must not race a concurrent add."""
+    row = _locked_entry_row(session, HOLDS_KEY)
+    if row is None:
+        return _save_holds(session, [], row=row)
+    return _parse_holds_row(row)
 
 
 def add_holds(session, new_holds) -> list:
@@ -361,12 +443,16 @@ def add_holds(session, new_holds) -> list:
     the store exists (see ensure_holds_store)."""
     if not new_holds:
         return ensure_holds_store(session)
-    holds = load_holds(session)
-    seen = {(h["key"], h["item_type"], h["id"]) for h in holds}
+    cleaned = []
     for record in new_holds or ():
         clean = _clean_hold(record)
         if clean is None:
             raise HoldStoreError("evidence-gap hold record invalid")
+        cleaned.append(clean)
+    row = _locked_entry_row(session, HOLDS_KEY)
+    holds = _parse_holds_row(row)
+    seen = {(h["key"], h["item_type"], h["id"]) for h in holds}
+    for clean in cleaned:
         identity = (clean["key"], clean["item_type"], clean["id"])
         if identity in seen:
             # Union cursor/window facts: a second gap extends the
@@ -381,7 +467,7 @@ def add_holds(session, new_holds) -> list:
         holds.append(clean)
     if len(holds) > _MAX_HOLDS:
         raise HoldStoreError("evidence-gap holds over capacity")
-    return _save_holds(session, holds)
+    return _save_holds(session, holds, row=row)
 
 
 def remove_holds(session, identities) -> list:
@@ -391,9 +477,10 @@ def remove_holds(session, identities) -> list:
     event order, or the item is no longer active. Returns the
     remaining durable list."""
     drop = {tuple(i) for i in (identities or ())}
-    holds = [h for h in load_holds(session)
+    row = _locked_entry_row(session, HOLDS_KEY)
+    holds = [h for h in _parse_holds_row(row)
              if (h["key"], h["item_type"], h["id"]) not in drop]
-    return _save_holds(session, holds)
+    return _save_holds(session, holds, row=row)
 
 
 def replace_holds(session, records) -> list:
@@ -414,12 +501,13 @@ def replace_holds(session, records) -> list:
                      clean["id"])] = clean
     cleaned = list(by_identity.values())
     replace = {(h["key"], h["item_type"], h["id"]) for h in cleaned}
-    holds = [h for h in load_holds(session)
+    row = _locked_entry_row(session, HOLDS_KEY)
+    holds = [h for h in _parse_holds_row(row)
              if (h["key"], h["item_type"], h["id"]) not in replace]
     holds.extend(cleaned)
     if len(holds) > _MAX_HOLDS:
         raise HoldStoreError("evidence-gap holds over capacity")
-    return _save_holds(session, holds)
+    return _save_holds(session, holds, row=row)
 
 
 def holds_store_exists(session) -> bool:
@@ -494,7 +582,8 @@ def save_stop_history(session, stop_history) -> None:
     """Persist stop-edit history immediately (not only on the 60s
     snapshot): a crash right after a stop edit must not lose it.
     Holds have their own single durable path (add_holds/load_holds)."""
-    data = load_evidence(session) or {
+    row = _locked_entry_row(session, KEY)
+    data = _parse_evidence_row(row) or {
         "restart_reason": REASON_FIRST,
         "current_process": {"started_at": _now().isoformat()},
         "graceful_shutdown": False,
@@ -511,4 +600,4 @@ def save_stop_history(session, stop_history) -> None:
         for k, v in list((stop_history or {}).items())[:512]
         if isinstance(v, (list, tuple))}
     data["snapshot_at"] = _now().isoformat()
-    _save(session, data)
+    _save(session, data, row=row)

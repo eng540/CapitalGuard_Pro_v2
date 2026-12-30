@@ -1105,6 +1105,18 @@ class AlertService:
                     "_hold_cleanup_seq", {}).get(identity, 0)
                 try:
                     while True:
+                        # Recapture per pass (HOLD 19030): a
+                        # cleanup request arriving during the
+                        # awaited remove/replace bumps the
+                        # sequence; comparing against the value
+                        # captured before the inner loop could
+                        # never match again, so the owner spun
+                        # rewriting forever with the scope blocked.
+                        # Captured at pass start, the second
+                        # request is owned by exactly one more
+                        # pass, then this finishes.
+                        seq = self.__dict__.get(
+                            "_hold_cleanup_seq", {}).get(identity, 0)
                         held = self._held_map()
                         current = held.get(identity)
                         state = (self._hold_generation(identity),

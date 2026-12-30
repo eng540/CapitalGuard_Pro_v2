@@ -1672,3 +1672,255 @@ async def test_plan_hold_owner_only_no_notice(registry):
         db, rec.id, rev, {'plan_event_id': held[0].id},
         f'plan-event:{held[0].id}')
     assert text is None
+
+
+async def test_cleanup_second_request_during_remove_terminates():
+    """HOLD 19030 (1), remove path: a second cleanup request for
+    the same identity arriving while the owner's durable remove
+    is in flight must be owned by one more pass and then finish
+    -- never spin rewriting forever with the scope blocked."""
+    svc = _hold_svc()
+    svc._hold_persist_retry_seconds = 0.05
+    store = _FakeHoldStore()
+    store.install(svc)
+    store.rows[_HOLD_IDENTITY] = dict(_HOLD_RECORD)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"n": 0}
+    real_remove = store.remove
+
+    async def gated_remove(identities):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            await release.wait()
+        else:
+            await asyncio.sleep(0)
+        if calls["n"] == 7:
+            # Break a spinning owner so the failure is an assertion
+            # on the call count, not a hung suite.
+            raise RuntimeError("cleanup owner spinning")
+        return await real_remove(identities)
+    svc._evidence_hold_remove_store = gated_remove
+    try:
+        owner = svc._request_hold_cleanup(_HOLD_IDENTITY)
+        await asyncio.wait_for(entered.wait(), 5)
+        assert svc._request_hold_cleanup(_HOLD_IDENTITY) is owner
+        release.set()
+        await asyncio.wait_for(asyncio.shield(owner), 5)
+        assert calls["n"] == 2, calls
+        assert _HOLD_IDENTITY not in store.rows
+        assert not svc.__dict__.get("_hold_cleanup_pending")
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+async def test_cleanup_second_request_during_replace_terminates():
+    """HOLD 19030 (1), replace path: same second-request race
+    while the owner replaces a successor's widened row."""
+    svc = _hold_svc()
+    svc._hold_persist_retry_seconds = 0.05
+    store = _FakeHoldStore()
+    store.install(svc)
+    successor = {**_HOLD_RECORD, "watermark_agg_id": 30,
+                 "observed_head_agg_id": 32}
+    svc._hold_evidence_gap([successor])
+    store.rows[_HOLD_IDENTITY] = dict(_HOLD_RECORD)
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    calls = {"n": 0}
+    real_replace = store.replace
+
+    async def gated_replace(records):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            entered.set()
+            await release.wait()
+        else:
+            await asyncio.sleep(0)
+        if calls["n"] == 7:
+            raise RuntimeError("cleanup owner spinning")
+        return await real_replace(records)
+    svc._evidence_hold_replace_store = gated_replace
+    try:
+        owner = svc._request_hold_cleanup(_HOLD_IDENTITY)
+        await asyncio.wait_for(entered.wait(), 5)
+        assert svc._request_hold_cleanup(_HOLD_IDENTITY) is owner
+        release.set()
+        await asyncio.wait_for(asyncio.shield(owner), 5)
+        assert calls["n"] == 2, calls
+        row = store.rows[_HOLD_IDENTITY]
+        assert row["watermark_agg_id"] == 30, row
+        assert row["observed_head_agg_id"] == 32, row
+        assert not svc.__dict__.get("_hold_cleanup_pending")
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+    finally:
+        release.set()
+        _cancel_hold_tasks(svc)
+
+
+def _holds_file_engine(tmp_path, name):
+    from sqlalchemy import create_engine
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry)
+    engine = create_engine(
+        f"sqlite:///{tmp_path}/{name}.db",
+        connect_args={"check_same_thread": False, "timeout": 0})
+    TelegramPersistenceEntry.__table__.create(engine)
+    return engine
+
+
+async def _interleaved_holds_writes(tmp_path, name, seed, first, second):
+    """Run ``first(session)`` in a thread, hold its transaction
+    open, start ``second(session)`` in another thread, and prove
+    the second writer cannot complete (or lose the first writer's
+    identity) before the first commits. Returns final holds."""
+    import threading
+
+    from sqlalchemy.orm import sessionmaker
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        load_holds)
+    engine = _holds_file_engine(tmp_path, name)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    if seed is not None:
+        with factory() as session:
+            seed(session)
+            session.commit()
+    entered = threading.Event()
+    release = threading.Event()
+    done_second = threading.Event()
+    errors = {}
+
+    def run_first():
+        try:
+            with factory() as session:
+                first(session)
+                entered.set()
+                assert release.wait(10)
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors["first"] = exc
+            entered.set()
+
+    def run_second():
+        try:
+            with factory() as session:
+                second(session)
+                session.commit()
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors["second"] = exc
+        finally:
+            done_second.set()
+
+    first_thread = threading.Thread(target=run_first, daemon=True)
+    second_thread = threading.Thread(target=run_second, daemon=True)
+    try:
+        first_thread.start()
+        assert await asyncio.to_thread(entered.wait, 10)
+        assert "first" not in errors, errors
+        second_thread.start()
+        # The second writer must still be waiting when the first
+        # transaction is held open: completing here is exactly the
+        # read-modify-write interleaving that loses an identity.
+        await asyncio.sleep(0.5)
+        assert not done_second.is_set(), errors
+    finally:
+        release.set()
+    await asyncio.to_thread(first_thread.join, 10)
+    await asyncio.to_thread(second_thread.join, 10)
+    assert not first_thread.is_alive()
+    assert not second_thread.is_alive()
+    assert not errors, errors
+    with factory() as session:
+        return load_holds(session)
+
+
+_HOLD_A = {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+           "id": 7, "watermark_agg_id": 10, "observed_head_agg_id": 12}
+_HOLD_A2 = {**_HOLD_A, "watermark_agg_id": 30,
+            "observed_head_agg_id": 32}
+_HOLD_B = {"key": "ETHUSDT:Futures", "item_type": "recommendation",
+           "id": 8, "watermark_agg_id": 40, "observed_head_agg_id": 42}
+_HOLD_C = {"key": "SOLUSDT:Futures", "item_type": "user_trade",
+           "id": 9, "watermark_agg_id": 50, "observed_head_agg_id": 52}
+
+
+@pytest.mark.parametrize("name,seed,first,second,expected", [
+    # Reviewer HOLD 19030 (2) itself: replace of A interleaved
+    # with add of B must keep both identities.
+    ("replace_add", "seed_a", "replace_a2", "add_b", [_HOLD_A2, _HOLD_B]),
+    ("add_remove", "seed_a", "add_b", "remove_a", [_HOLD_B]),
+    ("remove_add", "seed_a", "remove_a", "add_b", [_HOLD_B]),
+    ("add_add", "seed_a", "add_b", "add_c", [_HOLD_A, _HOLD_B, _HOLD_C]),
+    ("ensure_add", None, "ensure", "add_b", [_HOLD_B]),
+    ("empty_add_add", None, "empty_add", "add_b", [_HOLD_B]),
+])
+async def test_holds_row_writes_serialize_across_identities(
+        tmp_path, name, seed, first, second, expected):
+    """Every read-modify-write of the holds JSON row (add /
+    remove / replace / ensure / empty-add) serializes across
+    the whole transaction, so no concurrent identity is lost."""
+    from capitalguard.infrastructure.observability import feed_evidence as fe
+    ops = {
+        "seed_a": lambda s: fe.add_holds(s, [dict(_HOLD_A)]),
+        "replace_a2": lambda s: fe.replace_holds(s, [dict(_HOLD_A2)]),
+        "add_b": lambda s: fe.add_holds(s, [dict(_HOLD_B)]),
+        "add_c": lambda s: fe.add_holds(s, [dict(_HOLD_C)]),
+        "remove_a": lambda s: fe.remove_holds(
+            s, [("BTCUSDT:Futures", "recommendation", 7)]),
+        "ensure": lambda s: fe.ensure_holds_store(s),
+        "empty_add": lambda s: fe.add_holds(s, []),
+    }
+    final = await _interleaved_holds_writes(
+        tmp_path, name,
+        ops[seed] if seed else None, ops[first], ops[second])
+    assert final == expected, final
+
+
+async def test_evidence_row_writes_serialize(tmp_path):
+    """Same read-modify-write family on the evidence row: a
+    snapshot write held open must not let a stop-history write
+    interleave and lose either update."""
+    from capitalguard.infrastructure.observability import feed_evidence as fe
+    final = await _interleaved_holds_writes(
+        tmp_path, "evidence_row", None,
+        lambda s: fe.persist_snapshot(
+            s, {"degraded_symbols": ["BTCUSDT:Futures"]}),
+        lambda s: fe.save_stop_history(
+            s, {"recommendation#7": [[0, "95"]]}))
+    assert final == [], final  # holds row untouched by either
+    # Read the evidence row back from the interleaving database.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+    check = create_engine(
+        f"sqlite:///{tmp_path}/evidence_row.db",
+        connect_args={"check_same_thread": False, "timeout": 0})
+    with sessionmaker(bind=check)() as session:
+        data = fe.load_evidence(session)
+    snap = data["snapshot"]
+    assert snap["degraded_symbols"] == ["BTCUSDT:Futures"], snap
+    assert snap["stop_edit_history"] == {
+        "recommendation#7": [[0, "95"]]}, snap
+
+
+async def test_holds_write_lock_reentrant_and_released(tmp_path):
+    """One session may write holds and evidence repeatedly
+    before commit; rollback releases the serialization so the
+    next writer proceeds (no leaked lock)."""
+    from sqlalchemy.orm import sessionmaker
+    from capitalguard.infrastructure.observability import feed_evidence as fe
+    engine = _holds_file_engine(tmp_path, "reentrant")
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    with factory() as session:
+        fe.add_holds(session, [dict(_HOLD_A)])
+        fe.replace_holds(session, [dict(_HOLD_A2)])
+        fe.persist_snapshot(session, {"degraded_symbols": []})
+        session.rollback()
+    with factory() as session:
+        assert fe.load_holds(session) == []
+        fe.add_holds(session, [dict(_HOLD_B)])
+        session.commit()
+    with factory() as session:
+        assert fe.load_holds(session) == [_HOLD_B]
