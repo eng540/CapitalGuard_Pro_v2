@@ -404,13 +404,20 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         # instead of silently showing the plan as LIMIT (HOLD 19168).
         # No order type is inferred from the level count itself.
         _explicit_order = None
-        try:
-            from capitalguard.application.services.signal_text_facts import (
-                explicit_market_and_order_type)
-            _explicit_order = explicit_market_and_order_type(
-                str(preview.get("raw_text") or ""))[1]
-        except Exception:
-            _explicit_order = None
+        if not preview.get("order_type_chosen"):
+            # The analyst's explicit order-type choice settles the
+            # stated-vs-chosen conflict here exactly as in the
+            # stated-vs-reading gate above (HOLD 19279): re-reading the
+            # raw text after he chose LIMIT kept this blocker standing
+            # with no exit but editing the text or deleting a level.
+            # A chosen MARKET still blocks via the preview order_type.
+            try:
+                from capitalguard.application.services.signal_text_facts import (
+                    explicit_market_and_order_type)
+                _explicit_order = explicit_market_and_order_type(
+                    str(preview.get("raw_text") or ""))[1]
+            except Exception:
+                _explicit_order = None
         if _explicit_order == "MARKET" or str(preview.get("order_type") or "").upper() == "MARKET":
             # Held, not finally rejected: a first MARKET entry followed
             # by additional LIMIT levels is an owner design still to be
@@ -1200,8 +1207,18 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     shares_incomplete = (shares_unstated(preview) or (preview.get("shares_choice") == "manual"
                                                       and not manual_shares_complete(preview))) \
         and not shares_choice_satisfied(preview)
+    # Approve stands under ordinary missing-field blockers (pressing it
+    # alerts the named blocker; older creation contracts keep the button
+    # beside «تعديل القيم»). It hides only under a stated-order conflict
+    # — stated vs reading, or MARKET with multiple levels — where an
+    # approve press could look like settling a structure the analyst
+    # has not chosen (48878624 hid it under every blocker and broke
+    # five older contracts; CI run 52865008875).
+    _conflict_blocked = any(
+        "يخالف قراءة المعاينة" in b or "يحتاج حسم بنية الدخول" in b
+        for b in preview_blockers(preview))
     actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
-        if not shares_incomplete and not preview_blockers(preview) \
+        if not shares_incomplete and not _conflict_blocked \
         and (not _plan_needs_review(preview) or _plan_source_configured(preview)) else []
     retry_rows = [[InlineKeyboardButton("🔁 إعادة قراءة الذكاء", callback_data=f"txtrec:ai:{pid}")]] \
         if preview.get("reader_failure") else []

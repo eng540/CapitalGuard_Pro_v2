@@ -306,7 +306,10 @@ def test_explicit_market_vs_limit_reading_blocked_even_if_legs_collapsed():
     assert preview["order_type"] == "LIMIT"
 
 
-def test_no_approve_button_while_blockers_stand():
+def test_no_approve_button_while_order_conflict_stands():
+    # Narrowed after CI run 52865008875: hiding approve under every
+    # blocker broke five older creation contracts; only the stated-order
+    # conflict hides it, ordinary missing fields keep the button.
     preview = _preview(raw_text=PIPE_TEXT)
     assert tsh.preview_blockers(preview)
     buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
@@ -353,3 +356,28 @@ def test_analyst_chosen_order_type_settles_stated_conflict():
     assert any("يخالف" in b for b in tsh.preview_blockers(preview))
     edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
     assert not any("يخالف" in b for b in tsh.preview_blockers(edited))
+
+
+def test_chosen_limit_settles_market_multi_level_blocker():
+    # HOLD 19279 on 48878624: the MARKET multi-level blocker re-read the
+    # raw text, so it survived the analyst explicitly choosing LIMIT;
+    # the only exits were editing the text or deleting a level. The
+    # explicit choice settles the conflict in both cases — with both
+    # levels kept and the approve action back. Choosing MARKET itself
+    # keeps the incompatibility named (mixed design still undecided).
+    preview = _preview(raw_text=PIPE_TEXT)
+    assert len(preview["entry_terms"]) == 2
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
+    assert edited["order_type"] == "LIMIT"
+    assert edited["order_type_chosen"] is True
+    assert edited["entry_terms"] == preview["entry_terms"]
+    assert tsh.preview_blockers(edited) == []
+    buttons = [b.text for row in tsh.preview_keyboard(edited).inline_keyboard
+               for b in row]
+    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+    still_market = tsh.apply_preview_value_fields(
+        preview, {"order_type": "MARKET"})
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(still_market))
