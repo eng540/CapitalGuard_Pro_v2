@@ -4233,14 +4233,24 @@ class AlertService:
                 return False, None, [], False
             first, through = pause.first, pause.through
         queue.trailing_db_pause = None
-        if pause.transport_started:
-            self._clear_symbol_resync_state(self._scope_of_key(key))
+        # HOLD 19193: detach the pause for routing, but do NOT
+        # clear the symbol degraded state yet. On the replay-hold
+        # path below the bounded triggers-lock wait (and the hold
+        # write) still has to land; clearing here made the
+        # unevaluated interval vanish from degraded_symbols()
+        # and /ready for the whole wait. The clear happens at
+        # each final disposition: proven tape, persisted hold,
+        # or settled gap. Timeout / no-recordable-trigger /
+        # cancellation restore the pause with degraded standing.
         if reason is None and fence is not None \
                 and pause.replay_first is None:
             # The last paused venue point is known from its original live ingress;
             # after pause it is an ordered recovered observation, not a fresh live one.
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
+            if pause.transport_started:
+                self._clear_symbol_resync_state(
+                    self._scope_of_key(key))
             return True, fence, tape, True
         if reason is None:
             # Replay evidence reached the cursor while the prefix
@@ -4277,6 +4287,12 @@ class AlertService:
                         timeout=self.__dict__.get(
                             "_trailing_pause_lock_timeout_seconds",
                             5.0))
+                except asyncio.CancelledError:
+                    # Worker cancelled mid-wait: the pause and its
+                    # degraded visibility stand for the next pass;
+                    # the interval is never silently dropped.
+                    queue.trailing_db_pause = pause
+                    raise
                 except (asyncio.TimeoutError, TimeoutError):
                     queue.trailing_db_pause = pause
                     log.warning(
@@ -4315,7 +4331,17 @@ class AlertService:
                                for r in records
                                if (r["key"], r["item_type"], r["id"])
                                in held]
-                await self._persist_evidence_holds(changed)
+                try:
+                    await self._persist_evidence_holds(changed)
+                except BaseException:
+                    # Cancelled (or failed) before the hold landed:
+                    # restore the pause so the interval retries
+                    # instead of vanishing unevaluated.
+                    queue.trailing_db_pause = pause
+                    raise
+                if pause.transport_started:
+                    self._clear_symbol_resync_state(
+                        self._scope_of_key(key))
                 log.warning(
                     "TRAILING_PAUSE_REPLAY_HELD scope=%s first=%s "
                     "through=%s triggers=%d: interval durably held "
@@ -4323,6 +4349,8 @@ class AlertService:
                     key, first, through, len(records))
                 return True, None, [], False
         # No replay result or use of a previously held point under new terms.
+        if pause.transport_started:
+            self._clear_symbol_resync_state(self._scope_of_key(key))
         return True, None, [], True
 
     async def _timed_window_points(self, key, payload):
