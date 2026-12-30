@@ -311,7 +311,11 @@ export default function AnalystWorkspace() {
   const referencePrice = isMarket ? Number(liveExact) : normalizeFinancialNumber(entry);
   // Zone stop percent is measured from the far edge (LONG: the lower edge,
   // SHORT: the upper edge) so a small percent can never land inside the zone.
-  const zoneFarEdge = orderType === "LIMIT" && entryMode === "zone"
+  // entryMode survives an order-type switch (returning to LIMIT restores the
+  // plan), so every zone wording must re-check LIMIT: MARKET measures from
+  // the live price and STOP_MARKET from the trigger, never the far edge.
+  const zoneEntryActive = orderType === "LIMIT" && entryMode === "zone";
+  const zoneFarEdge = zoneEntryActive
     ? (side === "LONG" ? Math.min(normalizeFinancialNumber(entry), normalizeFinancialNumber(zoneTo))
        : Math.max(normalizeFinancialNumber(entry), normalizeFinancialNumber(zoneTo)))
     : NaN;
@@ -473,11 +477,11 @@ export default function AnalystWorkspace() {
       : symbol.length < 3
         ? "أدخل رمز الأصل"
         : !entryIsValid
-          ? entryMode === "zone" ? "أدخل حافتي منطقة مختلفتين موجبتين" : entryMode === "weighted" ? "أكمل مستويات الدخول الموزون وحصصها" : "أدخل سعر دخول موجباً"
+          ? zoneEntryActive ? "أدخل حافتي منطقة مختلفتين موجبتين" : orderType === "LIMIT" && entryMode === "weighted" ? "أكمل مستويات الدخول الموزون وحصصها" : "أدخل سعر دخول موجباً"
           : stopInsideZone
             ? "وقف الخسارة داخل منطقة الدخول؛ ضعه خارج الحافة البعيدة للمنطقة"
             : stopInvalid || !(Number.isFinite(stopValue) && stopValue > 0)
-              ? `أدخل وقف خسارة موجباً ${side === "LONG" ? "تحت" : "فوق"} ${entryMode === "zone" ? "الحافة البعيدة للمنطقة" : "الدخول"}`
+              ? `أدخل وقف خسارة موجباً ${side === "LONG" ? "تحت" : "فوق"} ${zoneEntryActive ? "الحافة البعيدة للمنطقة" : "الدخول"}`
               : targets.some((_, i) => targetError(i))
                 ? targets.map((_, i) => targetError(i)).find(Boolean) ?? "صحّح الأهداف"
                 : targetTotal > 100
@@ -631,9 +635,9 @@ export default function AnalystWorkspace() {
     </section>
     <section className="cg-create-card cg-create-stop" aria-labelledby="cg-create-stop-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-stop-heading">Stop Loss</h2><span className="cg-create-status">سعر ↔ نسبة</span></header>
-      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">{entryMode === "zone" ? "المسافة من الحافة البعيدة %" : "المسافة من الدخول %"}</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(stopReferencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">{stopInsideZone ? "وقف الخسارة داخل منطقة الدخول؛ ضعه خارج الحافة البعيدة للمنطقة." : <>وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : entryMode === "zone" ? "الحافة البعيدة للمنطقة" : "الدخول"}، وتأكد من توافر مرجع النسبة.</>}</span> : null}
+      <div className="cg-create-pair"><label><span className="cg-create-label">سعر الوقف</span><Input aria-label="وقف الخسارة" dir="ltr" inputMode="decimal" value={stopLoss} onChange={event => {setManualStop(event.target.value); setRelativeStop(null);}} placeholder="مثال 75K أو ٧٥٠٠٠" aria-invalid={stopInvalid}/></label><label><span className="cg-create-label">{zoneEntryActive ? "المسافة من الحافة البعيدة %" : "المسافة من الدخول %"}</span><Input aria-label="نسبة الوقف (%)" dir="ltr" inputMode="decimal" value={stopPercent} onChange={event => {const raw=event.target.value; setRelativeStop(freezeRelativeLevel(stopReferencePrice, side, cleanPercentText(raw), "stop-percent"));}} placeholder="%"/></label></div>{stopInvalid || (relativeStop?.raw && !stopLoss) ? <span role="status" className="block text-xs text-rose-300">{stopInsideZone ? "وقف الخسارة داخل منطقة الدخول؛ ضعه خارج الحافة البعيدة للمنطقة." : <>وقف الخسارة: أدخل مستوى موجباً {side === "LONG" ? "تحت" : "فوق"} {isMarket ? "نطاق الانزلاق" : zoneEntryActive ? "الحافة البعيدة للمنطقة" : "الدخول"}، وتأكد من توافر مرجع النسبة.</>}</span> : null}
       <div className="cg-create-chips">{["0.5","1","2","3","5"].map(raw=><Button key={raw} type="button" className="cg-target-preset" variant="outline" disabled={!usableBasis(stopReferencePrice)} onClick={()=>setRelativeStop(freezeRelativeLevel(stopReferencePrice, side, raw, "stop-percent"))}><bdi>{raw}%</bdi></Button>)}</div>
-      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : entryMode === "zone" ? "الحافة البعيدة للمنطقة وتتحدث أسعارها مع تعديل الحافتين، حتى لا يقع الوقف داخل المنطقة" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
+      <p className="cg-target-note">عدّل السعر أو النسبة؛ الحقل الآخر يتحدّث فوراً. النسبة تحسب من {isMarket ? "السعر الحي لحظة إدخالها وتثبت سعراً؛ لا تتغير بتغير السعر قبل المعاينة" : orderType === "STOP_MARKET" ? "سعر التفعيل وتتحدث أسعارها مع تعديله" : zoneEntryActive ? "الحافة البعيدة للمنطقة وتتحدث أسعارها مع تعديل الحافتين، حتى لا يقع الوقف داخل المنطقة" : "سعر الدخول المحدد وتتحدث أسعارها مع تعديله"}.</p>
     </section>
     <section className="cg-create-card cg-create-settings" aria-labelledby="cg-create-settings-heading">
       <header className="cg-create-section-title"><h2 id="cg-create-settings-heading">إعدادات الصفقة</h2><span className="cg-create-status">حسب السوق</span></header>
