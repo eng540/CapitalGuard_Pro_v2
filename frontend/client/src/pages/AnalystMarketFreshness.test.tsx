@@ -840,3 +840,19 @@ it("a typed stop inside the zone is refused with a named reason, never a silent 
   expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(true);
   expect(document.body.textContent).toContain("داخل منطقة الدخول");
 });
+
+it("zone preview works when the target is entered by percent", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"47000"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value:""}});
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الهدف 1"}), {target:{value:"2"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("editing the far zone edge rebases the stop percent price", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("47520");
+  fireEvent.change(screen.getByRole("textbox", {name:"الحد الثاني لمنطقة الدخول"}), {target:{value:"47000"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("46530");
+});
