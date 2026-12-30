@@ -109,6 +109,25 @@ def test_at_share_equal_to_price_move_still_binds():
     assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
 
 
+def test_at_percent_share_equal_to_price_move_still_binds():
+    # HOLD 19179: "@50%" is the same explicit share marker as "@50.0"
+    # (the target-row parser accepts both); at equality with the move
+    # (100->150 = 50%) it must not be erased as a gain percent.
+    text = EQ_TEXT.replace("@50.0", "@50%")
+    info = _target_share_evidence(text, EQ_READING)
+    assert info["bound"] == [Decimal("50"), Decimal("50")]
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
+
+
+def test_single_at_percent_share_is_not_double_counted():
+    # One printed "@50%" is one printed share: it never satisfies a
+    # two-target 50/50 split on its own.
+    text = "BTCUSDT LONG Futures\nEntry: 100\nStop: 90\nTP1: 150 @50%\nTP2: 200"
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [False, False]
+
+
 def test_unmarked_percent_equal_to_move_stays_gain_not_share():
     text = EQ_TEXT.replace("@50.0", "(50%)")
     info = _target_share_evidence(text, EQ_READING)

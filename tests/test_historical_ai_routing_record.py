@@ -61,12 +61,13 @@ def test_source_stated_bare_allocation_is_resolved_with_marker_provenance():
 
 
 def test_at_marker_allocation_read_by_the_model_is_resolved():
-    # "@ N" stated splits are read by the model and stand as read; the single record labels them PARSER_DEFAULT
-    # (the bare-% rewrite marker does not cover "@ N" — pre-existing labelling, values unaffected).
+    # "@ N" stated splits are read by the model and stand as read; the
+    # printed @ shares are source evidence, so the record labels them
+    # SOURCE_MARKER exactly like bare "N%" shares.
     d, record = _record(MARK, _reply((30, 70)))
     assert record["resolution"] == rec.RESOLVED
     assert [t["close_percent"] for t in d.data["targets"]] == [30.0, 70.0]
-    assert record["allocation_provenance"] == [rec.PARSER_DEFAULT, rec.PARSER_DEFAULT]
+    assert record["allocation_provenance"] == [rec.SOURCE_MARKER, rec.SOURCE_MARKER]
 
 
 def test_model_supplied_split_without_source_percentages_is_labelled_default():
