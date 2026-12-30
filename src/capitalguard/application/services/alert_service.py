@@ -1353,6 +1353,11 @@ class AlertService:
             return
         if scope in self._saturation_pending():
             return
+        if self._eval_failure_outstanding_scope(scope):
+            # HOLD 19080: an unevaluated interval keeps the gate
+            # shut (and degraded visible) until its re-simulation
+            # covers it.
+            return
         if any(self._scope_of_key(k) == scope
                for k, _t, _i in self._held_map()):
             return
@@ -2688,6 +2693,11 @@ class AlertService:
             "evidence_gap_held": self.evidence_gap_held(),
             "evidence_hold_persist_blocked": sorted(
                 self.__dict__.get("_hold_persist_blocked_symbols", ())),
+            # Owner-only: intervals whose evaluation failed and whose
+            # re-simulation has not covered them yet (HOLD 19080).
+            "eval_failure_pending": sorted(
+                f"{k}:{start}-{end}" for k, (start, end) in
+                self.__dict__.get("_eval_failure_pending", {}).items()),
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -3138,8 +3148,26 @@ class AlertService:
                             # the write result into the control the
                             # workers consume; a failed write keeps
                             # the saved mark behind the gap.
+                            # Re-declaring the same gap yields
+                            # new_holds == [] (HOLD 19080): persist
+                            # the standing hold itself instead of an
+                            # empty list whose True never checked the
+                            # standing persistence debt, and never
+                            # claim persisted while debt on this
+                            # scope remains.
+                            _held = self._held_map()
+                            standing = [
+                                dict(_held[identity]) for identity in
+                                ((r.get("key"), r.get("item_type"),
+                                  r.get("id")) for r in records)
+                                if identity in _held]
                             gap_holds_persisted = await \
-                                self._persist_evidence_holds(new_holds)
+                                self._persist_evidence_holds(
+                                    new_holds or standing)
+                            gap_holds_persisted = bool(
+                                gap_holds_persisted
+                                and not self._hold_persist_debt(sym)
+                                and not self._hold_cleanup_debt(sym))
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -3161,6 +3189,11 @@ class AlertService:
                                     persisted=gap_holds_persisted)
                             elif ctrl == "unsubscribed":
                                 self._reset_evaluated(_key)
+                            # The declaration/unsubscribe above may
+                            # have covered an evaluation-failure
+                            # interval (HOLD 19080); re-check the
+                            # gate now that it settled.
+                            self._clear_symbol_resync_state(sym)
                     self.price_queue.task_done()
                     continue
 
@@ -3325,6 +3358,101 @@ class AlertService:
         pending[symbol] = (key, earliest, logged, False)
         return False
 
+    # ── Evaluation-failure recovery (HOLD 19080) ───────────────────
+    # A swallowed core_evaluate failure used to be safe for the
+    # saved mark but neither self-healing nor owner-visible: the
+    # tick was consumed, later live ticks kept evaluating, no
+    # resync was requested, no degradation was marked, and /ready
+    # stayed green. Now the failure itself marks the symbol
+    # degraded (owner-only face, /ready red), gates later live
+    # ticks behind the failed interval, and asks the stream to
+    # re-simulate from that interval through the same resync
+    # machinery as a saturation drop. The gate lifts only when
+    # the evaluated frontier covers the failed interval; a replay
+    # that fails again stays degraded without a request loop
+    # (one outstanding request per key, re-asked only for an
+    # earlier interval or by the saturation retry on dispatch).
+
+    def _note_core_eval_failure(self, key: str, payload: Any) -> None:
+        scope = self._scope_of_key(key)
+        interval = self._payload_agg_interval(payload)
+        start, end = interval if interval is not None else (None, None)
+        pending = self.__dict__.setdefault("_eval_failure_pending", {})
+        prior = pending.get(key)
+        request_from = None
+        if prior is None:
+            pending[key] = (start, end)
+            request_from = start
+            log.error(
+                "AlertService: %s evaluation failed over agg interval "
+                "%s-%s; symbol degraded for the owner and resync "
+                "requested for re-simulation in order.",
+                key, start, end)
+        else:
+            prior_start, prior_end = prior
+            merged_start = None if (start is None
+                                    or prior_start is None) \
+                else min(start, prior_start)
+            merged_end = end if prior_end is None else (
+                prior_end if end is None else max(end, prior_end))
+            pending[key] = (merged_start, merged_end)
+            if start is not None and prior_start is not None \
+                    and start < prior_start:
+                request_from = start
+        self._degraded_symbols.add(scope)
+        self._worker_degraded.add(key)
+        if request_from is not None or prior is None:
+            self._request_saturation_resync(key, scope, request_from)
+
+    def _eval_failure_outstanding(self, key: str) -> bool:
+        """True while a failed interval for ``key`` is not yet
+        covered by the evaluated frontier. Coverage prunes the
+        record; an unsequenced failure has no frontier proof and
+        stays outstanding until unsubscribe ends the sequence."""
+        pending = self.__dict__.get("_eval_failure_pending") or {}
+        entry = pending.get(key)
+        if entry is None:
+            return False
+        _start, end = entry
+        if end is not None:
+            frontier = self._evaluated_frontier(key)
+            if frontier is not None and frontier >= end:
+                pending.pop(key, None)
+                return False
+        return True
+
+    def _eval_failure_outstanding_scope(self, scope) -> bool:
+        return any(self._scope_of_key(k) == scope
+                   and self._eval_failure_outstanding(k)
+                   for k in list(
+                       self.__dict__.get(
+                           "_eval_failure_pending") or {}))
+
+    def _maybe_clear_eval_failure_gate(self, key: str, scope,
+                                       had_record: bool) -> None:
+        """After a resync control's done() settled its interval
+        (a declared gap settles in done(), after the gate check),
+        lift this worker's gate if the failed interval is now
+        covered and no other gate debt stands. Only a key that
+        had a failure record before done() is touched: generic
+        gate clearing belongs to the completion-token path, never
+        to this helper. Unsubscribe ends the sequence (done()
+        already dropped the record), so it clears like a covered
+        interval."""
+        if not had_record:
+            return
+        if self._eval_failure_outstanding(key):
+            return
+        if scope in self._saturation_pending() \
+                or scope in self.__dict__.get(
+                    "_hold_persist_blocked_symbols", ()) \
+                or scope in self.__dict__.get("_legacy_gap_scopes", {}):
+            return
+        self._worker_degraded.discard(key)
+        if scope not in self._pending_resync_completion \
+                and not self._eval_failure_outstanding_scope(scope):
+            self._degraded_symbols.discard(scope)
+
     # ── Evaluated frontier (durable watermark cap, HOLD 19065) ──────
 
     def _evaluated_lock_get(self) -> threading.Lock:
@@ -3456,6 +3584,7 @@ class AlertService:
         seeds fresh and must not stick behind the old frontier."""
         with self._evaluated_lock_get():
             self.__dict__.get("_evaluated_state", {}).pop(key, None)
+        self.__dict__.get("_eval_failure_pending", {}).pop(key, None)
 
     def _evaluated_frontier(self, key: str):
         with self._evaluated_lock_get():
@@ -3697,10 +3826,13 @@ class AlertService:
         self._saturation_pending().pop(symbol, None)
         if symbol in self.__dict__.get(
                 "_hold_persist_blocked_symbols", ()) \
-                or symbol in self.__dict__.get("_legacy_gap_scopes", {}):
+                or symbol in self.__dict__.get("_legacy_gap_scopes", {}) \
+                or self._eval_failure_outstanding_scope(symbol):
             # Blocker 3: a resync control never opens the gate while
             # a hold write is unpersisted or a legacy migration is
-            # pending; only save + completed replay lifts it.
+            # pending; only save + completed replay lifts it. Same
+            # for an evaluation-failure interval its re-simulation
+            # has not covered yet (HOLD 19080).
             return
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
@@ -4448,7 +4580,9 @@ class AlertService:
                                 and sym not in self.__dict__.get(
                                     "_hold_persist_blocked_symbols", ()) \
                                 and sym not in self.__dict__.get(
-                                    "_legacy_gap_scopes", {}):
+                                    "_legacy_gap_scopes", {}) \
+                                and not self._eval_failure_outstanding(
+                                    key):
                             self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if ctrl == "resync_done" and self.unverified_windows():
@@ -4467,7 +4601,10 @@ class AlertService:
                                 # the retry's own resync_done arrives.
                                 if sym not in self._saturation_pending() \
                                         and sym not in self.__dict__.get(
-                                            "_hold_persist_blocked_symbols", ()):
+                                            "_hold_persist_blocked_symbols", ()) \
+                                        and not \
+                                        self._eval_failure_outstanding_scope(
+                                            sym):
                                     self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
@@ -4479,7 +4616,18 @@ class AlertService:
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
+                    _had_eval_failure = key in (
+                        self.__dict__.get("_eval_failure_pending")
+                        or {})
                     done()
+                    if ctrl in ("resync_done", "unsubscribed",
+                                "resync_gap_unrecovered"):
+                        # done() settled this control's interval (a
+                        # declared gap settles there, after the gate
+                        # check above): lift the gate if that covered
+                        # an evaluation-failure interval (HOLD 19080).
+                        self._maybe_clear_eval_failure_gate(
+                            key, sym, _had_eval_failure)
                     if ctrl in ("resync_done", "unsubscribed",
                                 "resync_gap_unrecovered") and await self._cleanup_worker_if_idle(key, queue):
                         return
@@ -4603,6 +4751,7 @@ class AlertService:
                     window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
                     window_start = payload.get("venue_ts_start", venue_ts) if isinstance(payload, dict) else venue_ts
                     _window_new_holds = []
+                    _window_holds_declared = False
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
@@ -4627,6 +4776,7 @@ class AlertService:
                                     "window_start_ms": int(window_start) if window_start is not None else None,
                                     "window_end_ms": int(window_end) if window_end is not None else None,
                                 }])
+                                _window_holds_declared = True
                                 _window_new_holds.extend(_new)
                                 log.warning(
                                     "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; recommendation held for owner treatment (total unverified: %d).",
@@ -4661,6 +4811,7 @@ class AlertService:
                                             if window_start is not None
                                             else None,
                                     }])
+                                    _window_holds_declared = True
                                     _window_new_holds.extend(_new)
                                     continue
                                 if eff != t.get("stop_loss"):
@@ -4668,13 +4819,23 @@ class AlertService:
                                     t["stop_loss"] = eff
                             substituted.append(t)
                         triggers_for_key = substituted
-                    if _window_new_holds and not await \
-                            self._persist_evidence_holds(
-                                _window_new_holds):
-                        # Hold not durable yet (HOLD 19073 family):
-                        # completing this interval could save a mark
-                        # past a hold a restart would never see.
-                        _interval_complete[0] = False
+                    if _window_holds_declared:
+                        _window_persisted = True
+                        if _window_new_holds:
+                            _window_persisted = await \
+                                self._persist_evidence_holds(
+                                    _window_new_holds)
+                        _scope = self._scope_of_key(key)
+                        if not _window_persisted \
+                                or self._hold_persist_debt(_scope) \
+                                or self._hold_cleanup_debt(_scope):
+                            # Hold not durable yet (HOLD 19073/19080
+                            # family): completing this interval could
+                            # save a mark past a hold a restart would
+                            # never see -- including a re-declared
+                            # window hold whose changed list is empty
+                            # over standing persistence debt.
+                            _interval_complete[0] = False
                 else:
                     triggers_for_key = current
 
@@ -4757,8 +4918,21 @@ class AlertService:
                         # (HOLD 19073): this tick is unevaluated for
                         # this trigger, so its interval must not
                         # complete and the saved watermark must stay
-                        # below it until replay covers it.
+                        # below it until replay covers it. And the
+                        # failure must heal itself and show to the
+                        # owner (HOLD 19080): mark degraded, gate
+                        # later live ticks, and request resync
+                        # re-simulation from this interval. Held
+                        # replay and trailing-restart replay already
+                        # own their recovery and owner visibility
+                        # (standing hold / trailing pause), so they
+                        # do not start a second recovery here.
                         _interval_complete[0] = False
+                        if not replaying and not (
+                                isinstance(payload, dict)
+                                and payload.get("_held_replay_ids")
+                                is not None):
+                            self._note_core_eval_failure(key, payload)
                         log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 all_actions = strategy_actions + core_actions

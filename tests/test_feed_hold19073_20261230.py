@@ -122,14 +122,21 @@ async def test_core_eval_failure_does_not_complete_interval():
     svc._evaluate_core_triggers = AsyncMock(side_effect=flaky_eval)
     try:
         await svc._dispatch_to_symbol(KEY, _live(10))  # eval fails
-        await svc._dispatch_to_symbol(KEY, _live(11))  # eval succeeds
-        assert await _wait_until(lambda: len(svc.core_eval_calls) == 2)
+        assert await _wait_until(lambda: len(svc.core_eval_calls) == 1)
+        # HOLD 19080: the failure degrades the symbol for the owner
+        # and gates later live ticks behind the failed interval
+        # until its re-simulation covers it (production path in
+        # test_feed_hold19080_20261230.py).
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+        await svc._dispatch_to_symbol(KEY, _live(11))  # gated
         await asyncio.sleep(0.05)
-        # 10 was never evaluated: the saved mark must stay below it,
-        # however clean 11 was. Restart replays from 10.
+        assert len(svc.core_eval_calls) == 1
+        # 10 was never evaluated: the saved mark must stay below it.
+        # Restart replays from 10.
         assert _saved(svc) == 9, _saved(svc)
-        # Its replay copy closes the interval; 11 already evaluated.
+        # The resync replay closes the interval in order.
         await svc._dispatch_to_symbol(KEY, _replay(10))
+        await svc._dispatch_to_symbol(KEY, _replay(11))
         assert await _wait_until(lambda: _saved(svc) == 11)
     finally:
         await _stop_workers(svc)
