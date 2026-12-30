@@ -483,7 +483,7 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
 #    Actual trailing stop, production 60,000 bound, stop crossed
 #    inside the paused interval. ───────────────────────────────
 
-async def test_trailing_pause_replay_interval_resimulated_not_skipped():
+async def _run_trailing_pause_replay_interval(live_after_fetch):
     from decimal import Decimal
     from types import SimpleNamespace
     from unittest.mock import MagicMock
@@ -531,7 +531,20 @@ async def test_trailing_pause_replay_interval_resimulated_not_skipped():
     svc.streamer = SimpleNamespace(
         client=SimpleNamespace(
             request_resync=MagicMock(return_value="launched")),
+        client_for_market=lambda market: SimpleNamespace(
+            verified_restart_prefix=AsyncMock(return_value=[])),
         replay_snapshot={})
+    if live_after_fetch:
+        # A durable trailing anchor before the interval and an
+        # empty proven prefix: the pre-fix resume settles the
+        # whole paused interval on the live point alone.
+        from capitalguard.application.services.trailing_restart import (
+            TrailingPoint)
+        anchor = TrailingPoint("Futures", "BTCUSDT", 0, 1000,
+                               Decimal("100"))
+        state = {"highest": "100", "lowest": "100",
+                 "last_trailing_sl": "95"}
+        svc._trailing_latest = lambda rec_id: (7, (anchor, state))
 
     async def build_index():
         return db_up["value"]
@@ -592,6 +605,22 @@ async def test_trailing_pause_replay_interval_resimulated_not_skipped():
         await asyncio.wait_for(task, timeout=6)
         assert await _wait_for(lambda: pause.through == head)
         assert pause.market_busy is False
+        expected_head = head
+        if live_after_fetch:
+            # HOLD 19156: fetch done (resync_done consumed), DB
+            # still down, then a live tick lands in the pause
+            # before the DB returns. Its presence must not let
+            # resume settle the replay interval unevaluated.
+            expected_head = head + 1
+            queue.put_nowait({
+                "symbol": "BTCUSDT", "market": "Futures",
+                "scalar_source_market": "Futures",
+                "low": "114", "high": "114", "close": "114",
+                "agg_id": expected_head,
+                "venue_ts": 1000 + expected_head})
+            assert await _wait_for(
+                lambda: pause.through == expected_head
+                and pause.newest_live is not None)
         # Nothing evaluated yet: frontier still behind the interval.
         assert svc._evaluated_frontier(key) == 0
         assert not moves and not closes
@@ -605,11 +634,11 @@ async def test_trailing_pause_replay_interval_resimulated_not_skipped():
             moves, svc._evaluated_frontier(key), durable_holds)
         assert moves and max(moves) == Decimal("115"), moves
         assert durable_holds, "pause interval was not durably held"
-        assert any(r.get("observed_head_agg_id") == head
+        assert any(r.get("observed_head_agg_id") == expected_head
                    for r in durable_holds), durable_holds
         # Frontier advanced only through evaluated replay, never
         # jumped straight to the pause head on resume.
-        assert svc._evaluated_frontier(key) < head
+        assert svc._evaluated_frontier(key) < expected_head
     finally:
         for handle in list(client._retry_timers.values()):
             handle.cancel()
@@ -622,3 +651,15 @@ async def test_trailing_pause_replay_interval_resimulated_not_skipped():
                 t.cancel()
         await asyncio.gather(task, router, worker, *extra,
                              *held_tasks, return_exceptions=True)
+
+
+async def test_trailing_pause_replay_interval_resimulated_not_skipped():
+    await _run_trailing_pause_replay_interval(live_after_fetch=False)
+
+
+async def test_trailing_pause_replay_with_live_tick_not_skipped():
+    # HOLD 19156: same interval, but a live tick arrives after
+    # the fetch and before the DB returns; replay evidence in
+    # the cursor forces the durable hold / re-simulation either
+    # way, so the in-interval peak and stop crossing decide.
+    await _run_trailing_pause_replay_interval(live_after_fetch=True)
