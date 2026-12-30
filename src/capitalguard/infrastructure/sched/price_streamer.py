@@ -234,6 +234,31 @@ class PriceStreamer:
         """
         await asyncio.sleep(2)  # انتظر WS يتصل
 
+        # Restore durable watermarks BEFORE subscribing: a restart during
+        # an outage resumes replay of the outage period instead of
+        # seeding from the post-restart price (owner decision 2026-12-30).
+        try:
+            from capitalguard.infrastructure.observability.feed_evidence import load_evidence
+            with session_scope() as _session:
+                _evidence = load_evidence(_session) or {}
+            _snapshot = (_evidence.get("previous_snapshot")
+                         or _evidence.get("snapshot") or {})
+            for _client in (self.client, self.spot_client):
+                if _client is None:
+                    continue
+                for _entry in (_snapshot.get("clients") or []):
+                    if isinstance(_entry, dict) and _entry.get("market") == _client.MARKET:
+                        _n = _client.restore_watermarks(
+                            _entry.get("watermarks") or {},
+                            _entry.get("degraded_symbols") or ())
+                        if _n:
+                            log.warning(
+                                "PriceStreamer: restored %d %s watermark(s) after restart; degraded symbols re-enter replay.",
+                                _n, _client.MARKET)
+        except Exception as _exc:
+            _log_swallowed(log, "price_streamer:restore_watermarks", _exc,
+                           level=logging.WARNING)
+
         # Initial Load من DB
         await self._load_initial_symbols()
 
@@ -708,6 +733,7 @@ class PriceStreamer:
             "venue_ts": payload.get("venue_ts"),
             "venue_ts_end": payload.get("venue_ts_end"),
             "window":   payload.get("window"),
+            "legs":     payload.get("legs"),  # ordered turning-point legs of a collapsed window
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
             "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,

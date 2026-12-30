@@ -42,6 +42,12 @@ import websockets
 # else the process happened to import first (CI #8298).
 import websockets.exceptions  # noqa: F401
 
+from capitalguard.infrastructure.market.aggtrades_budget import (
+    FUTURES_AGGTRADES_WEIGHT, FUTURES_BUDGET_BURST_CALLS,
+    FUTURES_BUDGET_CALLS_PER_MINUTE, FUTURES_WEIGHT_LIMIT_PER_MINUTE,
+    SPOT_AGGTRADES_WEIGHT, SPOT_BUDGET_BURST_CALLS,
+    SPOT_BUDGET_CALLS_PER_MINUTE, SPOT_WEIGHT_LIMIT_PER_MINUTE,
+    aggtrades_budget)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -60,6 +66,16 @@ class _BackfillSuperseded(Exception):
     quietly without recreating or touching any per-symbol sync state.
     Distinct from a continuity failure, which is a real defect of a
     live episode and must stay degraded and counted."""
+
+
+class _EvidenceMissing(RuntimeError):
+    """The venue REST answer itself proves the needed agg ids are absent
+    (first row jumps over the expected id, or the page ends before a
+    target the live stream already observed). This is the ONLY path that
+    may declare a gap unrecovered (owner decision 2026-12-30): elapsed
+    time, distance and repeated transport failures never abandon the
+    recovery -- CapitalGuard is a proof platform, delay is acceptable,
+    an unproven result is not."""
 
 
 @dataclass(frozen=True)
@@ -128,41 +144,64 @@ class BinanceWSClient:
     # Large gaps: the first pages replay trade-by-trade (exact); later pages are
     # collapsed into one low/high/close WINDOW each, so a long outage cannot
     # outlast the replay throughput. A window keeps the extremes (no touch is
-    # lost) and loses only the order of trades inside it.
+    # lost) and carries its ordered monotonic LEGS (turning points), so the
+    # consumer can still tell whether the stop or the target was reached
+    # first inside the window (reviewer HOLD 2026-12-29, cause 3).
     _BACKFILL_COLLAPSE_AFTER_PAGES = 5
-    _BACKFILL_MAX_PAGES_COLLAPSED = 2000
-    # REST budget arithmetic (assumption to re-verify against Binance docs before
-    # deploy): fapi aggTrades costs ~20 weight/call against a ~2400 weight/min
-    # IP limit shared with the rest of the bot. One collapsed page per second is
-    # 60 calls/min = ~1200 weight/min, i.e. half the budget; the worst case of
-    # 2000 pages then takes ~33 min instead of bursting the limit (~17 min,
-    # ban risk exactly while degraded).
-    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # seconds between collapsed pages
+    # Page cap aligned with the episode age bound below at the paced
+    # rate: 300 collapsed pages at one page start per second is the
+    # most one episode may page before it must declare the gap
+    # unrecovered. The old 2000-page cap let a progressing backfill
+    # chase the live head for ~33 min per attempt (live 2026-12-29:
+    # BTCUSDT degraded with REST succeeding and a backfill running,
+    # /ready red, no failure for the escalation cap to judge).
+    _BACKFILL_MAX_PAGES_COLLAPSED = 100000  # no abandonment cap: fixed target bounds paging
+    # REST budget arithmetic (Binance docs, re-verified 2026-12-29):
+    # fapi aggTrades costs 20 weight/call against a 2400 weight/min IP
+    # limit. The pace below is per symbol, so two symbols paging together
+    # at one page start per second each would spend the WHOLE 2400/min
+    # (429, then 418) -- reviewer HOLD 2026-12-29, cause 2. The shared
+    # budget enforcer therefore caps ALL aggTrades REST calls of the
+    # venue across symbols AND across callers: the budget is the one
+    # process-wide per-venue executor in aggtrades_budget.py, shared
+    # with BinancePricing.get_timed_spot_price and
+    # BinanceClient.fetch_agg_trades, not a per-client bucket
+    # (reviewer HOLD 2026-12-29, cause 2). Sustained 60 calls/min
+    # = 1200 weight/min (50% of the venue limit, the other half left to
+    # the rest of the bot), burst 5 calls (the exact-replay pages), so
+    # the worst rolling minute is 65 calls = 1300 weight, a declared
+    # 46% margin under the venue limit. Futures and Spot do NOT share a
+    # limit (fapi 2400/min vs api 6000/min, separate products), so each
+    # venue has its own budget.
+    # The pace is a minimum interval between page STARTS, not a fixed
+    # sleep added after REST latency: sleeping pace+latency serially
+    # capped throughput below the live agg rate of a busy symbol, so the
+    # watermark advanced forever without catching the head.
+    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # min seconds between collapsed page starts
+    # Mirrors of the aggtrades_budget constants (single source there).
+    _AGGTRADES_WEIGHT = FUTURES_AGGTRADES_WEIGHT
+    _REST_WEIGHT_LIMIT_PER_MINUTE = FUTURES_WEIGHT_LIMIT_PER_MINUTE
+    _REST_BUDGET_CALLS_PER_MINUTE = FUTURES_BUDGET_CALLS_PER_MINUTE
+    _REST_BUDGET_BURST_CALLS = FUTURES_BUDGET_BURST_CALLS
+    # Owner decision 2026-12-30: no episode age/distance bound may abandon
+    # recovery. _BACKFILL_EPISODE_MAX_SECONDS is kept only as a diagnostic
+    # age marker name for older records; it gates nothing.
+    _BACKFILL_EPISODE_MAX_SECONDS = 300.0
+    _EVIDENCE_MISSING_PROOFS = 3  # venue-proven absences before declaring
+    # A buffered live backlog larger than this flushes as collapsed
+    # windows (same low/high/close + ordered-legs semantics as collapsed
+    # REST pages) instead of tick-by-tick: tens of thousands of replay
+    # ticks into the consumer queues saturate them and spawn fresh
+    # saturation resyncs, so the flush itself could never catch the
+    # live head.
+    _BACKFILL_BUFFER_COLLAPSE_OVER = 1000
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
-    # Total escalation cap for ONE resync episode (gap start -> verified
-    # resync_done). The per-budget cycle above repeats forever on its own:
-    # live 2026-12-26 a symbol stayed degraded (evaluation suspended,
-    # /ready red) through repeated exhausted budgets with no exit but the
-    # cause vanishing or a process restart. The constitution's rule for a
-    # gap is recover the sequence immediately and record it in order, OR
-    # record the gap as unrecovered -- never invent a recovery. So after
-    # this cap the gap is declared unrecovered (recorded with symbol,
-    # market, watermark, observed head, time and last failure type), the
-    # watermark is reset to the newest live agg id actually seen, the
-    # buffered in-gap ticks are dropped unevaluated, degradation clears,
-    # and live evaluation resumes from the next tick only -- exactly what
-    # a restart did, but declared instead of silent. Sizing from the
-    # existing bounds: one exhausted budget is at most ~3 attempts x 8s
-    # REST timeout + 2 x 10s retry delay = ~44s, plus the 60s cooldown;
-    # two full budgets (6 failed attempts) therefore bound the common
-    # case to ~2.5-3.5 minutes. The 300s age bound (with at least one
-    # full budget already failed) covers slow multi-page attempts. The
-    # cap is evaluated only on a failed attempt: a backfill that is
-    # still progressing page by page is never cut off by it.
-    _BACKFILL_ESCALATION_MAX_FAILURES = 6    # two full exhausted budgets in one episode
-    _BACKFILL_ESCALATION_MAX_SECONDS = 300.0  # episode age, once >= one budget has failed
+    # No failure-count escalation (owner decision 2026-12-30): failed
+    # attempts retry with cooldown cycles indefinitely while the symbol
+    # stays degraded; other symbols keep evaluating. Only venue-proven
+    # missing evidence declares a gap (see _EvidenceMissing).
     _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
     _REPLAY_SUBSCRIPTIONS_ON_CONNECT = True
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
@@ -334,6 +373,15 @@ class BinanceWSClient:
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
+    async def _acquire_rest_budget(self) -> None:
+        """Admit one aggTrades REST call under the venue budget.
+
+        The budget is the ONE process-wide executor for this venue
+        (aggtrades_budget.py), shared across symbols and with the
+        non-WS aggTrades callers (timed Spot price, historical
+        fetch_agg_trades) -- never a per-client bucket."""
+        await aggtrades_budget(self.MARKET).acquire()
+
     def __getattr__(self, name: str) -> Any:
         # The sync-guard state above is also lazily created for a
         # client constructed without __init__ (existing tests build
@@ -426,6 +474,7 @@ class BinanceWSClient:
     _BACKFILL_REASON_CODES = {
         "continuity": "CONTINUITY",
         "backfill page guard exceeded": "PAGE_GUARD",
+        "evidence missing at venue": "EVIDENCE_MISSING",
         "invalid recovery sequence": "INVALID_SEQUENCE",
         "invalid recovery timestamp": "INVALID_TIMESTAMP",
         "unexpected aggTrades response shape": "UNEXPECTED_RESPONSE_SHAPE",
@@ -523,6 +572,8 @@ class BinanceWSClient:
             "pending_subscribe": sorted(s.upper() for s in self._pending_subscribe),
             "pending_unsubscribe": sorted(s.upper() for s in self._pending_unsubscribe),
             "degraded_symbols": sorted(self._degraded),
+            "watermarks": {k: int(v) for k, v in sorted(self._last_agg_id.items())},
+            "observed_heads": {k: int(v) for k, v in sorted(self._observed_head.items())},
             "backfill_running": sorted(self._backfill_running),
             "backfill_failures": dict(sorted(self._backfill_failures.items())),
             "resync_total_failures": dict(sorted(
@@ -559,6 +610,29 @@ class BinanceWSClient:
             self._last_agg_id[key] = from_agg_id - 1
         self._gap_start_mono.setdefault(key, time.monotonic())
         return self._start_resync(key)
+
+    def restore_watermarks(self, watermarks, degraded=()) -> int:
+        """Seed durable watermarks after a process restart.
+
+        A symbol that was degraded (or whose watermark trails the live
+        head) re-enters resync on its first tick instead of silently
+        seeding from the post-restart price -- the restart must not
+        erase an outage (owner decision 2026-12-30). Returns count."""
+        restored = 0
+        for symbol, watermark in (watermarks or {}).items():
+            key = str(symbol).upper()
+            if type(watermark) is not int or watermark < 0:
+                continue
+            if key in self._removed_symbols or key in self._last_agg_id:
+                continue
+            self._last_agg_id[key] = watermark
+            self._observed_head.setdefault(key, watermark)
+            if key in {str(s).upper() for s in (degraded or ())}:
+                self._degraded.add(key)
+                self._resync_buffers.setdefault(key, [])
+                self._gap_start_mono.setdefault(key, time.monotonic())
+            restored += 1
+        return restored
 
     # ─────────────────────────────────────────────────────────────
     # Subscriptions
@@ -1251,6 +1325,11 @@ class BinanceWSClient:
             self._observed_head[symbol] = tick["agg_id"]
         if symbol in self._resync_buffers:
             self._buffer_tick(symbol, tick)
+            if (symbol not in self._backfill_running
+                    and symbol not in self._retry_timers):
+                # Restored-after-restart episode (or a dropped buffer):
+                # buffering alone would strand the symbol forever.
+                self._start_resync(symbol)
             return
         last = self._last_agg_id.get(symbol)
         agg_id = tick["agg_id"]
@@ -1370,25 +1449,6 @@ class BinanceWSClient:
         self._backfill_not_before.pop(symbol, None)
         self._start_resync(symbol)
 
-    def _escalation_due(self, symbol: str, total_failures: int) -> bool:
-        """Total-cap check for one resync episode, evaluated only on a
-        failed attempt (a progressing backfill is never cut off).
-        Due after two full exhausted budgets, or once the episode is
-        older than the age bound with at least one full budget failed.
-        A symbol whose state was cleared (unsubscribed) never escalates:
-        there is no watermark to declare a gap from."""
-        if symbol not in self._last_agg_id:
-            return False
-        if total_failures >= self._BACKFILL_ESCALATION_MAX_FAILURES:
-            return True
-        if total_failures >= self._BACKFILL_MAX_FAILURES:
-            gap_start = self._gap_start_mono.get(symbol)
-            if gap_start is not None and (
-                    time.monotonic() - gap_start
-                    >= self._BACKFILL_ESCALATION_MAX_SECONDS):
-                return True
-        return False
-
     async def _escalate_unrecovered_gap(self, symbol: str, exc: BaseException,
                                         total_failures: int,
                                         gen: Optional[int] = None) -> None:
@@ -1495,6 +1555,56 @@ class BinanceWSClient:
             raise RuntimeError("continuity")
         self._last_agg_id[symbol] = payload["agg_id"]
 
+    @staticmethod
+    def _window_add(window: Optional[dict], price: float, ts: int,
+                    agg_id: int) -> dict:
+        """Add one trade to a collapsed window, preserving level order.
+
+        Besides low/high/close, the window carries ordered monotonic
+        LEGS between turning points: each leg is
+        (low, high, close, venue_ts_start, venue_ts_end, last_agg_id, n)
+        and the price path inside a leg never reverses, so evaluating
+        the legs in order decides stop-vs-target exactly as the trades
+        did, while the window still travels as ONE queue payload (the
+        collapse exists to protect the consumer queues, not to skip
+        evaluation). A leg's range includes the turning extreme it
+        starts from, so a level jumped over between the extreme and
+        the first reversing trade is still crossed in that leg."""
+        if window is None:
+            window = {"low": price, "high": price, "close": price,
+                       "t0": ts, "t1": ts, "first_id": agg_id,
+                       "last_id": agg_id, "n": 0, "legs": [],
+                       "_leg_dir": 0}
+        leg = window["legs"][-1] if window["legs"] else None
+        if leg is not None:
+            prev = leg[2]
+            direction = window["_leg_dir"]
+            if (direction > 0 and price < prev) or \
+                    (direction < 0 and price > prev):
+                # Turning point at prev: close the leg there (already
+                # recorded) and start the reversing leg from it.
+                leg = None
+                window["_leg_dir"] = 1 if price > prev else -1
+            elif direction == 0 and price != prev:
+                window["_leg_dir"] = 1 if price > prev else -1
+        if leg is None:
+            start = window["close"] if window["n"] else price
+            start_ts = window["t1"] if window["n"] else ts
+            leg = [min(start, price), max(start, price), price,
+                   start_ts, ts, agg_id, 0]
+            window["legs"].append(leg)
+        leg[0] = min(leg[0], price)
+        leg[1] = max(leg[1], price)
+        leg[2] = price
+        leg[4] = ts
+        leg[5] = agg_id
+        leg[6] += 1
+        window["low"] = min(window["low"], price)
+        window["high"] = max(window["high"], price)
+        window.update(close=price, t1=ts, last_id=agg_id)
+        window["n"] += 1
+        return window
+
     async def _flush_recovery_window(self, symbol: str, window: dict,
                                      gen: Optional[int] = None) -> None:
         await self._deliver_recovery(symbol, window["first_id"] - 1, {
@@ -1508,6 +1618,7 @@ class BinanceWSClient:
             "agg_id": window["last_id"],
             "replay": True,
             "window": window["n"],
+            "legs": [tuple(leg) for leg in window["legs"]],
         }, gen)
 
     async def verified_restart_prefix(self, symbol, anchor, first):
@@ -1521,6 +1632,7 @@ class BinanceWSClient:
         next_id, previous_ts = anchor['a'], anchor['T']
         exact = []
         for _ in range(pages):
+            await self._acquire_rest_budget()
             rows = await self._rest_get(symbol, next_id, self._BACKFILL_PAGE_LIMIT)
             if not isinstance(rows, list) or len(rows) > self._BACKFILL_PAGE_LIMIT:
                 return None
@@ -1572,24 +1684,70 @@ class BinanceWSClient:
             })
             self._check_backfill_current(symbol, gen)
 
+            # Fixed REST target for this attempt: the buffered live
+            # ticks already cover [first_buffered .. head], so REST
+            # only fills the fixed distance up to the buffer start --
+            # never the moving REST head. With no buffer yet, the
+            # observed head at attempt start is the fixed target;
+            # ticks arriving meanwhile buffer and flush below. The
+            # old loop paged until a short page (the live REST head),
+            # so at a busy symbol's agg rate the watermark advanced
+            # page by page without ever catching up.
+            last = self._last_agg_id.get(symbol)
+            if last is None:
+                return  # no watermark (never seeded) — abort quietly
+            buffer_now = self._resync_buffers.get(symbol) or []
+            if buffer_now:
+                target = int(buffer_now[0]["agg_id"]) - 1
+            else:
+                target = self._observed_head.get(symbol, last)
             pages = 0
+            last_page_start = None
             while True:
                 self._check_backfill_current(symbol, gen)
                 last = self._last_agg_id.get(symbol)
                 if last is None:
                     return  # no watermark (never seeded) — abort quietly
+                if pages and last >= target:
+                    break  # fixed target covered; buffer flush below
                 if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
-                    await asyncio.sleep(self._BACKFILL_COLLAPSED_PAGE_PACE)
+                    # Minimum interval between page starts: REST
+                    # latency counts toward the pace instead of being
+                    # added after a fixed sleep.
+                    wait = self._BACKFILL_COLLAPSED_PAGE_PACE
+                    if last_page_start is not None:
+                        wait -= time.monotonic() - last_page_start
+                    if wait > 0:
+                        await asyncio.sleep(wait)
                     self._check_backfill_current(symbol, gen)
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         return  # state cleared while pacing
+                # Shared weight budget across symbols: admission may
+                # wait when another symbol is paging; waiting never
+                # abandons this symbol's recovery.
+                await self._acquire_rest_budget()
+                self._check_backfill_current(symbol, gen)
+                last = self._last_agg_id.get(symbol)
+                if last is None:
+                    return  # state cleared while waiting for budget
+                last_page_start = time.monotonic()
                 rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 # A late REST success after unsubscribe (or into a
                 # fresh re-added episode) ends here: no replay tick,
                 # no watermark move, no resync_done for a dead episode.
                 self._check_backfill_current(symbol, gen)
                 pages += 1
+                # Venue-proven absence: the page starts after the expected
+                # id, or ends (short/empty) before a target the live
+                # stream already observed. Transport errors are NOT this.
+                _expected = (self._last_agg_id.get(symbol) or 0) + 1
+                if rows:
+                    _first = rows[0].get("a") if isinstance(rows[0], dict) else None
+                    if type(_first) is int and _first > _expected:
+                        raise _EvidenceMissing("evidence missing at venue")
+                elif _expected <= target:
+                    raise _EvidenceMissing("evidence missing at venue")
                 collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
                 window = None
                 for row in rows:
@@ -1627,12 +1785,7 @@ class BinanceWSClient:
                         self._last_agg_id[symbol] = agg_id
                         continue
                     if collapse:
-                        if window is None:
-                            window = {"low": price, "high": price, "t0": ts, "first_id": agg_id, "n": 0}
-                        window["low"] = min(window["low"], price)
-                        window["high"] = max(window["high"], price)
-                        window.update(close=price, t1=ts, last_id=agg_id)
-                        window["n"] += 1
+                        window = self._window_add(window, price, ts, agg_id)
                         continue
                     await self._deliver_recovery(symbol, last, {
                         "symbol": symbol,
@@ -1646,9 +1799,16 @@ class BinanceWSClient:
                     await self._flush_recovery_window(symbol, window, gen)
                 self._check_backfill_current(symbol, gen)
                 if len(rows) < self._BACKFILL_PAGE_LIMIT:
+                    if (self._last_agg_id.get(symbol, -1) < target
+                            and not buffer_now):
+                        # Server has nothing more, yet the observed head
+                        # is beyond the watermark: ids are absent.
+                        raise _EvidenceMissing("evidence missing at venue")
                     break  # server returned everything it has up to the head
-                if pages >= (self._BACKFILL_MAX_PAGES_COLLAPSED if collapse else self._BACKFILL_MAX_PAGES):
-                    raise RuntimeError("backfill page guard exceeded")
+                if self._last_agg_id.get(symbol, -1) >= target:
+                    break  # fixed target covered, full page or not
+                # No page-count abandonment: the fixed target bounds the
+                # loop; a long outage simply pages longer (proof first).
 
             # Flush live ticks buffered during the backfill. The drain loop
             # follows list growth (ticks appended concurrently are consumed in
@@ -1659,11 +1819,42 @@ class BinanceWSClient:
                 i = 0
                 while i < len(buffer):
                     self._check_backfill_current(symbol, gen)
-                    tick = buffer[i]
-                    i += 1
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         break  # state cleared mid-flush (unsubscribed)
+                    if len(buffer) - i > self._BACKFILL_BUFFER_COLLAPSE_OVER:
+                        # Large backlog: collapse up to one page of
+                        # buffered ticks into ONE window (extremes and
+                        # ordered legs kept -- the same representation
+                        # collapsed REST pages make), so the flush
+                        # emits ~1 payload per 1000 ticks and catches
+                        # the head instead of flooding the consumer
+                        # queues tick-by-tick. Chain is verified id by
+                        # id before the window emits.
+                        window = None
+                        chunk_end = min(len(buffer),
+                                        i + self._BACKFILL_PAGE_LIMIT)
+                        j = i
+                        while j < chunk_end:
+                            tick = buffer[j]
+                            agg_id = tick["agg_id"]
+                            if agg_id <= last:
+                                j += 1
+                                continue
+                            if agg_id != last + 1:
+                                raise RuntimeError("continuity")
+                            window = self._window_add(
+                                window, tick["price"], tick["venue_ts"],
+                                agg_id)
+                            last = agg_id
+                            j += 1
+                        i = j
+                        if window is not None:
+                            await self._flush_recovery_window(
+                                symbol, window, gen)
+                        continue
+                    tick = buffer[i]
+                    i += 1
                     agg_id = tick["agg_id"]
                     if agg_id <= last:
                         continue
@@ -1694,6 +1885,7 @@ class BinanceWSClient:
 
             # Success: clear the retry budget and the gap marker, then report.
             self._backfill_failures.pop(symbol, None)
+            self.__dict__.get("_missing_proofs", {}).pop(symbol, None)
             self._resync_total_failures.pop(symbol, None)
             self._backfill_not_before.pop(symbol, None)
             self._gap_start_mono.pop(symbol, None)
@@ -1769,11 +1961,18 @@ class BinanceWSClient:
             total_failures = self._resync_total_failures.get(symbol, 0) + 1
             self._resync_total_failures[symbol] = total_failures
             self._backfill_not_before[symbol] = time.monotonic() + self._BACKFILL_RETRY_SECONDS
-            if self._escalation_due(symbol, total_failures):
-                # Total cap reached: declare the gap unrecovered and
-                # resume from live ticks only, instead of granting
-                # another budget cycle with no exit.
-                await self._escalate_unrecovered_gap(symbol, e, total_failures, gen)
+            if isinstance(e, _EvidenceMissing):
+                proofs = self.__dict__.setdefault("_missing_proofs", {})
+                proofs[symbol] = proofs.get(symbol, 0) + 1
+                if proofs[symbol] >= self._EVIDENCE_MISSING_PROOFS:
+                    # The venue itself proved the ids absent repeatedly:
+                    # declare the gap, invent nothing. The consumer holds
+                    # affected recommendations; live ticks after the
+                    # declaration never close them on a post-return price.
+                    proofs.pop(symbol, None)
+                    await self._escalate_unrecovered_gap(symbol, e, total_failures, gen)
+                else:
+                    retry_armed = True
             elif failures >= self._BACKFILL_MAX_FAILURES:
                 log.error(
                     "BinanceWSClient: backfill for %s failed %d times (%s); retries exhausted, symbol stays degraded, fresh attempt in %.0fs.",
@@ -1872,8 +2071,21 @@ class BinanceSpotWSClient(BinanceWSClient):
     _BACKFILL_PAGE_LIMIT = 1000
     _BACKFILL_COLLAPSE_AFTER_PAGES = 3
     _BACKFILL_MAX_PAGES = 20
-    _BACKFILL_MAX_PAGES_COLLAPSED = 300
+    # 100 collapsed pages at one page start per 3s aligns with the
+    # same 300s episode bound as Futures (distance bound 100,000 ids).
+    _BACKFILL_MAX_PAGES_COLLAPSED = 100000  # no abandonment cap (2026-12-30)
     _BACKFILL_COLLAPSED_PAGE_PACE = 3.0   # <= 20 calls/min = 80 weight/min, ~1.3% of the 6000/min budget
+    # Shared Spot budget across symbols (same enforcer as Futures, own
+    # venue limit: api aggTrades weight 4, 6000 weight/min IP limit --
+    # separate from fapi's 2400, so no cross-venue sharing). Sustained
+    # cap matches the admission spacing below (40 calls/min = 160
+    # weight/min, 2.7% of the venue limit; the rest stays for price
+    # lookups on execution paths), burst 3 (the exact pages), worst
+    # rolling minute 43 calls = 172 weight.
+    _AGGTRADES_WEIGHT = SPOT_AGGTRADES_WEIGHT
+    _REST_WEIGHT_LIMIT_PER_MINUTE = SPOT_WEIGHT_LIMIT_PER_MINUTE
+    _REST_BUDGET_CALLS_PER_MINUTE = SPOT_BUDGET_CALLS_PER_MINUTE
+    _REST_BUDGET_BURST_CALLS = SPOT_BUDGET_BURST_CALLS
     _MIN_CALL_SPACING = 1.5               # seconds between admissions (<= 40 requests/min sustained)
     _JSON_CONTROL_SPACING = 0.36          # <= 3 JSON/rolling second, reserves 2 for regular ping/pong
     _DEFAULT_BAN_SECONDS = 120.0

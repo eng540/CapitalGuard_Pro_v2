@@ -256,7 +256,7 @@ def test_cancelled_legs_and_held_evidence_render_on_face():
     face = build_channel_face_text(rec)
     assert "Cancelled" in face and "Pending" not in face
     assert "Cancelled 45%" in face and "Unallocated 15%" in face
-    assert "Evidence held" in face
+    assert "Evidence held" not in face  # gaps are owner-only (2026-12-30)
 
 
 def test_empty_resync_cannot_claim_recovery_after_gap():

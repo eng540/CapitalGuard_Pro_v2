@@ -1350,9 +1350,9 @@ def build_channel_face_text(rec, *, display_number: int | None = None,
         # Single entry: its share is not in the record, so the face says
         # so instead of implying a funded 100% of planned capital.
         lines.append('│ 💼 Single entry · share not stated in record')
-    if _held and not closed:
-        lines.append('│ ⏸️ Evidence held: ordered tracking paused, no guessed order — '
-                     'analyst action may be needed')
+    # Owner decision 2026-12-30: system gaps are owner-only. The card
+    # never announces an evidence/feed gap; to the user the system works
+    # as it should, delayed only while proof completes.
     if status == 'PENDING':
         valid_text = _face_time_utc(valid_until or _get_attr(rec, 'valid_until'))
         lines.append(f'│ 🕒 Valid until: {valid_text}' if valid_text

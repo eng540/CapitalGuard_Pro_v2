@@ -66,6 +66,22 @@ def _blind_clock_isolation():
     _reset()
 
 
+@pytest.fixture(autouse=True)
+def _aggtrades_budget_isolation():
+    # The aggTrades REST weight budget is ONE process-wide executor per
+    # venue by design (reviewer HOLD 2026-12-29, cause 2): backfill
+    # paging, the timed Spot price and fetch_agg_trades all draw from
+    # it. In one pytest process a paging-heavy test would drain the
+    # burst and make unrelated later tests wait on refill. Each test
+    # starts and ends with the declared production budgets; a test
+    # that exercises the budget shrinks it inside itself.
+    from capitalguard.infrastructure.market.aggtrades_budget import (
+        reset_aggtrades_budgets)
+    reset_aggtrades_budgets()
+    yield
+    reset_aggtrades_budgets()
+
+
 @pytest.fixture(autouse=True, scope="session")
 def _provider_throttle_fixture_store():
     import capitalguard.infrastructure.market.binance_client as _bc

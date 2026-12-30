@@ -1034,16 +1034,19 @@ async def test_saturation_drop_after_unrecovered_head_stays_pending(monkeypatch)
 
     async def rest(symbol, from_id, limit):
         attempts["n"] += 1
-        if attempts["n"] == 1:
-            raise RuntimeError("provider down")
+        if attempts["n"] <= 3:
+            # Venue-proven missing evidence (owner 2026-12-30): the
+            # first available row is past the watermark, three times.
+            return [{"a": 500, "p": "100", "T": 1500}]
         return [{"a": i, "p": "100", "T": 1000 + i} for i in range(from_id, 16)]
 
     client = BinanceWSClient(rest_get=rest)
     client.handler = handler
-    client._resync_total_failures["BTCUSDT"] = 5  # next failure escalates
+    client._BACKFILL_RETRY_SECONDS = 0.01
+    client._BACKFILL_COOLDOWN_SECONDS = 0.01
     await client._route_tick(_tick(agg_id=10))
     await client._route_tick(_tick(agg_id=13))  # gap; failure declares head 13
-    assert await asyncio.to_thread(entered.wait, 2)
+    assert await asyncio.to_thread(entered.wait, 5)
     notice = next(p for p in seen.payloads if p.get("control") == "resync_gap_unrecovered")
     assert notice["observed_head_agg_id"] == 13
 
@@ -1445,7 +1448,10 @@ async def test_collapsed_pages_are_paced_under_the_rest_weight_budget():
         await _drain(client)
     finally:
         wc.asyncio.sleep = orig
-    pace = [d for d in sleeps if d == 1.0]
+    # Pace is a minimum interval between page starts: REST latency
+    # counts toward it, so each wait is at most the pace, never
+    # pace+latency added serially.
+    pace = [d for d in sleeps if 0.9 < d <= 1.0]
     assert len(pace) >= 3            # every collapsed page waits; the exact page does not
     # 60 calls/min x ~20 weight = 1200 = half of the ~2400/min budget
     assert 60 / client._BACKFILL_COLLAPSED_PAGE_PACE * 20 <= 2400 / 2

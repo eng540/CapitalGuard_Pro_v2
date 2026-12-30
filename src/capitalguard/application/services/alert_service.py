@@ -651,6 +651,11 @@ class AlertService:
             return None
         return time.monotonic() - self._last_tick_at
 
+    def evidence_gap_held(self) -> list:
+        """Triggers held after a declared evidence gap (no invented result)."""
+        return sorted(f"{k}#{tid}" for k, tid in
+                      (self.__dict__.get("_evidence_gap_held") or set()))
+
     def unverified_windows(self) -> int:
         """Count of collapsed replay windows whose stop judgment was skipped."""
         return int(getattr(self, "_unverified_windows", 0))
@@ -1020,6 +1025,7 @@ class AlertService:
             "watched_keys": watched_keys,
             "active_trigger_count": trigger_count,
             "degraded_symbols": self.degraded_symbols(),
+            "evidence_gap_held": self.evidence_gap_held(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
             "feed_blind_markets": blind_markets,
@@ -1077,6 +1083,7 @@ class AlertService:
             # Per-symbol stream health detail lives here (authenticated route
             # only). /ready exposes aggregate counts, never symbol names.
             "degraded_symbols": sorted(self._degraded_symbols),
+            "evidence_gap_held": self.evidence_gap_held(),
             "symbol_tick_age_seconds": self.symbol_tick_ages(),
         }
         if rec_id is not None:
@@ -1367,6 +1374,30 @@ class AlertService:
                             if (_sat is not None and _sat[1] is not None
                                     and isinstance(_head, int) and _sat[1] <= _head):
                                 self._saturation_pending().pop(sym, None)
+                        if ctrl == "resync_gap_unrecovered":
+                            # Owner decision 2026-12-30: a declared gap
+                            # invents no result. Every trigger in the
+                            # gap horizon is held from later live
+                            # evaluation, so a post-return price can
+                            # never close it; other triggers/symbols
+                            # keep evaluating. Held ids are declared in
+                            # diagnostics, never silently dropped.
+                            held = self.__dict__.setdefault("_evidence_gap_held", set())
+                            snap = self._replay_snapshot_map()
+                            captured = False
+                            for k, ids in list(snap.items()):
+                                if self._scope_of_key(k) == sym:
+                                    captured = True
+                                    for tid in ids or ():
+                                        held.add((k, tid))
+                            if not captured:
+                                for k, trigs in list(self.active_triggers.items()):
+                                    if self._scope_of_key(k) == sym:
+                                        for t in trigs:
+                                            held.add((k, t.get("id")))
+                            log.error(
+                                "AlertService: %s evidence gap declared; %d trigger(s) held from live evaluation (no invented result).",
+                                sym, len(held))
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -1902,6 +1933,202 @@ class AlertService:
         # No replay result or use of a previously held point under new terms.
         return True, None, []
 
+    async def _expand_window_legs(self, key: str, payload: dict):
+        """Ordered legs of a collapsed replay window, when order matters.
+
+        A collapsed window's low/high alone cannot say whether the stop
+        or the target was reached first (reviewer HOLD 2026-12-29,
+        cause 3), so the window carries ordered monotonic legs between
+        turning points. Expand into per-leg payloads -- evaluated in
+        FIFO order by this worker, still ONE queue item -- only when a
+        live level (entry/stop/target) lies inside the window range or
+        a trailing profit-stop is armed, where sequence decides the
+        outcome. Otherwise the single window evaluation (extremes +
+        close) is already exact and no leg work is spent.
+
+        A SINGLE leg is expanded too: one monotonic leg from 110 down
+        to 90 crosses a 105 target before a 95 stop, but evaluated as
+        one (high, low) pair the stop check wins and the order is
+        lost. Each leg is therefore split at the live levels strictly
+        inside it, in path order, so every segment crosses at most the
+        next level on the path and segments evaluate in the order the
+        trades reached the levels. A segment's close is its path
+        endpoint (the level it ends at; the leg's real close for the
+        last segment).
+
+        Endpoint levels split too (reviewer HOLD 2026-12-29, cause 3,
+        third round): a leg that STARTS exactly on a level -- entry
+        80, target 110, stop 90, falling 110 -> 90 -- contains no
+        strictly-inside level, so it evaluated as one segment and
+        the stop won over the target the path reached first. The
+        starting endpoint therefore evaluates first as its own point
+        segment, then the rest of the leg. The same point segment
+        carries the trailing case: LONG entry 100, stop 90, trailing
+        distance 10, falling 120 -> 100 raises the stop to 110 at
+        the 120 peak, but the leg evaluated as one segment judged
+        the descent against the OLD stop and the raised stop never
+        fired inside the window. Evaluating the favourable extreme
+        the leg starts from (peak for a LONG descent, trough for a
+        SHORT ascent) as a point segment first lets the strategy
+        engine ratchet and dispatch the raised stop before the
+        adverse leg is judged -- the trigger evaluator itself is
+        untouched. A start already evaluated as the previous leg's
+        close is not repeated.
+
+        The trailing split candidate is computed PER LEG from that
+        leg's own favourable extreme, in sequence -- never from the
+        whole window's high/low (reviewer HOLD 2026-12-29, cause 3,
+        fourth round): LONG entry 100, stop 90, distance 10, path
+        120 -> 100 -> 130 -> 110. The first leg's 120 peak raises
+        the stop to 110 and its descent must split there; the
+        window candidate 130 - 10 = 120 split nothing on that leg,
+        so it closed at its 100 far close instead of 110. A later
+        higher peak belongs to its own leg only. The extreme is
+        the RUNNING one up to the current leg, so a later lower
+        peak never lowers the candidate below the stop an earlier
+        higher peak already ratcheted to."""
+        legs = payload.get("legs")
+        if not isinstance(legs, (list, tuple)) or len(legs) < 1:
+            return None
+        try:
+            low = Decimal(str(payload.get("low")))
+            high = Decimal(str(payload.get("high")))
+        except Exception:
+            return None
+        async with self._triggers_lock:
+            triggers = list(self.active_triggers.get(key, []))
+        if not triggers:
+            return None
+        levels = set()
+        needed = False
+        armed_sides = set()
+        trailing_specs = []  # (side, value, is_percentage), per leg below
+        for t in triggers:
+            mode = str(t.get("profit_stop_mode") or "NONE").upper()
+            if t.get("profit_stop_active") or mode != "NONE":
+                needed = True
+            if t.get("profit_stop_active") and mode != "NONE":
+                armed_sides.add(str(t.get("side") or "LONG").upper())
+            raw_levels = [t.get("entry"), t.get("stop_loss")]
+            if mode == "FIXED" and t.get("profit_stop_active"):
+                raw_levels.append(t.get("profit_stop_price"))
+            if mode == "TRAILING" and t.get("profit_stop_active"):
+                # Record the trailing spec only; the split candidate
+                # is derived per leg below from that leg's own
+                # favourable extreme (see docstring). The strategy
+                # engine remains the authority that actually moves
+                # the stop (point segment above), and the evaluator
+                # judges against the stop in the index. Splitting
+                # the adverse leg at its own candidate makes the
+                # segment that crosses the raised stop END at it, so
+                # the paper fill is the raised stop, not the leg's
+                # far close.
+                try:
+                    value = Decimal(str(
+                        t.get("profit_stop_trailing_value")))
+                    unit = t.get("profit_stop_trailing_unit")
+                    is_percentage = unit == "percentage" or (
+                        unit in (None, "legacy_guess")
+                        and value <= Decimal("10"))
+                    trailing_specs.append((
+                        str(t.get("side") or "LONG").upper(),
+                        value, is_percentage))
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_trailing_spec",
+                        _exc, level=logging.DEBUG)
+            raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
+                           if isinstance(tg, dict)]
+            for level in raw_levels:
+                try:
+                    if level is not None:
+                        levels.add(Decimal(str(level)))
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_level",
+                        _exc, level=logging.DEBUG)
+        if not needed and not any(low <= level <= high for level in levels):
+            return None
+        expanded = []
+        prev_close = None
+        running_peak = None    # highest leg high up to current leg
+        running_trough = None  # lowest leg low up to current leg
+        for leg in legs:
+            leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
+            lo, hi, close = (Decimal(str(leg_low)), Decimal(str(leg_high)),
+                             Decimal(str(leg_close)))
+            descending = close <= lo
+            # Sequential extremes: a descending leg starts at its
+            # high and an ascending leg at its low, so folding this
+            # leg in now never lets a LATER leg's extreme reach
+            # back into this leg's candidate.
+            running_peak = hi if running_peak is None \
+                else max(running_peak, hi)
+            running_trough = lo if running_trough is None \
+                else min(running_trough, lo)
+            leg_levels = set(levels)
+            if hi > lo:
+                # This leg's trailing candidate, from the running
+                # favourable extreme up to this leg: a LONG descent
+                # splits at peak - distance, a SHORT ascent at
+                # trough + distance (percentage distance off that
+                # same extreme). Favourable legs need no candidate:
+                # the ratchet there is judged by the point segment
+                # of the adverse leg that follows, or a later tick.
+                for side, value, is_percentage in trailing_specs:
+                    if side == "SHORT" and not descending:
+                        distance = (running_trough * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_trough + distance
+                    elif side != "SHORT" and descending:
+                        distance = (running_peak * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_peak - distance
+                    else:
+                        continue
+                    if candidate > 0:
+                        leg_levels.add(candidate)
+            inside = sorted(level for level in leg_levels
+                            if lo < level < hi)
+            if not inside or hi == lo:
+                segments = [(leg_low, leg_high, leg_close)]
+            elif descending:
+                # Descending leg: path runs hi -> lo, levels met in
+                # descending order.
+                bounds = [hi] + list(reversed(inside)) + [lo]
+                segments = [(bounds[i + 1], bounds[i], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            else:
+                # Ascending leg: path runs lo -> hi.
+                bounds = [lo] + inside + [hi]
+                segments = [(bounds[i], bounds[i + 1], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            if hi > lo:
+                # The price this leg starts from, evaluated on its
+                # own before the leg when sequence makes it decisive:
+                # it IS a live level (endpoint case), or it is the
+                # favourable extreme an armed profit-stop ratchets
+                # from before the adverse move (trailing case).
+                start = hi if descending else lo
+                adverse_after_extreme = (
+                    (descending and "LONG" in armed_sides)
+                    or (not descending and "SHORT" in armed_sides))
+                if (start in leg_levels or adverse_after_extreme) \
+                        and start != prev_close:
+                    segments = [(start, start, start)] + segments
+            prev_close = close
+            for seg_low, seg_high, seg_close in segments:
+                item = {k: v for k, v in payload.items() if k != "legs"}
+                item.update(low=seg_low, high=seg_high, close=seg_close,
+                            venue_ts=t0, venue_ts_end=t1, agg_id=last_id,
+                            window=n)
+                expanded.append(item)
+        if expanded:
+            expanded[-1]["_window_last_leg"] = True
+        return expanded or None
+
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
         الطبقة 2: معالج مستقل لرمز واحد.
@@ -1909,10 +2136,12 @@ class AlertService:
         """
         log.debug("AlertService: worker started for %s", key)
         cold, pending_live, fence = deque(), None, None
+        legs_pending = deque()  # ordered legs of one collapsed window
         pause_replay_through = None
         while True:
             replaying = bool(cold)
             handoff = check_live = False
+            from_legs = False
             waiting_without_fence = False
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
@@ -1928,7 +2157,12 @@ class AlertService:
                     else:
                         await asyncio.sleep(_REBUILD_RETRY_DELAYS[1])
                     continue
-                if replaying:
+                if legs_pending:
+                    # Legs of the collapsed window being evaluated, in
+                    # order, before any later queued payload.
+                    payload = legs_pending.popleft()
+                    from_legs = True
+                elif replaying:
                     payload = cold.popleft()
                 elif pending_live is not None:
                     payload, pending_live = pending_live, None
@@ -2000,7 +2234,22 @@ class AlertService:
                         handoff = True
 
 
-                done = (lambda: None) if replaying else queue.task_done
+                # Leg payloads are not queue items: only the last leg
+                # completes the window's queue item.
+                done = (lambda: None) if replaying or (
+                    from_legs and not payload.get("_window_last_leg")) \
+                    else queue.task_done
+
+                # Collapsed window with ordered legs: expand when a
+                # level inside its range makes sequence decisive, then
+                # evaluate the legs in order (see _expand_window_legs).
+                if not from_legs and isinstance(payload, dict) \
+                        and not payload.get("control") \
+                        and payload.get("legs"):
+                    expanded = await self._expand_window_legs(key, payload)
+                    if expanded:
+                        legs_pending.extend(expanded)
+                        continue
 
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
@@ -2166,10 +2415,14 @@ class AlertService:
                 else:
                     triggers_for_key = current
 
+                _held = self.__dict__.get("_evidence_gap_held") or set()
+                if _held:
+                    triggers_for_key = [t for t in triggers_for_key
+                                        if (key, t.get("id")) not in _held]
                 if not triggers_for_key:
                     done()
-                    if is_replay:
-                        continue  # replay tick with an empty horizon: skip, keep the worker
+                    if is_replay or _held:
+                        continue  # held/empty horizon: skip, keep the worker
                     if await self._cleanup_worker_if_idle(key, queue):
                         return
                     continue  # newer queued ticks/controls still belong to this worker

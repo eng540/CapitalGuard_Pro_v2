@@ -79,6 +79,15 @@ def sanitize_snapshot(feed: Any) -> Dict[str, Any]:
             "reconnect_attempts": int(client.get("reconnect_attempts") or 0),
             "degraded_symbols": [str(s)[:32] for s in
                                  list(client.get("degraded_symbols") or [])[:16]],
+            # Durable watermarks: a restart during an outage must resume
+            # recovery from the covered agg id, not seed from the
+            # post-restart price and erase the gap (2026-12-30).
+            "watermarks": {str(k)[:32]: int(v) for k, v in
+                           list((client.get("watermarks") or {}).items())[:64]
+                           if type(v) is int},
+            "observed_heads": {str(k)[:32]: int(v) for k, v in
+                               list((client.get("observed_heads") or {}).items())[:64]
+                               if type(v) is int},
             "backfill_running": [str(s)[:32] for s in
                                  list(client.get("backfill_running") or [])[:16]],
             "backfill_failures": _clean_counts(client.get("backfill_failures")),
