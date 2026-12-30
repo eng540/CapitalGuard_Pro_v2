@@ -24,6 +24,11 @@ KEY = "feed_evidence"
 HOLDS_KEY = "evidence_gap_holds"
 _MAX_HOLDS = 512
 
+
+class HoldStoreError(RuntimeError):
+    """Durable holds unreadable or over capacity: fail closed, never
+    silently drop a hold (reviewer HOLD 2026-12-30, blocker 3)."""
+
 # Restart reasons named honestly from inside the process: a graceful
 # shutdown marker proves a planned stop; its absence cannot separate
 # host recycle from crash from external deploy, and says so.
@@ -235,7 +240,8 @@ def _clean_hold(record: Any) -> Optional[Dict[str, Any]]:
         if isinstance(value, str) and value and len(value) <= 64:
             out[field] = value
     for field in ("watermark_agg_id", "observed_head_agg_id",
-                  "cancel_stamp_ms", "window_start_ms", "window_end_ms"):
+                  "cancel_stamp_ms", "window_start_ms", "window_end_ms",
+                  "declared_at_ms", "replay_from_ms"):
         value = record.get(field)
         if type(value) is int:
             out[field] = value
@@ -255,21 +261,27 @@ def _holds_row(session):
 
 
 def load_holds(session) -> list:
-    """Durable declared-gap holds; [] when none or unreadable shape."""
+    """Durable declared-gap holds; [] only when none were ever stored.
+
+    An unreadable/corrupt/over-capacity payload raises HoldStoreError:
+    the caller must not evaluate live prices until holds are read
+    (fail closed), never treat corruption as "no holds"."""
     row = _holds_row(session)
     if row is None:
         return []
     try:
         data = json.loads(row.payload)
-    except (TypeError, ValueError):
-        return []
+    except (TypeError, ValueError) as exc:
+        raise HoldStoreError("evidence-gap holds payload unreadable") from exc
     if not isinstance(data, list):
-        return []
+        raise HoldStoreError("evidence-gap holds payload is not a list")
+    if len(data) > _MAX_HOLDS:
+        raise HoldStoreError("evidence-gap holds over capacity")
     holds, seen = [], set()
-    for record in data[:_MAX_HOLDS]:
+    for record in data:
         clean = _clean_hold(record)
         if clean is None:
-            continue
+            raise HoldStoreError("evidence-gap hold record invalid")
         identity = (clean["key"], clean["item_type"], clean["id"])
         if identity in seen:
             continue
@@ -283,7 +295,9 @@ def add_holds(session, new_holds) -> list:
 
     Returns the full durable list. The caller owns the transaction;
     the write is flushed here so a commit failure is visible to the
-    caller instead of silently losing the hold."""
+    caller instead of silently losing the hold. Over capacity or an
+    invalid record raises HoldStoreError and writes nothing -- holds
+    are never silently truncated away."""
     from capitalguard.infrastructure.db.models.telegram_persistence import (
         TelegramPersistenceEntry,
     )
@@ -292,13 +306,20 @@ def add_holds(session, new_holds) -> list:
     for record in new_holds or ():
         clean = _clean_hold(record)
         if clean is None:
-            continue
+            raise HoldStoreError("evidence-gap hold record invalid")
         identity = (clean["key"], clean["item_type"], clean["id"])
         if identity in seen:
+            # Refresh cursor/window facts on the existing hold.
+            for existing in holds:
+                if (existing["key"], existing["item_type"],
+                        existing["id"]) == identity:
+                    existing.update(clean)
+                    break
             continue
         seen.add(identity)
         holds.append(clean)
-    holds = holds[-_MAX_HOLDS:]
+    if len(holds) > _MAX_HOLDS:
+        raise HoldStoreError("evidence-gap holds over capacity")
     payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
     row = _holds_row(session)
     if row is None:
@@ -308,6 +329,52 @@ def add_holds(session, new_holds) -> list:
         row.payload = payload
     session.flush()
     return holds
+
+
+def remove_holds(session, identities) -> list:
+    """Drop holds whose replay completed (or whose item ended).
+
+    Only ever called after the held period was re-simulated in true
+    event order, or the item is no longer active. Returns the
+    remaining durable list."""
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    drop = {tuple(i) for i in (identities or ())}
+    holds = [h for h in load_holds(session)
+             if (h["key"], h["item_type"], h["id"]) not in drop]
+    payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
+    row = _holds_row(session)
+    if row is None:
+        session.add(TelegramPersistenceEntry(
+            namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
+    else:
+        row.payload = payload
+    session.flush()
+    return holds
+
+
+def legacy_holds_from_snapshot(data) -> list:
+    """Migrate pre-durable (d2e) in-memory holds recorded only as
+    ``KEY#id`` strings in the feed snapshot. Their pre-gap cursor was
+    never stored, so the record carries no watermark: the replay
+    consumer re-pulls timed aggTrades from the item's own start
+    instead of trusting a post-gap cursor."""
+    snap = _snapshot_of(data)
+    records = []
+    for entry in snap.get("evidence_gap_held") or []:
+        if not isinstance(entry, str) or "#" not in entry:
+            continue
+        key, _, tid = entry.rpartition("#")
+        if not key or not tid.isdigit():
+            continue
+        records.append({
+            "key": key, "item_type": "recommendation", "id": int(tid),
+            "symbol": key.partition(":")[0],
+            "market": key.partition(":")[2] or "Futures",
+            "reason": "LEGACY_EVIDENCE_GAP",
+        })
+    return records
 
 
 def _snapshot_of(data):

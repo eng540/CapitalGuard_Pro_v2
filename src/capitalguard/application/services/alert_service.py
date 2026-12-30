@@ -345,6 +345,12 @@ class AlertService:
         # is invented for its unproven period (owner 2026-12-30).
         self._evidence_gap_held: Dict[Any, Dict[str, Any]] = {}
         self._evidence_hold_retry_task = None
+        # Fail-closed gate: start() clears this until durable holds are
+        # read; no live evaluation may precede that read.
+        self._holds_ready: bool = True
+        self._hold_persist_blocked_symbols: set = set()
+        self._held_replay_tasks: Dict[str, Any] = {}
+        self._held_replay_events: Dict[Any, Any] = {}
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -764,8 +770,9 @@ class AlertService:
         try:
             self.__dict__["_evidence_hold_retry_task"] = \
                 asyncio.ensure_future(_retry())
-        except RuntimeError:
-            pass
+        except RuntimeError as _exc:
+            _log_swallowed(log, "alert_service:hold_persist_retry_schedule",
+                           _exc, level=logging.WARNING)
 
     def _stop_history_snapshot(self) -> dict:
         return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
@@ -785,14 +792,29 @@ class AlertService:
             _log_swallowed(log, "alert_service:persist_stop_history", _exc,
                            level=logging.WARNING)
 
-    def _restore_held_and_history(self) -> None:
-        """Restore durable holds/history before any live evaluation."""
+    def _restore_held_and_history(self) -> bool:
+        """Restore durable holds/history before any live evaluation.
+
+        Fail closed (reviewer HOLD 2026-12-30, blocker 3): on any read
+        failure ``_holds_ready`` stays False and the caller must not
+        start evaluation; corruption is never read as "no holds".
+        Legacy d2e in-memory holds found only as snapshot strings are
+        migrated into the durable store here, before evaluation."""
         try:
             from capitalguard.infrastructure.observability.feed_evidence import (
-                load_evidence, load_holds, stop_history_from_evidence)
+                add_holds, legacy_holds_from_snapshot, load_evidence,
+                load_holds, stop_history_from_evidence)
             with session_scope() as session:
                 data = load_evidence(session) or {}
                 records = load_holds(session)
+                if not records:
+                    legacy = legacy_holds_from_snapshot(data)
+                    if legacy:
+                        records = add_holds(session, legacy)
+                        log.warning(
+                            "AlertService: migrated %d legacy evidence-gap "
+                            "hold(s) into the durable store.", len(records))
+                stop_points = self._stop_history_from_events(session)
             self._hold_evidence_gap(records)
             held = self._held_map()
             for entry, pts in stop_history_from_evidence(data).items():
@@ -803,18 +825,94 @@ class AlertService:
                 for pt in pts or []:
                     try:
                         parsed.append((int(pt[0]), Decimal(str(pt[1]))))
-                    except Exception:
+                    except Exception as _exc:
+                        _log_swallowed(
+                            log, "alert_service:restore_stop_point", _exc,
+                            level=logging.WARNING)
                         continue
                 if parsed:
                     self.__dict__.setdefault("_stop_edits", {})[
                         (item_type, int(tid))] = parsed
+            # Durable SL_UPDATED events (actual edit times, same
+            # transaction as the edit) are the authority; snapshot
+            # points only supply the pre-first-edit stop.
+            edits = self.__dict__.setdefault("_stop_edits", {})
+            for identity, pts in stop_points.items():
+                existing = edits.get(identity) or []
+                initial = [pt for pt in existing if pt[0] == 0]
+                edits[identity] = initial + pts
             if held:
                 log.warning(
                     "AlertService: restored %d evidence-gap hold(s) after restart; held recommendations stay held.",
                     len(held))
+            self._holds_ready = True
+            return True
         except Exception as _exc:
-            _log_swallowed(log, "alert_service:restore_held", _exc,
-                           level=logging.WARNING)
+            self._holds_ready = False
+            log.error(
+                "AlertService: durable evidence-gap holds unreadable (%s); "
+                "live evaluation stays closed until they are read.",
+                type(_exc).__name__)
+            return False
+
+    @staticmethod
+    def _stop_history_from_events(session) -> dict:
+        """Stop-edit points from durable SL_UPDATED events.
+
+        Each event commits in the same transaction as its edit and
+        carries the actual edit time, so no separate history write is
+        needed on the trailing-move path (that write was the extra
+        telegram_persistence DML/commits in CI). Only items that can
+        still be evaluated are read."""
+        from capitalguard.infrastructure.db.models import (
+            Recommendation, RecommendationEvent, UserTrade,
+            UserTradeEvent)
+        out: dict = {}
+        active_rec = [r[0] for r in session.query(Recommendation.id).filter(
+            Recommendation.status.in_(
+                (RecommendationStatusEnum.PENDING,
+                 RecommendationStatusEnum.ACTIVE))).all()]
+        if active_rec:
+            rows = (session.query(RecommendationEvent)
+                    .filter(RecommendationEvent.recommendation_id.in_(active_rec),
+                            RecommendationEvent.event_type == "SL_UPDATED")
+                    .order_by(RecommendationEvent.id).all())
+            for row in rows:
+                data = row.event_data if isinstance(row.event_data, dict) else {}
+                stamp = row.event_timestamp
+                if stamp is None or data.get("new") is None:
+                    continue
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                try:
+                    stop = Decimal(str(data["new"]))
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                out.setdefault(("recommendation", row.recommendation_id),
+                               []).append((int(stamp.timestamp() * 1000), stop))
+        active_ut = [r[0] for r in session.query(UserTrade.id).filter(
+            UserTrade.status.in_((UserTradeStatusEnum.WATCHLIST,
+                                  UserTradeStatusEnum.PENDING_ACTIVATION,
+                                  UserTradeStatusEnum.ACTIVATED))).all()]
+        if active_ut:
+            rows = (session.query(UserTradeEvent)
+                    .filter(UserTradeEvent.user_trade_id.in_(active_ut),
+                            UserTradeEvent.event_type == "SOURCE_SL_UPDATED")
+                    .order_by(UserTradeEvent.id).all())
+            for row in rows:
+                data = row.event_data if isinstance(row.event_data, dict) else {}
+                stamp = row.event_timestamp
+                if stamp is None or data.get("stop_loss") is None:
+                    continue
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                try:
+                    stop = Decimal(str(data["stop_loss"]))
+                except (InvalidOperation, ValueError, TypeError):
+                    continue
+                out.setdefault(("user_trade", row.user_trade_id),
+                               []).append((int(stamp.timestamp() * 1000), stop))
+        return out
 
     def unverified_windows(self) -> int:
         """Count of collapsed replay windows whose stop judgment was skipped."""
@@ -3459,14 +3557,13 @@ class AlertService:
                                 # the window it happens inside.
                                 patched = True
                                 continue
-                            # Stamp the edit at the symbol's last observed venue
-                            # trade time (feed watermark) so replay judges each gap
-                            # tick against the stop in force at its venue_ts; the
-                            # wall clock is used only when no tick was ever observed
-                            # for the symbol (host clock skew must not move the boundary).
-                            stamp = self._symbol_last_venue_ts.get(self._scope_of_key(k))
-                            if stamp is None:
-                                stamp = int(time.time() * 1000)
+                            # Stamp the ACTUAL edit time (reviewer HOLD
+                            # 2026-12-30, blocker 2): stamping the last
+                            # pre-gap venue tick hid edits made during
+                            # an outage from the window check. Durable
+                            # history comes from the SL_UPDATED event
+                            # committed with the edit itself.
+                            stamp = int(time.time() * 1000)
                             pts = self._stop_edits.setdefault((item_type, item_id), [])
                             if not pts:
                                 pts.append((0, t["stop_loss"]))  # stop in force before the first edit
@@ -3475,8 +3572,6 @@ class AlertService:
                             # _trigger_loaded keeps its ORIGINAL stamp: an edit must
                             # not empty replay horizons computed for an open gap.
                             patched = True
-            if patched:
-                self._persist_stop_history()
             return patched
         except Exception as _e:
             log.error("apply_committed_stop failed (%s)", type(_e).__name__)
