@@ -234,7 +234,7 @@ def _events_update_ctx(events=None, exc=None):
     from capitalguard.interfaces.telegram import commands as c
 
     class _Audit:
-        def get_recommendation_events_for_user(self, rid, uid, session=None):
+        def get_recommendation_events_for_user(self, rid, uid, session=None, *, is_admin=False):
             if exc:
                 raise exc
             return events
