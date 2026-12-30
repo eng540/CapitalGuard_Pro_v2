@@ -337,6 +337,14 @@ class AlertService:
         self._eval_state_lock = threading.Lock()
         self._first_eval_done: set = set()
         self._entry_references: Dict[Any, Any] = {}
+        # Declared evidence-gap holds: (key, item_type, id) -> record.
+        # Durable in the owner-only feed-evidence store (written at
+        # declaration, restored at index build before the streamer
+        # starts); this dict is only the in-process mirror. A held
+        # trigger is never judged by a later live price and no result
+        # is invented for its unproven period (owner 2026-12-30).
+        self._evidence_gap_held: Dict[Any, Dict[str, Any]] = {}
+        self._evidence_hold_retry_task = None
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:

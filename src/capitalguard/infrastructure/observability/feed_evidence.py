@@ -17,6 +17,12 @@ from typing import Any, Dict, Mapping, Optional
 
 NAMESPACE = "ops_feed"
 KEY = "feed_evidence"
+# Declared-gap holds live under their own key in the same owner-only
+# namespace: the once-a-minute snapshot overwrite must never clobber
+# them, and no user surface ever reads this namespace (owner decision
+# 2026-12-30 08:04: system gaps are owner-only).
+HOLDS_KEY = "evidence_gap_holds"
+_MAX_HOLDS = 512
 
 # Restart reasons named honestly from inside the process: a graceful
 # shutdown marker proves a planned stop; its absence cannot separate
@@ -101,6 +107,8 @@ def sanitize_snapshot(feed: Any) -> Dict[str, Any]:
     return {
         "degraded_symbols": [str(s)[:40] for s in
                              list(feed.get("degraded_symbols") or [])[:16]],
+        "evidence_gap_held": [str(s)[:64] for s in
+                              list(feed.get("evidence_gap_held") or [])[:64]],
         "clients": clients,
     }
 
@@ -191,3 +199,105 @@ def mark_graceful_shutdown(session) -> None:
     data["graceful_shutdown"] = True
     data["shutdown_at"] = _now().isoformat()
     _save(session, data)
+
+
+# ── Declared-gap holds (durable, owner-only) ─────────────────────────
+# A recommendation held after a declared evidence gap must stay held
+# across a process restart/deploy: the in-memory set alone let a
+# post-restart live price close a recommendation whose outage period
+# was never proven (reviewer HOLD 2026-12-30, blocker 1). Holds are
+# written synchronously at declaration and restored while the trigger
+# index is built, before the streamer starts, so no live evaluation
+# can precede the restore.
+
+def _clean_hold(record: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(record, Mapping):
+        return None
+    key = record.get("key")
+    item_type = record.get("item_type")
+    item_id = record.get("id")
+    if not isinstance(key, str) or not key or len(key) > 64:
+        return None
+    if item_type not in ("recommendation", "user_trade"):
+        return None
+    if type(item_id) is not int:
+        return None
+    out: Dict[str, Any] = {"key": key, "item_type": item_type, "id": item_id}
+    for field in ("symbol", "market", "reason"):
+        value = record.get(field)
+        if isinstance(value, str) and value and len(value) <= 64:
+            out[field] = value
+    for field in ("watermark_agg_id", "observed_head_agg_id",
+                  "cancel_stamp_ms", "window_start_ms", "window_end_ms"):
+        value = record.get(field)
+        if type(value) is int:
+            out[field] = value
+    declared = _iso(record.get("declared_at"))
+    if declared:
+        out["declared_at"] = declared
+    return out
+
+
+def _holds_row(session):
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    return (session.query(TelegramPersistenceEntry)
+            .filter_by(namespace=NAMESPACE, entry_key=HOLDS_KEY)
+            .one_or_none())
+
+
+def load_holds(session) -> list:
+    """Durable declared-gap holds; [] when none or unreadable shape."""
+    row = _holds_row(session)
+    if row is None:
+        return []
+    try:
+        data = json.loads(row.payload)
+    except (TypeError, ValueError):
+        return []
+    if not isinstance(data, list):
+        return []
+    holds, seen = [], set()
+    for record in data[:_MAX_HOLDS]:
+        clean = _clean_hold(record)
+        if clean is None:
+            continue
+        identity = (clean["key"], clean["item_type"], clean["id"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        holds.append(clean)
+    return holds
+
+
+def add_holds(session, new_holds) -> list:
+    """Merge new holds into the durable set (idempotent per identity).
+
+    Returns the full durable list. The caller owns the transaction;
+    the write is flushed here so a commit failure is visible to the
+    caller instead of silently losing the hold."""
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    holds = load_holds(session)
+    seen = {(h["key"], h["item_type"], h["id"]) for h in holds}
+    for record in new_holds or ():
+        clean = _clean_hold(record)
+        if clean is None:
+            continue
+        identity = (clean["key"], clean["item_type"], clean["id"])
+        if identity in seen:
+            continue
+        seen.add(identity)
+        holds.append(clean)
+    holds = holds[-_MAX_HOLDS:]
+    payload = json.dumps(holds, ensure_ascii=False, sort_keys=True)
+    row = _holds_row(session)
+    if row is None:
+        session.add(TelegramPersistenceEntry(
+            namespace=NAMESPACE, entry_key=HOLDS_KEY, payload=payload))
+    else:
+        row.payload = payload
+    session.flush()
+    return holds

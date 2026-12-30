@@ -1183,22 +1183,22 @@ async def test_bad_price_is_logged_between_ordered_recovery_points(client_class,
         await client._route_tick(_tick(agg_id=10))
         await client._route_tick(_tick(price=104, agg_id=14))
         await _drain(client)
-        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
+        # Reviewer HOLD 2026-12-30: the invalid print may be the one
+        # that crossed the stop, so the watermark never advances past
+        # it, later points are not emitted, and no resync_done is
+        # claimed; the period stays unresolved (degraded) until valid
+        # evidence from the same source arrives or repeated venue
+        # proof declares the gap and holds the recommendations.
+        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11]
         replayed = [p for p in seen.payloads if p.get("replay")]
-        assert [p["price"] for p in replayed] == [101, 103, 104]
+        assert [p["price"] for p in replayed] == [101]
         if collapsed:
-            assert [(p["low"], p["high"], p["window"]) for p in replayed if "window" in p] == [(101, 101, 1), (103, 103, 1)]
-        assert client._last_agg_id["BTCUSDT"] == 14
+            assert [(p["low"], p["high"], p["window"]) for p in replayed if "window" in p] == [(101, 101, 1)]
+        assert client._last_agg_id["BTCUSDT"] == 11
         assert client._recovery_price_rejects["BTCUSDT"] == 1
         assert f"market={client.MARKET} symbol=BTCUSDT agg_id=12 venue_ts=1002 total=1" in caplog.text
-        assert "BTCUSDT" not in client._degraded
-        assert seen.payloads[-1].get("control") == "resync_done"
-
-        # Even an overlapping provider response on re-recovery cannot repeat a print or rejection.
-        await client._backfill_symbol("BTCUSDT")
-        assert [call.args[1] for call in rest.call_args_list] == [11, 15]
-        assert [p["agg_id"] for p in seen.payloads if "agg_id" in p] == [10, 11, 13, 14]
-        assert client._recovery_price_rejects["BTCUSDT"] == 1
+        assert "BTCUSDT" in client._degraded
+        assert not any(p.get("control") == "resync_done" for p in seen.payloads)
     finally:
         await client.stop()
 

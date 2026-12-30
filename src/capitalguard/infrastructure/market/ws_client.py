@@ -544,6 +544,10 @@ class BinanceWSClient:
         if exc is not None:
             record.update(self._error_facts(exc))
             reason = self._BACKFILL_REASON_CODES.get(str(exc))
+            if isinstance(exc, _EvidenceMissing):
+                # A single discontinuity is a continuity break; only the
+                # repeated-proof declaration is EVIDENCE_MISSING.
+                reason = "CONTINUITY"
             if reason is not None:
                 record["reason_code"] = reason
         self._diag_last_backfill = record
@@ -1782,8 +1786,14 @@ class BinanceWSClient:
                             "BinanceWSClient: rejected recovery price market=%s symbol=%s agg_id=%d venue_ts=%d total=%d",
                             self.MARKET, symbol, agg_id, ts, count,
                         )
-                        self._last_agg_id[symbol] = agg_id
-                        continue
+                        # Reviewer HOLD 2026-12-30: that print may be the
+                        # one that crossed the stop. Never advance the
+                        # watermark past it or claim resync_done; the
+                        # period stays unresolved until valid evidence
+                        # from the same source arrives, and repeated
+                        # venue proof declares the gap and holds the
+                        # affected recommendations instead.
+                        raise _EvidenceMissing("evidence missing at venue")
                     if collapse:
                         window = self._window_add(window, price, ts, agg_id)
                         continue
