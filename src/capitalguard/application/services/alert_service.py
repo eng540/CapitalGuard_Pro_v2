@@ -2696,8 +2696,16 @@ class AlertService:
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
-                f"{k}:{start}-{end}" for k, (start, end) in
+                f"{k}:{start}-{end}"
+                + ("+unsequenced" if k in self.__dict__.get(
+                    "_eval_failure_unsequenced", ()) else "")
+                for k, (start, end) in
                 self.__dict__.get("_eval_failure_pending", {}).items()),
+            # Owner-only: resync requests refused by the stream
+            # and still owed a retry (HOLD 19089).
+            "resync_request_debt": sorted(
+                sym for sym, p in self._saturation_pending().items()
+                if not (len(p) > 3 and p[3])),
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -3356,7 +3364,48 @@ class AlertService:
                     _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
                     logged = True
         pending[symbol] = (key, earliest, logged, False)
+        # Refusal is a recorded debt, not a one-shot ask (HOLD
+        # 19089): re-ask on a timer until explicit acceptance, so
+        # recovery does not wait for a later tick that may never
+        # dispatch (quiet symbol, no triggers) while gated live
+        # ticks are consumed. The eventual replay from the
+        # earliest pending id covers those gated ticks in order.
+        self._ensure_resync_retry(key, symbol)
         return False
+
+    def _ensure_resync_retry(self, key: str, symbol: str) -> None:
+        tasks = self.__dict__.setdefault("_resync_retry_tasks", {})
+        task = tasks.get(symbol)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks[symbol] = loop.create_task(
+            self._resync_retry_loop(key, symbol),
+            name=f"alert-resync-retry:{symbol}")
+
+    async def _resync_retry_loop(self, key: str, symbol: str) -> None:
+        try:
+            while True:
+                delay = self.__dict__.get(
+                    "_resync_retry_seconds", 5.0)
+                await asyncio.sleep(max(0.01, float(delay)))
+                pending = self._saturation_pending().get(symbol)
+                if pending is None or (len(pending) > 3
+                                        and pending[3]):
+                    return  # accepted or cleared: debt settled
+                if pending[1] is None:
+                    continue  # no id yet; dispatch fills it
+                if self._request_saturation_resync(
+                        pending[0], symbol, pending[1]):
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:resync_retry", _exc,
+                           level=logging.WARNING)
 
     # ── Evaluation-failure recovery (HOLD 19080) ───────────────────
     # A swallowed core_evaluate failure used to be safe for the
@@ -3378,6 +3427,14 @@ class AlertService:
         interval = self._payload_agg_interval(payload)
         start, end = interval if interval is not None else (None, None)
         pending = self.__dict__.setdefault("_eval_failure_pending", {})
+        if interval is None:
+            # Unsequenced failure: no agg id, so no frontier can
+            # ever prove it covered. It is recorded apart from the
+            # sequenced interval and never cleared by that range
+            # reaching its end (HOLD 19089); only unsubscribe,
+            # which ends the sequence, clears it.
+            self.__dict__.setdefault(
+                "_eval_failure_unsequenced", set()).add(key)
         prior = pending.get(key)
         request_from = None
         if prior is None:
@@ -3409,6 +3466,9 @@ class AlertService:
         covered by the evaluated frontier. Coverage prunes the
         record; an unsequenced failure has no frontier proof and
         stays outstanding until unsubscribe ends the sequence."""
+        if key in self.__dict__.get(
+                "_eval_failure_unsequenced", ()):
+            return True
         pending = self.__dict__.get("_eval_failure_pending") or {}
         entry = pending.get(key)
         if entry is None:
@@ -3422,11 +3482,12 @@ class AlertService:
         return True
 
     def _eval_failure_outstanding_scope(self, scope) -> bool:
+        keys = set(self.__dict__.get("_eval_failure_pending") or {})
+        keys |= set(self.__dict__.get(
+            "_eval_failure_unsequenced", ()))
         return any(self._scope_of_key(k) == scope
                    and self._eval_failure_outstanding(k)
-                   for k in list(
-                       self.__dict__.get(
-                           "_eval_failure_pending") or {}))
+                   for k in keys)
 
     def _maybe_clear_eval_failure_gate(self, key: str, scope,
                                        had_record: bool) -> None:
@@ -3585,6 +3646,8 @@ class AlertService:
         with self._evaluated_lock_get():
             self.__dict__.get("_evaluated_state", {}).pop(key, None)
         self.__dict__.get("_eval_failure_pending", {}).pop(key, None)
+        self.__dict__.get(
+            "_eval_failure_unsequenced", set()).discard(key)
 
     def _evaluated_frontier(self, key: str):
         with self._evaluated_lock_get():
