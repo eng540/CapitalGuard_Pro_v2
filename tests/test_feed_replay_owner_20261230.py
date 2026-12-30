@@ -850,6 +850,130 @@ async def test_hold_persist_pending_one_entry_per_identity():
             replay.cancel()
 
 
+async def test_hold_persist_success_keeps_uncovered_extension_queued():
+    """Reviewer HOLD 19022: write A for (10,12] is gated in the
+    store while the hold extends to (10,20] and that write fails
+    into the retry queue. A's later success must not delete the
+    wider queued extension: it stays queued (and the symbol stays
+    blocked) until the retry durably saves (10,20]."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._hold_persist_retry_seconds = 0.05
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 7,
+              "reason": "EVIDENCE_MISSING",
+              "watermark_agg_id": 10, "observed_head_agg_id": 12}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+    state = {"calls": 0, "allow_success": False, "saved": []}
+
+    async def gated_store(records):
+        state["calls"] += 1
+        if state["calls"] == 1:
+            entered.set()
+            await release.wait()
+            state["saved"].append([dict(r) for r in records])
+            return True
+        if not state["allow_success"]:
+            raise RuntimeError("db down")
+        state["saved"].append([dict(r) for r in records])
+        return True
+    svc._evidence_hold_store = gated_store
+    try:
+        svc._hold_evidence_gap([record])
+        write_a = asyncio.ensure_future(
+            svc._persist_evidence_holds([record]))
+        await asyncio.wait_for(entered.wait(), 5)
+        extended = svc._hold_evidence_gap([{
+            **record, "observed_head_agg_id": 20}])
+        assert extended
+        assert await svc._persist_evidence_holds(extended) is False
+        pending = svc.__dict__.get("_hold_persist_pending") or []
+        assert len(pending) == 1, pending
+        assert pending[0]["observed_head_agg_id"] == 20
+        release.set()
+        assert await asyncio.wait_for(write_a, 5) is True
+        # A covered only (10,12]: the (10,20] extension is still
+        # queued debt and the symbol gate has not opened early.
+        pending = svc.__dict__.get("_hold_persist_pending") or []
+        assert len(pending) == 1, pending
+        assert pending[0]["watermark_agg_id"] == 10
+        assert pending[0]["observed_head_agg_id"] == 20
+        assert "BTCUSDT" in svc._hold_persist_blocked_symbols
+        # The retry then durably saves the extension itself.
+        state["allow_success"] = True
+        assert await _wait_until(
+            lambda: not svc.__dict__.get("_hold_persist_pending")
+            and "BTCUSDT" not in svc._hold_persist_blocked_symbols)
+        assert state["saved"][-1][0]["observed_head_agg_id"] == 20
+    finally:
+        release.set()
+        task = svc.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+        for replay in list(
+                svc.__dict__.get("_held_replay_tasks", {}).values()):
+            replay.cancel()
+
+
+async def test_clear_holds_lifts_gate_and_stale_failure_cannot_reblock(
+        registry):
+    """CI 19023 shape: the retry queue is empty and the hold is
+    cleared, yet the worker stayed degraded. Clearing must lift
+    the gate atomically (an orphaned blocked scope with no queued
+    debt must not refuse the lift forever), and a persist failure
+    that started before the clear and lands after it is stale: it
+    must not re-block the symbol or re-queue a retry."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 7,
+              "reason": "EVIDENCE_MISSING",
+              "watermark_agg_id": 10, "observed_head_agg_id": 12}
+    entered = asyncio.Event()
+    release = asyncio.Event()
+
+    async def gated_failing_store(records):
+        entered.set()
+        await release.wait()
+        raise RuntimeError("db down")
+    svc._evidence_hold_store = gated_failing_store
+    try:
+        svc._hold_evidence_gap([record])
+        write = asyncio.ensure_future(
+            svc._persist_evidence_holds([record]))
+        await asyncio.wait_for(entered.wait(), 5)
+        # Gate state as the worker holds it while the write pends,
+        # including a blocked scope whose queue entry is gone.
+        svc._degraded_symbols.add("BTCUSDT")
+        svc._worker_degraded.add("BTCUSDT:Futures")
+        svc._hold_persist_blocked_symbols.add("BTCUSDT")
+        assert not svc.__dict__.get("_hold_persist_pending")
+        assert await svc._clear_holds([record]) == 1
+        assert not svc.evidence_gap_held()
+        assert "BTCUSDT:Futures" not in svc._worker_degraded
+        assert "BTCUSDT" not in svc._degraded_symbols
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+        # The pre-clear write now fails: stale, no resurrection.
+        release.set()
+        assert await asyncio.wait_for(write, 5) is True
+        assert not svc.__dict__.get("_hold_persist_pending")
+        assert "BTCUSDT" not in svc._hold_persist_blocked_symbols
+        assert "BTCUSDT:Futures" not in svc._worker_degraded
+    finally:
+        release.set()
+        task = svc.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+        for replay in list(
+                svc.__dict__.get("_held_replay_tasks", {}).values()):
+            replay.cancel()
+
+
 async def test_stop_origin_from_first_edit_old_crossing(registry):
     """Blocker 4 (10:44): after restart with no snapshot, the first
     edit's replaced stop is the origin; a pre-edit crossing of the

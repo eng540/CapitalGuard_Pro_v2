@@ -726,9 +726,13 @@ class AlertService:
             if existing is None:
                 # A new hold episode for this identity: cover from a
                 # previous episode's durable write no longer applies
-                # (that hold was cleared and removed durably).
+                # (that hold was cleared and removed durably), and a
+                # write still in flight from that episode is stale.
                 self.__dict__.get(
                     "_hold_persist_saved", {}).pop(identity, None)
+                generations = self.__dict__.setdefault(
+                    "_hold_episode_generation", {})
+                generations[identity] = generations.get(identity, 0) + 1
                 held[identity] = dict(record)
                 changed.append(dict(record))
             else:
@@ -750,6 +754,33 @@ class AlertService:
         return (record.get("key"), record.get("item_type"),
                 record.get("id"))
 
+    def _hold_generation(self, identity) -> int:
+        return self.__dict__.get(
+            "_hold_episode_generation", {}).get(identity, 0)
+
+    @classmethod
+    def _hold_record_covers(cls, cover, record) -> bool:
+        """True when ``cover`` covers every bound of ``record`` for
+        the same hold identity (earliest start, latest end)."""
+        if cover is None or cls._hold_identity(cover) != \
+                cls._hold_identity(record):
+            return False
+        for field in ("watermark_agg_id", "window_start_ms",
+                      "declared_at_ms", "replay_from_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(cover.get(field)) is not int
+                    or value < cover[field]):
+                return False
+        for field in ("observed_head_agg_id", "window_end_ms",
+                      "cancel_stamp_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(cover.get(field)) is not int
+                    or value > cover[field]):
+                return False
+        return True
+
     def _hold_covered_by_saved(self, record) -> bool:
         """True when a durable write already landed covering every
         bound of ``record`` for its identity. A persist that started
@@ -758,23 +789,53 @@ class AlertService:
         already durable (CI 2026-12-30 12:49 duplicates)."""
         saved = self.__dict__.get("_hold_persist_saved", {}).get(
             self._hold_identity(record))
-        if saved is None:
-            return False
-        for field in ("watermark_agg_id", "window_start_ms",
-                      "declared_at_ms", "replay_from_ms"):
-            value = record.get(field)
-            if type(value) is int and (
-                    type(saved.get(field)) is not int
-                    or value < saved[field]):
-                return False
-        for field in ("observed_head_agg_id", "window_end_ms",
-                      "cancel_stamp_ms"):
-            value = record.get(field)
-            if type(value) is int and (
-                    type(saved.get(field)) is not int
-                    or value > saved[field]):
-                return False
-        return True
+        return self._hold_record_covers(saved, record)
+
+    def _drop_covered_hold_pending(self, cover_records=()) -> list:
+        """Drop queued retries only where a landed write (or a
+        cleared hold snapshot) actually covers the queued bounds.
+
+        Reviewer HOLD 19022: identity alone is not coverage -- a
+        queued extension (10,20] must survive the success of an
+        earlier write for (10,12] and stay queued until it is
+        itself durably saved. Returns the remaining queue."""
+        pending = self.__dict__.get("_hold_persist_pending") or []
+        remaining = [
+            queued for queued in pending
+            if not self._hold_covered_by_saved(queued)
+            and not any(self._hold_record_covers(cover, queued)
+                        for cover in cover_records or ())]
+        self.__dict__["_hold_persist_pending"] = remaining
+        return remaining
+
+    def _hold_persist_debt(self, scope) -> list:
+        """Queued hold writes on ``scope`` not yet covered durably."""
+        return [queued for queued in
+                self.__dict__.get("_hold_persist_pending") or ()
+                if queued.get("key")
+                and self._scope_of_key(queued["key"]) == scope
+                and not self._hold_covered_by_saved(queued)]
+
+    def _reconcile_hold_persist_blocked(self, scope) -> bool:
+        """Make the blocked-scope set match queued write debt.
+
+        A scope with uncovered queued debt stays blocked (degraded
+        + worker gate); a blocked scope with no debt left is an
+        orphan of a queue entry already removed and must not
+        refuse the gate lift forever (CI 19023: queue empty, hold
+        cleared, worker still degraded). Returns True on debt."""
+        self._drop_covered_hold_pending()
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        if self._hold_persist_debt(scope):
+            blocked.add(scope)
+            self._degraded_symbols.add(scope)
+            for worker_key in list(self._symbol_queues):
+                if self._scope_of_key(worker_key) == scope:
+                    self._worker_degraded.add(worker_key)
+            return True
+        blocked.discard(scope)
+        return False
 
     def _note_holds_saved(self, records) -> None:
         from capitalguard.infrastructure.observability.feed_evidence import (
@@ -794,6 +855,19 @@ class AlertService:
         the retry never gives up. Never raises."""
         if not records:
             return True
+        # Episode generation per identity at write start: a write
+        # that lands after its hold was cleared (or a new episode
+        # began) is stale and must not move queue/gate state for
+        # the episode that replaced it.
+        generations = {self._hold_identity(r): self._hold_generation(
+            self._hold_identity(r)) for r in records or ()}
+
+        def _current(batch):
+            return [r for r in batch or ()
+                    if self._hold_generation(
+                        self._hold_identity(r))
+                    == generations.get(self._hold_identity(r))]
+
         store = self.__dict__.get("_evidence_hold_store")
         wrote = False
         try:
@@ -803,39 +877,42 @@ class AlertService:
                 await asyncio.wait_for(
                     asyncio.to_thread(self._persist_holds_sync, records),
                     timeout=10)
-            # The durable write landed: any queued retry for these
-            # identities is stale. Leaving it would let a later
-            # retry re-persist (resurrect) holds already cleared
-            # after replay, or re-block the symbol on a transient
-            # failure of a write that already succeeded.
+            # The durable write landed: drop queued retries only
+            # where this write (or the saved union) covers the
+            # queued bounds. A wider queued extension stays queued
+            # and the symbol stays blocked until it is saved
+            # (reviewer HOLD 19022); identity alone never clears
+            # the queue.
             wrote = True
-            self._note_holds_saved(records)
-            pending = self.__dict__.get("_hold_persist_pending")
-            if pending:
-                done = {(r.get("key"), r.get("item_type"), r.get("id"))
-                        for r in records or ()}
-                self.__dict__["_hold_persist_pending"] = [
-                    r for r in pending
-                    if (r.get("key"), r.get("item_type"),
-                        r.get("id")) not in done]
-            await self._unblock_hold_symbols(records)
-            self._schedule_held_replay(records)
+            current = _current(records)
+            if not current:
+                return True
+            self._note_holds_saved(current)
+            self._drop_covered_hold_pending(current)
+            for scope in {self._scope_of_key(r["key"])
+                          for r in current if r.get("key")}:
+                self._reconcile_hold_persist_blocked(scope)
+            await self._unblock_hold_symbols(current)
+            self._schedule_held_replay(current)
             return True
         except Exception as _exc:
             # A failure that lands after a concurrent durable write
-            # already covered these bounds is stale, not a new
-            # unpersisted hold: never resurrect its retry or gate.
+            # already covered these bounds -- or after the hold
+            # episode ended -- is stale, not a new unpersisted
+            # hold: never resurrect its retry or gate.
             if wrote:
                 # The write landed but unblock/scheduling failed:
                 # keep the old recovery (retry re-persists
                 # idempotently, then unblocks) instead of claiming
                 # success with the gate still shut.
+                uncovered = _current(records)
                 saved = self.__dict__.get("_hold_persist_saved", {})
-                for record in records or ():
+                for record in uncovered:
                     saved.pop(self._hold_identity(record), None)
-                uncovered = list(records or ())
+                if not uncovered:
+                    return True
             else:
-                uncovered = [r for r in records or ()
+                uncovered = [r for r in _current(records)
                              if not self._hold_covered_by_saved(r)]
                 if not uncovered:
                     return True
@@ -869,6 +946,12 @@ class AlertService:
             if not key:
                 continue
             scope = self._scope_of_key(key)
+            if self._reconcile_hold_persist_blocked(scope):
+                # Uncovered queued debt remains on this scope (a
+                # wider extension than the write that just landed):
+                # the gate stays shut and dropped-tick recovery
+                # waits for the write that covers the debt.
+                continue
             if scope not in blocked:
                 continue
             blocked.discard(scope)
@@ -908,8 +991,12 @@ class AlertService:
         """Lift a symbol's live gate once nothing holds it: no
         unpersisted hold write, no legacy migration pending, no
         saturation drop, and no held trigger left on the scope."""
-        if scope in self.__dict__.get(
-                "_hold_persist_blocked_symbols", ()):
+        if self._reconcile_hold_persist_blocked(scope):
+            # Uncovered queued hold-write debt: never open early,
+            # before the durable write lands. With no debt the
+            # reconcile above already dropped any orphaned blocked
+            # scope, so the lift cannot be refused forever by a
+            # queue entry that no longer exists (CI 19023).
             return
         if scope in self.__dict__.get("_legacy_gap_scopes", {}):
             return
@@ -941,35 +1028,50 @@ class AlertService:
                     break
             else:
                 pending.append(dict(record))
+        for scope in {self._scope_of_key(r["key"])
+                      for r in records or () if r.get("key")}:
+            self._reconcile_hold_persist_blocked(scope)
         task = self.__dict__.get("_evidence_hold_retry_task")
         if task is not None and not task.done():
             return
+        base_delay = self.__dict__.get(
+            "_hold_persist_retry_seconds", 5.0)
         async def _retry():
-            delay = 5.0
+            delay = base_delay
             while True:
                 await asyncio.sleep(delay)
                 batch = list(self.__dict__.get("_hold_persist_pending") or [])
                 if not batch:
                     return
+                generations = {
+                    self._hold_identity(r): self._hold_generation(
+                        self._hold_identity(r)) for r in batch}
                 # Only holds still standing may be (re-)persisted,
                 # in their current merged form: a stale batch must
                 # never resurrect a hold cleared after replay.
                 held = self._held_map()
-                current = [dict(held[(r.get("key"),
-                                       r.get("item_type"),
-                                       r.get("id"))])
+                current = [dict(held[self._hold_identity(r)])
                            for r in batch
-                           if (r.get("key"), r.get("item_type"),
-                               r.get("id")) in held]
+                           if self._hold_identity(r) in held]
                 if not current:
-                    self.__dict__["_hold_persist_pending"] = []
+                    # Every queued hold was cleared: drop only the
+                    # stale batch entries, reconcile the gate, and
+                    # keep owning any debt queued meanwhile.
+                    stale = {self._hold_identity(r) for r in batch}
+                    self.__dict__["_hold_persist_pending"] = [
+                        r for r in
+                        self.__dict__.get("_hold_persist_pending") or ()
+                        if self._hold_identity(r) not in stale]
                     saved = self.__dict__.get(
                         "_hold_persist_saved", {})
                     for queued in batch:
                         saved.pop(self._hold_identity(queued), None)
                     await self._unblock_hold_symbols(batch)
                     self._schedule_held_replay(batch)
-                    return
+                    if not self.__dict__.get("_hold_persist_pending"):
+                        return
+                    delay = base_delay
+                    continue
                 batch = current
                 try:
                     store = self.__dict__.get("_evidence_hold_store")
@@ -981,23 +1083,38 @@ class AlertService:
                 except Exception as _exc:
                     _log_swallowed(log, "alert_service:hold_persist_retry",
                                    _exc, level=logging.WARNING)
-                    delay = min(delay * 2, 300.0)
+                    if all(self._hold_generation(
+                            self._hold_identity(r))
+                            != generations.get(self._hold_identity(r))
+                           for r in batch):
+                        # The episode ended during the write; the
+                        # next pass re-reads whatever debt stands.
+                        delay = base_delay
+                    else:
+                        delay = min(delay * 2, 300.0)
                     continue
-                self._note_holds_saved(batch)
-                done = {(r.get("key"), r.get("item_type"), r.get("id"))
-                        for r in batch}
-                self.__dict__["_hold_persist_pending"] = [
-                    r for r in
-                    (self.__dict__.get("_hold_persist_pending") or [])
-                    if (r.get("key"), r.get("item_type"),
-                        r.get("id")) not in done]
-                log.warning(
-                    "AlertService: evidence-gap holds persisted on retry.")
-                await self._unblock_hold_symbols(batch)
-                self._schedule_held_replay(batch)
+                # Drop queued retries by coverage only: an
+                # extension queued while this write was in flight
+                # is wider than the batch and stays queued for
+                # the next pass (reviewer HOLD 19022).
+                current = [r for r in batch
+                           if self._hold_generation(
+                               self._hold_identity(r))
+                           == generations.get(self._hold_identity(r))]
+                if current:
+                    self._note_holds_saved(current)
+                    self._drop_covered_hold_pending(current)
+                    for scope in {self._scope_of_key(r["key"])
+                                  for r in current if r.get("key")}:
+                        self._reconcile_hold_persist_blocked(scope)
+                    log.warning(
+                        "AlertService: evidence-gap holds persisted "
+                        "on retry.")
+                    await self._unblock_hold_symbols(current)
+                    self._schedule_held_replay(current)
                 if not self.__dict__.get("_hold_persist_pending"):
                     return
-                delay = 5.0
+                delay = base_delay
         try:
             self.__dict__["_evidence_hold_retry_task"] = \
                 asyncio.ensure_future(_retry())
@@ -1688,29 +1805,56 @@ class AlertService:
                 remove_holds)
             with session_scope() as session:
                 remove_holds(session, clearable)
+        snapshots = [dict(held[identity]) for identity in clearable]
         await asyncio.to_thread(_remove)
         for identity in clearable:
             held.pop(identity, None)
+        # Drop queued retries by coverage only (reviewer HOLD
+        # 19022): a queued entry wider than the cleared snapshot
+        # is an unproven extension -- it stays queued, the hold
+        # stands again in its wider form, and the scope stays
+        # blocked until that write lands and replay proves it.
+        remaining = self._drop_covered_hold_pending(snapshots)
         cleared = set(clearable)
-        if self.__dict__.get("_hold_persist_pending"):
-            self.__dict__["_hold_persist_pending"] = [
-                r for r in self.__dict__["_hold_persist_pending"]
-                if self._hold_identity(r) not in cleared]
+        reheld = [queued for queued in remaining
+                  if self._hold_identity(queued) in cleared]
         saved = self.__dict__.get("_hold_persist_saved", {})
+        generations = self.__dict__.setdefault(
+            "_hold_episode_generation", {})
+        fully_cleared = 0
         for identity in clearable:
+            if any(self._hold_identity(r) == identity
+                   for r in reheld):
+                continue
+            fully_cleared += 1
             saved.pop(identity, None)
+            # End the episode: a write still in flight from it
+            # lands stale and cannot re-block/re-queue the gate.
+            generations[identity] = generations.get(identity, 0) + 1
+        if reheld:
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                merge_hold)
+            for queued in reheld:
+                identity = self._hold_identity(queued)
+                prior = held.get(identity)
+                held[identity] = merge_hold(prior, dict(queued)) \
+                    if prior is not None else dict(queued)
+            self._schedule_hold_persist_retry(reheld)
+            self._schedule_held_replay(reheld)
         # Lift each cleared scope's live gate in the same
         # synchronous step that empties its holds: gate state must
         # never depend on the replay task being rescheduled after
         # the clear (dirty-flag pass, task starvation under load)
         # while the hold is already gone. _maybe_lift_symbol_gate
-        # still refuses while a hold write is unpersisted, a legacy
-        # migration is pending, a saturation drop is uncovered, or
-        # another hold stands on the scope -- no early opening.
+        # reconciles blocked scope against queued debt first, so
+        # an orphaned blocked scope cannot refuse the lift, and
+        # still refuses while uncovered debt, a legacy migration,
+        # a saturation drop, or another hold stands -- no early
+        # opening before the durable write.
         for scope in {self._scope_of_key(identity[0])
                       for identity in clearable}:
             self._maybe_lift_symbol_gate(scope)
-        return len(clearable)
+        return fully_cleared
 
     def _note_held_replay_complete(self, payload) -> None:
         if isinstance(payload, dict):
