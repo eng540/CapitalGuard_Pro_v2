@@ -803,3 +803,40 @@ it("leaves an explicit stop and target price unchanged, and preserves a valid re
   expect(target.value).toBe("115");
   expect(stop.value).toBe("90");
 });
+
+function openZone(side: "LONG" | "SHORT") {
+  render(<AnalystWorkspace/>);
+  fireEvent.click(screen.getByRole("radio", {name:"LIMIT"}));
+  if (side === "SHORT") fireEvent.click(screen.getByRole("radio", {name:"SHORT"}));
+  fireEvent.click(screen.getByRole("radio", {name:"منطقة دخول"}));
+  fireEvent.change(screen.getByPlaceholderText("مثال 77K أو ٧٧٠٠٠"), {target:{value: side === "LONG" ? "48500" : "48000"}});
+  fireEvent.change(screen.getByRole("textbox", {name:"الحد الثاني لمنطقة الدخول"}), {target:{value: side === "LONG" ? "48000" : "48500"}});
+  fireEvent.change(screen.getByPlaceholderText("هدف 1"), {target:{value: side === "LONG" ? "49500" : "47000"}});
+}
+
+it("zone LONG stop percent is computed from the far (lower) edge and preview works", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("47520");
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("zone SHORT stop percent is computed from the far (upper) edge and preview works", () => {
+  openZone("SHORT");
+  fireEvent.change(screen.getByRole("textbox", {name:"نسبة الوقف (%)"}), {target:{value:"1"}});
+  expect(screen.getByRole<HTMLInputElement>("textbox", {name:"وقف الخسارة"}).value).toBe("48985");
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("zone preview works with the reported valid typed stop 47000", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"47000"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(false);
+});
+
+it("a typed stop inside the zone is refused with a named reason, never a silent disabled preview", () => {
+  openZone("LONG");
+  fireEvent.change(screen.getByRole("textbox", {name:"وقف الخسارة"}), {target:{value:"48200"}});
+  expect(screen.getByRole<HTMLButtonElement>("button", {name:"معاينة آمنة"}).disabled).toBe(true);
+  expect(document.body.textContent).toContain("داخل منطقة الدخول");
+});
