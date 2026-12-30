@@ -783,3 +783,111 @@ async def test_trailing_pause_lock_wait_keeps_symbol_degraded():
         if not task.done():
             task.cancel()
             await asyncio.gather(task, return_exceptions=True)
+
+
+async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
+    # HOLD 19196: the proven-tape branch cleared the resync
+    # degraded state when it RETURNED the tape, before the
+    # worker evaluated the interval -- /ready went green while
+    # the recovered interval was still unevaluated on the live
+    # path. The symbol must stay degraded between tape return
+    # and replay completion, and clear only after evaluation.
+    from decimal import Decimal
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.services.trailing_restart import (
+        TrailingRecoveryFence)
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    key = "BTCUSDT:Futures"
+    trigger = {
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+        "entry": Decimal("100"), "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("130"),
+                     "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "native_order_kind": None,
+        "profit_stop_mode": "TRAILING", "profit_stop_active": True}
+    svc.active_triggers = {key: [trigger]}
+
+    async def build_index():
+        return True
+
+    svc.build_triggers_index_preserving_state = build_index
+    fence = TrailingRecoveryFence(1, 7, 9)
+    tape = [{"symbol": "BTCUSDT", "market": "Futures",
+             "scalar_source_market": "Futures",
+             "low": "100", "high": "100", "close": "100",
+             "replay": True, "venue_ts": 1009, "agg_id": 9}]
+
+    async def prepare(key_, point, not_after=None):
+        return None, fence, list(tape)
+
+    svc._prepare_trailing_restart = prepare
+
+    evaluating = asyncio.Event()
+    release = asyncio.Event()
+    evaluated = []
+
+    async def evaluate_strategy(key_, triggers, tick):
+        evaluating.set()
+        await release.wait()
+        evaluated.append(tick["agg_id"])
+        return []
+
+    async def evaluate_core(trig, high, low, close=None, **kw):
+        return []
+
+    svc._evaluate_strategy_actions = evaluate_strategy
+    svc._evaluate_core_triggers = evaluate_core
+
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    svc._degraded_symbols.add("BTCUSDT")
+    svc._worker_degraded.add(key)
+    pause = svc._pause_trailing_db(key, queue)
+    pause.collect(key, {"symbol": "BTCUSDT", "market": "Futures",
+                        "scalar_source_market": "Futures",
+                        "low": "100", "high": "100", "close": "100",
+                        "agg_id": 10, "venue_ts": 1010})
+    pause.collect(key, {"control": "resync_done",
+                        "symbol": "BTCUSDT", "market": "Futures"})
+    assert pause.transport_started and not pause.market_busy
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    try:
+        # Tape returned and its first point is being evaluated:
+        # the interval is not settled yet, so the symbol must
+        # still read degraded (owner face and /ready alike).
+        await asyncio.wait_for(evaluating.wait(), timeout=5)
+        assert queue.trailing_db_pause is None
+        assert svc.degraded_symbols() == ["BTCUSDT"], (
+            svc.degraded_symbols())
+        assert "BTCUSDT" in svc._degraded_symbols
+        assert key in svc._worker_degraded
+        # Evaluation completes: only now the degraded state lifts.
+        release.set()
+        assert await _wait_for(
+            lambda: svc.degraded_symbols() == [], timeout=5), (
+            svc.degraded_symbols(), evaluated)
+        assert evaluated == [9, 10]
+        assert "BTCUSDT" not in svc._degraded_symbols
+        assert key not in svc._worker_degraded
+    finally:
+        release.set()
+        worker.cancel()
+        await asyncio.gather(worker, return_exceptions=True)
