@@ -4262,8 +4262,34 @@ class AlertService:
         # Live-only pause gaps keep their declared-gap disposition.
         if pause.replay_first is not None and first is not None \
                 and through is not None:
-            async with self._triggers_lock:
+            # Bounded lock wait (CI 52812102350 hang): a contended
+            # triggers lock must never park the symbol worker --
+            # and every router tick behind the same lock --
+            # forever. Stay paused (owner-visible degraded) and
+            # retry on the worker's next pass instead.
+            lock = self._triggers_lock
+            if lock is None:
                 triggers = list(self.active_triggers.get(key, ()))
+            else:
+                try:
+                    await asyncio.wait_for(
+                        lock.acquire(),
+                        timeout=self.__dict__.get(
+                            "_trailing_pause_lock_timeout_seconds",
+                            5.0))
+                except (asyncio.TimeoutError, TimeoutError):
+                    queue.trailing_db_pause = pause
+                    log.warning(
+                        "TRAILING_PAUSE_REPLAY_LOCK_TIMEOUT scope=%s "
+                        "first=%s through=%s: triggers lock "
+                        "contended, pause stands for retry",
+                        key, first, through)
+                    return False, None, [], False
+                try:
+                    triggers = list(
+                        self.active_triggers.get(key, ()))
+                finally:
+                    lock.release()
             records = [{
                 "key": key,
                 "item_type": t.get("item_type") or "recommendation",

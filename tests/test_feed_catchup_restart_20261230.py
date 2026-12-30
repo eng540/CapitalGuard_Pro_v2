@@ -663,3 +663,53 @@ async def test_trailing_pause_replay_with_live_tick_not_skipped():
     # the cursor forces the durable hold / re-simulation either
     # way, so the in-interval peak and stop crossing decide.
     await _run_trailing_pause_replay_interval(live_after_fetch=True)
+
+
+async def test_trailing_pause_resume_never_hangs_on_triggers_lock():
+    # CI 52812102350: Core hung with an idle asyncio loop. The
+    # only unbounded await added in ba6db74..00321fb is the
+    # triggers-lock acquisition in _check_paused_trailing_db:
+    # if that lock is contended by a task that never completes,
+    # the symbol worker (and every router tick behind the same
+    # lock) waits forever. Resume must stay paused and retry
+    # instead of hanging.
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._trailing_pause_lock_timeout_seconds = 0.2
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [{"id": 1,
+                                  "item_type": "recommendation"}]}
+
+    async def build_index():
+        return True
+
+    svc.build_triggers_index_preserving_state = build_index
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    pause = svc._pause_trailing_db(key, queue)
+    pause.collect(key, {"symbol": "BTCUSDT", "market": "Futures",
+                        "low": "114", "high": "114", "close": "114",
+                        "agg_id": 10, "venue_ts": 1010,
+                        "replay": True})
+    assert pause.replay_first == 10
+
+    await svc._triggers_lock.acquire()
+    try:
+        result = await asyncio.wait_for(
+            svc._check_paused_trailing_db(key, queue, pause),
+            timeout=2)
+    finally:
+        svc._triggers_lock.release()
+    # Not resumed, not settled: the pause stands for retry.
+    assert result == (False, None, [], False)
+    assert queue.trailing_db_pause is pause
