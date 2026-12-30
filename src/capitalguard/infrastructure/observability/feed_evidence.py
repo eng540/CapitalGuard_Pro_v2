@@ -13,6 +13,7 @@ from __future__ import annotations
 
 import json
 import threading
+import weakref
 from datetime import datetime, timezone
 from typing import Any, Dict, Mapping, Optional
 
@@ -89,11 +90,39 @@ def _clean_counts(value: Any) -> Dict[str, int]:
 # threading lock; a second process serializes on a PostgreSQL
 # advisory transaction lock plus SELECT ... FOR UPDATE on the row.
 # Re-entrant per session: one session may write both rows, or one
-# row repeatedly, before committing.
-_WRITE_LOCK = threading.Lock()
+# row repeatedly, before committing. The in-process lock is keyed
+# by engine: writers on one database serialize, while a session
+# abandoned without commit/rollback/close (its transaction never
+# ends) can only ever stall its own database, never every later
+# writer in the process.
+_WRITE_LOCKS: "weakref.WeakKeyDictionary" = weakref.WeakKeyDictionary()
+_WRITE_LOCKS_GUARD = threading.Lock()
+_WRITE_LOCK_FALLBACK = threading.Lock()
 _WRITE_LOCK_HELD = "capitalguard_feed_evidence_write_lock_held"
 _WRITE_LOCK_LISTENER = "capitalguard_feed_evidence_write_lock_listener"
 _WRITE_LOCK_ADVISORY_KEY = "capitalguard:ops_feed:feed_evidence_writes"
+
+
+def _release_abandoned_lock(lock, info) -> None:
+    if info.pop(_WRITE_LOCK_HELD, None) is lock:
+        lock.release()
+
+
+def _write_lock_for(session) -> threading.Lock:
+    bind = None
+    try:
+        bind = session.get_bind()
+    except Exception:
+        bind = None
+    engine = getattr(bind, "engine", bind)
+    if engine is None:
+        return _WRITE_LOCK_FALLBACK
+    with _WRITE_LOCKS_GUARD:
+        lock = _WRITE_LOCKS.get(engine)
+        if lock is None:
+            lock = threading.Lock()
+            _WRITE_LOCKS[engine] = lock
+        return lock
 
 
 def _release_write_lock(session, transaction) -> None:
@@ -102,15 +131,22 @@ def _release_write_lock(session, transaction) -> None:
     # transaction still carries the write.
     if transaction.parent is not None:
         return
-    if session.info.pop(_WRITE_LOCK_HELD, False):
-        _WRITE_LOCK.release()
+    lock = session.info.pop(_WRITE_LOCK_HELD, None)
+    if lock is not None:
+        lock.release()
 
 
 def _acquire_write_lock(session) -> None:
-    if session.info.get(_WRITE_LOCK_HELD):
+    if session.info.get(_WRITE_LOCK_HELD) is not None:
         return
-    _WRITE_LOCK.acquire()
-    session.info[_WRITE_LOCK_HELD] = True
+    lock = _write_lock_for(session)
+    lock.acquire()
+    session.info[_WRITE_LOCK_HELD] = lock
+    # Backstop for a session abandoned and later collected without
+    # its transaction ever ending: releasing then cannot reopen a
+    # live interleaving, the writer itself is gone.
+    weakref.finalize(session, _release_abandoned_lock, lock,
+                     session.info)
     if not session.info.get(_WRITE_LOCK_LISTENER):
         from sqlalchemy import event
         event.listen(session, "after_transaction_end",
