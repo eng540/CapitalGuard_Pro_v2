@@ -15,7 +15,8 @@ from decimal import Decimal, InvalidOperation
 from sqlalchemy import select
 
 from capitalguard.application.display_presentation import (
-    arabic_event_label, face_status_label, is_plan_event, plan_event_clock,
+    OWNER_ONLY_EVENT_TYPES, arabic_event_label, face_status_label,
+    is_plan_event, plan_event_clock,
 )
 from capitalguard.application.services.recommendation_record import _share, _targets, _utc
 from capitalguard.application.services.tradingview_intake import list_pending_drafts
@@ -72,7 +73,12 @@ def read_analyst_workspace(session, analyst):
     for rec in recs:
         events = session.execute(
             select(RecommendationEvent)
-            .where(RecommendationEvent.recommendation_id == rec.id)
+            .where(RecommendationEvent.recommendation_id == rec.id,
+                   # Owner-only system events never reach the analyst
+                   # (2026-12-30 08:04); excluded in the query so the
+                   # latest five are the latest visible events.
+                   RecommendationEvent.event_type.notin_(
+                       sorted(OWNER_ONLY_EVENT_TYPES)))
             .order_by(RecommendationEvent.event_timestamp.desc(), RecommendationEvent.id.desc())
             .limit(5)
         ).scalars().all()

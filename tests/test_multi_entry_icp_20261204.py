@@ -24,8 +24,6 @@ def _rec(text=TEXT, reply=REPLY):
     rec = live_record(d, text, r.NO_LOCAL, None, c)
     rec["unread_numbers"] = unread
     rec["needs_review"] = bool(unread)
-    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
-    rec["entry_legs"] = sorted(entry_leg_numbers(rec, text))
     return d, unread, rec
 
 

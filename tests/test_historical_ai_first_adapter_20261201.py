@@ -26,9 +26,12 @@ def _rec(text, reply):
     return live_record(d, text, local, None)
 
 
-def _reply(asset, side, entry, sl, tps, pcts):
-    return {"status": "success", "data": {"asset": asset, "side": side, "entry": entry, "stop_loss": sl,
-            "targets": [{"price": p, "close_percent": c} for p, c in zip(tps, pcts)]}}
+def _reply(asset, side, entry, sl, tps, pcts, market=None):
+    data = {"asset": asset, "side": side, "entry": entry, "stop_loss": sl,
+            "targets": [{"price": p, "close_percent": c} for p, c in zip(tps, pcts)]}
+    if market:
+        data["market"] = market
+    return {"status": "success", "data": data}
 
 
 def test_btc_k_suffix_text_is_consumed_without_blockers():
@@ -48,7 +51,8 @@ def test_changed_text_is_not_consumed():
 
 
 def test_fet_spot_is_consumed_and_market_is_spot():
-    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50]))
+    # Spot is consumed from the AI reading itself, never from a word template.
+    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50], market="SPOT"))
     out = adapt(rec, FET)
     assert out is not None and out["reading"]["market"] == "SPOT"
     assert stated_market("BTC long entry 1") is None
@@ -63,7 +67,9 @@ def test_incomplete_reading_is_not_consumed_and_names_the_fields():
 def test_price_not_in_text_is_provisional_and_labelled():
     # Gate flag-only regime (owner 50542858/59996907): a complete reading with a price the text does not carry is
     # consumed provisionally with the unverified field named, never silently clean and never dropped.
-    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50]))
+    # The reading carries SPOT as the text states it; a stated market absent
+    # from the reading is the MARKET_NOT_CARRIED hold, not provisional.
+    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50], market="SPOT"))
     out = adapt(rec, FET)
     assert out is not None and out["needs_review"] is True and out["provisional"] is True
     assert any("الأهداف" in line for line in out["reasons"])
@@ -103,12 +109,12 @@ def test_end_to_end_ai_first_reading_becomes_a_replayed_signal_without_rules_pro
 
 
 def test_shadow_record_is_consumed_under_the_same_strict_rules():
-    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50]))
+    rec = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50], market="SPOT"))
     rec = {k: v for k, v in rec.items() if k not in ("gate", "needs_review")}
     rec["mode"] = "SHADOW"
     assert adapt(rec, FET) is not None
     assert adapt(rec, FET + " edited") is None
-    bad = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50]))
+    bad = _rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.19], [50, 50], market="SPOT"))
     bad = {k: v for k, v in bad.items() if k not in ("gate", "needs_review")}
     bad["mode"] = "SHADOW"
     out = adapt(bad, FET)
@@ -205,7 +211,7 @@ def test_short_price_order_without_side_or_market_word_never_becomes_spot_and_ca
     assert out["reading"]["market"] is None  # the policy default (futures, labelled) applies; never SPOT
     assert out["side_source"] == "PRICE_ORDER" and out["needs_review"] is False and out["reasons"] == []
     assert out["entry_note"] is None and "assumptions" in out and "SIDE" not in "".join(map(str, out["assumptions"]))
-    stated = adapt(_rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50])), FET)
+    stated = adapt(_rec(FET, _reply("FETUSDT", "LONG", 0.151, 0.14, [0.16, 0.17], [50, 50], market="SPOT")), FET)
     assert stated["side_source"] == "STATED"
 
 

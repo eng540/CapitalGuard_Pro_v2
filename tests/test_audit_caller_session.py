@@ -86,12 +86,12 @@ async def test_events_cmd_passes_the_handlers_db_session_to_audit(monkeypatch, a
     seen = {}
 
     class _Audit:
-        def get_recommendation_events_for_user(self, rid, uid, session=None):
-            seen["m"], seen["session"] = "get_recommendation_events_for_user", session
+        def get_recommendation_events_for_user(self, rid, uid, session=None, *, is_admin=False):
+            seen["m"], seen["session"], seen["is_admin"] = "get_recommendation_events_for_user", session, is_admin
             return []
 
-        def get_user_trade_events_for_user(self, rid, uid, session=None):
-            seen["m"], seen["session"] = "get_user_trade_events_for_user", session
+        def get_user_trade_events_for_user(self, rid, uid, session=None, *, is_admin=False):
+            seen["m"], seen["session"], seen["is_admin"] = "get_user_trade_events_for_user", session, is_admin
             return []
 
     class _Msg:
@@ -103,7 +103,7 @@ async def test_events_cmd_passes_the_handlers_db_session_to_audit(monkeypatch, a
     monkeypatch.setattr(c, "_resolve_events_target", lambda session, user, raw: int(raw))   # resolution is covered by its own tests
     user = types.SimpleNamespace(user_type=c.UserType.ANALYST if analyst else c.UserType.TRADER, telegram_user_id=1, id=1)
     await __import__("inspect").unwrap(c.events_cmd)(types.SimpleNamespace(message=_Msg()), types.SimpleNamespace(args=["5"]), db_session=marker, db_user=user)
-    assert seen == {"m": method, "session": marker}
+    assert seen == {"m": method, "session": marker, "is_admin": False}
 
 
 # ---- ownership (negative) tests: the caller-session path must keep both owner checks ----

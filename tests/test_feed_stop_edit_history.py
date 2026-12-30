@@ -1,10 +1,11 @@
 """Stop edits inside a feed gap: replay judges each tick against the stop in
 force at the tick's venue trade time — never the newest committed stop, never
-the pre-edit stop for post-edit ticks. Edit stamps come from the symbol's feed
-watermark (last observed venue_ts), wall-clock only when no tick was observed.
+the pre-edit stop for post-edit ticks. Edit stamps are the ACTUAL edit time
+(reviewer HOLD 2026-12-30, blocker 2): stamping the last pre-gap venue tick
+hid edits made during an outage from the window check.
 
 Mutation targets: restamping _trigger_loaded on edit, recording no history,
-selecting the newest/oldest stop regardless of venue_ts, wall-clock stamps.
+selecting the newest/oldest stop regardless of venue_ts, watermark stamps.
 """
 import asyncio
 from decimal import Decimal
@@ -17,23 +18,28 @@ from tests.test_alert_diagnostics import KEY, _svc, _trig
 pytestmark = pytest.mark.asyncio
 
 
-def test_stop_edit_stamps_use_feed_watermark_and_keep_ordered_history():
+def test_stop_edit_stamps_actual_edit_time_and_keep_ordered_history(monkeypatch):
+    import capitalguard.application.services.alert_service as alerts
     svc = _svc()
     svc.active_triggers = {KEY: [_trig()]}
-    svc._symbol_last_venue_ts["ETHUSDT"] = 1_000_000
+    # Pre-gap venue watermark far behind the actual edit moment: the
+    # stamp must be the edit time, never the watermark.
+    svc._symbol_last_venue_ts["ETHUSDT"] = 500_000
+    clock = {"now": 1000.0}
+    monkeypatch.setattr(alerts.time, "time", lambda: clock["now"])
     assert svc.apply_committed_stop("recommendation", 1, "1700")
     assert svc._stop_edits[("recommendation", 1)] == [
         (0, Decimal("1650")), (1_000_000, Decimal("1700")),
     ]
-    svc._symbol_last_venue_ts["ETHUSDT"] = 2_000_000
+    clock["now"] = 2000.0
     assert svc.apply_committed_stop("recommendation", 1, "1660")
     assert svc._stop_edits[("recommendation", 1)] == [
         (0, Decimal("1650")), (1_000_000, Decimal("1700")), (2_000_000, Decimal("1660")),
     ]
     # The edit must NOT restamp the load record (would empty open replay horizons).
     assert ("recommendation", 1) not in svc._trigger_loaded
-    # Watermark goes backwards: the stamp stays non-decreasing.
-    svc._symbol_last_venue_ts["ETHUSDT"] = 1_500_000
+    # Clock goes backwards: the stamp stays non-decreasing.
+    clock["now"] = 1500.0
     assert svc.apply_committed_stop("recommendation", 1, "1655")
     assert svc._stop_edits[("recommendation", 1)][-1] == (2_000_000, Decimal("1655"))
 
@@ -73,16 +79,19 @@ async def _replay(svc, venue_ts, price):
         pass
 
 
-async def test_replay_judges_stop_in_force_at_tick_venue_ts():
-    """LONG entry 1668, stop 1650 edited to 1680 at feed watermark 1_000_000.
+async def test_replay_judges_stop_in_force_at_tick_venue_ts(monkeypatch):
+    """LONG entry 1668, stop 1650 edited to 1680 at actual time 1_000_000
+    (during the outage; pre-gap watermark was 500_000).
     A replay tick at 1675 BEFORE the edit must not fire (1650 in force);
     the same tick AFTER the edit must fire (1680 in force)."""
+    import capitalguard.application.services.alert_service as alerts
     svc = _svc()
     trig = _trig()
     trig["targets"] = [{"price": Decimal("2000"), "close_percent": 100.0}]  # keep TP out of the way
     svc.active_triggers = {KEY: [trig]}
     svc._replay_horizon_local = {KEY: {1}}
-    svc._symbol_last_venue_ts["ETHUSDT"] = 1_000_000
+    svc._symbol_last_venue_ts["ETHUSDT"] = 500_000
+    monkeypatch.setattr(alerts.time, "time", lambda: 1000.0)
     assert svc.apply_committed_stop("recommendation", 1, "1680")
     closes = []
 

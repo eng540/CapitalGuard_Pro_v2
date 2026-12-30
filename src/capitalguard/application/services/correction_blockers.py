@@ -69,8 +69,11 @@ def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Dec
             if not hit:
                 continue
             rest = line.replace(",", "")[hit.end():]
-            m = (re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]", rest)
-                 or re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])", rest))
+            # The @N form is this system's share syntax and wins over any
+            # other percent on the row (a gain percent beside it is not
+            # the share); a bare N% counts only when no @ share is written.
+            m = (re.search(r"@\s*([0-9]+(?:\.[0-9]+)?)(?![0-9.])", rest)
+                 or re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]", rest))
             if m:
                 share = Decimal(m.group(1))
                 break
@@ -213,6 +216,10 @@ def _correction_structure_blocker(preview: Dict[str, Any]):
     kind = str(preview.get("entry_kind") or "").upper()
     if preview.get("entry_unread") and entry_high is None and not terms:
         return "الدخول Entry غير مقروء بعد. حدّد سعر دخول أو منطقة Zone أو مستويات دخول ثم أكّد."
+    if preview.get("unread_numbers"):
+        return ("أرقام في النص لم تحملها القراءة: "
+                + "، ".join(str(n) for n in preview["unread_numbers"][:6])
+                + " — أكّد الخطة صراحة قبل الإنشاء.")
     weight_total = Decimal(0)
     for term in terms:
         if not isinstance(term, dict) or _positive_decimal(term.get("price")) is None:

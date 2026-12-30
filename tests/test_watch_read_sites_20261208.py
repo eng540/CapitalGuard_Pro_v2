@@ -97,7 +97,15 @@ def test_channel_summary_leaves_watch_out(db_session, world):
 def test_trader_list_read_model_leaves_watch_out(db_session, world, monkeypatch):
     monkeypatch.setattr(webapp, "require_core_service_key", lambda _h: None)
     monkeypatch.setattr(webapp, "session_scope", lambda: nullcontext(db_session))
-    monkeypatch.setattr(webapp, "_serialize_trade_read_model", lambda t: {"asset": t.asset})
+    admin_flags = []
+    def _fake_serialize(t, *, is_admin=False):
+        admin_flags.append(is_admin)
+        return {"asset": t.asset, "is_admin": is_admin}
+    monkeypatch.setattr(webapp, "_serialize_trade_read_model", _fake_serialize)
     req = SimpleNamespace(headers={"authorization": "x"})
     out = asyncio.run(webapp.get_trader_recommendation_read_model(96001, req))
     assert sorted(i["asset"] for i in out["items"]) == ["PERSCLUSDT", "PERSNLUSDT"]
+    # The list read passes is_admin explicitly per item; this actor
+    # (96001) is not the configured admin, so every call sees False.
+    assert [i["is_admin"] for i in out["items"]] == [False, False]
+    assert admin_flags == [False, False]

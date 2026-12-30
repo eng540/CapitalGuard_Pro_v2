@@ -1,7 +1,7 @@
 """Actor-owned Stage E export. Core supplies scope, counts and row values to every renderer."""
 from collections import Counter
 from datetime import datetime, timezone
-from decimal import Decimal
+from decimal import Decimal, ROUND_HALF_EVEN, localcontext
 from typing import Any
 
 from sqlalchemy import select
@@ -37,6 +37,69 @@ def _number(value: Any) -> str | None:
     return format(value, 'f') if isinstance(value, Decimal) and value.is_finite() else None
 
 
+# The one persisted result precision (UserTrade.pnl_percentage Numeric(10,4), the native
+# ledger quantum, follower close fields): a derived legacy/weighted value carries Decimal
+# context precision (28 significant digits) and must not leak that into the user's file.
+_RESULT_QUANTUM = Decimal('0.0001')
+
+
+def _result_number(value: Any) -> str | None:
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    with localcontext() as ctx:
+        ctx.prec = max(40, value.adjusted() + 10) if value else 40
+        quantized = value.quantize(_RESULT_QUANTUM, rounding=ROUND_HALF_EVEN)
+    # A sub-quantum result rounds to unsigned 0.0000; its counted sign is carried
+    # explicitly by result_outcome, never by a '-0.0000' artifact.
+    return format(abs(quantized) if quantized == 0 else quantized, 'f')
+
+
+def _result_outcome(value: Any) -> str | None:
+    """Win/loss/breakeven from the RAW value - the same sign the summary counts.
+
+    Counting (summary_contract.summarize_records, trader SQL aggregate) reads the
+    unrounded value, while the exported price_return_pct is quantized to 0.0001:
+    a one-cent move on BTC is a real win/loss that displays as 0.0000. This field
+    states that counted outcome per row so the file never contradicts its summary.
+    """
+    if not isinstance(value, Decimal) or not value.is_finite():
+        return None
+    return 'WIN' if value > 0 else 'LOSS' if value < 0 else 'BREAKEVEN'
+
+
+def _basis_denominators(rows: list) -> dict:
+    """Each measured basis as its own declared denominator beside the combined one.
+
+    The combined denominator is the A1/D2 contract (basis mix stated, never
+    hidden), but basis_mix alone only counts rows per basis: the one presented
+    win rate could mask opposite outcomes per basis (e.g. every legacy row a
+    win, every weighted row a loss). The trader performance view already
+    declares each basis with its own denominator; the export now does the same
+    for counts, from the same Core row outcomes it ships, so the per-basis
+    denominators reconcile exactly to the combined denominator and counts.
+    """
+    groups: dict[str, dict] = {}
+    for row in rows:
+        if row['price_return_pct'] is None:
+            continue
+        basis = str(row['result_basis'] or 'UNKNOWN')
+        group = groups.setdefault(
+            basis, {'denominator': 0, 'wins': 0, 'losses': 0, 'breakeven': 0})
+        group['denominator'] += 1
+        if row['result_outcome'] == 'WIN':
+            group['wins'] += 1
+        elif row['result_outcome'] == 'LOSS':
+            group['losses'] += 1
+        elif row['result_outcome'] == 'BREAKEVEN':
+            group['breakeven'] += 1
+    for group in groups.values():
+        # The rate never stands alone: its denominator and wins sit beside it.
+        group['win_rate_pct'] = format(
+            (Decimal(group['wins']) / Decimal(group['denominator']) * 100).quantize(
+                Decimal('0.01')), 'f')
+    return {basis: groups[basis] for basis in sorted(groups)}
+
+
 def _load_complete(session: Session, query) -> list:
     records = list(session.scalars(query.limit(MAX_EXPORT_ROWS + 1)))
     if len(records) > MAX_EXPORT_ROWS:
@@ -57,7 +120,8 @@ def _row(record, *, status_bucket, exit_price, value, basis, reason):
         'recorded_entry': _number(record.entry),
         'recorded_exit': _number(exit_price),
         'remaining_pct': _number(record.open_size_percent) if status in ('ACTIVE', 'ACTIVATED') else None,
-        'price_return_pct': _number(value),
+        'price_return_pct': _result_number(value),
+        'result_outcome': _result_outcome(value),
         'result_basis': basis,
         'result_reason': reason,
         'created_at': _timestamp(record.created_at),
@@ -139,8 +203,17 @@ def read_private_ledger(session: Session, actor_telegram_id: int) -> dict[str, A
         }
     else:
         raise ExportNotAvailable('ACTOR_NOT_ACTIVE')
+    outcome['basis_denominators'] = _basis_denominators(rows)
     if sum(r['price_return_pct'] is not None for r in rows) != outcome['denominator']:
         # No partial or internally inconsistent artifact, including if the source changed between reads.
+        raise ExportNotAvailable('INCONSISTENT_SNAPSHOT')
+    per_basis = outcome['basis_denominators'].values()
+    if (sum(g['denominator'] for g in per_basis) != outcome['denominator']
+            or sum(g['wins'] for g in per_basis) != outcome['wins']
+            or sum(g['losses'] for g in per_basis) != outcome['losses']
+            or sum(g['breakeven'] for g in per_basis) != outcome['breakeven']):
+        # The per-basis denominators must reconcile to the combined counts they
+        # sit beside; a mismatch means the snapshot changed between reads.
         raise ExportNotAvailable('INCONSISTENT_SNAPSHOT')
     return {'schema': 'capitalguard_private_ledger_v1', 'as_of_utc': as_of, 'scope': scope,
             'row_count': len(rows), 'outcome': outcome, 'rows': rows}

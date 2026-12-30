@@ -206,7 +206,7 @@ def new_preview_state(raw_text: str, data: Dict[str, Any], message_id: Optional[
         "entry": data.get("entry"),
         "stop_loss": data.get("stop_loss"),
         "stop_close": data.get("stop_close"),
-        **{k: data[k] for k in ("entry_terms", "entry_unread", "stop_condition_unread", "stop_direction") if data.get(k)},
+        **{k: data[k] for k in ("entry_terms", "entry_unread", "unread_numbers", "stop_condition_unread", "stop_direction") if data.get(k)},
         **({"entry_terms": level_terms} if level_terms else {}),
         **({"reading_source": data["reading_source"]} if data.get("reading_source") else {}),
         **({"reader_failure": data["reader_failure"]} if data.get("reader_failure") else {}),
@@ -375,6 +375,25 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("اختر السوق (Futures أو Spot)")
     if not preview.get("order_type") and not _is_forward(preview):
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
+    _terms = preview.get("entry_terms") or []
+    if len(_terms) > 1 and not _is_forward(preview):
+        # Explicit MARKET cannot carry multiple entry levels: a market
+        # order fills once at the current price. Name the incompatibility
+        # instead of silently showing the plan as LIMIT (HOLD 19168).
+        # No order type is inferred from the level count itself.
+        _explicit_order = None
+        try:
+            from capitalguard.application.services.signal_text_facts import (
+                explicit_market_and_order_type)
+            _explicit_order = explicit_market_and_order_type(
+                str(preview.get("raw_text") or ""))[1]
+        except Exception:
+            _explicit_order = None
+        if _explicit_order == "MARKET" or str(preview.get("order_type") or "").upper() == "MARKET":
+            blockers.append(
+                "نوع الطلب MARKET لا يتوافق مع أكثر من مستوى دخول: "
+                "التنفيذ السوقي يملأ مرة واحدة بالسعر الحالي، فإما مستوى "
+                "واحد مع MARKET أو نوع طلب محدد للمستويات الموزونة.")
     if _is_spot(preview) and str(preview.get("side") or "").upper() == "SHORT":
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):
@@ -385,10 +404,19 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("حصة دخول غير مذكورة: اذكر حصة كل مستوى من «تعديل القيم» "
                             "(مثل 100@40 95@35 90@25، والمجموع لا يتجاوز 100% والباقي معلن غير ممول). "
                             "غير المذكورة ليست صفراً ولن تُستبدل.")
-        else:
+        elif not (preview.get("entry_unread") or preview.get("unread_numbers")
+                  or preview.get("stop_condition_unread")):
+            # The evidence label names only a truly unavailable source.
+            # When a named unread blocker below already says why the plan
+            # cannot be approved, the generic label would misstate the
+            # cause (free text showed it, the structured template did not).
             blockers.append("مصدر الأدلة غير متاح لهذه الخطة. لم تُحوّل إلى دخول مفرد.")
         if preview.get("entry_unread"):
             blockers.append("بعض بنود الدخول غير مقروءة. أكّد الدخول صراحة قبل الإنشاء.")
+        if preview.get("unread_numbers"):
+            blockers.append("أرقام في النص لم تحملها القراءة: "
+                            + "، ".join(str(n) for n in preview["unread_numbers"][:6])
+                            + " — أكّد الخطة صراحة من «تعديل القيم» قبل الإنشاء.")
         if preview.get("stop_condition_unread"):
             blockers.append("شرط الوقف غير مقروء. أكّده صراحة قبل الإنشاء.")
     # Ambiguous punctuation is refused closed, never reinterpreted: a comma
@@ -427,7 +455,8 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
 
 
 def _plan_needs_review(preview: Dict[str, Any]) -> bool:
-    return (bool(preview.get("entry_terms") or preview.get("entry_unread") or preview.get("stop_condition_unread"))
+    return (bool(preview.get("entry_terms") or preview.get("entry_unread") or preview.get("unread_numbers")
+                 or preview.get("stop_condition_unread"))
             or preview.get("entry_high") not in (None, "")
             or str(preview.get("entry_kind") or "").upper() in {"LADDER", "ZONE"}
             or bool(preview.get("stop_close")))
@@ -465,6 +494,7 @@ def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
     from capitalguard.domain.entry_plan import EntryPlan
 
     if (_is_forward(preview) or preview.get("review_only") is True or preview.get("entry_unread")
+            or preview.get("unread_numbers")
             or preview.get("stop_condition_unread") or str(preview.get("order_type")).upper() != "LIMIT"):
         raise ValueError("Entry terms or evidence are unavailable for this creation preview.")
     side = str(preview.get("side") or "").upper()
@@ -996,6 +1026,17 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
         preview["form_actor"] = actor  # private chat ID is the same Telegram ID
         if not _preview_form_url(preview):
             preview.pop("form_actor")
+    # A superseded preview card must not keep live buttons: two cards
+    # for one preview left the older one unchanged by later choices and
+    # its approve press unexplained (item 23 repeat). Strip its buttons
+    # before installing the new card; failure never blocks the preview.
+    if previous is not None and previous is not preview and previous.get("card_message_id"):
+        try:
+            await context.bot.edit_message_reply_markup(
+                chat_id=message.chat_id, message_id=previous["card_message_id"],
+                reply_markup=None)
+        except Exception as exc:
+            log.debug("superseded preview card strip failed: error_type=%s", type(exc).__name__)
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     try:
@@ -1013,10 +1054,13 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     market_labels = {"Futures": "العقود الآجلة Futures", "Spot": "فوري Spot"}
     mk_row = [InlineKeyboardButton(("✅ " if mk == v.lower() else "") + market_labels[v],
                                    callback_data=f"txtrec:mk:{v}:{pid}") for v in _MARKETS]
+    # Item 28: the WebApp edit button never stands alone — a silent WebApp
+    # failure left no named reply, so the text edit path is always beside it.
     edit_rows = ([
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
-    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))]]
+    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))],
+                                    [InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]]
         if (form_url := _preview_form_url(preview)) else
         [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])
     cancel_btn = InlineKeyboardButton("❌ إلغاء", callback_data=f"txtrec:no:{pid}")
@@ -1105,9 +1149,10 @@ async def read_signal_text(raw_text: str, user_id: int):
     _call, _model_info = make_ai_first_call(make_http_ai_call(ai_url, user_id, ai_only=True))
     decision, unread = await route_text_ai_first_verified(NO_LOCAL, raw_text, _call)
     if decision and decision.stage and unread:
-        from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
-        if entry_leg_numbers({"unread_numbers": unread}, raw_text):
-            decision = replace(decision, data=dict(decision.data, entry_unread=True))
+        # Unread numbers stay named unread information for the analyst to
+        # confirm; no entry-line template promotes one into an entry leg
+        # (entry_unread comes only from the reading's own contract).
+        decision = replace(decision, data=dict(decision.data, unread_numbers=list(unread)[:8]))
     return decision
 
 
@@ -1224,7 +1269,7 @@ async def build_preview_from_text(raw_text: str, user_id: int, message_id: Optio
     # (conflicting/malformed selector in the text) from being guessed LIMIT.
     if (reading_order_type is None and not draft_order_type_mentioned(raw_text)
             and isinstance(scalar_entry, Decimal) and scalar_entry.is_finite() and scalar_entry > 0
-            and not preview.get('entry_unread')
+            and not preview.get('entry_unread') and not preview.get('unread_numbers')
             and str(preview.get('entry_kind') or '').upper() != 'MARKET'
             and (_typed_levels or str(preview.get('entry_kind') or '').upper() != 'ZONE')):
         # Written numeric levels (single, zone edges, weighted legs) wait
@@ -1328,31 +1373,49 @@ async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
         return None
     if not preview_is_fresh(preview):
-        save_draft(context, preview)
+        saved_pid = save_draft(context, preview)
         clear_preview(context)
         _unregister_pid(pid)
-        await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+        if saved_pid:
+            await query.answer("انتهت المعاينة بعد 10 دقائق. حُفظت مسودتك.", show_alert=True)
+            notice = ("⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة كما هي؛ "
+                      "استأنفها بمعاينة جديدة دون إعادة إدخال.")
+            markup = InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]])
+        else:
+            await query.answer("انتهت المعاينة بعد 10 دقائق.", show_alert=True)
+            notice = ("⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء، وتعذّر حفظ مسودة منها؛ "
+                      "ألصق النص من جديد أو أرسل /newrec.")
+            markup = None
         try:
-            await query.edit_message_text(
-                "⌛ انتهت هذه المعاينة (10 دقائق) ولم يُنشر شيء. مسودتك محفوظة كما هي؛ "
-                "استأنفها بمعاينة جديدة دون إعادة إدخال.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
+            await query.edit_message_text(notice, reply_markup=markup)
         except Exception as exc:
             log.debug("expiry notice edit failed: %s", type(exc).__name__)
         return None
     return preview
 
 
-def save_draft(context, preview) -> None:
-    """Persist the draft values (user_data persistence survives restart)."""
+def save_draft(context, preview) -> Optional[str]:
+    """Persist the draft values (user_data persistence survives restart).
+
+    Item 28: the saved draft carries the identity (pid) of the preview it
+    came from and the caller gets that identity back — or None when nothing
+    was saved (review-only / forwarded preview) — so no caller may announce
+    «مسودتك محفوظة» or offer a resume button for a save that never happened,
+    and resume can prove it opens the announced draft, not an older one.
+    Guided-creation drafts have no preview pid; their identity is "saved",
+    matching the existing txtrec:resume:saved button."""
     if preview and preview.get("review_only") is not True and not _is_forward(preview):
+        identity = str(preview.get("pid") or "saved")
         context.user_data[SAVED_DRAFT_KEY] = {
-            k: preview.get(k) for k in
-            ("raw_text", "asset", "side", "entry", "stop_loss", "targets", "market",
-             "leverage", "order_type", "notes", "shares_choice", "entry_terms",
-             "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
-            if preview.get(k) is not None}
+            **{k: preview.get(k) for k in
+               ("raw_text", "asset", "side", "entry", "stop_loss", "targets", "market",
+                "leverage", "order_type", "notes", "shares_choice", "entry_terms",
+                "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
+               if preview.get(k) is not None},
+            "pid": identity}
+        return identity
+    return None
 
 
 async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYPE, db_session=None, db_user=None, **kwargs) -> None:
@@ -1373,6 +1436,22 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if not saved:
             await query.edit_message_text("لا مسودة محفوظة للاستئناف. ألصق نص التوصية أو أرسل /newrec.")
             return
+        # Drafts saved before item 28 carry no pid; their identity is
+        # "saved", so only the generic resume button opens them directly.
+        saved_pid = str(saved.get("pid") or "saved")
+        if saved_pid != str(pid):
+            # Item 28: never silently open a different (older) draft than the
+            # one this button announced. Name what is actually saved and let
+            # the user open it knowingly, under its own identity.
+            label = " ".join(str(saved[k]) for k in ("asset", "side") if saved.get(k))
+            await query.edit_message_text(
+                "⚠️ المسودة التي طلبت استئنافها ليست هي المحفوظة الآن، فلم أفتح شيئاً. "
+                + (f"المحفوظة حالياً: {label}. " if label else "توجد مسودة محفوظة أخرى. ")
+                + "افتحها من الزر أسفل إن كانت هي مقصودك، أو ألصق النص من جديد أو أرسل /newrec.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ فتح المسودة المحفوظة" + (f" ({label})" if label else ""),
+                                         callback_data=f"txtrec:resume:{saved_pid}")]]))
+            return
         preview = new_preview_state(saved.get("raw_text") or "", dict(saved), None, None)
         for key in ("order_type", "notes", "shares_choice", "valid_until", "market_slippage_pct"):
             if saved.get(key) is not None:
@@ -1384,15 +1463,26 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if pid_matches(active, pid) and active.get("review_only") is True and not _review_actor_matches(active, query.from_user, query.message):
             await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
             return
+        saved_pid = None
         if pid_matches(active, pid):
-            save_draft(context, active)
+            saved_pid = save_draft(context, active)
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
-        await query.edit_message_text(
-            "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
-            reply_markup=InlineKeyboardMarkup([[
-                InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
+        if saved_pid:
+            await query.edit_message_text(
+                "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
+                reply_markup=InlineKeyboardMarkup([[
+                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
+        else:
+            # Item 28: nothing was saved (the preview this button belonged
+            # to is no longer the active one, e.g. replaced after a
+            # direction-check rejection) — say so plainly instead of
+            # announcing a saved draft and offering a resume button that
+            # would open an older draft with different values.
+            await query.edit_message_text(
+                "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
+                "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
         return
     preview = await _guard_preview(query, context, pid)
     if preview is None:
@@ -1453,6 +1543,18 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             return
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                       reply_markup=preview_keyboard(preview))
+        # A duplicate card for the same preview (tracked id differs from
+        # the pressed one) gets the same updated face, never left stale
+        # with the old shares/approve buttons (item 23 repeat).
+        tracked = preview.get("card_message_id")
+        if tracked and tracked != query.message.message_id:
+            try:
+                await context.bot.edit_message_text(
+                    chat_id=query.message.chat_id, message_id=tracked,
+                    text=render_preview_card(preview), parse_mode="HTML",
+                    reply_markup=preview_keyboard(preview))
+            except Exception as exc:
+                log.debug("duplicate preview card sync failed: error_type=%s", type(exc).__name__)
         return
     if action in {"ed", "mk", "ot"} and not _is_forward(preview):
         # Previously issued keyboard buttons lead to the same editor, never to a second writer.
@@ -2066,6 +2168,7 @@ def apply_preview_value_fields(preview, parts):
                 if len(rows) > 1:
                     result["entry_terms"] = [{"price": p, "weight": w} for p, w in rows]
             result.pop("entry_unread", None)
+            result.pop("unread_numbers", None)  # analyst explicitly confirmed/replaced the plan entry
             result.pop("entry_note", None)  # Old range/ladder text would misdescribe an explicitly replaced entry.
             result.pop("entry_resolved_from_market", None)
             result.pop("entry_market_source", None)
@@ -2152,7 +2255,7 @@ async def _open_values_prompt(update, context, db_user, preview):
         "الوقف: touch للمس السعر، أو مثل 1h لإغلاق الشمعة. اكتب - لمسح الملاحظات أو الرافعة.\n"
         "الردّ يحفظ المعاينة فقط. لا ينشر توصية.\n"
         + ("لاستبدال النطاق أو الدخول المتعدد بدخول مفرد من اختيارك، اكتب entry=السعر@100.\n"
-           if preview.get("entry_high") or preview.get("entry_terms") or preview.get("entry_unread")
+           if preview.get("entry_high") or preview.get("entry_terms") or preview.get("entry_unread") or preview.get("unread_numbers")
            or str(preview.get("entry_kind")).upper() in {"ZONE", "LADDER"} else "")
         + "\n"
         f"<pre>{_h(template)}</pre>",

@@ -477,7 +477,13 @@ async def build_open_recs_keyboard(
 
                 _result_line = f"{pnl_str} · الدخول: {_format_price(entry)}"
             elif list_type == "history":
+                # Personal trades carry final_pnl_percentage; a closed
+                # analyst recommendation carries the canonical recorded
+                # return as pnl_percentage (no return column exists on
+                # its table).  Either absent stays «غير متاح».
                 pnl = getattr(item, "final_pnl_percentage", None)
+                if pnl is None:
+                    pnl = getattr(item, "pnl_percentage", None)
                 exit_price = _get_attr(item, "exit_price")
                 _pnl_value = f"{float(pnl):+.2f}%" if pnl is not None else "غير متاح"
                 pnl_str = f"العائد: {_pnl_value}"
@@ -725,6 +731,27 @@ def build_editable_review_card(parsed_data: Dict[str, Any], channel_name: str = 
 
 
 # --- Management Sub-menu Keyboards (REFACTORED for R2 Nav) ---
+def _refresh_price_button(rec_id) -> InlineKeyboardButton:
+    """Read-only re-render of the management card with a fresh observed
+    price (item 16): the same SHOW callback that opens the card, so a
+    press changes no state and needs no lifecycle action."""
+    return InlineKeyboardButton(
+        "🔄 تحديث السعر",
+        callback_data=CallbackBuilder.create(
+            CallbackNamespace.POSITION, CallbackAction.SHOW, 'rec', rec_id))
+
+
+def refresh_only_keyboard(rec: RecommendationEntity) -> InlineKeyboardMarkup:
+    """Card keyboard for a structured-plan (PLAN) recommendation.
+
+    The analyst panel's state-changing actions (partial/full close, exit
+    management, edit) stay hidden for PLAN: its lifecycle is the ordered
+    plan engine's, and the lifecycle guards refuse manual actions without
+    an ordered exit proof. Refreshing the observed price changes nothing,
+    so it alone is offered (item 16)."""
+    return InlineKeyboardMarkup([[_refresh_price_button(_get_attr(rec, 'id'))]])
+
+
 def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardMarkup:
     """
     Unified control panel for active recommendations.
@@ -733,11 +760,10 @@ def analyst_control_panel_keyboard(rec: RecommendationEntity) -> InlineKeyboardM
     rec_id = _get_attr(rec, 'id')
     ns_rec = CallbackNamespace.RECOMMENDATION
     ns_exit = CallbackNamespace.EXIT_STRATEGY
-    ns_pos = CallbackNamespace.POSITION
 
     keyboard = [
-        [ 
-            InlineKeyboardButton("🔄 تحديث السعر", callback_data=CallbackBuilder.create(ns_pos, CallbackAction.SHOW, 'rec', rec_id)),
+        [
+            _refresh_price_button(rec_id),
             InlineKeyboardButton("💰 إغلاق جزئي", callback_data=CallbackBuilder.create(ns_rec, "partial_close_menu", rec_id)),
         ],
         [ 
@@ -829,6 +855,16 @@ def build_confirmation_keyboard(
 
 LEGACY_VISUAL_CREATOR_ENTRY_TEXT = "🚀 New Signal (Visual)"
 VISUAL_CREATOR_ENTRY_TEXT = "إنشاء توصية"
+# Reply-keyboard main-menu navigation labels (current + legacy aliases,
+# routed in commands.register_commands). A text-input conversation state
+# must never swallow these as typed input: pressing «محفظتي» mid-dialogue
+# navigates, it is not a price/asset/note (reviewer 2026-12-29 11:57 Aden).
+MAIN_MENU_NAV_TEXTS = (
+    "📂 محفظتي", "📱 محفظة الويب", "📚 دليل الأوامر",
+    "🎓 طلب الترقية إلى محلل", "🛠️ لوحة الإدارة",
+    "📂 My Portfolio", "📱 Web Portfolio", "📚 /commands",
+    "💎 ترقية لمحلل (Upgrade)", "🛠️ /admin",
+)
 
 
 def market_composer_button(*, private: bool, asset=None, market=None, side=None):

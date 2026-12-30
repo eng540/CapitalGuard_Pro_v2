@@ -50,7 +50,7 @@ from capitalguard.application.services.historical_forwarding_service import (
     HistoricalForwardingService,
 )
 from capitalguard.application.services.historical_signal_service import HistoricalSignalValidationError
-from capitalguard.interfaces.telegram.keyboards import build_watch_market_confirm_keyboard
+from capitalguard.interfaces.telegram.keyboards import MAIN_MENU_NAV_TEXTS, build_watch_market_confirm_keyboard
 from capitalguard.infrastructure.db.models import (
     ChannelCatalog,
     HistoricalForwardReceipt,
@@ -65,7 +65,7 @@ from capitalguard.infrastructure.db.repository import UserRepository
 from capitalguard.infrastructure.db.uow import independent_read_session, queue_telegram_after_commit, session_scope, uow_transaction
 from capitalguard.interfaces.telegram.admin_commands import _is_admin_private_user
 from capitalguard.interfaces.telegram.auth import require_active_user
-from capitalguard.interfaces.telegram.handler_flow import consumes_update
+from capitalguard.interfaces.telegram.handler_flow import consumes_update, dispatch_main_menu_nav, end_other_nav_dialogues
 from capitalguard.interfaces.telegram.leverage_text import extract_leverage
 from capitalguard.interfaces.telegram.presentation_adapter import build_batch_summary, build_single_result_card, structured_review_card_lines
 
@@ -1790,9 +1790,9 @@ async def direct_historical_forward_handler(
                 elif decision.stage and _d.get("entry") is None and str(_d.get("entry_kind") or "").upper() in {"MARKET", "ZONE"}:
                     live_rec["needs_review"] = True   # market entry whose candle price was not usable: never simulated silently
                 if _unread:
+                    # Named unread information only; no entry-line template
+                    # promotes a number into an entry leg.
                     live_rec["unread_numbers"] = _unread[:8]
-                    from capitalguard.application.services.historical_ai_first_adapter import entry_leg_numbers
-                    live_rec["entry_legs"] = sorted(entry_leg_numbers(live_rec, forwarded_input.raw_text))
                     live_rec["needs_review"] = True
         diagnostic.read("text", decision.outcome, decision.failure_class)
         # Owner approval 2026-12-22 19:52 Aden: local interpreters are frozen as reading decision-makers.
@@ -3599,6 +3599,69 @@ async def historical_forward_cancel_cmd(update: Update, context: ContextTypes.DE
     return ConversationHandler.END
 
 
+def _end_named_conversation(update, context, name: str) -> bool:
+    """Remove one named group-0 conversation state for this chat/user.
+
+    PTB runs one handler per group, so a navigation press taken by one
+    armed dialogue never reaches another armed dialogue in the same group;
+    the first dialogue ends the other explicitly instead of leaving it
+    armed behind the navigation. Same registry lookup pattern as
+    conversation_handlers._creation_conversation_state. Returns True if a
+    live state was removed; any lookup problem is logged by type only and
+    reported as False, never raised into the navigation.
+    """
+    try:
+        app = getattr(context, "application", None)
+        chat, user = update.effective_chat, update.effective_user
+        if app is None or chat is None or user is None:
+            return False
+        for handler in app.handlers.get(0, []):
+            if isinstance(handler, ConversationHandler) and handler.name == name:
+                key = (chat.id, user.id)
+                was_active = handler._conversations.pop(key, None) is not None
+                job = handler.timeout_jobs.pop(key, None)
+                if job is not None:
+                    job.schedule_removal()
+                return was_active
+    except Exception as exc:
+        log.warning("ending %s conversation failed (%s)", name, type(exc).__name__)
+    return False
+
+
+def end_staging_conversation(update, context) -> bool:
+    """End the declared staging session from another dialogue's nav exit.
+
+    Linking is registered before staging in group 0, so when both waits
+    are armed a navigation press is taken by linking alone and staging
+    would stay armed behind it (reviewer 2026-12-29 14:46 Aden). Same
+    session cleanup as explicit cancel; the batch itself and any auto
+    (Direct) batch are untouched.
+    """
+    _clear_staging_session(context)
+    return _end_named_conversation(update, context, "historical_forwarding_intake")
+
+
+async def nav_exit_staging(update: Update, context: ContextTypes.DEFAULT_TYPE):
+    """Main-menu navigation ends the declared staging session, then navigates.
+
+    STAGING matched only its commands, so a navigation press navigated
+    (commands.py, same group) while the declared session stayed armed
+    behind it: a forward sent later, meant as Direct intake, would be
+    staged into the old batch instead. Same session cleanup as explicit
+    cancel, without the cancellation reply; the batch itself is untouched,
+    exactly as on cancel, and an auto (Direct) batch is never cleared here.
+    STAGING is registered before creation/log/management in group 0, so
+    this handler takes the press alone: every other named dialogue armed
+    at the same time (link wait, creation, log, partial/user-trade
+    close) ends too instead of staying armed behind the navigation.
+    """
+    _clear_staging_session(context)
+    end_other_nav_dialogues(
+        update, context, exclude="historical_forwarding_intake")
+    await dispatch_main_menu_nav(update, context)
+    return ConversationHandler.END
+
+
 def register_historical_forwarding_handlers(application: Application):
     register_ai_retry_sweeper(application)
     from capitalguard.interfaces.telegram.historical_receipt_retry import register_receipt_retry_sweeper
@@ -3614,6 +3677,7 @@ def register_historical_forwarding_handlers(application: Application):
         ],
         states={
             STAGING: [
+                MessageHandler(filters.Text(list(MAIN_MENU_NAV_TEXTS)) & ~filters.FORWARDED, nav_exit_staging),
                 # Forwards are NOT captured here: the single entry handler
                 # below routes them by declared-session state, so staging
                 # can never silently take a Direct forward.

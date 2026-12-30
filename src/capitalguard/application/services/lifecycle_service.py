@@ -450,17 +450,19 @@ class LifecycleService:
         mirrored in this same commit scope (recorded by _sync_tracked_trades_from_recommendation). After commit the
         instances are expired, and a failing refresh or reload must not be able to lose what was just committed."""
         entries = []
+        info0 = getattr(session, "info", None)
+        mode = info0.pop("cg_stop_mode", None) if isinstance(info0, dict) else None
         try:
             item_type = "recommendation" if isinstance(obj, Recommendation) else "user_trade" if isinstance(obj, UserTrade) else None
             if item_type is not None:
-                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None)))
+                entries.append((item_type, getattr(obj, "id", None), getattr(obj, "stop_loss", None), mode))
         except Exception as _e:
             logger.error("Stop snapshot before commit failed (%s)", type(_e).__name__)
         info = getattr(session, "info", None)
         if isinstance(info, dict):
             latest = {}
             for ent in info.pop("cg_follower_stops", []):
-                latest[(ent[0], ent[1])] = ent  # a retried edit in the same session: the last one wins
+                latest[(ent[0], ent[1])] = ent if len(ent) > 3 else (*ent, mode)  # a retried edit in the same session: the last one wins
             entries.extend(latest.values())
         return entries or None
 
@@ -1787,9 +1789,9 @@ class LifecycleService:
         for trade in followers:
             trailing_notice_suppressed = False
             _trailing_old_stop = getattr(trade, 'stop_loss', None)
-            follower_event_data = ({**event_data, 'stop_loss': str(event_data['stop_loss'])}
+            follower_event_data = ({**event_data, 'stop_loss': str(event_data['stop_loss']), 'mode': mode}
                                    if isinstance(event_data.get('stop_loss'), Decimal)
-                                   else event_data)
+                                   else {**event_data, 'mode': mode})
             if event_type == "SOURCE_CANCELLED":
                 # E-M2: cancel only followers that never activated. An ACTIVATED follower is a live
                 # position owned by the follower; cancelling the source must not liquidate or rewrite
@@ -1905,7 +1907,7 @@ class LifecycleService:
                     trade.stop_loss = event_data["stop_loss"]
                     _info = getattr(session, "info", None)
                     if isinstance(_info, dict):  # same commit scope: patched with the source edit after commit
-                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss))
+                        _info.setdefault("cg_follower_stops", []).append(("user_trade", trade.id, trade.stop_loss, mode))
                 if "targets" in event_data:
                     trade.targets = event_data["targets"]
                 if "entry" in event_data and trade.status != UserTradeStatusEnum.ACTIVATED:
@@ -2667,9 +2669,22 @@ class LifecycleService:
                    and trailing_state.get('rec_id') == rec.id and trailing_state.get('last_trailing_sl') == str(new_sl)
                    and (trailing_fence is not None or latest_event_id(db_session, rec.id) == trailing_expected_version))
         _sl_mode = engine_mode if engine_mode in _ENGINE_SL_MODES else "MANUAL"
+        _info_mode = getattr(db_session, "info", None)
+        if isinstance(_info_mode, dict):
+            _info_mode["cg_stop_mode"] = _sl_mode
         before = effective_terms(rec)
         rec.stop_loss = new_sl
+        # Carry the replaced stop on committed stop edits only:
+        # after a restart with no snapshot the first edit's "old" is
+        # the origin point, so replay never judges pre-edit prints
+        # with the new stop. Engine moves (TRAILING/BREAK_EVEN) are
+        # excluded from stop history by design, so their exact
+        # event data stays {"new", "mode"} with no "old".
         sl_event_data = {"new": str(new_sl)}
+        if _sl_mode not in _ENGINE_SL_MODES:
+            sl_event_data["old"] = (
+                str(before.get('stop_loss'))
+                if before.get('stop_loss') is not None else None)
         durable_data = {**sl_event_data, 'mode': _sl_mode}
         if certify and (trailing_point.market, trailing_point.symbol) == (index_market(rec.market), str(rec.asset).upper()):
             # Assign before the audit lookup can autoflush the recommendation.
@@ -3093,11 +3108,17 @@ class LifecycleService:
         self._refuse_breakeven_if_market_through(rec.side, be_price, new_sl)
         before = effective_terms(rec)
         rec.stop_loss = new_sl
+        _info_mode = getattr(db_session, "info", None)
+        if isinstance(_info_mode, dict):
+            _info_mode["cg_stop_mode"] = "BREAK_EVEN"
         stage_terms_amendment(db_session, rec, before, "BREAK_EVEN")
         db_session.add(RecommendationEvent(
-            recommendation_id=rec.id, 
-            event_type="SL_UPDATED", 
-            event_data={"reason": "BreakEven", "new": str(new_sl), "mode": "MANUAL"}
+            recommendation_id=rec.id,
+            event_type="SL_UPDATED",
+            event_data={"reason": "BreakEven", "new": str(new_sl),
+                        "old": str(before.get('stop_loss'))
+                        if before.get('stop_loss') is not None else None,
+                        "mode": "MANUAL"}
         ))
         
         # ✅ FIXED: Added await (from v106)
@@ -4042,9 +4063,14 @@ class LifecycleService:
                    if point.first_trade_id is not None else {})}
 
     def record_plan_evidence_hold(self, session, item_id, revision, reason):
-        """Surface a held ordered-evidence stream on the record itself,
-        deduplicated per revision+reason: tracking pauses unproved and the
-        analyst sees it on the card/record instead of a silent stall."""
+        """Record a held ordered-evidence stream durably, owner-only.
+
+        Owner decision 2026-12-30 08:04: system gaps never appear to
+        the user/analyst/follower -- no card line, no reply, no
+        notice. The durable event (with its reason) is the owner
+        record; recovery is automatic via ordered replay, so no
+        analyst action is asked for. Deduplicated per
+        revision+reason until ordered writing resumes."""
         if not isinstance(reason, str) or not reason:
             return False
         rec = self.repo.get_for_update(session, item_id)
@@ -4067,30 +4093,10 @@ class LifecycleService:
         from capitalguard.infrastructure.db.models import RecommendationEvent
         row = RecommendationEvent(
             recommendation_id=rec.id, event_type='PLAN_EVIDENCE_HELD',
-            event_data={'mode': 'NATIVE_PLAN', 'revision': revision, 'reason': reason,
-                        'action_ar': 'تتبع مرتب موقوف بلا تخمين؛ يلزم تدخل المحلل أو عودة دليل متصل'})
+            event_data={'mode': 'NATIVE_PLAN', 'revision': revision,
+                        'reason': reason, 'owner_only': True})
         session.add(row)
         session.flush()
-        # Visible where the recommendation already lives: reply + card
-        # update on published channels, and a direct analyst notice.
-        if self.outbox_service is not None:
-            channels = [msg.telegram_channel_id
-                        for msg in self.repo.get_published_messages(session, rec.id)]
-            if channels:
-                self.outbox_service.enqueue_operation(
-                    session, rec.id, channels, 'REPLY', f'plan-event:{row.id}',
-                    payload={'plan_event_id': row.id})
-                self.outbox_service.enqueue_operation(
-                    session, rec.id, channels, 'UPDATE', f'plan-held:{row.id}')
-            analyst_chat = (session.query(User.telegram_user_id)
-                            .join(Recommendation, Recommendation.analyst_id == User.id)
-                            .filter(Recommendation.id == rec.id).scalar())
-            if type(analyst_chat) is int and analyst_chat > 0:
-                self.outbox_service.enqueue_operation(
-                    session, rec.id, [analyst_chat], 'FOLLOWER_NOTICE',
-                    f'analyst:plan-event:{row.id}',
-                    payload={'plan_event_id': row.id, 'notice_event_seq': row.id,
-                             'supersede_scope': f'analyst:{rec.id}'})
         return True
 
     def bind_live_plan_fence(self, session, item_id, revision, owner, fence_point=_FENCE_NOT_CAPTURED):
@@ -4132,6 +4138,80 @@ class LifecycleService:
         rec.native_eligible_at = datetime(1970, 1, 1, tzinfo=timezone.utc) + timedelta(milliseconds=point.venue_ts_ms + 1)
         rec.native_entry_progress = {'plan_fence': marker}
         return marker, plan.close_interval_ms
+
+    def rebind_live_plan_evidence(self, session, item_id, revision, owner):
+        """Durable re-attach after restart (blocker 2, 2026-12-30):
+        the in-memory registry starts empty, so an activated plan
+        must rebind from its committed fence/cut/checkpoint or it
+        never recovers. Read-only; seeds only durably verified
+        points into the owner. Returns True when bound."""
+        from capitalguard.application.services.native_stage_b_recovery import (
+            BoundedLivePlanEvidence, StageBPoint, StageBSeries)
+        from capitalguard.domain.entry_plan import EntryPlan
+
+        if not isinstance(owner, BoundedLivePlanEvidence) \
+                or not isinstance(revision, str) \
+                or not revision.startswith('telegram-plan:'):
+            return False
+        rec = session.get(Recommendation, item_id)
+        if (rec is None or rec.is_shadow
+                or rec.native_order_kind != 'PLAN'
+                or rec.native_price_policy != 'ENGINE_PLAN'
+                or rec.status not in (RecommendationStatusEnum.PENDING,
+                                      RecommendationStatusEnum.ACTIVE)
+                or rec.native_acceptance_revision != revision
+                or (rec.market, rec.asset) != owner.key):
+            return False
+        try:
+            terms = rec.entry_plan_terms
+            plan = EntryPlan.from_terms(
+                terms['legs'], terms['close_interval_ms'],
+                terms['close_inclusive'])
+        except (ArithmeticError, KeyError, TypeError, ValueError):
+            return False
+        if plan.close_interval_ms not in (None, owner.step):
+            return False
+        previous = rec.native_entry_progress
+        if not isinstance(previous, dict):
+            return False
+        series = StageBSeries(
+            BoundedLivePlanEvidence.SOURCES[rec.market], rec.market,
+            rec.asset, 'TRADE', 0)
+
+        def point(record):
+            if not isinstance(record, dict):
+                return None
+            try:
+                return StageBPoint(
+                    series, record.get('sequence'),
+                    Decimal(str(record.get('price'))),
+                    record.get('venue_ts_ms'),
+                    first_trade_id=record.get('first_trade_id'),
+                    last_trade_id=record.get('last_trade_id'))
+            except (ArithmeticError, TypeError, ValueError):
+                return None
+
+        cut = previous.get('cut')
+        if isinstance(cut, dict):
+            return owner.rebind_durable(
+                item_id, revision,
+                eligible_at_ms=cut.get('eligible_at_ms'),
+                interval_ms=plan.close_interval_ms,
+                prior=point(cut.get('prior')),
+                first_eligible=point(cut.get('first_eligible')),
+                checkpoint=point(previous.get('checkpoint')))
+        fence = previous.get('plan_fence')
+        if isinstance(fence, dict) \
+                and fence.get('revision') == revision:
+            prior = point(fence)
+            if prior is None:
+                return False
+            return owner.rebind_durable(
+                item_id, revision,
+                eligible_at_ms=prior.venue_ts_ms + 1,
+                interval_ms=plan.close_interval_ms,
+                prior=prior, first_eligible=None, checkpoint=None)
+        return False
 
     async def stage_native_spot_exit_suffix(self, session, item_id, *, revision, points, paper_analyst):
         """Resume Spot exits from a committed, completely evaluated cursor.
@@ -4425,10 +4505,17 @@ class LifecycleService:
         if recovered is None or (stored.series.market, stored.series.symbol) != (rec.market, rec.asset):
             return False
         if runtime_plan:
+            # Individual intervals never overlap; a forward jump on
+            # Futures is the documented insurance/ADL omission in
+            # aggTrade, not missing evidence (agg contiguity above
+            # is the proof). Spot carries every trade: jump refuses.
             left = plan_checkpoint or stored.original.prior
             for right in recovered.points:
                 if (type(left.last_trade_id) is not int or type(right.first_trade_id) is not int
-                        or type(right.last_trade_id) is not int or right.first_trade_id != left.last_trade_id + 1
+                        or type(right.last_trade_id) is not int
+                        or right.first_trade_id <= left.last_trade_id
+                        or (right.first_trade_id != left.last_trade_id + 1
+                            and rec.market != 'Futures')
                         or right.last_trade_id < right.first_trade_id):
                     return False
                 left = right

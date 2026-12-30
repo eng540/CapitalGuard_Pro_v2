@@ -323,6 +323,11 @@ NO_LOCAL = _NoLocalReading()
 
 _CARRY_KEYS = ("exit_price", "reported_pnl_pct")   # facts of a closing post, not a reading of a recommendation
 _PCT_IN_TEXT = re.compile(r"(?<![\w.])([0-9]+(?:\.[0-9]+)?)\s*%")
+# The @N share syntax on a target row ("TP1: 49400 @50.0", "@50%" alike —
+# the target-row parser accepts both) is a printed share exactly like
+# "50%"; entry-leg @weights never count here.
+_AT_SHARE_IN_TARGET_ROW = re.compile(
+    r"(?im)^[^\n]*(?:\bTP\s*\d|\btarget\b|هدف)[^\n]*?@\s*([0-9]+(?:\.[0-9]+)?)\s*%?\s*$")
 
 
 def _carry_closing_facts(local_data: dict[str, Any], hydrated: dict[str, Any]) -> dict[str, Any]:
@@ -393,7 +398,14 @@ def _mark_stated_splits(hydrated: dict[str, Any], text: str) -> dict[str, Any]:
                 t["close_percent"] = None
             t["pct_observed"] = False
         return {**hydrated, "targets": targets}
-    printed = Counter(float(m.group(1)) for m in _PCT_IN_TEXT.finditer(str(text or "")))
+    _text = str(text or "")
+    _pct_matches = list(_PCT_IN_TEXT.finditer(_text))
+    printed = Counter(float(m.group(1)) for m in _pct_matches)
+    # An "@50%" token is one printed share, already counted as a percent
+    # above; only @ shares without "%" add a token of their own.
+    _pct_starts = {m.start(1) for m in _pct_matches}
+    printed.update(float(m.group(1)) for m in _AT_SHARE_IN_TARGET_ROW.finditer(_text)
+                   if m.start(1) not in _pct_starts)
     stated = False
     if abs(sum(vals) - 100.0) < 1e-9:
         need = Counter(v for v in vals if v > 0)
@@ -458,8 +470,13 @@ def _carries_price_move_percents(hydrated, targets, vals, text: str) -> bool:
         marked = value in each_values
         if not marked:
             for line in lines:
-                if not any(float(m.group(1)) == value for m in re.finditer(
-                        r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%", line)):
+                # 📦N% and the @N share syntax ("@50.0" and "@50%" alike)
+                # are explicit share markers: a marked share equal to
+                # the move stays a share (19168, 19179).
+                if not any(float(m.group(1) or m.group(2)) == value
+                           for m in re.finditer(
+                               r"📦\s*([0-9]+(?:\.[0-9]+)?)\s*%"
+                               r"|@\s*([0-9]+(?:\.[0-9]+)?)(?:\s*%)?(?![\w.])", line)):
                     continue
                 numbers = [float(n.replace(",", "")) for n in
                            re.findall(r"(?<![\w.])[0-9][0-9,]*(?:\.[0-9]+)?", line)]
@@ -817,12 +834,11 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
     (decision, unread) where `unread` lists the numbers still not carried (empty when the reading is complete).
     Generic check, no per-format rules (owner 50767844). Failures and no-signal answers are returned as they are."""
     from capitalguard.application.services.historical_reading_completeness import unread_numbers
-    from capitalguard.application.services.historical_ai_first_adapter import market_statement
 
-    explicit_market = market_statement(text)
-    def market_carried(decision):
-        return explicit_market not in {"SPOT", "FUTURES"} or decision.data.get("market") == explicit_market
-
+    # No market-word template judges whether a reading "carried the market":
+    # the AI reading's market is the record, an absent market stays absent,
+    # and best-reading choice / loop-breaking below depend only on the
+    # reading contract (unread numbers, carry issues, stop presence).
     import time as _time
 
     best, best_unread, best_carry = None, None, None
@@ -856,12 +872,12 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         # Carry issues drive the re-ask and the choice of best reading, but
         # they are not unread numbers and never enter that stored list.
         if (best is None or best.outcome != AI_PARSED
-                or (decision.data.get("stop_loss") is not None, market_carried(decision),
+                or (decision.data.get("stop_loss") is not None,
                     -len(unread), -len(_carry_issues)) >
-                   (best.data.get("stop_loss") is not None, market_carried(best),
+                   (best.data.get("stop_loss") is not None,
                     -len(best_unread or []), -len(best_carry or []))):
             best, best_unread, best_carry = decision, unread, _carry_issues
-        if not unread and not _carry_issues and decision.data.get("stop_loss") is not None and market_carried(decision):
+        if not unread and not _carry_issues and decision.data.get("stop_loss") is not None:
             break
         if _carry_issues:
             # Targeted re-ask: the evidence gate proved written shares or

@@ -94,9 +94,18 @@ def test_manual_and_breakeven_paths_keep_their_existing_notice(monkeypatch):
     rec.stop_loss = D("44000")
     _move(life, s, "39000", mode=None)
     assert life.notify_reply.await_args.args[1].__contains__("عُدّل وقف الخسارة")
+    # Committed stop edit carries the replaced stop: stop history
+    # derives its origin point from the first edit's "old".
+    manual = [e for e in s.events if e.event_type == "SL_UPDATED"][-1]
+    assert manual.event_data == {"new": "39000", "old": "44000",
+                                 "mode": "MANUAL"}
     life.notify_reply.reset_mock()
+    rec.stop_loss = D("39000")
     _move(life, s, "44500", mode="BREAK_EVEN")
     assert life.notify_reply.await_args.args[1].__contains__("عُدّل وقف الخسارة")
+    # Engine moves are excluded from stop history; no "old".
+    engine = [e for e in s.events if e.event_type == "SL_UPDATED"][-1]
+    assert engine.event_data == {"new": "44500", "mode": "BREAK_EVEN"}
 
 
 def test_arabic_rule_text_follows_the_engine_unit_rule():

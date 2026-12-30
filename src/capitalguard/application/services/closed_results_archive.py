@@ -6,6 +6,7 @@ from decimal import Decimal
 from sqlalchemy import select
 from sqlalchemy.orm import noload, selectinload
 
+from capitalguard.application.display_presentation import OWNER_ONLY_EVENT_TYPES
 from capitalguard.application.services.summary_contract import analyst_record_scope, summarize_records
 from capitalguard.domain.entities import UserType
 from capitalguard.infrastructure.db.models import (
@@ -22,7 +23,10 @@ ANALYST_SCOPE = "OWN_ANALYST_CLOSED_RECOMMENDATIONS"
 _NAMED_EVENTS = frozenset({"ACTIVATED", "TRADE_ACTIVATED", "FINAL_CLOSE", "CLOSED", "TRADE_CLOSED",
     "PARTIAL", "PARTIAL_EXIT", "MANUAL_PARTIAL_CLOSE", "MANUAL_CLOSE", "SOURCE_PARTIAL", "SOURCE_CLOSED",
     "SL_HIT", "STOP_LOSS_HIT", "SL_UPDATED", "TP_UPDATED", "ADMINISTRATIVELY_CLOSED",
-    "CREATED_ACTIVE", "CREATED_PENDING"})
+    "CREATED_ACTIVE", "CREATED_PENDING",
+    # Owner-only: filtered out of the query for every non-admin below,
+    # so naming it here only ever reaches the owner (admin).
+    "PLAN_EVIDENCE_HELD"})
 _TARGET_EVENT = re.compile(r"TP[1-9][0-9]?_HIT")
 
 
@@ -127,7 +131,7 @@ def read_closed_results_archive(session, actor):
             "coverage": {"order": "CLOSED_DESC_UNTIMED_LAST", "limit_per_scope": ARCHIVE_LIMIT}, "reports": scopes}
 
 
-def read_closed_result_evidence(session, actor, scope, reference):
+def read_closed_result_evidence(session, actor, scope, reference, *, is_admin=False):
     """Reopen one row of the same current archive population, without a new formula or an unscoped event read."""
     if _public_ref(reference) is None:
         return None
@@ -144,8 +148,17 @@ def read_closed_result_evidence(session, actor, scope, reference):
     if len(matches) != 1:
         return None
     row, source_id = matches[0]
-    events = list(session.execute(select(event_model.event_type, event_model.event_timestamp)
-                  .where(foreign_key == source_id)
+    query = select(event_model.event_type, event_model.event_timestamp).where(
+        foreign_key == source_id)
+    if not is_admin:
+        # Owner-only system events (2026-12-30 08:04) are excluded in
+        # the query, before the limit and before serialization: the
+        # analyst/trader never receives the event, a generic recorded
+        # label, or its time, and it consumes no evidence slot. The
+        # durable row stays; only the owner (admin) sees it.
+        query = query.where(event_model.event_type.notin_(
+            sorted(OWNER_ONLY_EVENT_TYPES)))
+    events = list(session.execute(query
                   .order_by(event_model.event_timestamp.desc().nulls_last(), event_model.id.desc())
                   .limit(EVIDENCE_EVENT_LIMIT + 1)))
     return {"ok": True, "schema_version": EVIDENCE_SCHEMA, "scope": scope, "row": row,

@@ -85,6 +85,14 @@ log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
+def _decimal_or_none(value: Any):
+    try:
+        out = Decimal(str(value)) if value is not None else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return out if out is not None and out.is_finite() and out > 0 else None
+
+
 def _stop_in_force(points: list, venue_ts_ms: Any):
     """The stop in force at a venue trade time, from an ordered list of
     (stamp_ms, stop) points; the first point (stamp 0) is the pre-edit stop.
@@ -128,6 +136,20 @@ ROUTER_QUEUE_SIZE = 5_000
 # حجم كل symbol queue (الطبقة 2)
 # كل رمز يحصل على تيك واحد في الثانية → 10 تيكات كافية
 SYMBOL_QUEUE_SIZE = 1000
+# Parked replay/control payloads per symbol key while its worker queue
+# is full. Replay evidence and controls are NEVER saturation-dropped
+# (live 2026-12-30: an exact-page burst of 5000 ticks on a 1000 queue
+# dropped replay ticks, the drop lowered the transport watermark
+# mid-attempt, and recovery failed continuity / re-degraded after
+# every success). They park in FIFO and drain as the worker frees
+# slots, while the router keeps serving other symbols -- it NEVER
+# waits behind one key, even beyond this bound (HOLD 19065). The
+# bound limits only LIVE ticks parking behind evidence (beyond it
+# they keep the saturation-drop + resync contract); evidence itself
+# parks past the bound, bounded per episode by the backfill volume
+# (exact pages, then collapsed windows), and crossing the bound is
+# logged once per key and counted in the owner feed diagnostics.
+DISPATCH_PARKED_MAX_PER_KEY = 20_000
 PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
 PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
@@ -337,6 +359,30 @@ class AlertService:
         self._eval_state_lock = threading.Lock()
         self._first_eval_done: set = set()
         self._entry_references: Dict[Any, Any] = {}
+        # Declared evidence-gap holds: (key, item_type, id) -> record.
+        # Durable in the owner-only feed-evidence store (written at
+        # declaration, restored at index build before the streamer
+        # starts); this dict is only the in-process mirror. A held
+        # trigger is never judged by a later live price and no result
+        # is invented for its unproven period (owner 2026-12-30).
+        self._evidence_gap_held: Dict[Any, Dict[str, Any]] = {}
+        self._evidence_hold_retry_task = None
+        # Fail-closed gate: start() clears this until durable holds are
+        # read; no live evaluation may precede that read.
+        self._holds_ready: bool = True
+        self._hold_persist_blocked_symbols: set = set()
+        self._held_replay_tasks: Dict[str, Any] = {}
+        self._held_replay_events: Dict[Any, Any] = {}
+        # Evaluated frontier per symbol key (HOLD 19065): the highest
+        # CONTIGUOUS agg id whose disposition completed in this
+        # process (evaluated by the worker, proven nothing-to-evaluate
+        # by the router, or covered by a declared-gap control), plus
+        # merged completed intervals waiting behind a gap. The durable
+        # feed snapshot caps its saved watermark at this frontier:
+        # ticks merely accepted into a queue or parked in memory are
+        # NOT evaluated, so a crash must replay them, never skip them.
+        self._evaluated_state: Dict[str, Any] = {}
+        self._evaluated_lock = threading.Lock()
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -650,6 +696,1582 @@ class AlertService:
         if self._last_tick_at is None:
             return None
         return time.monotonic() - self._last_tick_at
+
+    def _held_map(self) -> Dict[Any, Dict[str, Any]]:
+        held = self.__dict__.get("_evidence_gap_held")
+        if not isinstance(held, dict):
+            # Instances built without __init__ (tests) and any legacy
+            # set shape normalize to the record map.
+            normalized = {}
+            for entry in held or ():
+                if isinstance(entry, tuple) and len(entry) == 3:
+                    k, item_type, tid = entry
+                    normalized[(k, item_type, tid)] = {
+                        "key": k, "item_type": item_type, "id": tid}
+                elif isinstance(entry, tuple) and len(entry) == 2:
+                    k, tid = entry
+                    normalized[(k, "recommendation", tid)] = {
+                        "key": k, "item_type": "recommendation", "id": tid}
+            self.__dict__["_evidence_gap_held"] = normalized
+            return normalized
+        return held
+
+    def evidence_gap_held(self) -> list:
+        """Triggers held after a declared evidence gap (no invented result)."""
+        return sorted({f"{k}#{tid}" for k, _t, tid in self._held_map()})
+
+    def evidence_gap_hold_records(self) -> list:
+        """Owner-only hold records (reason/window), copied."""
+        return [dict(r) for _k, r in sorted(self._held_map().items(),
+                                            key=lambda kv: str(kv[0]))]
+
+    def _is_evidence_held(self, key: str, trigger: Dict[str, Any]) -> bool:
+        return (key, trigger.get("item_type"), trigger.get("id")) in self._held_map()
+
+    def _hold_evidence_gap(self, records) -> list:
+        """Add holds to the in-process mirror; returns changed records.
+
+        A second gap on an already-held identity merges by union
+        (reviewer HOLD 2026-12-30 10:44, blocker 1): the marker
+        extends to cover both periods and the merged record is
+        returned so the caller persists it -- clearing then requires
+        re-simulating the union, never only the first period."""
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        held = self._held_map()
+        changed = []
+        for record in records or ():
+            identity = (record.get("key"), record.get("item_type"),
+                        record.get("id"))
+            if not (identity[0] and identity[1]
+                    and type(identity[2]) is int):
+                continue
+            existing = held.get(identity)
+            if existing is None:
+                # A new hold episode for this identity: cover from a
+                # previous episode's durable write no longer applies
+                # (that hold was cleared and removed durably), and a
+                # write still in flight from that episode is stale.
+                self.__dict__.get(
+                    "_hold_persist_saved", {}).pop(identity, None)
+                generations = self.__dict__.setdefault(
+                    "_hold_episode_generation", {})
+                generations[identity] = generations.get(identity, 0) + 1
+                self._bump_hold_version(identity)
+                held[identity] = dict(record)
+                changed.append(dict(record))
+            else:
+                merged = merge_hold(existing, dict(record))
+                if merged != existing:
+                    # An extension merges into the same episode (no
+                    # generation bump), so every in-flight snapshot
+                    # of this hold is versioned: a clear or cleanup
+                    # that captured the narrower record must see
+                    # the change after its durable operation lands
+                    # (reviewer HOLD 19026).
+                    self._bump_hold_version(identity)
+                    held[identity] = merged
+                    changed.append(dict(merged))
+        return changed
+
+    @staticmethod
+    def _persist_holds_sync(records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            add_holds)
+        with session_scope() as session:
+            add_holds(session, records)
+
+    @staticmethod
+    def _remove_holds_sync(identities) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            remove_holds)
+        with session_scope() as session:
+            remove_holds(session, identities)
+
+    @staticmethod
+    def _replace_holds_sync(records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            replace_holds)
+        with session_scope() as session:
+            replace_holds(session, records)
+
+    async def _add_holds_durable(self, records) -> None:
+        store = self.__dict__.get("_evidence_hold_store")
+        if store is not None:
+            await store(records)
+        else:
+            await asyncio.to_thread(self._persist_holds_sync, records)
+
+    async def _remove_holds_durable(self, identities) -> None:
+        store = self.__dict__.get("_evidence_hold_remove_store")
+        if store is not None:
+            await store(identities)
+        else:
+            await asyncio.to_thread(
+                self._remove_holds_sync, identities)
+
+    async def _replace_holds_durable(self, records) -> None:
+        store = self.__dict__.get("_evidence_hold_replace_store")
+        if store is not None:
+            await store(records)
+        else:
+            await asyncio.to_thread(self._replace_holds_sync, records)
+
+    @staticmethod
+    def _hold_identity(record):
+        return (record.get("key"), record.get("item_type"),
+                record.get("id"))
+
+    def _hold_generation(self, identity) -> int:
+        return self.__dict__.get(
+            "_hold_episode_generation", {}).get(identity, 0)
+
+    def _hold_version(self, identity) -> int:
+        return self.__dict__.get("_hold_versions", {}).get(identity, 0)
+
+    def _bump_hold_version(self, identity) -> None:
+        versions = self.__dict__.setdefault("_hold_versions", {})
+        versions[identity] = versions.get(identity, 0) + 1
+
+    @staticmethod
+    def _hold_extends_beyond(snapshot, current) -> bool:
+        """True when ``current`` declares a period bound outside
+        ``snapshot`` (earlier start or later end, incl. a bound
+        the snapshot lacks). Declared-at metadata is not a period
+        bound and never blocks a clear by itself."""
+        if snapshot is None or current is None:
+            return current is not None
+        for field in ("watermark_agg_id", "window_start_ms",
+                      "replay_from_ms"):
+            value = current.get(field)
+            if type(value) is int and (
+                    type(snapshot.get(field)) is not int
+                    or value < snapshot[field]):
+                return True
+        for field in ("observed_head_agg_id", "window_end_ms",
+                      "cancel_stamp_ms"):
+            value = current.get(field)
+            if type(value) is int and (
+                    type(snapshot.get(field)) is not int
+                    or value > snapshot[field]):
+                return True
+        return False
+
+    @classmethod
+    def _hold_record_covers(cls, cover, record) -> bool:
+        """True when ``cover`` covers every bound of ``record`` for
+        the same hold identity (earliest start, latest end)."""
+        if cover is None or cls._hold_identity(cover) != \
+                cls._hold_identity(record):
+            return False
+        for field in ("watermark_agg_id", "window_start_ms",
+                      "declared_at_ms", "replay_from_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(cover.get(field)) is not int
+                    or value < cover[field]):
+                return False
+        for field in ("observed_head_agg_id", "window_end_ms",
+                      "cancel_stamp_ms"):
+            value = record.get(field)
+            if type(value) is int and (
+                    type(cover.get(field)) is not int
+                    or value > cover[field]):
+                return False
+        return True
+
+    def _hold_covered_by_saved(self, record) -> bool:
+        """True when a durable write already landed covering every
+        bound of ``record`` for its identity. A persist that started
+        before that write and fails after it is stale: it must not
+        re-queue a retry or re-block the symbol for a hold that is
+        already durable (CI 2026-12-30 12:49 duplicates)."""
+        saved = self.__dict__.get("_hold_persist_saved", {}).get(
+            self._hold_identity(record))
+        return self._hold_record_covers(saved, record)
+
+    def _drop_covered_hold_pending(self, cover_records=()) -> list:
+        """Drop queued retries only where a landed write (or a
+        cleared hold snapshot) actually covers the queued bounds.
+
+        Reviewer HOLD 19022: identity alone is not coverage -- a
+        queued extension (10,20] must survive the success of an
+        earlier write for (10,12] and stay queued until it is
+        itself durably saved. Returns the remaining queue."""
+        pending = self.__dict__.get("_hold_persist_pending") or []
+        remaining = [
+            queued for queued in pending
+            if not self._hold_covered_by_saved(queued)
+            and not any(self._hold_record_covers(cover, queued)
+                        for cover in cover_records or ())]
+        self.__dict__["_hold_persist_pending"] = remaining
+        return remaining
+
+    def _hold_persist_debt(self, scope) -> list:
+        """Queued hold writes on ``scope`` not yet covered durably."""
+        return [queued for queued in
+                self.__dict__.get("_hold_persist_pending") or ()
+                if queued.get("key")
+                and self._scope_of_key(queued["key"]) == scope
+                and not self._hold_covered_by_saved(queued)]
+
+    def _hold_cleanup_debt(self, scope) -> bool:
+        """Stale-write cleanup still owed on ``scope``: a durable
+        row a pre-clear write resurrected (or widened) has not yet
+        been removed/replaced, so the scope stays blocked."""
+        return any(self._scope_of_key(identity[0]) == scope
+                   for identity in
+                   self.__dict__.get("_hold_cleanup_pending") or ())
+
+    def _reconcile_hold_persist_blocked(self, scope) -> bool:
+        """Make the blocked-scope set match queued write debt.
+
+        A scope with uncovered queued debt (or stale-write cleanup
+        still owed) stays blocked (degraded + worker gate); a
+        blocked scope with no debt left is an orphan of a queue
+        entry already removed and must not refuse the gate lift
+        forever (CI 19023: queue empty, hold cleared, worker
+        still degraded). Returns True on debt."""
+        self._drop_covered_hold_pending()
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        if self._hold_persist_debt(scope) \
+                or self._hold_cleanup_debt(scope):
+            blocked.add(scope)
+            self._degraded_symbols.add(scope)
+            for worker_key in list(self._symbol_queues):
+                if self._scope_of_key(worker_key) == scope:
+                    self._worker_degraded.add(worker_key)
+            return True
+        blocked.discard(scope)
+        return False
+
+    def _note_holds_saved(self, records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        saved = self.__dict__.setdefault("_hold_persist_saved", {})
+        for record in records or ():
+            identity = self._hold_identity(record)
+            prior = saved.get(identity)
+            saved[identity] = merge_hold(prior, dict(record)) \
+                if prior is not None else dict(record)
+
+    def _hold_generations(self, records) -> dict:
+        return {self._hold_identity(r): self._hold_generation(
+            self._hold_identity(r)) for r in records or ()}
+
+    def _partition_hold_write(self, records, generations):
+        """Split a landed write into current vs stale records.
+
+        The episode generation is the marker: clearing bumps it
+        and a successor declaration bumps it again, so a write
+        whose generation still matches belongs to the standing
+        episode (or to a direct persist never merged into the
+        mirror, whose failure must still block). A generation
+        mismatch means the episode ended while the write was in
+        flight -- its durable merge already committed, so it
+        needs cleanup, not queue/gate movement for the standing
+        episode."""
+        current, stale = [], []
+        for record in records or ():
+            identity = self._hold_identity(record)
+            if self._hold_generation(identity) \
+                    == generations.get(identity):
+                current.append(record)
+            else:
+                stale.append(record)
+        return current, stale
+
+    def _start_hold_store_write(self, records):
+        """Start a tracked durable hold write.
+
+        In-flight identities are visible from write start, not
+        only from failure: held replay must never clear a hold
+        whose write outcome is not yet known (CI 19027 -- replay
+        scheduled while the write was in flight cleared the hold
+        before the failure block landed)."""
+        records = [dict(r) for r in records or ()]
+        inflight = self.__dict__.setdefault(
+            "_hold_persist_inflight", {})
+        identities = [self._hold_identity(r) for r in records]
+        for identity in identities:
+            inflight[identity] = inflight.get(identity, 0) + 1
+        task = asyncio.ensure_future(self._add_holds_durable(records))
+
+        def _done(_task, _identities=identities):
+            counts = self.__dict__.get("_hold_persist_inflight", {})
+            for identity in _identities:
+                if counts.get(identity, 0) <= 1:
+                    counts.pop(identity, None)
+                else:
+                    counts[identity] -= 1
+        task.add_done_callback(_done)
+        return task
+
+    def _hold_write_inflight_for_key(self, key) -> bool:
+        return any(identity[0] == key for identity in
+                   self.__dict__.get("_hold_persist_inflight") or ())
+
+    async def _await_hold_store_write(self, task, records,
+                                      generations) -> None:
+        """Await a tracked write with the persist timeout.
+
+        A timed-out (or caller-cancelled) write may still commit
+        in its thread: its late landing is reconciled by callback
+        instead of being forgotten, so it can neither resurrect a
+        cleared hold's row nor leave a standing hold's gate shut
+        after it actually saved."""
+        timeout = self.__dict__.get(
+            "_hold_persist_timeout_seconds", 10.0)
+        try:
+            await asyncio.wait_for(asyncio.shield(task), timeout)
+        except (asyncio.TimeoutError, asyncio.CancelledError):
+            def _late(done_task):
+                if done_task.cancelled() \
+                        or done_task.exception() is not None:
+                    return
+                late = asyncio.ensure_future(
+                    self._reconcile_late_hold_write(
+                        records, generations))
+                pending = self.__dict__.setdefault(
+                    "_hold_late_write_tasks", set())
+                pending.add(late)
+                late.add_done_callback(pending.discard)
+            task.add_done_callback(_late)
+            raise
+
+    async def _reconcile_late_hold_write(self, records,
+                                         generations) -> None:
+        current, stale = self._partition_hold_write(
+            records, generations)
+        if stale:
+            await self._cleanup_stale_hold_writes(stale)
+        if current:
+            try:
+                await self._apply_hold_write_success(current)
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:late_hold_write",
+                               _exc, level=logging.WARNING)
+                saved = self.__dict__.get("_hold_persist_saved", {})
+                for record in current:
+                    saved.pop(self._hold_identity(record), None)
+                self._block_hold_symbols(current)
+                self._schedule_hold_persist_retry(current)
+
+    async def _apply_hold_write_success(self, current) -> None:
+        """Queue/gate movement for a landed current write: drop
+        queued retries only where covered (reviewer HOLD 19022),
+        then unblock and schedule ordered replay."""
+        self._note_holds_saved(current)
+        # A landed gap hold is the durable disposition the frontier
+        # was waiting for (HOLD 19073): settle its connected bounds
+        # now, including when this write is the retry of a failed
+        # first attempt whose control the workers already consumed.
+        for record in current or ():
+            if record.get("reason") in ("EVIDENCE_MISSING",
+                                        "LEGACY_EVIDENCE_GAP") \
+                    and record.get("key"):
+                self._note_gap_declared(
+                    record["key"],
+                    record.get("observed_head_agg_id"),
+                    record.get("watermark_agg_id"), persisted=True)
+        self._drop_covered_hold_pending(current)
+        for scope in {self._scope_of_key(r["key"])
+                      for r in current if r.get("key")}:
+            self._reconcile_hold_persist_blocked(scope)
+        await self._unblock_hold_symbols(current)
+        self._schedule_held_replay(current)
+
+    def _request_hold_cleanup(self, identity):
+        """Register stale-write cleanup owed for one identity and
+        return its single owner task (created if needed)."""
+        pending = self.__dict__.setdefault(
+            "_hold_cleanup_pending", set())
+        pending.add(identity)
+        seqs = self.__dict__.setdefault("_hold_cleanup_seq", {})
+        seqs[identity] = seqs.get(identity, 0) + 1
+        # Block the scope at once: cleanup debt is gate debt.
+        self._reconcile_hold_persist_blocked(
+            self._scope_of_key(identity[0]))
+        tasks = self.__dict__.setdefault("_hold_cleanup_tasks", {})
+        task = tasks.get(identity)
+        if task is None or task.done():
+            task = asyncio.ensure_future(
+                self._hold_cleanup_owner(identity))
+            tasks[identity] = task
+        return task
+
+    async def _cleanup_stale_hold_writes(self, stale_records) -> None:
+        """Compensate stale writes that already committed.
+
+        The generation check after commit cannot unwrite the row
+        (reviewer HOLD 19026): a cleared identity's row is
+        removed, a successor episode's row is replaced with the
+        standing hold exactly. One owner per identity retries
+        until the durable state is stable; the caller waits only
+        up to the persist timeout, after which the owner keeps
+        owning the cleanup with the scope blocked."""
+        identities = []
+        for record in stale_records or ():
+            identity = self._hold_identity(record)
+            if identity[0] and identity not in identities:
+                identities.append(identity)
+        if not identities:
+            return
+        owners = [self._request_hold_cleanup(i) for i in identities]
+        timeout = self.__dict__.get(
+            "_hold_persist_timeout_seconds", 10.0)
+        try:
+            # Shielded: the caller's timeout must never cancel the
+            # cleanup owners themselves.
+            await asyncio.wait_for(
+                asyncio.shield(asyncio.gather(
+                    *owners, return_exceptions=True)),
+                timeout)
+        except asyncio.TimeoutError:
+            log.warning(
+                "AlertService: stale hold cleanup still owed; "
+                "scope stays blocked until it lands.")
+
+    async def _hold_cleanup_owner(self, identity) -> None:
+        delay = self.__dict__.get("_hold_persist_retry_seconds", 5.0)
+        try:
+            while True:
+                seq = self.__dict__.get(
+                    "_hold_cleanup_seq", {}).get(identity, 0)
+                try:
+                    while True:
+                        # Recapture per pass (HOLD 19030): a
+                        # cleanup request arriving during the
+                        # awaited remove/replace bumps the
+                        # sequence; comparing against the value
+                        # captured before the inner loop could
+                        # never match again, so the owner spun
+                        # rewriting forever with the scope blocked.
+                        # Captured at pass start, the second
+                        # request is owned by exactly one more
+                        # pass, then this finishes.
+                        seq = self.__dict__.get(
+                            "_hold_cleanup_seq", {}).get(identity, 0)
+                        held = self._held_map()
+                        current = held.get(identity)
+                        state = (self._hold_generation(identity),
+                                 self._hold_version(identity),
+                                 dict(current)
+                                 if current is not None else None)
+                        if current is None:
+                            await self._remove_holds_durable(
+                                [identity])
+                            self.__dict__.get(
+                                "_hold_persist_saved", {}).pop(
+                                    identity, None)
+                        else:
+                            await self._replace_holds_durable(
+                                [dict(current)])
+                            # Durable row is now exactly the
+                            # standing snapshot: cover is exact,
+                            # never a stale wider union.
+                            saved = self.__dict__.setdefault(
+                                "_hold_persist_saved", {})
+                            saved[identity] = dict(current)
+                            self._drop_covered_hold_pending(
+                                [dict(current)])
+                        now = self._held_map().get(identity)
+                        if state == (self._hold_generation(identity),
+                                     self._hold_version(identity),
+                                     dict(now)
+                                     if now is not None else None) \
+                                and seq == self.__dict__.get(
+                                    "_hold_cleanup_seq", {}).get(
+                                        identity, 0):
+                            break
+                    # Stable: release cleanup debt, then unblock.
+                    # A cleanup request arriving during the unblock
+                    # bumps the sequence and is owned by the next
+                    # pass of this same owner, never dropped.
+                    self.__dict__.get(
+                        "_hold_cleanup_pending", set()).discard(
+                            identity)
+                    current = self._held_map().get(identity)
+                    record = dict(current) if current is not None else {
+                        "key": identity[0], "item_type": identity[1],
+                        "id": identity[2]}
+                    await self._unblock_hold_symbols([record])
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(identity[0]))
+                    if seq == self.__dict__.get(
+                            "_hold_cleanup_seq", {}).get(identity, 0) \
+                            and identity not in self.__dict__.get(
+                                "_hold_cleanup_pending", ()):
+                        return
+                except asyncio.CancelledError:
+                    raise
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:hold_cleanup",
+                                   _exc, level=logging.WARNING)
+                    await asyncio.sleep(delay)
+                    delay = min(delay * 2, 300.0)
+        finally:
+            tasks = self.__dict__.get("_hold_cleanup_tasks", {})
+            if tasks.get(identity) is asyncio.current_task():
+                tasks.pop(identity, None)
+
+    async def _persist_evidence_holds(self, records) -> bool:
+        """Durably save holds before live evaluation resumes.
+
+        Fail closed (blocker 3): on failure/timeout/capacity the whole
+        symbol is held (worker gate) until the write succeeds, and
+        the retry never gives up. Never raises."""
+        if not records:
+            return True
+        records = [dict(r) for r in records]
+        generations = self._hold_generations(records)
+        wrote = False
+        current = []
+        try:
+            task = self._start_hold_store_write(records)
+            await self._await_hold_store_write(
+                task, records, generations)
+            wrote = True
+            current, stale = self._partition_hold_write(
+                records, generations)
+            if stale:
+                # The write committed after its episode ended:
+                # remove/replace the row it left behind.
+                await self._cleanup_stale_hold_writes(stale)
+            if current:
+                await self._apply_hold_write_success(current)
+            return True
+        except asyncio.CancelledError:
+            raise
+        except Exception as _exc:
+            # A failure that lands after a concurrent durable write
+            # already covered these bounds -- or after the hold
+            # episode ended -- is stale, not a new unpersisted
+            # hold: never resurrect its retry or gate.
+            if wrote:
+                # The write landed but unblock/scheduling failed:
+                # keep the old recovery (retry re-persists
+                # idempotently, then unblocks) instead of claiming
+                # success with the gate still shut.
+                uncovered = current
+                saved = self.__dict__.get("_hold_persist_saved", {})
+                for record in uncovered:
+                    saved.pop(self._hold_identity(record), None)
+                if not uncovered:
+                    return True
+            else:
+                landed, _stale = self._partition_hold_write(
+                    records, generations)
+                uncovered = [r for r in landed
+                             if not self._hold_covered_by_saved(r)]
+                if not uncovered:
+                    return True
+            log.error(
+                "AlertService: evidence-gap hold persist failed (%s); "
+                "symbol held until the durable write succeeds.",
+                type(_exc).__name__)
+            self._block_hold_symbols(uncovered)
+            self._schedule_hold_persist_retry(uncovered)
+            return False
+
+    def _block_hold_symbols(self, records) -> None:
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        for record in records or ():
+            key = record.get("key")
+            if not key:
+                continue
+            scope = self._scope_of_key(key)
+            blocked.add(scope)
+            self._degraded_symbols.add(scope)
+            for worker_key in list(self._symbol_queues):
+                if self._scope_of_key(worker_key) == scope:
+                    self._worker_degraded.add(worker_key)
+
+    async def _unblock_hold_symbols(self, records) -> None:
+        blocked = self.__dict__.setdefault(
+            "_hold_persist_blocked_symbols", set())
+        for record in records or ():
+            key = record.get("key")
+            if not key:
+                continue
+            scope = self._scope_of_key(key)
+            if self._reconcile_hold_persist_blocked(scope):
+                # Uncovered queued debt remains on this scope (a
+                # wider extension than the write that just landed):
+                # the gate stays shut and dropped-tick recovery
+                # waits for the write that covers the debt.
+                continue
+            if scope not in blocked:
+                continue
+            blocked.discard(scope)
+            dropped = self.__dict__.setdefault(
+                "_hold_blocked_dropped", {}).pop(scope, None)
+            if dropped is not None:
+                # Live ticks were dropped while held: hold every
+                # active trigger on the symbol over that range and
+                # re-simulate it in order before live resumes for them.
+                extra = []
+                for worker_key, triggers in list(
+                        self.active_triggers.items()):
+                    if self._scope_of_key(worker_key) != scope:
+                        continue
+                    for trigger in triggers:
+                        extra.append({
+                            "key": worker_key,
+                            "item_type": trigger.get("item_type")
+                            or "recommendation",
+                            "id": trigger.get("id"),
+                            "symbol": worker_key.partition(":")[0],
+                            "market": worker_key.partition(":")[2]
+                            or "Futures",
+                            "reason": "HOLD_PERSIST_BLOCKED",
+                            "watermark_agg_id": dropped[0] - 1,
+                            "observed_head_agg_id": dropped[1],
+                            "declared_at_ms": int(time.time() * 1000)})
+                new_holds = self._hold_evidence_gap(extra)
+                if new_holds:
+                    await self._persist_evidence_holds(new_holds)
+            # The symbol gate itself lifts only when the ordered
+            # replay of the held period completes (blocker 3), via
+            # _maybe_lift_symbol_gate -- not on the write alone.
+            self._maybe_lift_symbol_gate(scope)
+
+    def _maybe_lift_symbol_gate(self, scope) -> None:
+        """Lift a symbol's live gate once nothing holds it: no
+        unpersisted hold write, no legacy migration pending, no
+        saturation drop, and no held trigger left on the scope."""
+        if self._reconcile_hold_persist_blocked(scope):
+            # Uncovered queued hold-write debt: never open early,
+            # before the durable write lands. With no debt the
+            # reconcile above already dropped any orphaned blocked
+            # scope, so the lift cannot be refused forever by a
+            # queue entry that no longer exists (CI 19023).
+            return
+        if scope in self.__dict__.get("_legacy_gap_scopes", {}):
+            return
+        if scope in self._saturation_pending():
+            return
+        if self._eval_failure_outstanding_scope(scope):
+            # HOLD 19080: an unevaluated interval keeps the gate
+            # shut (and degraded visible) until its re-simulation
+            # covers it.
+            return
+        if any(self._scope_of_key(k) == scope
+               for k, _t, _i in self._held_map()):
+            return
+        self._degraded_symbols.discard(scope)
+        for worker_key in list(self._worker_degraded):
+            if self._scope_of_key(worker_key) == scope:
+                self._worker_degraded.discard(worker_key)
+
+    def _schedule_hold_persist_retry(self, records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        pending = self.__dict__.setdefault("_hold_persist_pending", [])
+        for record in records or ():
+            if self._hold_covered_by_saved(record):
+                continue
+            identity = self._hold_identity(record)
+            for index, queued in enumerate(pending):
+                if self._hold_identity(queued) == identity:
+                    # One queued retry per hold identity, in union
+                    # form: the same hold re-declared with extra
+                    # descriptive fields (router symbol/market) is
+                    # the same retry, never a duplicate entry.
+                    pending[index] = merge_hold(queued, dict(record))
+                    break
+            else:
+                pending.append(dict(record))
+        for scope in {self._scope_of_key(r["key"])
+                      for r in records or () if r.get("key")}:
+            self._reconcile_hold_persist_blocked(scope)
+        task = self.__dict__.get("_evidence_hold_retry_task")
+        if task is not None and not task.done():
+            return
+        base_delay = self.__dict__.get(
+            "_hold_persist_retry_seconds", 5.0)
+        async def _retry():
+            delay = base_delay
+            while True:
+                await asyncio.sleep(delay)
+                batch = list(self.__dict__.get("_hold_persist_pending") or [])
+                if not batch:
+                    return
+                # Only holds still standing may be (re-)persisted:
+                # a stale batch must never resurrect a hold cleared
+                # after replay. The write is the union of the
+                # standing hold and the queued entry, so queued
+                # debt wider than the standing record is writable
+                # and cannot loop forever writing the narrower form.
+                held = self._held_map()
+                current, gone = [], []
+                for queued in batch:
+                    identity = self._hold_identity(queued)
+                    standing = held.get(identity)
+                    if standing is None:
+                        gone.append(queued)
+                    else:
+                        current.append(merge_hold(
+                            dict(standing), dict(queued)))
+                if gone:
+                    stale = {self._hold_identity(r) for r in gone}
+                    self.__dict__["_hold_persist_pending"] = [
+                        r for r in
+                        self.__dict__.get("_hold_persist_pending") or ()
+                        if self._hold_identity(r) not in stale]
+                    saved = self.__dict__.get(
+                        "_hold_persist_saved", {})
+                    for queued in gone:
+                        saved.pop(self._hold_identity(queued), None)
+                    await self._unblock_hold_symbols(gone)
+                    self._schedule_held_replay(gone)
+                if not current:
+                    if not self.__dict__.get("_hold_persist_pending"):
+                        return
+                    delay = base_delay
+                    continue
+                batch = current
+                generations = self._hold_generations(batch)
+                try:
+                    task = self._start_hold_store_write(batch)
+                    await self._await_hold_store_write(
+                        task, batch, generations)
+                except asyncio.CancelledError:
+                    raise
+                except Exception as _exc:
+                    _log_swallowed(log, "alert_service:hold_persist_retry",
+                                   _exc, level=logging.WARNING)
+                    if all(self._hold_generation(
+                            self._hold_identity(r))
+                            != generations.get(self._hold_identity(r))
+                           for r in batch):
+                        # The episode ended during the write; the
+                        # next pass re-reads whatever debt stands.
+                        delay = base_delay
+                    else:
+                        delay = min(delay * 2, 300.0)
+                    continue
+                # Drop queued retries by coverage only: an
+                # extension queued while this write was in flight
+                # is wider than the batch and stays queued for
+                # the next pass (reviewer HOLD 19022). A batch
+                # whose episode ended during the write committed
+                # stale bounds: clean its row up instead of moving
+                # the standing episode's gate (HOLD 19026).
+                current, stale = self._partition_hold_write(
+                    batch, generations)
+                if stale:
+                    await self._cleanup_stale_hold_writes(stale)
+                if current:
+                    log.warning(
+                        "AlertService: evidence-gap holds persisted "
+                        "on retry.")
+                    await self._apply_hold_write_success(current)
+                if not self.__dict__.get("_hold_persist_pending"):
+                    return
+                delay = base_delay
+        try:
+            self.__dict__["_evidence_hold_retry_task"] = \
+                asyncio.ensure_future(_retry())
+        except RuntimeError as _exc:
+            _log_swallowed(log, "alert_service:hold_persist_retry_schedule",
+                           _exc, level=logging.WARNING)
+
+    def _stop_history_snapshot(self) -> dict:
+        return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts
+                                 if stop is not None]
+                for (it, iid), pts in list(
+                    (getattr(self, "_stop_edits", None) or {}).items())}
+
+    def _restore_held_and_history(self) -> bool:
+        """Restore durable holds/history before any live evaluation.
+
+        Fail closed (reviewer HOLD 2026-12-30, blocker 3): on any read
+        failure ``_holds_ready`` stays False and the caller must not
+        start evaluation; corruption is never read as "no holds".
+        Legacy d2e holds were memory-only and its snapshot never
+        wrote them (blocker 5, 10:44): when the snapshot proves a
+        declared gap but the durable store was never written, the
+        gap scopes stay gated here and every active trigger on them
+        is held and re-simulated from its recorded history once the
+        index is built -- fail closed, never a guessed identity."""
+        try:
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                add_holds, holds_store_exists, legacy_gap_scopes,
+                load_evidence, load_holds, stop_history_from_evidence)
+            with session_scope() as session:
+                data = load_evidence(session) or {}
+                records = load_holds(session)
+                if not holds_store_exists(session):
+                    scopes, legacy = legacy_gap_scopes(data)
+                    if legacy:
+                        records = add_holds(session, legacy)
+                    if scopes:
+                        pending = self.__dict__.setdefault(
+                            "_legacy_gap_scopes", {})
+                        for scope in scopes:
+                            name = self._scope(scope["symbol"],
+                                               scope["market"])
+                            pending[name] = scope
+                            self._degraded_symbols.add(name)
+                        log.warning(
+                            "AlertService: pre-durable declared gap on "
+                            "%s with no durable holds; scope gated "
+                            "until active triggers are held and "
+                            "re-simulated from recorded history.",
+                            sorted(pending))
+                    elif legacy:
+                        log.warning(
+                            "AlertService: migrated %d legacy "
+                            "evidence-gap hold(s) into the durable "
+                            "store.", len(records))
+                stop_points = self._stop_history_from_events(session)
+            self._hold_evidence_gap(records)
+            held = self._held_map()
+            for entry, pts in stop_history_from_evidence(data).items():
+                item_type, _, tid = str(entry).rpartition("#")
+                if not item_type or not tid.isdigit():
+                    continue
+                parsed = []
+                for pt in pts or []:
+                    try:
+                        parsed.append((int(pt[0]), Decimal(str(pt[1]))))
+                    except Exception as _exc:
+                        _log_swallowed(
+                            log, "alert_service:restore_stop_point", _exc,
+                            level=logging.WARNING)
+                        continue
+                if parsed:
+                    self.__dict__.setdefault("_stop_edits", {})[
+                        (item_type, int(tid))] = parsed
+            # Durable SL_UPDATED events (actual edit times, same
+            # transaction as the edit) are the authority; snapshot
+            # points only supply the pre-first-edit stop.
+            edits = self.__dict__.setdefault("_stop_edits", {})
+            for identity, pts in stop_points.items():
+                existing = edits.get(identity) or []
+                # Event origin (first edit's replaced stop) governs;
+                # a snapshot initial only fills an unknown origin.
+                if pts and pts[0][0] == 0 and pts[0][1] is None:
+                    snap_initial = [pt for pt in existing
+                                    if pt[0] == 0 and pt[1] is not None]
+                    if snap_initial:
+                        pts = snap_initial + pts[1:]
+                edits[identity] = pts
+            if held:
+                log.warning(
+                    "AlertService: restored %d evidence-gap hold(s) after restart; held recommendations stay held.",
+                    len(held))
+            self._holds_ready = True
+            return True
+        except Exception as _exc:
+            self._holds_ready = False
+            log.error(
+                "AlertService: durable evidence-gap holds unreadable (%s); "
+                "live evaluation stays closed until they are read.",
+                type(_exc).__name__)
+            return False
+
+    def _schedule_legacy_migration(self) -> None:
+        if not self.__dict__.get("_legacy_gap_scopes"):
+            return
+        task = self.__dict__.get("_legacy_migration_task")
+        if task is not None and not task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.__dict__["_legacy_migration_task"] = asyncio.ensure_future(
+            self._migrate_legacy_gaps())
+
+    async def _migrate_legacy_gaps(self) -> None:
+        """Blocker 5: hold every active trigger on a pre-durable
+        declared-gap scope and re-simulate it from recorded history.
+        The scope stays gated until the holds are durable; writing
+        the store (even empty) marks the migration done."""
+        while getattr(self, "_index_built_at", None) is None \
+                and not getattr(self, "_stopping", False):
+            await asyncio.sleep(0.05)
+        scopes = dict(self.__dict__.get("_legacy_gap_scopes") or {})
+        if not scopes:
+            return
+        records = []
+        for scope_name, scope in scopes.items():
+            dropped = self.__dict__.get(
+                "_hold_blocked_dropped", {}).get(scope_name)
+            for key, triggers in list(self.active_triggers.items()):
+                if self._scope_of_key(key) != scope_name:
+                    continue
+                for trigger in triggers:
+                    record = {
+                        "key": key,
+                        "item_type": trigger.get("item_type")
+                        or "recommendation",
+                        "id": trigger.get("id"),
+                        "symbol": scope["symbol"],
+                        "market": scope["market"],
+                        "reason": "LEGACY_EVIDENCE_GAP",
+                        "declared_at_ms": int(time.time() * 1000)}
+                    if type(scope.get("watermark_agg_id")) is int \
+                            and type(scope.get(
+                                "observed_head_agg_id")) is int:
+                        record["watermark_agg_id"] = \
+                            scope["watermark_agg_id"]
+                        record["observed_head_agg_id"] = \
+                            scope["observed_head_agg_id"]
+                    if dropped is not None:
+                        # Union with live ticks dropped while gated.
+                        record["watermark_agg_id"] = min(
+                            record.get("watermark_agg_id",
+                                       dropped[0] - 1), dropped[0] - 1)
+                        record["observed_head_agg_id"] = max(
+                            record.get("observed_head_agg_id",
+                                       dropped[1]), dropped[1])
+                    records.append(record)
+        changed = self._hold_evidence_gap(records)
+        # Persist even when nothing is active: the store's existence
+        # is the one-time migration marker. On failure the scope
+        # stays gated and the persist retry owns recovery.
+        persisted = await self._persist_evidence_holds(changed or records)
+        if persisted and not records:
+            try:
+                await asyncio.to_thread(self._persist_holds_sync, [])
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:legacy_marker",
+                               _exc, level=logging.WARNING)
+                persisted = False
+        if persisted:
+            for scope_name in scopes:
+                self.__dict__.get("_legacy_gap_scopes", {}).pop(
+                    scope_name, None)
+                self._maybe_lift_symbol_gate(scope_name)
+            log.warning(
+                "AlertService: legacy declared-gap migration held %d "
+                "active trigger(s) for ordered re-simulation.",
+                len(records))
+        else:
+            # Keep scopes gated; retry the migration shortly.
+            await asyncio.sleep(5)
+            self.__dict__.pop("_legacy_migration_task", None)
+            self._schedule_legacy_migration()
+
+    @staticmethod
+    def _stop_history_from_events(session) -> dict:
+        """Stop-edit points from durable SL_UPDATED events.
+
+        Each event commits in the same transaction as its edit and
+        carries the actual edit time and the stop it replaced
+        (``old``), so no separate history write is needed on the
+        trailing-move path (that write was the extra
+        telegram_persistence DML/commits in CI). The first event's
+        ``old`` is the origin point (blocker 4, 10:44): without it
+        the pre-edit stop is unknown -- recorded as (0, None) so
+        replay holds instead of judging the past with the new stop.
+        Only items that can still be evaluated are read."""
+        from capitalguard.infrastructure.db.models import (
+            Recommendation, RecommendationEvent, UserTrade,
+            UserTradeEvent)
+        out: dict = {}
+        active_rec = [r[0] for r in session.query(Recommendation.id).filter(
+            Recommendation.status.in_(
+                (RecommendationStatusEnum.PENDING,
+                 RecommendationStatusEnum.ACTIVE))).all()]
+        if active_rec:
+            rows = (session.query(RecommendationEvent)
+                    .filter(RecommendationEvent.recommendation_id.in_(active_rec),
+                            RecommendationEvent.event_type == "SL_UPDATED")
+                    .order_by(RecommendationEvent.id).all())
+            for row in rows:
+                data = row.event_data if isinstance(row.event_data, dict) else {}
+                stamp = row.event_timestamp
+                if stamp is None or data.get("new") is None \
+                        or data.get("mode") in ("TRAILING", "BREAK_EVEN"):
+                    continue
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                try:
+                    stop = Decimal(str(data["new"]))
+                except (InvalidOperation, ValueError, TypeError) as _exc:
+                    _log_swallowed(log, "alert_service:stop_history_event",
+                                   _exc, level=logging.WARNING)
+                    continue
+                points = out.setdefault(
+                    ("recommendation", row.recommendation_id), [])
+                if not points:
+                    points.append((0, _decimal_or_none(data.get("old"))))
+                points.append((int(stamp.timestamp() * 1000), stop))
+        active_ut = [r[0] for r in session.query(UserTrade.id).filter(
+            UserTrade.status.in_((UserTradeStatusEnum.WATCHLIST,
+                                  UserTradeStatusEnum.PENDING_ACTIVATION,
+                                  UserTradeStatusEnum.ACTIVATED))).all()]
+        if active_ut:
+            rows = (session.query(UserTradeEvent)
+                    .filter(UserTradeEvent.user_trade_id.in_(active_ut),
+                            UserTradeEvent.event_type == "SOURCE_SL_UPDATED")
+                    .order_by(UserTradeEvent.id).all())
+            for row in rows:
+                data = row.event_data if isinstance(row.event_data, dict) else {}
+                stamp = row.event_timestamp
+                if stamp is None or data.get("stop_loss") is None \
+                        or data.get("mode") in ("TRAILING", "BREAK_EVEN"):
+                    continue
+                if stamp.tzinfo is None:
+                    stamp = stamp.replace(tzinfo=timezone.utc)
+                try:
+                    stop = Decimal(str(data["stop_loss"]))
+                except (InvalidOperation, ValueError, TypeError) as _exc:
+                    _log_swallowed(log, "alert_service:stop_history_event",
+                                   _exc, level=logging.WARNING)
+                    continue
+                points = out.setdefault(
+                    ("user_trade", row.user_trade_id), [])
+                if not points:
+                    points.append((0, _decimal_or_none(data.get("old"))))
+                points.append((int(stamp.timestamp() * 1000), stop))
+        return out
+
+    # ── Held replay consumer (reviewer HOLD 2026-12-30, blocker 1) ──
+    # A declared hold is not a dead end: the durable pre-gap cursor
+    # (or, for legacy/window holds, timed aggTrades) is re-pulled and
+    # every held active trigger is re-simulated in true event order
+    # before any live price may judge it. Only a complete, contiguous
+    # replay clears the hold; an unresolved tail stays held.
+
+    def _held_client(self, market):
+        streamer = getattr(self, "streamer", None)
+        pick = getattr(streamer, "client_for_market", None)
+        if callable(pick):
+            return pick(market)
+        return getattr(streamer, "client", None)
+
+    def _schedule_held_replay(self, records=None) -> None:
+        records = list(records) if records is not None else \
+            list(self._held_map().values())
+        by_key: Dict[str, list] = {}
+        for record in records:
+            if record.get("key"):
+                by_key.setdefault(record["key"], []).append(record)
+        tasks = self.__dict__.setdefault("_held_replay_tasks", {})
+        for key, group in by_key.items():
+            task = tasks.get(key)
+            if task is not None and not task.done():
+                # A gap declared/extended while replay runs: the
+                # running group re-reads the merged holds and loops
+                # over the union instead of clearing on stale bounds.
+                self.__dict__.setdefault(
+                    "_held_replay_dirty", set()).add(key)
+                continue
+            try:
+                asyncio.get_running_loop()
+            except RuntimeError:
+                loop = getattr(self, "_bg_loop", None)
+                if loop is not None and loop.is_running():
+                    tasks[key] = asyncio.run_coroutine_threadsafe(
+                        self._replay_held_group(key, group), loop)
+                    continue
+                log.warning(
+                    "AlertService: held replay for %s deferred until "
+                    "the alert loop runs.", key)
+                continue
+            tasks[key] = asyncio.ensure_future(
+                self._replay_held_group(key, group))
+
+    async def _iter_held_pages(self, key, records):
+        """Ordered aggTrade rows covering the UNION of held periods.
+
+        Reviewer HOLD 2026-12-30 10:44, blocker 1: cursor holds,
+        window-only holds and legacy holds in one group are all
+        re-simulated -- none is dropped because another kind exists.
+        Each segment enforces its own contiguity; segments merge by
+        agg id (true event order) with duplicates emitted once.
+        Futures aggTrades retention is 48h (Binance developer
+        changelog 2026-08-11, effective 2026-08-13: lookback
+        extended 24h -> 48h); timed windows stay <1h. Older than
+        retention raises and the hold stands -- never invented."""
+        symbol = key.partition(":")[0]
+        market = key.partition(":")[2] or "Futures"
+        segments = []
+        cursors = [r["watermark_agg_id"] for r in records
+                   if type(r.get("watermark_agg_id")) is int]
+        heads = [r["observed_head_agg_id"] for r in records
+                 if type(r.get("observed_head_agg_id")) is int]
+        if cursors and heads and max(heads) > min(cursors):
+            segments.append(self._held_cursor_rows(
+                symbol, market, min(cursors), max(heads)))
+        windows = sorted(
+            (r["window_start_ms"], r["window_end_ms"]) for r in records
+            if type(r.get("window_start_ms")) is int
+            and type(r.get("window_end_ms")) is int
+            and r["window_end_ms"] >= r["window_start_ms"])
+        merged_windows = []
+        for start_ms, end_ms in windows:
+            if merged_windows and start_ms <= merged_windows[-1][1] + 1:
+                merged_windows[-1][1] = max(merged_windows[-1][1], end_ms)
+            else:
+                merged_windows.append([start_ms, end_ms])
+        for start_ms, end_ms in merged_windows:
+            segments.append(self._held_timed_rows(
+                symbol, market, start_ms, end_ms))
+        legacy = [r for r in records
+                  if type(r.get("watermark_agg_id")) is not int
+                  and type(r.get("window_start_ms")) is not int]
+        if legacy:
+            start_ms = await asyncio.to_thread(
+                self._held_replay_start_ms, legacy)
+            segments.append(self._held_timed_rows(
+                symbol, market, start_ms, int(time.time() * 1000)))
+        if not segments:
+            raise RuntimeError("held replay evidence missing")
+        # K-way merge by agg id, page-bounded.
+        iterators = [segment.__aiter__() for segment in segments]
+        heads_rows = []
+        for iterator in iterators:
+            try:
+                heads_rows.append(await iterator.__anext__())
+            except StopAsyncIteration:
+                heads_rows.append(None)
+        page = []
+        last_emitted = None
+        while any(row is not None for row in heads_rows):
+            next_id = min(row["a"] for row in heads_rows if row is not None)
+            chosen = None
+            for index, row in enumerate(heads_rows):
+                if row is not None and row["a"] == next_id:
+                    if chosen is None:
+                        chosen = row
+                    try:
+                        heads_rows[index] = \
+                            await iterators[index].__anext__()
+                    except StopAsyncIteration:
+                        heads_rows[index] = None
+            if last_emitted is not None and next_id <= last_emitted:
+                continue
+            last_emitted = next_id
+            page.append(chosen)
+            if len(page) >= 1000:
+                yield page
+                page = []
+        if page:
+            yield page
+        if last_emitted is None:
+            raise RuntimeError("held replay evidence missing")
+
+    async def _held_cursor_rows(self, symbol, market, cursor, head):
+        """Exact agg-id rows (cursor, head], contiguous or raise."""
+        client = self._held_client(market)
+        fetcher = self.__dict__.get("_held_replay_rest")
+        expected = cursor + 1
+        while expected <= head:
+            if fetcher is not None:
+                page = await fetcher(symbol, expected, 1000)
+            elif client is not None:
+                page = await client.fetch_agg_trades_from(
+                    symbol, expected, 1000)
+            else:
+                raise RuntimeError("held replay client unavailable")
+            if not page:
+                raise RuntimeError("held replay evidence missing")
+            for row in page:
+                agg_id = row.get("a") if isinstance(row, dict) else None
+                if type(agg_id) is not int or agg_id != expected:
+                    raise RuntimeError("held replay evidence missing")
+                yield row
+                expected += 1
+                if expected > head:
+                    break
+
+    async def _held_timed_rows(self, symbol, market, start_ms, end_ms):
+        """Timed aggTrade rows in <1h windows, contiguous or raise."""
+        client = self._held_client(market)
+        timed = self.__dict__.get("_held_replay_timed_rest")
+        if market == "Futures":
+            retention_floor = int(time.time() * 1000) - 48 * 3600 * 1000
+            if start_ms < retention_floor:
+                raise RuntimeError(
+                    "held replay beyond Futures aggTrades retention")
+        expected = None
+        yielded = False
+        window_start = start_ms
+        while window_start <= end_ms:
+            window_end = min(end_ms, window_start + 3_599_999)
+            page_start = window_start
+            while True:
+                if timed is not None:
+                    page = await timed(symbol, page_start, window_end, 1000)
+                elif client is not None:
+                    page = await client.fetch_timed_agg_trades(
+                        symbol, page_start, window_end, 1000)
+                else:
+                    raise RuntimeError("held replay client unavailable")
+                if not page:
+                    break
+                for row in page:
+                    agg_id = row.get("a") if isinstance(row, dict) else None
+                    if type(agg_id) is not int:
+                        raise RuntimeError("held replay evidence missing")
+                    if expected is not None and agg_id != expected:
+                        if agg_id < expected:
+                            continue
+                        raise RuntimeError("held replay evidence missing")
+                    yielded = True
+                    yield row
+                    expected = agg_id + 1
+                if len(page) < 1000:
+                    break
+                last_ts = page[-1].get("T")
+                if type(last_ts) is not int or last_ts <= page_start:
+                    raise RuntimeError("held replay evidence missing")
+                page_start = last_ts
+            window_start = window_end + 1
+        if not yielded:
+            raise RuntimeError("held replay evidence missing")
+
+    def _held_replay_start_ms(self, records) -> int:
+        """Earliest creation time of held items (legacy timed replay)."""
+        from capitalguard.infrastructure.db.models import (
+            RecommendationEvent, UserTradeEvent)
+        starts = []
+        with session_scope() as session:
+            for record in records:
+                model = Recommendation if record.get("item_type") == \
+                    "recommendation" else UserTrade
+                row = session.get(model, record.get("id"))
+                created = getattr(row, "created_at", None)
+                if isinstance(created, datetime):
+                    if created.tzinfo is None:
+                        created = created.replace(tzinfo=timezone.utc)
+                    starts.append(int(created.timestamp() * 1000))
+                # Points before the last recorded event were already
+                # judged; replay only needs to cover what followed it.
+                event_model = RecommendationEvent if record.get(
+                    "item_type") == "recommendation" else UserTradeEvent
+                fk = "recommendation_id" if record.get(
+                    "item_type") == "recommendation" else "user_trade_id"
+                last = (session.query(event_model.event_timestamp)
+                        .filter(getattr(event_model, fk) == record.get("id"))
+                        .order_by(event_model.id.desc()).first())
+                if last and isinstance(last[0], datetime):
+                    stamp = last[0]
+                    if stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    starts[-1:] = [max(starts[-1],
+                                       int(stamp.timestamp() * 1000))] \
+                        if starts else [int(stamp.timestamp() * 1000)]
+        if not starts:
+            raise RuntimeError("held replay start unknown")
+        return min(starts)
+
+    async def _replay_held_group(self, key, records) -> None:
+        while not getattr(self, "_stopping", False):
+            # Never clear a hold whose durable write has not landed
+            # (blocker 3): a crash between clear and write would
+            # lose the hold entirely. The block alone is not the
+            # signal -- it is only set when a write fails, so a
+            # replay pass starting while the write is still in
+            # flight (CI 19027: router-start schedule reading a
+            # just-declared hold) cleared the hold before the
+            # failure landed. Wait on the write itself, queued
+            # debt, and stale-write cleanup alike; reconcile each
+            # pass so an orphaned block with no debt cannot stall
+            # replay forever, and re-own queued debt if the retry
+            # task is gone.
+            scope = self._scope_of_key(key)
+            while not getattr(self, "_stopping", False):
+                debt = self._reconcile_hold_persist_blocked(scope)
+                if debt and self._hold_persist_debt(scope):
+                    retry = self.__dict__.get(
+                        "_evidence_hold_retry_task")
+                    if retry is None or retry.done():
+                        self._schedule_hold_persist_retry([])
+                if debt and self._hold_cleanup_debt(scope):
+                    owners = self.__dict__.get(
+                        "_hold_cleanup_tasks", {})
+                    for identity in list(self.__dict__.get(
+                            "_hold_cleanup_pending") or ()):
+                        if self._scope_of_key(identity[0]) != scope:
+                            continue
+                        owner = owners.get(identity)
+                        if owner is None or owner.done():
+                            self._request_hold_cleanup(identity)
+                if not debt \
+                        and not self._hold_write_inflight_for_key(key):
+                    break
+                await asyncio.sleep(0.05)
+            if getattr(self, "_stopping", False):
+                return
+            try:
+                # Wait for the trigger index: absence before the first
+                # build proves nothing.
+                while getattr(self, "_index_built_at", None) is None \
+                        and not getattr(self, "_stopping", False):
+                    await asyncio.sleep(0.05)
+                # Fresh merged records every pass: a second gap may
+                # have extended a hold while the previous pass ran.
+                self.__dict__.setdefault(
+                    "_held_replay_dirty", set()).discard(key)
+                held = [dict(r) for (k, _t, _i), r
+                        in self._held_map().items() if k == key]
+                if not held:
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(key))
+                    return
+                triggers = {t.get("id"): t for t in
+                            self.active_triggers.get(key, ())}
+                active = [r for r in held if r.get("id") in triggers]
+                ended = [r for r in held if r.get("id") not in triggers]
+                if ended:
+                    await self._clear_holds(ended)
+                if not active:
+                    if any(k == key for k, _t, _i
+                           in self._held_map()):
+                        # An ended hold extended (or a successor
+                        # began) during its clear and still stands:
+                        # this task remains its replay owner.
+                        continue
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(key))
+                    return
+                head = await self._stream_held_replay(key, active)
+                if await self._held_replay_proven(key, active, head):
+                    cleared = await self._clear_holds(active)
+                    if cleared == len(active) and key not in \
+                            self.__dict__.get("_held_replay_dirty", ()):
+                        log.warning(
+                            "AlertService: held replay complete for %s; "
+                            "%d hold(s) cleared after ordered "
+                            "re-simulation.", key, len(active))
+                        self._maybe_lift_symbol_gate(
+                            self._scope_of_key(key))
+                        return
+                    log.warning(
+                        "AlertService: held replay for %s extended "
+                        "during replay; re-simulating the union.", key)
+                    continue
+                log.warning(
+                    "AlertService: held replay for %s not yet proven "
+                    "applied; holds stand.", key)
+            except asyncio.CancelledError:
+                raise
+            except Exception as _exc:
+                log.warning(
+                    "AlertService: held replay for %s unresolved (%s); "
+                    "holds stand, retrying.", key, type(_exc).__name__)
+            await asyncio.sleep(
+                self.__dict__.get("_held_replay_retry_seconds", 30.0))
+
+    async def _stream_held_replay(self, key, records):
+        """Fetch and emit page by page (bounded memory/queues);
+        returns the replay head agg id."""
+        market = key.partition(":")[2] or "Futures"
+        symbol = key.partition(":")[0]
+        streamer = getattr(self, "streamer", None)
+        owner = getattr(streamer, "plan_evidence", None)
+        if owner is not None:
+            owner.observe_point(market, {
+                "control": "resync_start", "symbol": symbol,
+                "market": market})
+        head = None
+        async for page in self._iter_held_pages(key, records):
+            head = page[-1].get("a")
+            await self._emit_held_points(key, records, page)
+        if owner is not None and head is not None:
+            owner.observe_point(market, {
+                "control": "resync_done", "symbol": symbol,
+                "market": market, "plan_resync_through": head})
+        return head
+
+    async def _emit_held_points(self, key, records, rows) -> None:
+        symbol = key.partition(":")[0]
+        market = key.partition(":")[2] or "Futures"
+        ids = frozenset(r["id"] for r in records)
+        streamer = getattr(self, "streamer", None)
+        owner = getattr(streamer, "plan_evidence", None)
+        event = asyncio.Event()
+        token = (key, ids, rows[-1].get("a") if rows else None)
+        self.__dict__.setdefault("_held_replay_events", {})[token] = event
+        try:
+            for index, row in enumerate(rows):
+                price = row.get("p")
+                payload = {
+                    "symbol": symbol, "market": market,
+                    "low": price, "high": price, "close": price,
+                    "venue_ts": row.get("T"), "agg_id": row.get("a"),
+                    "replay": True, "scalar_source_market": market,
+                    "_held_replay_ids": ids,
+                    "_routed_replay_horizon": ids,
+                }
+                if index == len(rows) - 1:
+                    payload["_held_replay_complete"] = token
+                if owner is not None and type(row.get("f")) is int \
+                        and type(row.get("l")) is int:
+                    owner.observe_point(market, {
+                        "symbol": symbol, "market": market,
+                        "price": price, "venue_ts": row.get("T"),
+                        "agg_id": row.get("a"), "replay": True,
+                        "plan_price": str(price),
+                        "plan_first_trade_id": row.get("f"),
+                        "plan_last_trade_id": row.get("l"),
+                        "plan_exact_replay": True})
+                await self.price_queue.put(payload)
+            await asyncio.wait_for(event.wait(), timeout=120)
+        finally:
+            self.__dict__.get("_held_replay_events", {}).pop(token, None)
+
+    async def _held_replay_proven(self, key, records, head) -> bool:
+        """Scalar holds: ordered emission evaluated = proven. Plan
+        holds: the durable plan checkpoint must cover the replay
+        head (or the plan closed); otherwise the hold stands."""
+        triggers = {t.get("id"): t for t in
+                    self.active_triggers.get(key, ())}
+        for record in records:
+            trigger = triggers.get(record.get("id"))
+            if trigger is None:
+                continue  # ended during replay
+            if trigger.get("native_order_kind") != "PLAN":
+                continue
+            # Prompt once more past the plan write throttle, then
+            # check the durable checkpoint.
+            await asyncio.sleep(1.05)
+            proven = await asyncio.to_thread(
+                self._plan_checkpoint_covers, record.get("id"), head)
+            if not proven:
+                return False
+        return True
+
+    @staticmethod
+    def _plan_checkpoint_covers(rec_id, head) -> bool:
+        if type(head) is not int:
+            return False
+        with session_scope() as session:
+            row = session.get(Recommendation, rec_id)
+            if row is None or row.status == RecommendationStatusEnum.CLOSED:
+                return True
+            marker = row.native_entry_progress
+            checkpoint = marker.get("checkpoint") if isinstance(
+                marker, dict) else None
+            sequence = checkpoint.get("sequence") if isinstance(
+                checkpoint, dict) else None
+            return type(sequence) is int and sequence >= head
+
+    async def _clear_holds(self, records) -> int:
+        """Clear holds durably first, then in memory.
+
+        A hold extended by a newer gap since the replay snapshot is
+        NOT cleared (blocker 1): its union period is not yet proven.
+        The extension check runs again after the durable remove
+        lands (reviewer HOLD 19026): an extension merging into the
+        same episode while the remove was in flight must not be
+        deleted with the narrower snapshot -- it stands, is
+        re-persisted before this returns (the remove may have
+        deleted its row), and only a clear of the union removes
+        it. A successor episode begun during the remove is
+        likewise never touched. Returns how many were actually
+        cleared."""
+        held = self._held_map()
+        clearable = []
+        snapshots = {}
+        generations = {}
+        for record in records:
+            identity = (record["key"], record["item_type"],
+                        record["id"])
+            current = held.get(identity)
+            if current is None or identity in snapshots:
+                continue
+            if not self._hold_extends_beyond(record, current):
+                clearable.append(identity)
+                snapshots[identity] = dict(current)
+                generations[identity] = self._hold_generation(identity)
+        if not clearable:
+            return 0
+        await self._remove_holds_durable(clearable)
+        cleared, standing = [], []
+        for identity in clearable:
+            current = held.get(identity)
+            if current is None:
+                cleared.append(identity)
+            elif self._hold_generation(identity) \
+                    == generations[identity] \
+                    and not self._hold_extends_beyond(
+                        snapshots[identity], current):
+                held.pop(identity, None)
+                cleared.append(identity)
+            else:
+                standing.append(dict(current))
+        # Drop queued retries by coverage only (reviewer HOLD
+        # 19022): a queued entry wider than the cleared snapshot
+        # is an unproven extension -- it stays queued, the hold
+        # stands again in its wider form, and the scope stays
+        # blocked until that write lands and replay proves it.
+        # Queued debt for a standing extension is left for its
+        # re-persist below to cover or keep blocked.
+        remaining = self._drop_covered_hold_pending(
+            [snapshots[identity] for identity in cleared])
+        cleared_set = set(cleared)
+        reheld = [queued for queued in remaining
+                  if self._hold_identity(queued) in cleared_set]
+        reheld_ids = {self._hold_identity(r) for r in reheld}
+        saved = self.__dict__.get("_hold_persist_saved", {})
+        episode_generations = self.__dict__.setdefault(
+            "_hold_episode_generation", {})
+        fully_cleared = 0
+        for identity in cleared:
+            if identity in reheld_ids:
+                continue
+            fully_cleared += 1
+            saved.pop(identity, None)
+            # End the episode: a write still in flight from it
+            # lands stale and is cleaned up, never re-blocking or
+            # re-queueing the gate for a successor.
+            episode_generations[identity] = \
+                episode_generations.get(identity, 0) + 1
+            self._bump_hold_version(identity)
+        if reheld:
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                merge_hold)
+            for queued in reheld:
+                identity = self._hold_identity(queued)
+                prior = held.get(identity)
+                held[identity] = merge_hold(prior, dict(queued)) \
+                    if prior is not None else dict(queued)
+                self._bump_hold_version(identity)
+            self._schedule_hold_persist_retry(reheld)
+            self._schedule_held_replay(reheld)
+        if standing:
+            # The remove may have deleted the standing hold's
+            # durable row (its own write landed before the remove
+            # committed): cover from before the remove no longer
+            # proves durability, so re-persist synchronously --
+            # failure blocks and queues by the usual path, success
+            # schedules replay of the union.
+            for record in standing:
+                saved.pop(self._hold_identity(record), None)
+            await self._persist_evidence_holds(standing)
+        # Lift each cleared scope's live gate in the same
+        # synchronous step that empties its holds: gate state must
+        # never depend on the replay task being rescheduled after
+        # the clear (dirty-flag pass, task starvation under load)
+        # while the hold is already gone. _maybe_lift_symbol_gate
+        # reconciles blocked scope against queued/cleanup debt
+        # first, so an orphaned blocked scope cannot refuse the
+        # lift, and still refuses while uncovered debt, a legacy
+        # migration, a saturation drop, or another hold stands --
+        # no early opening before the durable write.
+        for scope in {self._scope_of_key(identity[0])
+                      for identity in clearable}:
+            self._maybe_lift_symbol_gate(scope)
+        return fully_cleared
+
+    def _note_held_replay_complete(self, payload) -> None:
+        if isinstance(payload, dict):
+            token = payload.get("_held_replay_complete")
+            if token is not None:
+                event = self.__dict__.get(
+                    "_held_replay_events", {}).get(token)
+                if event is not None:
+                    event.set()
 
     def unverified_windows(self) -> int:
         """Count of collapsed replay windows whose stop judgment was skipped."""
@@ -1016,10 +2638,75 @@ class AlertService:
             blind_state = "no"
         streamer = getattr(self, "streamer", None)
         snapshot = getattr(streamer, "feed_diagnostics", None)
+        streamer_snapshot = snapshot() if callable(snapshot) else None
+        if isinstance(streamer_snapshot, dict):
+            # Durable watermark cap (HOLD 19065): the transport mark
+            # advances on queue acceptance, but the SAVED mark (this
+            # snapshot is persisted every minute and restored after a
+            # crash) must never exceed what was evaluated. Cap each
+            # client's watermarks at the evaluated frontier (or the
+            # restored seed before anything evaluated this process,
+            # and below any emit still in flight); the transport mark
+            # travels separately for the owner recovery-distance face
+            # and is never persisted (feed_evidence names its fields).
+            streamer_snapshot = dict(streamer_snapshot)
+            clients = []
+            for client in streamer_snapshot.get("clients") or []:
+                if not isinstance(client, dict):
+                    clients.append(client)
+                    continue
+                client = dict(client)
+                transport = client.get("watermarks")
+                if isinstance(transport, dict) and transport:
+                    market = client.get("market") or "Futures"
+                    restored = client.get("restored_watermarks") or {}
+                    seeds = client.get("seed_watermarks") or {}
+                    inflight = client.get("emit_inflight") or {}
+                    capped = {}
+                    for sym, mark in transport.items():
+                        if type(mark) is not int:
+                            continue
+                        cap = self._evaluated_frontier(f"{sym}:{market}")
+                        if cap is None and type(restored.get(sym)) is int:
+                            cap = restored[sym]
+                        if cap is None and type(seeds.get(sym)) is int:
+                            # First tick accepted but not yet routed
+                            # (HOLD 19073): the minimal seed (first
+                            # id - 1) is the durable recovery point;
+                            # omitting the symbol would leave a crash
+                            # with nothing to replay from.
+                            cap = seeds[sym]
+                        flying = inflight.get(sym)
+                        if type(flying) is int:
+                            cap = flying - 1 if cap is None else min(
+                                cap, flying - 1)
+                        if cap is not None:
+                            capped[sym] = min(mark, cap)
+                    client["transport_watermarks"] = dict(transport)
+                    client["watermarks"] = capped
+                clients.append(client)
+            streamer_snapshot["clients"] = clients
         return {
             "watched_keys": watched_keys,
             "active_trigger_count": trigger_count,
             "degraded_symbols": self.degraded_symbols(),
+            "evidence_gap_held": self.evidence_gap_held(),
+            "evidence_hold_persist_blocked": sorted(
+                self.__dict__.get("_hold_persist_blocked_symbols", ())),
+            # Owner-only: intervals whose evaluation failed and whose
+            # re-simulation has not covered them yet (HOLD 19080).
+            "eval_failure_pending": sorted(
+                f"{k}:{start}-{end}"
+                + ("+unsequenced" if k in self.__dict__.get(
+                    "_eval_failure_unsequenced", ()) else "")
+                for k, (start, end) in
+                self.__dict__.get("_eval_failure_pending", {}).items()),
+            # Owner-only: resync requests refused by the stream
+            # and still owed a retry (HOLD 19089).
+            "resync_request_debt": sorted(
+                sym for sym, p in self._saturation_pending().items()
+                if not (len(p) > 3 and p[3])),
+            "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
             "feed_blind_markets": blind_markets,
@@ -1034,7 +2721,13 @@ class AlertService:
             "last_tick_age_seconds": self.last_tick_age_seconds(),
             "symbol_tick_age_seconds": symbol_ages,
             "alert_thread_alive": self.is_running(),
-            "streamer": snapshot() if callable(snapshot) else None,
+            # Parked evidence per key (owner-only): the router never
+            # waits behind it, so its depth is the visible bound.
+            "dispatch_parked": {
+                k: len(v) for k, v in sorted(
+                    self.__dict__.get("_dispatch_pending", {}).items())
+                if v},
+            "streamer": streamer_snapshot,
         }
 
     def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
@@ -1077,6 +2770,7 @@ class AlertService:
             # Per-symbol stream health detail lives here (authenticated route
             # only). /ready exposes aggregate counts, never symbol names.
             "degraded_symbols": sorted(self._degraded_symbols),
+            "evidence_gap_held": self.evidence_gap_held(),
             "symbol_tick_age_seconds": self.symbol_tick_ages(),
         }
         if rec_id is not None:
@@ -1159,6 +2853,12 @@ class AlertService:
                 self._workers_lock = asyncio.Lock()
                 log.info("AlertService: queues and locks created.")
 
+                # Durable holds/stop history first: no live tick may
+                # evaluate before they are restored. Fail closed:
+                # if unreadable, the router holds its queue and
+                # retries the read; nothing evaluates meanwhile.
+                self._holds_ready = False
+                self._restore_held_and_history()
                 # ── PriceStreamer ──────────────────────────────────────────
                 self.streamer = self._build_price_streamer()
 
@@ -1221,6 +2921,9 @@ class AlertService:
 
                 # A post-commit rebuild that could not be scheduled before the loop ran is honoured as soon as it runs.
                 loop.create_task(self._rebuild_if_missed())
+                # Held recommendations re-simulate from their durable
+                # cursor before any live price may judge them.
+                self._schedule_held_replay()
 
                 log.info(
                     "AlertService v30 started — "
@@ -1278,9 +2981,41 @@ class AlertService:
         لا يقوم بأي معالجة — router خالص.
         """
         log.info("AlertService: Tick Router started.")
+        if getattr(self, "_holds_ready", True):
+            self._schedule_held_replay()
+            self._schedule_legacy_migration()
+        _pending_get = None
         while True:
             try:
-                payload = await self.price_queue.get()
+                # Parked replay/control payloads (full symbol queue)
+                # drain in FIFO as workers free slots; routing other
+                # symbols never waits behind one symbol's backlog.
+                self._flush_dispatch_pending()
+                while not getattr(self, "_holds_ready", True):
+                    # Fail closed: hold the queue (backpressure), never
+                    # evaluate before durable holds are read.
+                    await asyncio.to_thread(self._restore_held_and_history)
+                    if getattr(self, "_holds_ready", True):
+                        self._schedule_held_replay()
+                        self._schedule_legacy_migration()
+                    else:
+                        await asyncio.sleep(5)
+                if self.__dict__.get("_dispatch_pending"):
+                    # Wake periodically to flush parked payloads even
+                    # when no new tick arrives. The get task is reused
+                    # until it completes, so no payload is ever lost
+                    # to a timeout cancellation.
+                    if _pending_get is None:
+                        _pending_get = asyncio.ensure_future(
+                            self.price_queue.get())
+                    done, _ = await asyncio.wait(
+                        {_pending_get}, timeout=0.05)
+                    if not done:
+                        continue
+                    payload = _pending_get.result()
+                    _pending_get = None
+                else:
+                    payload = await self.price_queue.get()
                 self._last_pull_at = time.monotonic()
                 self._router_pulled = getattr(self, "_router_pulled", 0) + 1
 
@@ -1334,6 +3069,7 @@ class AlertService:
                             await self._dispatch_to_symbol(target, payload)
                     elif ctrl in ("resync_done", "unsubscribed",
                                   "resync_gap_unrecovered") and sym:
+                        gap_holds_persisted = False
                         if ctrl == "resync_gap_unrecovered":
                             # The stream declared this gap unrecovered
                             # after its total cap: degradation clears in
@@ -1367,6 +3103,79 @@ class AlertService:
                             if (_sat is not None and _sat[1] is not None
                                     and isinstance(_head, int) and _sat[1] <= _head):
                                 self._saturation_pending().pop(sym, None)
+                        if ctrl == "resync_gap_unrecovered":
+                            # Owner decision 2026-12-30: a declared gap
+                            # invents no result. Every trigger in the
+                            # gap horizon is held from later live
+                            # evaluation, so a post-return price can
+                            # never close it; other triggers/symbols
+                            # keep evaluating. Held ids are declared in
+                            # diagnostics, never silently dropped.
+                            snap = self._replay_snapshot_map()
+                            records = []
+                            captured = False
+                            for k, ids in list(snap.items()):
+                                if self._scope_of_key(k) == sym:
+                                    captured = True
+                                    by_id = {t.get("id"): t for t in
+                                             self.active_triggers.get(k, ())}
+                                    for tid in ids or ():
+                                        t = by_id.get(tid) or {}
+                                        records.append({
+                                            "key": k,
+                                            "item_type": t.get("item_type") or "recommendation",
+                                            "id": tid,
+                                            "symbol": k.partition(":")[0],
+                                            "market": k.partition(":")[2] or "Futures",
+                                            "reason": "EVIDENCE_MISSING",
+                                            "watermark_agg_id": payload.get("watermark_agg_id"),
+                                            "observed_head_agg_id": payload.get("observed_head_agg_id"),
+                                            "declared_at_ms": int(time.time() * 1000),
+                                        })
+                            if not captured:
+                                for k, trigs in list(self.active_triggers.items()):
+                                    if self._scope_of_key(k) == sym:
+                                        for t in trigs:
+                                            records.append({
+                                                "key": k,
+                                                "item_type": t.get("item_type") or "recommendation",
+                                                "id": t.get("id"),
+                                                "symbol": k.partition(":")[0],
+                                                "market": k.partition(":")[2] or "Futures",
+                                                "reason": "EVIDENCE_MISSING",
+                                                "watermark_agg_id": payload.get("watermark_agg_id"),
+                                                "observed_head_agg_id": payload.get("observed_head_agg_id"),
+                                                "declared_at_ms": int(time.time() * 1000),
+                                            })
+                            new_holds = self._hold_evidence_gap(records)
+                            log.error(
+                                "AlertService: %s evidence gap declared; %d trigger(s) held from live evaluation (no invented result).",
+                                sym, len(self._held_map()))
+                            # The frontier may pass this gap only
+                            # over a durable hold (HOLD 19073): carry
+                            # the write result into the control the
+                            # workers consume; a failed write keeps
+                            # the saved mark behind the gap.
+                            # Re-declaring the same gap yields
+                            # new_holds == [] (HOLD 19080): persist
+                            # the standing hold itself instead of an
+                            # empty list whose True never checked the
+                            # standing persistence debt, and never
+                            # claim persisted while debt on this
+                            # scope remains.
+                            _held = self._held_map()
+                            standing = [
+                                dict(_held[identity]) for identity in
+                                ((r.get("key"), r.get("item_type"),
+                                  r.get("id")) for r in records)
+                                if identity in _held]
+                            gap_holds_persisted = await \
+                                self._persist_evidence_holds(
+                                    new_holds or standing)
+                            gap_holds_persisted = bool(
+                                gap_holds_persisted
+                                and not self._hold_persist_debt(sym)
+                                and not self._hold_cleanup_debt(sym))
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -1376,8 +3185,22 @@ class AlertService:
                             completion = set(keys)
                             self._pending_resync_completion[sym] = completion
                             for k in keys:
-                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion})
+                                await self._dispatch_to_symbol(k, {**payload, "_resync_completion": completion, "_gap_holds_persisted": gap_holds_persisted})
                         else:
+                            self._clear_symbol_resync_state(sym)
+                            _key = sym if ":" in sym else f"{sym}:Futures"
+                            if ctrl == "resync_gap_unrecovered":
+                                self._note_gap_declared(
+                                    _key,
+                                    payload.get("observed_head_agg_id"),
+                                    payload.get("watermark_agg_id"),
+                                    persisted=gap_holds_persisted)
+                            elif ctrl == "unsubscribed":
+                                self._reset_evaluated(_key)
+                            # The declaration/unsubscribe above may
+                            # have covered an evaluation-failure
+                            # interval (HOLD 19080); re-check the
+                            # gate now that it settled.
                             self._clear_symbol_resync_state(sym)
                     self.price_queue.task_done()
                     continue
@@ -1404,6 +3227,7 @@ class AlertService:
                 symbol_upper = (symbol or '').upper()
                 key = f"{symbol_upper}:{market}"
                 self._symbol_last_tick[key] = time.monotonic()
+                self._note_routed_payload(key, payload)
 
                 # ── تحديث cache للـ WebApp (هنا في Router لا في Worker) ──
                 # Single-writer, single-venue: the payload's own venue only,
@@ -1428,6 +3252,9 @@ class AlertService:
                     has_triggers = bool(self.active_triggers.get(key))
 
                 if not has_triggers and not is_replay and self._paused_symbol(key) is None:
+                    # Proven nothing to evaluate: a completed
+                    # disposition for the durable watermark cap.
+                    self._note_evaluated_payload(key, payload)
                     self.price_queue.task_done()
                     continue
 
@@ -1435,7 +3262,10 @@ class AlertService:
                 try:
                     if is_replay:
                         snapshot = self._replay_snapshot_map()
-                        horizon = snapshot.get(key)
+                        horizon = payload.get("_held_replay_ids") \
+                            if isinstance(payload, dict) else None
+                        if horizon is None:
+                            horizon = snapshot.get(key)
                         scope = self._scope_of_key(key)
                         canonical = scope if ":" in scope else f"{scope}:Futures"
                         if horizon is None and canonical in snapshot:
@@ -1450,6 +3280,8 @@ class AlertService:
                     self.price_queue.task_done()
 
             except asyncio.CancelledError:
+                if _pending_get is not None:
+                    _pending_get.cancel()
                 log.info("AlertService: Tick Router cancelled.")
                 break
             except Exception as _e:
@@ -1532,7 +3364,329 @@ class AlertService:
                     _log_swallowed(log, "alert_service:resync_request", _exc, level=logging.WARNING)
                     logged = True
         pending[symbol] = (key, earliest, logged, False)
+        # Refusal is a recorded debt, not a one-shot ask (HOLD
+        # 19089): re-ask on a timer until explicit acceptance, so
+        # recovery does not wait for a later tick that may never
+        # dispatch (quiet symbol, no triggers) while gated live
+        # ticks are consumed. The eventual replay from the
+        # earliest pending id covers those gated ticks in order.
+        self._ensure_resync_retry(key, symbol)
         return False
+
+    def _ensure_resync_retry(self, key: str, symbol: str) -> None:
+        tasks = self.__dict__.setdefault("_resync_retry_tasks", {})
+        task = tasks.get(symbol)
+        if task is not None and not task.done():
+            return
+        try:
+            loop = asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        tasks[symbol] = loop.create_task(
+            self._resync_retry_loop(key, symbol),
+            name=f"alert-resync-retry:{symbol}")
+
+    async def _resync_retry_loop(self, key: str, symbol: str) -> None:
+        try:
+            while True:
+                delay = self.__dict__.get(
+                    "_resync_retry_seconds", 5.0)
+                await asyncio.sleep(max(0.01, float(delay)))
+                pending = self._saturation_pending().get(symbol)
+                if pending is None or (len(pending) > 3
+                                        and pending[3]):
+                    return  # accepted or cleared: debt settled
+                if pending[1] is None:
+                    continue  # no id yet; dispatch fills it
+                if self._request_saturation_resync(
+                        pending[0], symbol, pending[1]):
+                    return
+        except asyncio.CancelledError:
+            raise
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:resync_retry", _exc,
+                           level=logging.WARNING)
+
+    # ── Evaluation-failure recovery (HOLD 19080) ───────────────────
+    # A swallowed core_evaluate failure used to be safe for the
+    # saved mark but neither self-healing nor owner-visible: the
+    # tick was consumed, later live ticks kept evaluating, no
+    # resync was requested, no degradation was marked, and /ready
+    # stayed green. Now the failure itself marks the symbol
+    # degraded (owner-only face, /ready red), gates later live
+    # ticks behind the failed interval, and asks the stream to
+    # re-simulate from that interval through the same resync
+    # machinery as a saturation drop. The gate lifts only when
+    # the evaluated frontier covers the failed interval; a replay
+    # that fails again stays degraded without a request loop
+    # (one outstanding request per key, re-asked only for an
+    # earlier interval or by the saturation retry on dispatch).
+
+    def _note_core_eval_failure(self, key: str, payload: Any) -> None:
+        scope = self._scope_of_key(key)
+        interval = self._payload_agg_interval(payload)
+        start, end = interval if interval is not None else (None, None)
+        pending = self.__dict__.setdefault("_eval_failure_pending", {})
+        if interval is None:
+            # Unsequenced failure: no agg id, so no frontier can
+            # ever prove it covered. It is recorded apart from the
+            # sequenced interval and never cleared by that range
+            # reaching its end (HOLD 19089); only unsubscribe,
+            # which ends the sequence, clears it.
+            self.__dict__.setdefault(
+                "_eval_failure_unsequenced", set()).add(key)
+        prior = pending.get(key)
+        request_from = None
+        if prior is None:
+            pending[key] = (start, end)
+            request_from = start
+            log.error(
+                "AlertService: %s evaluation failed over agg interval "
+                "%s-%s; symbol degraded for the owner and resync "
+                "requested for re-simulation in order.",
+                key, start, end)
+        else:
+            prior_start, prior_end = prior
+            merged_start = None if (start is None
+                                    or prior_start is None) \
+                else min(start, prior_start)
+            merged_end = end if prior_end is None else (
+                prior_end if end is None else max(end, prior_end))
+            pending[key] = (merged_start, merged_end)
+            if start is not None and prior_start is not None \
+                    and start < prior_start:
+                request_from = start
+        self._degraded_symbols.add(scope)
+        self._worker_degraded.add(key)
+        if request_from is not None or prior is None:
+            self._request_saturation_resync(key, scope, request_from)
+
+    def _eval_failure_outstanding(self, key: str) -> bool:
+        """True while a failed interval for ``key`` is not yet
+        covered by the evaluated frontier. Coverage prunes the
+        record; an unsequenced failure has no frontier proof and
+        stays outstanding until unsubscribe ends the sequence."""
+        if key in self.__dict__.get(
+                "_eval_failure_unsequenced", ()):
+            return True
+        pending = self.__dict__.get("_eval_failure_pending") or {}
+        entry = pending.get(key)
+        if entry is None:
+            return False
+        _start, end = entry
+        if end is not None:
+            frontier = self._evaluated_frontier(key)
+            if frontier is not None and frontier >= end:
+                pending.pop(key, None)
+                return False
+        return True
+
+    def _eval_failure_outstanding_scope(self, scope) -> bool:
+        keys = set(self.__dict__.get("_eval_failure_pending") or {})
+        keys |= set(self.__dict__.get(
+            "_eval_failure_unsequenced", ()))
+        return any(self._scope_of_key(k) == scope
+                   and self._eval_failure_outstanding(k)
+                   for k in keys)
+
+    def _maybe_clear_eval_failure_gate(self, key: str, scope,
+                                       had_record: bool) -> None:
+        """After a resync control's done() settled its interval
+        (a declared gap settles in done(), after the gate check),
+        lift this worker's gate if the failed interval is now
+        covered and no other gate debt stands. Only a key that
+        had a failure record before done() is touched: generic
+        gate clearing belongs to the completion-token path, never
+        to this helper. Unsubscribe ends the sequence (done()
+        already dropped the record), so it clears like a covered
+        interval."""
+        if not had_record:
+            return
+        if self._eval_failure_outstanding(key):
+            return
+        if scope in self._saturation_pending() \
+                or scope in self.__dict__.get(
+                    "_hold_persist_blocked_symbols", ()) \
+                or scope in self.__dict__.get("_legacy_gap_scopes", {}):
+            return
+        self._worker_degraded.discard(key)
+        if scope not in self._pending_resync_completion \
+                and not self._eval_failure_outstanding_scope(scope):
+            self._degraded_symbols.discard(scope)
+
+    # ── Evaluated frontier (durable watermark cap, HOLD 19065) ──────
+
+    def _evaluated_lock_get(self) -> threading.Lock:
+        lock = self.__dict__.get("_evaluated_lock")
+        if lock is None:
+            lock = self.__dict__.setdefault(
+                "_evaluated_lock", threading.Lock())
+        return lock
+
+    @staticmethod
+    def _payload_agg_interval(payload: Any):
+        """Agg id interval a tick payload covers, or None for controls
+        and unsequenced payloads. A collapsed window covers
+        [agg_id - window + 1, agg_id]; a leg segment carries its leg's
+        last id and leg count, so its interval is the leg's."""
+        if not isinstance(payload, dict) or payload.get("control"):
+            return None
+        agg_id = payload.get("agg_id")
+        if type(agg_id) is not int:
+            return None
+        window = payload.get("window")
+        if type(window) is int and window > 0:
+            return (agg_id - window + 1, agg_id)
+        return (agg_id, agg_id)
+
+    def _note_routed_payload(self, key: str, payload: Any) -> None:
+        """First payload routed for a key in this process sets the
+        frontier base just below its interval: everything before it
+        was never this process's to evaluate (subscription seed or
+        restored watermark). Held-replay points are old ids and never
+        set the base -- the live frontier must not stick behind them."""
+        try:
+            interval = self._payload_agg_interval(payload)
+            if interval is None or not isinstance(payload, dict) \
+                    or payload.get("_held_replay_ids") is not None:
+                return
+            with self._evaluated_lock_get():
+                state = self.__dict__.setdefault("_evaluated_state", {})
+                if key not in state:
+                    state[key] = [interval[0] - 1, {}]
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:evaluated_routed", _exc,
+                           level=logging.WARNING)
+
+    @staticmethod
+    def _merge_evaluated_interval(entry, start: int, end: int) -> None:
+        """Merge a settled interval into [frontier, pending]; the
+        frontier advances only contiguously, so a later completion
+        can never jump an unevaluated gap. Caller holds the lock."""
+        frontier, pending = entry
+        if end <= frontier:
+            return
+        start = max(start, frontier + 1)
+        for s0, e0 in list(pending.items()):
+            if s0 <= end + 1 and start <= e0 + 1:
+                start = min(start, s0)
+                end = max(end, e0)
+                del pending[s0]
+        pending[start] = end
+        while True:
+            nxt = [s0 for s0 in pending if s0 <= frontier + 1]
+            if not nxt:
+                break
+            s0 = min(nxt)
+            frontier = max(frontier, pending.pop(s0))
+        entry[0] = frontier
+
+    def _note_evaluated_interval(self, key: str, start: Any,
+                                 end: Any) -> None:
+        """Record a completed disposition interval; the frontier
+        advances only contiguously, so a later completion can never
+        jump an unevaluated gap (gated/saturation drop, failed tick).
+        Completed intervals merge, bounding memory while a gap is open."""
+        if type(start) is not int or type(end) is not int or end < start:
+            return
+        try:
+            with self._evaluated_lock_get():
+                state = self.__dict__.setdefault("_evaluated_state", {})
+                entry = state.get(key)
+                if entry is None:
+                    entry = state[key] = [start - 1, {}]
+                self._merge_evaluated_interval(entry, start, end)
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:evaluated_interval", _exc,
+                           level=logging.WARNING)
+
+    def _note_evaluated_payload(self, key: str, payload: Any) -> None:
+        interval = self._payload_agg_interval(payload)
+        if interval is None:
+            return
+        if isinstance(payload, dict) \
+                and payload.get("_held_replay_ids") is not None \
+                and key not in self.__dict__.get("_evaluated_state", {}):
+            return  # old held ids never create the live frontier
+        self._note_evaluated_interval(key, interval[0], interval[1])
+
+    def _note_gap_declared(self, key: str, head: Any,
+                           watermark: Any = None,
+                           persisted: bool = False) -> None:
+        """A declared unrecovered gap is a final disposition only
+        over a durable, connected hold (HOLD 19073): the hold write
+        must have landed (``persisted``) and the declared bounds
+        must connect to the previous mark -- the settled interval
+        is (watermark, head], merged like any evaluated interval,
+        so an unevaluated interval before the watermark keeps the
+        frontier behind until it is evaluated, and a failed hold
+        write leaves the frontier (and the saved mark) behind the
+        gap entirely. Unbounded declarations settle nothing."""
+        if not persisted or type(head) is not int \
+                or type(watermark) is not int or watermark > head:
+            return
+        try:
+            with self._evaluated_lock_get():
+                state = self.__dict__.setdefault("_evaluated_state", {})
+                entry = state.get(key)
+                if entry is None:
+                    # No routed tick this process: the declaration's
+                    # watermark is the previous durable mark.
+                    entry = state[key] = [watermark, {}]
+                if head > watermark:
+                    self._merge_evaluated_interval(
+                        entry, watermark + 1, head)
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:evaluated_gap", _exc,
+                           level=logging.WARNING)
+
+    def _reset_evaluated(self, key: str) -> None:
+        """Unsubscribe ends the sequence for this key; a later re-add
+        seeds fresh and must not stick behind the old frontier."""
+        with self._evaluated_lock_get():
+            self.__dict__.get("_evaluated_state", {}).pop(key, None)
+        self.__dict__.get("_eval_failure_pending", {}).pop(key, None)
+        self.__dict__.get(
+            "_eval_failure_unsequenced", set()).discard(key)
+
+    def _evaluated_frontier(self, key: str):
+        with self._evaluated_lock_get():
+            entry = self.__dict__.get("_evaluated_state", {}).get(key)
+            return entry[0] if entry is not None else None
+
+    def _dispatch_parked(self) -> Dict[str, Any]:
+        return self.__dict__.setdefault("_dispatch_pending", {})
+
+    def _flush_dispatch_pending(self) -> None:
+        """Move parked replay/control payloads into their symbol queues
+        in FIFO as slots free. Router-owned (single producer), so a
+        full() check followed by put_nowait cannot race another put;
+        workers only take. A paused symbol's parked payloads collect
+        into the pause in order, exactly as a direct dispatch would."""
+        parked = self.__dict__.get("_dispatch_pending")
+        if not parked:
+            return
+        for key in list(parked):
+            pending = parked.get(key)
+            if not pending:
+                parked.pop(key, None)
+                continue
+            queue = self._symbol_queues.get(key)
+            if queue is None:
+                continue
+            pause = self._paused_symbol(key)
+            while pending:
+                if pause is not None:
+                    pause.collect(key, pending.popleft())
+                elif not queue.full():
+                    queue.put_nowait(pending.popleft())
+                else:
+                    break
+            if not pending:
+                parked.pop(key, None)
+            if len(pending) <= DISPATCH_PARKED_MAX_PER_KEY:
+                self.__dict__.get(
+                    "_dispatch_parked_over_bound", set()).discard(key)
 
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
@@ -1540,9 +3694,10 @@ class AlertService:
         إذا لم يوجد worker → يُنشئه.
         إذا امتلأ الـ queue → يطبّق backpressure ولا يسقط أي تيك.
         """
+        self._note_routed_payload(key, payload)
         async with self._workers_lock:
             pause = self._paused_symbol(key)
-            if pause is not None:
+            if pause is not None and not self._dispatch_parked().get(key):
                 pause.collect(key, payload)
                 return  # never block the shared router on a paused symbol's queue
             # إنشاء queue + worker عند الحاجة
@@ -1560,8 +3715,13 @@ class AlertService:
             if isinstance(q, _SymbolQueue) and q.trailing_check_in_progress and q.full():
                 # A read may hang before it can report failure. Promote only this
                 # key before a full queue can block the common router on a control.
-                self._pause_trailing_db(key, q).collect(key, payload)
-                return
+                # Parked payloads collect into the pause first, in FIFO;
+                # this payload never overtakes them.
+                pause = self._pause_trailing_db(key, q)
+                self._flush_dispatch_pending()
+                if not self._dispatch_parked().get(key):
+                    pause.collect(key, payload)
+                    return
 
         # A saturation drop not yet accepted for resync is retried on the
         # next dispatch for the symbol, so recovery does not wait for
@@ -1576,14 +3736,61 @@ class AlertService:
             if _retry_id is not None:
                 self._request_saturation_resync(key, self._scope_of_key(key), _retry_id)
 
-        # Controls are rare and delimit evaluation windows: they are NEVER
-        # dropped. A bounded blocking put is safe because workers always drain.
-        if isinstance(payload, dict) and payload.get("control"):
-            await q.put(payload)
+        # Controls delimit evaluation windows and replay ticks are the
+        # recovered evidence itself: neither is EVER saturation-dropped.
+        # Dropping a replay tick requested a resync that lowered the
+        # transport watermark mid-attempt and failed the attempt's
+        # continuity (or re-degraded the symbol right after a success),
+        # so recovery could never complete for a busy symbol (live
+        # 2026-12-30). They park in per-key FIFO while the worker queue
+        # is full and drain as slots free; the router keeps serving
+        # other symbols meanwhile (one symbol's backlog must not blind
+        # the rest). Anything for a key with parked payloads queues
+        # behind them, live ticks included, so FIFO order per symbol
+        # is never violated. Only a live tick keeps the saturation-drop
+        # contract below. The router NEVER waits behind one key, even
+        # beyond the parking bound (reviewer HOLD 19065: backpressure
+        # on the single router blinded every other symbol): evidence
+        # parks without a count bound -- its volume per recovery
+        # episode is bounded by the backfill itself (exact pages, then
+        # collapsed windows) -- while live ticks park only up to the
+        # bound and then saturation-drop + resync, which is what
+        # bounds parked memory in practice. Parked counts are named
+        # in the owner feed diagnostics, and crossing the bound logs
+        # once per key until it drains back below it.
+        _parked = self._dispatch_parked().get(key)
+        _is_evidence = isinstance(payload, dict) and bool(
+            payload.get("control") or payload.get("replay"))
+        if _parked or (_is_evidence and q.full()):
+            if _parked is None:
+                _parked = self._dispatch_parked()[key] = deque()
+            if _is_evidence or len(_parked) < DISPATCH_PARKED_MAX_PER_KEY:
+                _parked.append(payload)
+                if len(_parked) > DISPATCH_PARKED_MAX_PER_KEY:
+                    _warned = self.__dict__.setdefault(
+                        "_dispatch_parked_over_bound", set())
+                    if key not in _warned:
+                        _warned.add(key)
+                        log.critical(
+                            "AlertService: parked evidence for %s beyond "
+                            "the %d bound (%d parked); router keeps "
+                            "serving other symbols, evidence drains in "
+                            "FIFO as the worker frees slots.",
+                            key, DISPATCH_PARKED_MAX_PER_KEY, len(_parked))
+                self._flush_dispatch_pending()
+                return
+            # Live tick beyond the parking bound: fall through to the
+            # saturation contract below (drop + resync).
+        if _is_evidence:
+            q.put_nowait(payload)
             return
 
         # لا تسقط الملاحظة بصمت عند saturation؛ اجعل الفشل مرئيًا للمشغل.
         try:
+            if self._dispatch_parked().get(key):
+                # Live tick beyond the parking bound, behind parked
+                # evidence it must not overtake: saturation contract.
+                raise asyncio.QueueFull
             q.put_nowait(payload)
         except asyncio.QueueFull:
             # Fail-closed AND self-healing: the dropped tick is an unfilled
@@ -1680,6 +3887,16 @@ class AlertService:
         self._clear_routed_horizon(symbol)
         self._pending_resync_completion.pop(symbol, None)
         self._saturation_pending().pop(symbol, None)
+        if symbol in self.__dict__.get(
+                "_hold_persist_blocked_symbols", ()) \
+                or symbol in self.__dict__.get("_legacy_gap_scopes", {}) \
+                or self._eval_failure_outstanding_scope(symbol):
+            # Blocker 3: a resync control never opens the gate while
+            # a hold write is unpersisted or a legacy migration is
+            # pending; only save + completed replay lifts it. Same
+            # for an evaluation-failure interval its re-simulation
+            # has not covered yet (HOLD 19080).
+            return
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
@@ -1902,6 +4119,321 @@ class AlertService:
         # No replay result or use of a previously held point under new terms.
         return True, None, []
 
+    async def _timed_window_points(self, key, payload):
+        """Recover timed aggTrade points for a collapsed window.
+
+        Within Binance's documented bounds (Futures retention 48h
+        since 2026-08-13, timed windows <1h) the exact crossing
+        print is recoverable
+        from the same aggTrades source the backfill already uses --
+        no parallel system. Returns point payloads in order, or None
+        when recovery is unavailable/incomplete; the caller then
+        falls back to ordered legs with the venue interval as
+        evidence (crossing time unproven, never invented)."""
+        market = key.partition(":")[2] or "Futures"
+        symbol = key.partition(":")[0]
+        client = self._held_client(market)
+        fetcher = self.__dict__.get("_held_replay_rest")
+        timed = self.__dict__.get("_held_replay_timed_rest")
+        if client is None and fetcher is None and timed is None:
+            return None
+        rows = []
+        try:
+            agg_id = payload.get("agg_id")
+            window = payload.get("window")
+            if type(agg_id) is int and type(window) is int and window > 0:
+                expected = agg_id - window + 1
+                while expected <= agg_id:
+                    if fetcher is not None:
+                        page = await asyncio.wait_for(
+                            fetcher(symbol, expected, 1000), timeout=15)
+                    else:
+                        # Bounded budget wait: exact prints are an
+                        # optimisation over the ordered legs, never a
+                        # reason to park this worker behind backfill
+                        # paging or burn a budget token on the 15s
+                        # cancellation (live 2026-12-30 stall).
+                        page = await asyncio.wait_for(
+                            client.fetch_agg_trades_from(
+                                symbol, expected, 1000, max_wait=5.0),
+                            timeout=15)
+                    if not page:
+                        return None
+                    for row in page:
+                        if not isinstance(row, dict) \
+                                or row.get("a") != expected:
+                            return None
+                        rows.append(row)
+                        expected += 1
+                        if expected > agg_id:
+                            break
+            else:
+                start = payload.get("venue_ts_start", payload.get("venue_ts"))
+                end = payload.get("venue_ts_end")
+                if type(start) is not int or type(end) is not int \
+                        or end < start or end - start >= 3_600_000:
+                    return None
+                if market == "Futures" and start < \
+                        int(time.time() * 1000) - 48 * 3600 * 1000:
+                    return None
+                page_start, expected = start, None
+                while True:
+                    if timed is not None:
+                        page = await asyncio.wait_for(
+                            timed(symbol, page_start, end, 1000), timeout=15)
+                    elif client is not None:
+                        page = await asyncio.wait_for(
+                            client.fetch_timed_agg_trades(
+                                symbol, page_start, end, 1000,
+                                max_wait=5.0), timeout=15)
+                    else:
+                        return None
+                    if not page:
+                        break
+                    for row in page:
+                        if not isinstance(row, dict) \
+                                or type(row.get("a")) is not int:
+                            return None
+                        if expected is not None and row["a"] != expected:
+                            if row["a"] < expected:
+                                continue
+                            return None
+                        rows.append(row)
+                        expected = row["a"] + 1
+                    if len(page) < 1000:
+                        break
+                    last_ts = page[-1].get("T")
+                    if type(last_ts) is not int or last_ts <= page_start:
+                        return None
+                    page_start = last_ts
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:timed_window_recovery",
+                           _exc, level=logging.WARNING)
+            return None
+        if not rows:
+            return None
+        points = []
+        for row in rows:
+            item = {k: v for k, v in payload.items()
+                    if k not in ("legs", "window", "venue_ts_end",
+                                 "venue_ts_start")}
+            item.update(low=row.get("p"), high=row.get("p"),
+                        close=row.get("p"), venue_ts=row.get("T"),
+                        agg_id=row.get("a"), replay=True,
+                        scalar_source_market=market)
+            points.append(item)
+        points[-1]["_window_last_leg"] = True
+        for point in points[:-1]:
+            point.pop("_held_replay_complete", None)
+        return points
+
+    async def _expand_window_legs(self, key: str, payload: dict):
+        """Ordered legs of a collapsed replay window, when order matters.
+
+        A collapsed window's low/high alone cannot say whether the stop
+        or the target was reached first (reviewer HOLD 2026-12-29,
+        cause 3), so the window carries ordered monotonic legs between
+        turning points. Expand into per-leg payloads -- evaluated in
+        FIFO order by this worker, still ONE queue item -- only when a
+        live level (entry/stop/target) lies inside the window range or
+        a trailing profit-stop is armed, where sequence decides the
+        outcome. Otherwise the single window evaluation (extremes +
+        close) is already exact and no leg work is spent.
+
+        A SINGLE leg is expanded too: one monotonic leg from 110 down
+        to 90 crosses a 105 target before a 95 stop, but evaluated as
+        one (high, low) pair the stop check wins and the order is
+        lost. Each leg is therefore split at the live levels strictly
+        inside it, in path order, so every segment crosses at most the
+        next level on the path and segments evaluate in the order the
+        trades reached the levels. A segment's close is its path
+        endpoint (the level it ends at; the leg's real close for the
+        last segment).
+
+        Endpoint levels split too (reviewer HOLD 2026-12-29, cause 3,
+        third round): a leg that STARTS exactly on a level -- entry
+        80, target 110, stop 90, falling 110 -> 90 -- contains no
+        strictly-inside level, so it evaluated as one segment and
+        the stop won over the target the path reached first. The
+        starting endpoint therefore evaluates first as its own point
+        segment, then the rest of the leg. The same point segment
+        carries the trailing case: LONG entry 100, stop 90, trailing
+        distance 10, falling 120 -> 100 raises the stop to 110 at
+        the 120 peak, but the leg evaluated as one segment judged
+        the descent against the OLD stop and the raised stop never
+        fired inside the window. Evaluating the favourable extreme
+        the leg starts from (peak for a LONG descent, trough for a
+        SHORT ascent) as a point segment first lets the strategy
+        engine ratchet and dispatch the raised stop before the
+        adverse leg is judged -- the trigger evaluator itself is
+        untouched. A start already evaluated as the previous leg's
+        close is not repeated.
+
+        The trailing split candidate is computed PER LEG from that
+        leg's own favourable extreme, in sequence -- never from the
+        whole window's high/low (reviewer HOLD 2026-12-29, cause 3,
+        fourth round): LONG entry 100, stop 90, distance 10, path
+        120 -> 100 -> 130 -> 110. The first leg's 120 peak raises
+        the stop to 110 and its descent must split there; the
+        window candidate 130 - 10 = 120 split nothing on that leg,
+        so it closed at its 100 far close instead of 110. A later
+        higher peak belongs to its own leg only. The extreme is
+        the RUNNING one up to the current leg, so a later lower
+        peak never lowers the candidate below the stop an earlier
+        higher peak already ratcheted to."""
+        legs = payload.get("legs")
+        if not isinstance(legs, (list, tuple)) or len(legs) < 1:
+            return None
+        try:
+            low = Decimal(str(payload.get("low")))
+            high = Decimal(str(payload.get("high")))
+        except Exception:
+            return None
+        async with self._triggers_lock:
+            triggers = list(self.active_triggers.get(key, []))
+        if not triggers:
+            return None
+        levels = set()
+        needed = False
+        armed_sides = set()
+        trailing_specs = []  # (side, value, is_percentage), per leg below
+        for t in triggers:
+            mode = str(t.get("profit_stop_mode") or "NONE").upper()
+            if t.get("profit_stop_active") or mode != "NONE":
+                needed = True
+            if t.get("profit_stop_active") and mode != "NONE":
+                armed_sides.add(str(t.get("side") or "LONG").upper())
+            raw_levels = [t.get("entry"), t.get("stop_loss")]
+            if mode == "FIXED" and t.get("profit_stop_active"):
+                raw_levels.append(t.get("profit_stop_price"))
+            if mode == "TRAILING" and t.get("profit_stop_active"):
+                # Record the trailing spec only; the split candidate
+                # is derived per leg below from that leg's own
+                # favourable extreme (see docstring). The strategy
+                # engine remains the authority that actually moves
+                # the stop (point segment above), and the evaluator
+                # judges against the stop in the index. Splitting
+                # the adverse leg at its own candidate makes the
+                # segment that crosses the raised stop END at it, so
+                # the paper fill is the raised stop, not the leg's
+                # far close.
+                try:
+                    value = Decimal(str(
+                        t.get("profit_stop_trailing_value")))
+                    unit = t.get("profit_stop_trailing_unit")
+                    is_percentage = unit == "percentage" or (
+                        unit in (None, "legacy_guess")
+                        and value <= Decimal("10"))
+                    trailing_specs.append((
+                        str(t.get("side") or "LONG").upper(),
+                        value, is_percentage))
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_trailing_spec",
+                        _exc, level=logging.DEBUG)
+            raw_levels += [tg.get("price") for tg in (t.get("targets") or [])
+                           if isinstance(tg, dict)]
+            for level in raw_levels:
+                try:
+                    if level is not None:
+                        levels.add(Decimal(str(level)))
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:window_leg_level",
+                        _exc, level=logging.DEBUG)
+        if not needed and not any(low <= level <= high for level in levels):
+            return None
+        # Exact timed prints beat folded legs when recoverable.
+        points = await self._timed_window_points(key, payload)
+        if points:
+            return points
+        expanded = []
+        prev_close = None
+        running_peak = None    # highest leg high up to current leg
+        running_trough = None  # lowest leg low up to current leg
+        for leg in legs:
+            leg_low, leg_high, leg_close, t0, t1, last_id, n = leg
+            lo, hi, close = (Decimal(str(leg_low)), Decimal(str(leg_high)),
+                             Decimal(str(leg_close)))
+            descending = close <= lo
+            # Sequential extremes: a descending leg starts at its
+            # high and an ascending leg at its low, so folding this
+            # leg in now never lets a LATER leg's extreme reach
+            # back into this leg's candidate.
+            running_peak = hi if running_peak is None \
+                else max(running_peak, hi)
+            running_trough = lo if running_trough is None \
+                else min(running_trough, lo)
+            leg_levels = set(levels)
+            if hi > lo:
+                # This leg's trailing candidate, from the running
+                # favourable extreme up to this leg: a LONG descent
+                # splits at peak - distance, a SHORT ascent at
+                # trough + distance (percentage distance off that
+                # same extreme). Favourable legs need no candidate:
+                # the ratchet there is judged by the point segment
+                # of the adverse leg that follows, or a later tick.
+                for side, value, is_percentage in trailing_specs:
+                    if side == "SHORT" and not descending:
+                        distance = (running_trough * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_trough + distance
+                    elif side != "SHORT" and descending:
+                        distance = (running_peak * value
+                                    / Decimal("100")
+                                    if is_percentage else value)
+                        candidate = running_peak - distance
+                    else:
+                        continue
+                    if candidate > 0:
+                        leg_levels.add(candidate)
+            inside = sorted(level for level in leg_levels
+                            if lo < level < hi)
+            if not inside or hi == lo:
+                segments = [(leg_low, leg_high, leg_close)]
+            elif descending:
+                # Descending leg: path runs hi -> lo, levels met in
+                # descending order.
+                bounds = [hi] + list(reversed(inside)) + [lo]
+                segments = [(bounds[i + 1], bounds[i], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            else:
+                # Ascending leg: path runs lo -> hi.
+                bounds = [lo] + inside + [hi]
+                segments = [(bounds[i], bounds[i + 1], bounds[i + 1])
+                            for i in range(len(bounds) - 1)]
+            if hi > lo:
+                # The price this leg starts from, evaluated on its
+                # own before the leg when sequence makes it decisive:
+                # it IS a live level (endpoint case), or it is the
+                # favourable extreme an armed profit-stop ratchets
+                # from before the adverse move (trailing case).
+                start = hi if descending else lo
+                adverse_after_extreme = (
+                    (descending and "LONG" in armed_sides)
+                    or (not descending and "SHORT" in armed_sides))
+                if (start in leg_levels or adverse_after_extreme) \
+                        and start != prev_close:
+                    segments = [(start, start, start)] + segments
+            prev_close = close
+            for seg_low, seg_high, seg_close in segments:
+                item = {k: v for k, v in payload.items() if k != "legs"}
+                # Timed points: the segment crossing is proven by the
+                # leg end t1, with the leg interval [t0, t1] preserved
+                # as its evidence window -- never processing time.
+                _point = seg_low == seg_high == seg_close
+                item.update(low=seg_low, high=seg_high, close=seg_close,
+                            venue_ts=t0 if _point else t1,
+                            venue_ts_start=t0, venue_ts_end=t1,
+                            agg_id=last_id, window=n)
+                expanded.append(item)
+        if expanded:
+            expanded[-1]["_window_last_leg"] = True
+            for item in expanded[:-1]:
+                item.pop("_held_replay_complete", None)
+        return expanded or None
+
     async def _symbol_worker(self, key: str, queue: asyncio.Queue) -> None:
         """
         الطبقة 2: معالج مستقل لرمز واحد.
@@ -1909,10 +4441,15 @@ class AlertService:
         """
         log.debug("AlertService: worker started for %s", key)
         cold, pending_live, fence = deque(), None, None
+        legs_pending = deque()  # ordered legs of one collapsed window
         pause_replay_through = None
+        # Paused range whose disposition completes when the proven
+        # tape drains (evaluated frontier, HOLD 19065).
+        pause_range = [None]
         while True:
             replaying = bool(cold)
             handoff = check_live = False
+            from_legs = False
             waiting_without_fence = False
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
@@ -1925,10 +4462,23 @@ class AlertService:
                     if resumed:
                         cold.extend(tape)
                         pause_replay_through = pause.through if tape else None
+                        if tape:
+                            pause_range[0] = (pause.first, pause.through)
+                        elif pause.first is not None \
+                                and pause.through is not None:
+                            # Resumed with no tape: the paused range
+                            # was declared a gap -- a final disposition.
+                            self._note_evaluated_interval(
+                                key, pause.first, pause.through)
                     else:
                         await asyncio.sleep(_REBUILD_RETRY_DELAYS[1])
                     continue
-                if replaying:
+                if legs_pending:
+                    # Legs of the collapsed window being evaluated, in
+                    # order, before any later queued payload.
+                    payload = legs_pending.popleft()
+                    from_legs = True
+                elif replaying:
                     payload = cold.popleft()
                 elif pending_live is not None:
                     payload, pending_live = pending_live, None
@@ -1965,11 +4515,16 @@ class AlertService:
                             if not refreshed or self._paused_symbol(key) is not None:
                                 self._pause_trailing_db(key, queue, payload)
                             else:
+                                # Final disposition: not judged under
+                                # either terms version, in-process or
+                                # after a restart.
+                                self._note_evaluated_payload(key, payload)
                                 queue.task_done()
                             continue
                         if reason == 'ALREADY_COVERED':
                             # Duplicate of the committed anchor; the next actual live
                             # observation still belongs to the guarded handoff.
+                            self._note_evaluated_payload(key, payload)
                             queue.task_done()
                             continue
                         if reason:
@@ -2000,7 +4555,72 @@ class AlertService:
                         handoff = True
 
 
-                done = (lambda: None) if replaying else queue.task_done
+                # Leg payloads are not queue items: only the last leg
+                # completes the window's queue item. Every completion
+                # also records the evaluated frontier (HOLD 19065),
+                # except branches that pass complete=False (gated or
+                # malformed drops: unevaluated, replay must cover them).
+                _queue_done = None if replaying or (
+                    from_legs and not payload.get("_window_last_leg")) \
+                    else queue.task_done
+                _done_payload, _done_replaying = payload, replaying
+                # A swallowed evaluation/hold-persist failure during
+                # this payload flips this off (HOLD 19073): the tick
+                # was not evaluated, so its interval must not complete
+                # however clean the rest of the disposition was.
+                _interval_complete = [True]
+
+                def done(complete: bool = True):
+                    if complete and _interval_complete[0]:
+                        if isinstance(_done_payload, dict) and \
+                                _done_payload.get("control"):
+                            _ctrl = str(_done_payload.get("control"))
+                            if _ctrl == "resync_gap_unrecovered":
+                                self._note_gap_declared(
+                                    key, _done_payload.get(
+                                        "observed_head_agg_id"),
+                                    _done_payload.get(
+                                        "watermark_agg_id"),
+                                    persisted=bool(_done_payload.get(
+                                        "_gap_holds_persisted")))
+                            elif _ctrl == "unsubscribed":
+                                self._reset_evaluated(key)
+                        else:
+                            self._note_evaluated_payload(
+                                key, _done_payload)
+                        if _done_replaying and not cold \
+                                and pause_range[0] is not None:
+                            _first, _through = pause_range[0]
+                            pause_range[0] = None
+                            if _first is not None and _through is not None:
+                                self._note_evaluated_interval(
+                                    key, _first, _through)
+                    elif _done_replaying:
+                        # Incomplete disposition: the pause range was
+                        # not proven evaluated; never let a later
+                        # payload claim it.
+                        pause_range[0] = None
+                    if _queue_done is not None:
+                        _queue_done()
+
+                # Collapsed window with ordered legs: expand when a
+                # level inside its range makes sequence decisive, then
+                # evaluate the legs in order (see _expand_window_legs).
+                if not from_legs and isinstance(payload, dict) \
+                        and not payload.get("control") \
+                        and payload.get("legs"):
+                    expanded = await self._expand_window_legs(key, payload)
+                    if expanded:
+                        legs_pending.extend(expanded)
+                        continue
+                if not from_legs and isinstance(payload, dict) \
+                        and not payload.get("control") \
+                        and payload.get("venue_ts_end") is not None \
+                        and payload.get("low") != payload.get("high"):
+                    points = await self._timed_window_points(key, payload)
+                    if points:
+                        legs_pending.extend(points)
+                        continue
 
                 # ── Ordered stream controls (in FIFO with this key's ticks) ──
                 if isinstance(payload, dict) and payload.get("control"):
@@ -2014,7 +4634,18 @@ class AlertService:
                         # accepted awaiting its cycle's resync_start) is
                         # outside this episode: keep this worker gated
                         # until the covering cycle's own resync_done.
-                        if sym not in self._saturation_pending():
+                        # Same for an unpersisted evidence hold
+                        # (blocker 3): a resync control never opens
+                        # the gate while the durable hold write has
+                        # not succeeded -- the gate lifts only after
+                        # the write lands and replay completes.
+                        if sym not in self._saturation_pending() \
+                                and sym not in self.__dict__.get(
+                                    "_hold_persist_blocked_symbols", ()) \
+                                and sym not in self.__dict__.get(
+                                    "_legacy_gap_scopes", {}) \
+                                and not self._eval_failure_outstanding(
+                                    key):
                             self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if ctrl == "resync_done" and self.unverified_windows():
@@ -2031,7 +4662,12 @@ class AlertService:
                                 # has not yet succeeded is outside this
                                 # episode's window: stay degraded until
                                 # the retry's own resync_done arrives.
-                                if sym not in self._saturation_pending():
+                                if sym not in self._saturation_pending() \
+                                        and sym not in self.__dict__.get(
+                                            "_hold_persist_blocked_symbols", ()) \
+                                        and not \
+                                        self._eval_failure_outstanding_scope(
+                                            sym):
                                     self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
@@ -2043,7 +4679,18 @@ class AlertService:
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
+                    _had_eval_failure = key in (
+                        self.__dict__.get("_eval_failure_pending")
+                        or {})
                     done()
+                    if ctrl in ("resync_done", "unsubscribed",
+                                "resync_gap_unrecovered"):
+                        # done() settled this control's interval (a
+                        # declared gap settles there, after the gate
+                        # check above): lift the gate if that covered
+                        # an evaluation-failure interval (HOLD 19080).
+                        self._maybe_clear_eval_failure_gate(
+                            key, sym, _had_eval_failure)
                     if ctrl in ("resync_done", "unsubscribed",
                                 "resync_gap_unrecovered") and await self._cleanup_worker_if_idle(key, queue):
                         return
@@ -2057,7 +4704,7 @@ class AlertService:
                     elif len(payload) >= 5:
                         symbol, market, low_raw, high_raw, close_raw = payload[:5]
                     else:
-                        done()
+                        done(complete=False)
                         continue
                 elif isinstance(payload, dict):
                     symbol    = payload.get("symbol")
@@ -2066,7 +4713,7 @@ class AlertService:
                     high_raw  = payload.get("high")
                     close_raw = payload.get("close")  # absent -> None, never a manufactured high
                 else:
-                    done()
+                    done(complete=False)
                     continue
 
                 try:
@@ -2074,7 +4721,7 @@ class AlertService:
                     high_price  = Decimal(str(high_raw))
                     close_price = Decimal(str(close_raw)) if close_raw is not None else None
                 except Exception:
-                    done()
+                    done(complete=False)
                     continue
 
                 tick = {
@@ -2096,10 +4743,36 @@ class AlertService:
                 # while triggers created during the gap stay outside.
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
 
-                if not is_replay and key in self._worker_degraded:
+                _gate_scope = self._scope_of_key(key)
+                if not is_replay and (key in self._worker_degraded
+                        or _gate_scope in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ())
+                        or _gate_scope in self.__dict__.get(
+                            "_legacy_gap_scopes", {})):
+                    if _gate_scope in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ()) \
+                            or _gate_scope in self.__dict__.get(
+                                "_legacy_gap_scopes", {}):
+                        # Live tick dropped while the symbol is held
+                        # for an unpersisted hold write (or a pending
+                        # legacy migration): remember the dropped agg
+                        # range so every active trigger re-simulates
+                        # it after the write/migration succeeds.
+                        agg_id = payload.get("agg_id") \
+                            if isinstance(payload, dict) else None
+                        if type(agg_id) is int:
+                            dropped = self.__dict__.setdefault(
+                                "_hold_blocked_dropped", {})
+                            scope = self._scope_of_key(key)
+                            prior = dropped.get(scope)
+                            dropped[scope] = (
+                                min(prior[0], agg_id) if prior else agg_id,
+                                max(prior[1], agg_id) if prior else agg_id)
                     # Ordered gating: a non-replay tick behind a resync_start is
                     # suspended until this worker consumes the resync_done.
-                    done()
+                    # Unevaluated: its replay copy must close the gap
+                    # before the durable watermark may pass it.
+                    done(complete=False)
                     continue
 
                 async with self._triggers_lock:
@@ -2139,37 +4812,110 @@ class AlertService:
                     with self._diag_lock:
                         stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
                     window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
+                    window_start = payload.get("venue_ts_start", venue_ts) if isinstance(payload, dict) else venue_ts
+                    _window_new_holds = []
+                    _window_holds_declared = False
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
                             pts = stop_edits.get((t.get("item_type"), t.get("id")))
-                            if pts and window_end is not None and venue_ts is not None and any(
-                                int(venue_ts) < int(st_) <= int(window_end) for st_, _ in pts
+                            if pts and window_end is not None and window_start is not None and any(
+                                int(window_start) < int(st_) <= int(window_end) for st_, _ in pts
                             ):
                                 # A stop edit lies INSIDE a collapsed window: the stop
-                                # in force is unknowable for its extremes. Never judge
-                                # it with either stop; the live tick after resync
-                                # evaluates the current index.
+                                # in force at the crossing is unprovable from
+                                # folded extremes. Hold the recommendation
+                                # (owner-only, durable) -- never judge it
+                                # with either stop and never let the next
+                                # live tick close it on a post-return price.
                                 self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
+                                _new = self._hold_evidence_gap([{
+                                    "key": key,
+                                    "item_type": t.get("item_type") or "recommendation",
+                                    "id": t.get("id"),
+                                    "symbol": key.partition(":")[0],
+                                    "market": key.partition(":")[2] or "Futures",
+                                    "reason": "STOP_EDIT_INSIDE_WINDOW",
+                                    "window_start_ms": int(window_start) if window_start is not None else None,
+                                    "window_end_ms": int(window_end) if window_end is not None else None,
+                                }])
+                                _window_holds_declared = True
+                                _window_new_holds.extend(_new)
                                 log.warning(
-                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; stop judgment skipped, current index evaluates on the next live tick (total unverified: %d).",
-                                    key, t.get("id"), venue_ts, window_end, self._unverified_windows,
+                                    "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; recommendation held for owner treatment (total unverified: %d).",
+                                    key, t.get("id"), window_start, window_end, self._unverified_windows,
                                 )
                                 continue
                             if pts:
-                                eff = _stop_in_force(pts, venue_ts)
-                                if eff is not None and eff != t.get("stop_loss"):
+                                eff = _stop_in_force(pts, window_start)
+                                if eff is None:
+                                    # Pre-edit stop unknown (legacy
+                                    # event without its replaced
+                                    # stop): hold, never judge the
+                                    # past with the new stop.
+                                    _new = self._hold_evidence_gap([{
+                                        "key": key,
+                                        "item_type": t.get("item_type")
+                                        or "recommendation",
+                                        "id": t.get("id"),
+                                        "symbol": key.partition(":")[0],
+                                        "market": key.partition(":")[2]
+                                        or "Futures",
+                                        "reason":
+                                            "STOP_HISTORY_ORIGIN_UNKNOWN",
+                                        "window_start_ms":
+                                            int(window_start)
+                                            if window_start is not None
+                                            else None,
+                                        "window_end_ms":
+                                            int(window_end)
+                                            if window_end is not None
+                                            else int(window_start)
+                                            if window_start is not None
+                                            else None,
+                                    }])
+                                    _window_holds_declared = True
+                                    _window_new_holds.extend(_new)
+                                    continue
+                                if eff != t.get("stop_loss"):
                                     t = dict(t)
                                     t["stop_loss"] = eff
                             substituted.append(t)
                         triggers_for_key = substituted
+                    if _window_holds_declared:
+                        _window_persisted = True
+                        if _window_new_holds:
+                            _window_persisted = await \
+                                self._persist_evidence_holds(
+                                    _window_new_holds)
+                        _scope = self._scope_of_key(key)
+                        if not _window_persisted \
+                                or self._hold_persist_debt(_scope) \
+                                or self._hold_cleanup_debt(_scope):
+                            # Hold not durable yet (HOLD 19073/19080
+                            # family): completing this interval could
+                            # save a mark past a hold a restart would
+                            # never see -- including a re-declared
+                            # window hold whose changed list is empty
+                            # over standing persistence debt.
+                            _interval_complete[0] = False
                 else:
                     triggers_for_key = current
 
+                _held = self._held_map()
+                if _held:
+                    _held_replay_ids = payload.get("_held_replay_ids") \
+                        if isinstance(payload, dict) else None
+                    triggers_for_key = [
+                        t for t in triggers_for_key
+                        if not self._is_evidence_held(key, t)
+                        or (is_replay and _held_replay_ids is not None
+                            and t.get("id") in _held_replay_ids)]
                 if not triggers_for_key:
+                    self._note_held_replay_complete(payload)
                     done()
-                    if is_replay:
-                        continue  # replay tick with an empty horizon: skip, keep the worker
+                    if is_replay or _held:
+                        continue  # held/empty horizon: skip, keep the worker
                     if await self._cleanup_worker_if_idle(key, queue):
                         return
                     continue  # newer queued ticks/controls still belong to this worker
@@ -2231,6 +4977,25 @@ class AlertService:
                     except Exception as _e:
                         if handoff:
                             raise
+                        # Swallowed for liveness, never for proof
+                        # (HOLD 19073): this tick is unevaluated for
+                        # this trigger, so its interval must not
+                        # complete and the saved watermark must stay
+                        # below it until replay covers it. And the
+                        # failure must heal itself and show to the
+                        # owner (HOLD 19080): mark degraded, gate
+                        # later live ticks, and request resync
+                        # re-simulation from this interval. Held
+                        # replay and trailing-restart replay already
+                        # own their recovery and owner visibility
+                        # (standing hold / trailing pause), so they
+                        # do not start a second recovery here.
+                        _interval_complete[0] = False
+                        if not replaying and not (
+                                isinstance(payload, dict)
+                                and payload.get("_held_replay_ids")
+                                is not None):
+                            self._note_core_eval_failure(key, payload)
                         log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
 
                 all_actions = strategy_actions + core_actions
@@ -2238,6 +5003,8 @@ class AlertService:
                 if not all_actions:
                     await self._refresh_index_if_mutated(key)
                     self._mark_tick_finished(key)
+                    if _interval_complete[0]:
+                        self._note_held_replay_complete(payload)
                     done()
                     continue
 
@@ -2263,12 +5030,15 @@ class AlertService:
                         fence = None
                 finally:
                     self._mark_tick_finished(key)
+                    if _interval_complete[0]:
+                        self._note_held_replay_complete(payload)
 
                 done()
 
             except TrailingRecoveryStale as exc:
                 unresolved = [payload, *cold] if replaying else ()
                 cold.clear()
+                pause_range[0] = None
                 bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                 refreshed = await self._abandon_trailing_restart(key, fence, str(exc), bounds=bounds)
                 fence = None
@@ -2291,6 +5061,7 @@ class AlertService:
                 if replaying or handoff:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
+                    pause_range[0] = None
                     bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                     refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
                     fence = None
@@ -2300,6 +5071,7 @@ class AlertService:
                         pending_live = None
                     if handoff and not paused:
                         # A generic writer failure may be after a commit. Do not re-issue it.
+                        self._note_evaluated_payload(key, payload)
                         queue.task_done()
 
     # Guards lazy creation of the eval-state lock for instances built
@@ -2457,6 +5229,8 @@ class AlertService:
         async with self._workers_lock:
             if self._symbol_queues.get(key) is not queue or not queue.empty() or self.active_triggers.get(key):
                 return False
+            if self.__dict__.get("_dispatch_pending", {}).get(key):
+                return False  # parked evidence still owes this worker
             self._unregister_symbol_worker(key)
         return True
 
@@ -2971,7 +5745,8 @@ class AlertService:
                 with self._diag_lock:
                     self._rebuild_pending -= 1
 
-    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any) -> bool:
+    def apply_committed_stop(self, item_type: str, item_id: Any, new_stop: Any,
+                             mode: Any = None) -> bool:
         """Synchronous, thread-safe, loop-independent patch of the cached stop for a stop edit that is ALREADY COMMITTED.
 
         The scheduled rebuild still runs afterwards and realigns everything else; this only closes the window in which
@@ -2992,19 +5767,33 @@ class AlertService:
                 for k, lst in list(self.active_triggers.items()):
                     for t in list(lst):
                         if t.get("id") == item_id and t.get("item_type") == item_type:
-                            # Stamp the edit at the symbol's last observed venue
-                            # trade time (feed watermark) so replay judges each gap
-                            # tick against the stop in force at its venue_ts; the
-                            # wall clock is used only when no tick was ever observed
-                            # for the symbol (host clock skew must not move the boundary).
-                            stamp = self._symbol_last_venue_ts.get(self._scope_of_key(k))
-                            if stamp is None:
-                                stamp = int(time.time() * 1000)
-                            pts = self._stop_edits.setdefault((item_type, item_id), [])
-                            if not pts:
-                                pts.append((0, t["stop_loss"]))  # stop in force before the first edit
+                            if t.get("stop_loss") == stop:
+                                # Re-asserting the same stop (e.g. on
+                                # activation during replay) is not an
+                                # edit; recording it would falsely hold
+                                # the window it happens inside.
+                                patched = True
+                                continue
+                            _prior_stop = t.get("stop_loss")
+                            # Stamp the ACTUAL edit time (reviewer HOLD
+                            # 2026-12-30, blocker 2): stamping the last
+                            # pre-gap venue tick hid edits made during
+                            # an outage from the window check. Durable
+                            # history comes from the SL_UPDATED event
+                            # committed with the edit itself.
+                            stamp = int(time.time() * 1000)
                             t["stop_loss"] = stop
-                            pts.append((max(stamp, pts[-1][0]), stop))
+                            if mode not in ("TRAILING", "BREAK_EVEN"):
+                                # Engine moves are judged by the
+                                # strategy engine/checkpoint, never by
+                                # manual stop-edit history: recording
+                                # them would substitute the pre-ratchet
+                                # stop back into replay segments.
+                                pts = self._stop_edits.setdefault(
+                                    (item_type, item_id), [])
+                                if not pts:
+                                    pts.append((0, _prior_stop))
+                                pts.append((max(stamp, pts[-1][0]), stop))
                             # _trigger_loaded keeps its ORIGINAL stamp: an edit must
                             # not empty replay horizons computed for an open gap.
                             patched = True
@@ -3645,6 +6434,24 @@ class AlertService:
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         runtime_plan = is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:')
+                        if runtime_plan and item_id not in getattr(
+                                owner, '_accepted', {}):
+                            # Restart: registry starts empty; rebind
+                            # from the durable fence/checkpoint
+                            # before judging anything (blocker 2).
+                            # Throttled: a pre-fence plan has nothing
+                            # durable to rebind yet.
+                            attempts = self.__dict__.setdefault(
+                                '_plan_rebind_attempts', {})
+                            now_mono = time.monotonic()
+                            if now_mono - attempts.get(item_id, 0) >= 30:
+                                attempts[item_id] = now_mono
+                                def _rebind():
+                                    with session_scope() as session:
+                                        return self.lifecycle_service.rebind_live_plan_evidence(
+                                            session, item_id, revision,
+                                            owner)
+                                await asyncio.to_thread(_rebind)
                         held_reason = getattr(owner, 'held_reason', None)
                         if runtime_plan and held_reason:
                             # Pure DB segment: worker thread, never this loop.

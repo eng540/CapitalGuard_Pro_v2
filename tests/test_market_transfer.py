@@ -36,8 +36,23 @@ def test_unstated_market_not_invented():
     assert ("MARKET_NOT_CARRIED", "market") not in out["structured_review"]["issues"]
 
 
-def test_conflicting_market_blocks_without_assumption():
+def test_conflicting_market_is_named_and_reading_value_retained():
+    # Template evidence names the conflict only: the reading's market is the
+    # record, never dropped or replaced.
     text = SAMPLE + "\nفوري Spot"
     out = authoritative_record(_record(text, RAW), text)
-    assert out["reading"]["market"] is None
+    assert out["reading"]["market"] == "FUTURES"
     assert ("MARKET_CONFLICT", "market") in out["structured_review"]["issues"]
+    assert out["needs_review"] is True
+
+
+def test_declared_market_absent_from_reading_stays_absent():
+    # The text declares Futures but the reading carries no market: it stays
+    # absent (None, the template fills nothing) under the named
+    # MARKET_NOT_CARRIED hold until the analyst confirms the market.
+    reading = {k: v for k, v in RAW.items() if k != "market"}
+    out = authoritative_record(_record(SAMPLE, reading), SAMPLE)
+    assert out["reading"]["market"] is None
+    assert ("MARKET_NOT_CARRIED", "market") in out["structured_review"]["path_issues"]
+    assert ("MARKET_CONFLICT", "market") not in out["structured_review"]["issues"]
+    assert out["needs_review"] is True and out["provisional"] is False

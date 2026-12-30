@@ -47,6 +47,8 @@ REASON_AR = {
     "AI_UNVERIFIED_FIELDS": "تعذّر التحقق من بعض الحقول في نص الرسالة",
     "STOP_CLOSE_UNRESOLVED": "شرط إغلاق شمعة الوقف غير مؤكد؛ لا يُعامل كوقف باللمس",
     "MULTI_ENTRY": "مستويات الدخول متعارضة هندسياً مع الوقف أو الدخول؛ لا تُشغَّل محاكاة بسعر واحد فقط",
+    "UNREAD_ENTRY_LEVEL": "مستوى دخول مذكور في النص لم تحمله القراءة؛ لا تتقدم المحاكاة حتى يؤكد المحلل الخطة",
+    "MARKET_NOT_CARRIED": "النص يصرّح بالسوق لكن القراءة لم تنقله؛ لا تتقدم المحاكاة على سوق مفترض حتى يؤكد المحلل السوق",
     "ENTRY_WEIGHTS_UNRESOLVED": "مستويات دخول متعددة بلا أوزان مذكورة؛ المسار والتفعيلات يعملان والعائد الإجمالي غير محسوم",
     "ENTRY_WEIGHTS_INVALID": "أوزان مستويات الدخول متعارضة أو تتجاوز 100%؛ المسار يعمل ورقم المال محجوب",
 }
@@ -96,24 +98,22 @@ def _geometry_ok(side: str, entry: Decimal, stop: Decimal, targets: list) -> boo
     return False
 
 
-_ENTRY_LINE_WORD = re.compile(r"\bentr(?:y|ies)\b|\benter\b|(?<!\w)دخول(?!\w)", re.IGNORECASE)
-
-
-def entry_leg_numbers(record: Any, raw_text: Optional[str]) -> set:
-    """Unread numbers that sit on a line naming an entry ("Entry 2 - 2.01 (50%)"): a further entry leg the reading
-    cannot hold. Such a plan is never simulated on its first leg alone (not provisional)."""
-    if isinstance(record, dict) and isinstance(record.get("entry_legs"), list):
-        return {str(x) for x in record["entry_legs"]}   # stored with the record, where the raw text is no longer at hand
-    if not isinstance(record, dict) or not raw_text:
-        return set()
-    out = set()
-    for n in record.get("unread_numbers") or []:
-        token = str(n)
-        for line in str(raw_text).splitlines():
-            if token in line and _ENTRY_LINE_WORD.search(line):
-                out.add(token)
-                break
-    return out
+# Contract decision (2026-12-29, historical adapter batch): an entry-leg
+# blocker (MULTI_ENTRY) may only come from the AI reading's own contract --
+# the reading declares a multi-level plan (entry_kind LADDER / entry_levels)
+# that is incomplete or geometrically inconsistent (see
+# historical_structured_review.source_review). A local entry-line template
+# never generates the blocker and never reshapes levels: the AI alone
+# interprets (owner 2026-12-22 19:52). But stated entry-level evidence the
+# reading did not carry is a named hold (UNREAD_ENTRY_LEVEL, reviewer HOLD
+# 2026-12-29): it supplies nothing, yet the record does not progress until
+# the analyst confirms the plan. Any other number the reading did not carry
+# stays named unread information (UNREAD / unused_number_lines). Likewise a
+# market the text states but the reading did not carry is a named hold
+# (MARKET_NOT_CARRIED, reviewer HOLD 2 2026-12-29, raised in source_review):
+# the template never fills the market, and the assumed-market default --
+# for a post that does not mention the market only -- may not stand in for
+# a stated one.
 
 
 def effective_text(record: Any, raw_text: Optional[str]) -> Optional[str]:
@@ -158,21 +158,16 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
             out.append(("UNRESOLVED", str(reason)))
     from capitalguard.application.services.historical_structured_review import source_review as _source_review
     _review = _source_review(record, raw_text or "")
-    # Raw entry legs are evidence only (19:52): a leg blocks unless the AI
-    # reading itself carries that level price. Local parsing never supplies it.
-    _reading = record.get("final_reading") or {}
-    _carried = {_dec(_reading.get("entry")), _dec(_reading.get("entry_high"))}
-    for _leg in (_reading.get("entry_levels") or _reading.get("entry_terms") or []):
-        if isinstance(_leg, dict):
-            _carried.add(_dec(_leg.get("price")))
-    _carried.discard(None)
-    _legs = entry_leg_numbers(record, raw_text)
+    # Unread numbers are named information (UNREAD when cut off at the
+    # decimal point, unused_number_lines otherwise): no entry-line template
+    # promotes one into an entry leg or a MULTI_ENTRY blocker. That blocker
+    # comes only from the reading's own contract via source_review below --
+    # which also raises the UNREAD_ENTRY_LEVEL hold (a path issue, not
+    # provisional-ok) when stated entry-level evidence is not carried, and
+    # the MARKET_NOT_CARRIED hold when a stated market is not carried, so
+    # adapt() never releases such a record for simulation.
     for _n in record.get("unread_numbers") or []:
-        if str(_n) in _legs and _dec(_n) not in _carried:
-            # A further entry level the reading does not carry:
-            # simulating the scalar entry alone would misrepresent the plan.
-            out.append(("MULTI_ENTRY", "entry"))
-        elif str(_n).endswith("."):
+        if str(_n).endswith("."):
             out.append(("UNREAD", "reading"))   # a price cut off at its decimal point holds no value: still named for review
     # Money-only issues (shares/entry weights) never block the price path.
     out.extend(_review.get("path_issues") or [])
@@ -232,17 +227,83 @@ def blockers(record: Any, raw_text: Optional[str] = None) -> list:
     return unique
 
 
+# Ordinary words that share a market word's spelling but state no market
+# (reviewer note 2026-12-30): the verb "spot" takes an object ("spot the
+# breakout"), "on the spot" is an idiom, and Arabic فوري/الفوري after an
+# event noun means "instant" ("تنبيه فوري" an instant alert, "دخول فوري" an
+# immediate entry), not the spot market. Only the clear statement forms
+# count: Spot/سبوت (incl. "the spot market"), السوق الفوري/فوري as a market
+# word, Futures (plural -- singular "future" is the future, not a market,
+# except an explicit label value "Market: Future"), perp/perpetual, فيوتشر,
+# عقود آجلة.
+_SPOT_VERB_OBJECT = frozenset({
+    "the", "a", "an", "this", "that", "these", "those", "it", "them",
+    "him", "her", "us", "me", "you"})
+_SPOT_VERB_BEFORE = frozenset({
+    "to", "can", "could", "will", "would", "may", "might", "should",
+    "please"})
+_INSTANT_BEFORE = frozenset({
+    "تنبيه", "التنبيه", "إشعار", "الإشعار", "اشعار", "الاشعار",
+    "دخول", "الدخول", "تنفيذ", "التنفيذ", "رد", "الرد", "استجابة",
+    "الاستجابة", "تفعيل", "التفعيل", "إغلاق", "الإغلاق", "اغلاق",
+    "خروج", "الخروج", "تحديث", "التحديث", "إرسال", "الإرسال",
+    "وصول", "الوصول", "تحويل", "التحويل", "دفع", "الدفع", "سحب",
+    "السحب", "تأكيد", "التأكيد", "إلغاء", "الإلغاء", "متابعة",
+    "المتابعة", "مراقبة", "المراقبة", "تحليل", "التحليل", "بشكل"})
+
+
+def _neighbour_words(text: str, start: int, end: int) -> tuple[list[str], str]:
+    before = re.findall(r"[^\W\d_]+", text[:start].lower())[-2:]
+    after = re.match(r"[\s:：\-–—/()]*([^\W\d_]+)", text[end:].lower())
+    return before, (after.group(1) if after else "")
+
+
+def _spot_statement(text: str) -> bool:
+    for match in re.finditer(r"(?<![\w])(spot|سبوت|الفوري|فوري)(?![\w])", text, re.IGNORECASE):
+        before, after = _neighbour_words(text, match.start(), match.end())
+        word = match.group(1).lower()
+        if word == "spot":
+            if after == "market":
+                return True  # "the spot market": a stated market, not the verb
+            if after in _SPOT_VERB_OBJECT or before[-1:] == ["the"] \
+                    or (before and before[-1] in _SPOT_VERB_BEFORE):
+                continue  # the verb / idiom, not the market
+        elif word in ("فوري", "الفوري"):
+            if before and before[-1] in _INSTANT_BEFORE:
+                continue  # "instant", not the spot market
+        return True
+    return False
+
+
 def market_statement(raw_text: Optional[str]) -> Optional[str]:
-    """Report explicit market words only; two named markets stay a conflict."""
+    """Evidence only: report explicit market words; two named markets stay a
+    named conflict. This template never supplies, replaces, or drops the
+    market of an AI reading -- the reading's market is the record, and a
+    market absent from the reading stays absent (None), never invented."""
     text = raw_text or ""
-    spot = re.search(r"(?<![\w])(?:spot|سبوت|(?:السوق\s+)?الفوري|فوري)(?![\w])", text, re.IGNORECASE)
-    fut = re.search(r"\b(?:futures?|perps?|perpetual)\b|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
+    spot = _spot_statement(text)
+    fut = re.search(r"\b(?:futures|future\s+contracts?|perps?|perpetual)\b|\bmarket\s*[:：\-–—=]\s*future\b(?![^\S\r\n]+(?:updates?|outlook|forecast|plans?|price|targets?)\b)|(?<=[A-Z0-9])_PERP\b|فيوتشر|(?<![\w])(?:ال)?عقود\s*(?:ال)?آجلة(?![\w])", text, re.IGNORECASE)
     return "BOTH" if spot and fut else "SPOT" if spot else "FUTURES" if fut else None
 
 
 def stated_market(raw_text: Optional[str]) -> Optional[str]:
     statement = market_statement(raw_text)
     return statement if statement != "BOTH" else None
+
+
+def reading_market(reading: Any) -> Optional[str]:
+    """The market exactly as the AI reading carries it (SPOT/FUTURES), else
+    None. No template fills an omission and no template overrides a value."""
+    value = str((reading or {}).get("market") or "").strip().upper()
+    return value if value in {"SPOT", "FUTURES"} else None
+
+
+def market_conflict(reading: Any, raw_text: Optional[str]) -> bool:
+    """Named-conflict evidence only: the text names two markets, or names one
+    market that differs from the reading's. Never a reason to drop/replace."""
+    declared = market_statement(raw_text)
+    supplied = reading_market(reading)
+    return declared == "BOTH" or bool(supplied and declared and supplied != declared)
 
 
 def _plain(value: Any) -> Optional[str]:
@@ -305,6 +366,12 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
     # text but absent from the reading stays None and is flagged money-only.
     stated_shares = [row["share_pct"] for row in review["data_contract"]["shares"]["targets"]]
     extra_reasons = [REASON_AR[code] for code, _f in review.get("money_issues") or [] if code in REASON_AR]
+    if market_conflict(reading, raw_text):
+        # Template evidence names the conflict only: the reading's market
+        # stays the record (never dropped or replaced), labelled for review.
+        if ("MARKET_CONFLICT", "market") not in (review.get("issues") or []):
+            review.setdefault("issues", []).append(("MARKET_CONFLICT", "market"))
+        extra_reasons.append("السوق المقروء لا يطابق التصريح الواضح في النص أو أن النص يذكر سوقين (السوق)")
     if extra_reasons:
         provisional = True
     prices = [_plain(t.get("price")) for t in reading["targets"] if isinstance(t, dict)]
@@ -330,7 +397,7 @@ def adapt(record: Any, raw_text: Optional[str], leverage: Optional[str] = None, 
             "target_levels": [{"price": p, "price_to": None, "pct": (stated_shares[i] if i < len(stated_shares) else None),
                                "share_source": review["data_contract"]["shares"]["targets"][i]["share_source"]}
                               for i, p in enumerate(prices)],
-            "market": stated_market(raw_text),
+            "market": reading_market(reading),
             "entry_high": _plain(reading.get("entry_high")) if reading.get("entry_high") not in (None, "") else None,
             **({"entry_levels": _entry_levels} if _entry_levels else {}),
             **({"entry_weights_conflicting": True} if review.get("entry_weights_conflicting") else {}),
@@ -373,14 +440,15 @@ def authoritative_record(record: dict, raw_text: str) -> Optional[dict]:
         issues.append(("AI_READING_UNAVAILABLE", "reading"))
     if record.get("raw_text_sha256") != raw_text_sha256(text):
         issues.append(("SOURCE_CHANGED", "text"))
-    declared_market = market_statement(text)
-    supplied_market = str(original.get("market") or "").upper()
-    if declared_market == "BOTH" or (supplied_market and declared_market and supplied_market != declared_market):
+    # The AI reading's market is the record. The market-word template is
+    # evidence only: it names MARKET_CONFLICT when the text names two
+    # markets or a different one, and source_review above names the
+    # MARKET_NOT_CARRIED hold when the text states a market the reading
+    # did not carry -- but it never drops, replaces, or fills the value,
+    # and a market absent from the reading stays absent (None).
+    if market_conflict(original, text):
         issues.append(("MARKET_CONFLICT", "market"))
-    if declared_market in {"SPOT", "FUTURES"} and not supplied_market:
-        issues.append(("MARKET_NOT_CARRIED", "market"))
-    # Text verifies whether the selected reading's own market was stated; it never fills an AI omission.
-    market = supplied_market if supplied_market == declared_market and supplied_market in {"SPOT", "FUTURES"} else None
+    market = reading_market(original)
     check = FinancialConsistencyService().check(side=original.get("side"), entry=original.get("entry"),
                                                   stop_loss=original.get("stop_loss"), targets=targets)
     errors = {"LONG_STOP_MUST_BE_BELOW_ENTRY": "stop_loss", "SHORT_STOP_MUST_BE_ABOVE_ENTRY": "stop_loss",
@@ -432,11 +500,8 @@ def review_reason_lines(record: Any, raw_text: Optional[str] = None) -> list:
             label = _FIELD_AR.get(field.split("[")[0])
         line = f"{base} ({label})" if label else base
         if code == "UNREAD" and isinstance(record, dict) and record.get("unread_numbers"):
-            _legs = entry_leg_numbers(record, raw_text)
-            _rest = [str(n) for n in record["unread_numbers"] if str(n) not in _legs]
+            _rest = [str(n) for n in record["unread_numbers"]]
             line = f"{base}: " + "، ".join(_rest[:6]) if _rest else base
-        if code == "MULTI_ENTRY" and entry_leg_numbers(record, raw_text):
-            line = f"{base}: " + "، ".join(sorted(entry_leg_numbers(record, raw_text)))
         line = re.sub(r"\s*\((?:[A-Z][A-Z0-9_]{3,})\)\s*$", "", line)   # an internal code is never shown to the user
         if line not in seen:
             seen.add(line)
@@ -453,8 +518,7 @@ def unused_number_lines(record: Any) -> list:
     """Information only: numbers in the post that the model did not use as plan values (context, exit price, ids)."""
     if not isinstance(record, dict):
         return []
-    legs = entry_leg_numbers(record, None)
-    rest = [str(n) for n in record.get("unread_numbers") or [] if str(n) not in legs and not str(n).endswith(".")]
+    rest = [str(n) for n in record.get("unread_numbers") or [] if not str(n).endswith(".")]
     return ["ℹ️ أرقام في النص لم يستخدمها النموذج كقيم للخطة: " + "، ".join(rest[:6])] if rest else []
 
 

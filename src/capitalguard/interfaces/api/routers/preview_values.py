@@ -116,7 +116,8 @@ def form_snapshot(preview):
             "targets": [{"price": _number(x.get("price")), "share": _number(x.get("close_percent"))}
                         for x in (preview.get("targets") or []) if isinstance(x, dict)],
             "mode": "correction" if preview.get("review_only") is True else "creation",
-            "entry_unread": bool(preview.get("entry_unread")), "stop_unread": bool(preview.get("stop_condition_unread")),
+            "entry_unread": bool(preview.get("entry_unread")), "unread_numbers": list(preview.get("unread_numbers") or []),
+            "stop_unread": bool(preview.get("stop_condition_unread")),
             "stop_direction": preview.get("stop_direction"), "market_derived_entry": bool(preview.get("entry_resolved_from_market"))}
 
 

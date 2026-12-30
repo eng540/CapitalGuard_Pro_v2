@@ -21,7 +21,7 @@ from telegram.ext import Application, ContextTypes, CommandHandler, MessageHandl
 
 from capitalguard.infrastructure.db.uow import independent_read_session, uow_transaction
 from .helpers import get_service
-from .handler_flow import EventsRouteStage, set_events_route_stage
+from .handler_flow import EventsRouteStage, end_dialogues_for_inline_nav, set_events_route_stage
 from .keyboards import VISUAL_CREATOR_ENTRY_TEXT
 from .owner_web_app_menu import configured_web_app_origin
 from .auth import require_active_user, require_analyst_user
@@ -1123,6 +1123,9 @@ async def help_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
 async def private_face_callback(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """pf:help / pf:newrec action buttons from /commands."""
     query = update.callback_query
+    # Inline navigation to the help / creation-methods screen ends any
+    # armed text-input dialogue, like every other inline navigation.
+    end_dialogues_for_inline_nav(update, context)
     await query.answer()
     if query.data == "pf:newrec":
         # The button does its real act: it opens the creation methods with
@@ -1357,6 +1360,10 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
     record_ref = display_ref_or_unavailable(_stored_ref)
     try:
         basis_flags = None
+        # Owner-only system events reach only the owner (admin), as in
+        # the Web record; an analyst/trader log drops them server-side.
+        is_admin = str(db_user.telegram_user_id) == str(
+            getattr(settings, "TELEGRAM_ADMIN_CHAT_ID", "") or "")
         if db_user.user_type == UserType.ANALYST:
             chat = getattr(update, "effective_chat", None)
             if getattr(chat, 'type', None) == 'private':
@@ -1365,13 +1372,14 @@ async def events_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE, db_sess
                          and getattr(chat, 'id', None) == db_user.telegram_user_id)
                 events, basis_flags = audit_service.get_recommendation_events_with_basis_for_user(
                     record_id, str(db_user.telegram_user_id), session=db_session,
+                    is_admin=is_admin,
                     **({'paper_proof': True} if proof else {}),
                 )
             else:
-                events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
+                events = audit_service.get_recommendation_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session, is_admin=is_admin)
             title = f"📜 سجل أحداث التوصية · {_h(record_ref)}"
         else:
-            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session)
+            events = audit_service.get_user_trade_events_for_user(record_id, str(db_user.telegram_user_id), session=db_session, is_admin=is_admin)
             title = f"📜 سجل أحداث الصفقة · {_h(record_ref)}"
         basis_line = _basis_flags_line(basis_flags) if basis_flags else None
         if not events:
@@ -1631,7 +1639,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
         return
 
     from capitalguard.application.services.private_ledger_export import ExportNotAvailable, read_private_ledger_snapshot
-    from .private_ledger_csv import ledger_csv
+    from .private_ledger_csv import export_denominator_caption, ledger_csv
 
     try:
         snapshot = await asyncio.to_thread(read_private_ledger_snapshot, actor.id)
@@ -1645,7 +1653,7 @@ async def export_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE):
             chat_id=actor.id,
             document=InputFile(body, filename=f"capitalguard-ledger-{snapshot['as_of_utc'][:10]}.csv"),
             caption=f"سجل الأداء الخاص: {snapshot['row_count']} صفًا ضمن النطاق. "
-                    f"المقام: {snapshot['outcome']['denominator']} صفًا مغلقًا مقاسًا. "
+                    f"{export_denominator_caption(snapshot['outcome'])} "
                     'النطاق والمنهج والوحدة داخل الملف. ليس عائد رأس مال.',
         )
     except ExportNotAvailable as exc:

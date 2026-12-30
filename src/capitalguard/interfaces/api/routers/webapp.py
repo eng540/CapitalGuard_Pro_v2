@@ -24,8 +24,8 @@ from sqlalchemy import exists, func, select, text, tuple_
 from sqlalchemy.orm import selectinload
 
 from capitalguard.application.display_presentation import (
-    arabic_event_label, arabic_mode_label, is_plan_event, plan_event_clock,
-    qualified_display_ref,
+    arabic_event_label, arabic_mode_label, is_owner_only_event, is_plan_event,
+    plan_event_clock, qualified_display_ref,
 )
 from capitalguard.domain.scalar_crossing import scalar_event_clock
 from capitalguard.config import get_r5_observation_status, settings
@@ -569,8 +569,12 @@ def _serialize_live_position(entity: Any, live_price: float | None,
     }
 
 
-def _serialize_trade_read_model(trade: UserTrade) -> dict[str, Any]:
-    events = sorted(getattr(trade, "events", []) or [], key=lambda item: (item.event_timestamp, item.id), reverse=True)[:8]
+def _serialize_trade_read_model(trade: UserTrade, *, is_admin: bool = False) -> dict[str, Any]:
+    # Owner-only system events (2026-12-30 08:04) are dropped before
+    # the timeline limit and serialization for a non-owner trader.
+    visible = [event for event in (getattr(trade, "events", []) or [])
+               if is_admin or not is_owner_only_event(event.event_type)]
+    events = sorted(visible, key=lambda item: (item.event_timestamp, item.id), reverse=True)[:8]
     source = getattr(trade, "source_recommendation", None)
     public_ref = _qualified_ref(trade.public_ref)
     return {
@@ -1263,7 +1267,9 @@ def get_trader_recommendation_read_model(telegram_id: int, request: Request):
             "ok": True,
             "schema_version": TRADER_RECOMMENDATION_SCHEMA_VERSION,
             "as_of": datetime.utcnow().isoformat() + "Z",
-            "items": [_serialize_trade_read_model(trade) for trade in trades],
+            "items": [_serialize_trade_read_model(
+                trade, is_admin=str(telegram_id) == str(
+                    settings.TELEGRAM_ADMIN_CHAT_ID or "")) for trade in trades],
         }
 
 
@@ -1428,7 +1434,10 @@ def get_closed_results_archive(telegram_id: str, request: Request):
                 raise
             raise refusal from None
         try:
-            archive = (read_closed_result_evidence(session, actor, scopes[0], refs[0])
+            archive = (read_closed_result_evidence(
+                           session, actor, scopes[0], refs[0],
+                           is_admin=str(telegram_id) == str(
+                               settings.TELEGRAM_ADMIN_CHAT_ID or ""))
                        if scopes else read_closed_results_archive(session, actor))
         except ArchiveUnavailable:
             raise HTTPException(status_code=503, headers=private, detail={
@@ -1573,7 +1582,9 @@ def get_owned_trader_recommendation_detail(
         if not trade:
             # Do not reveal that a reference exists for another trader.
             raise HTTPException(status_code=404, detail="Recommendation was not found")
-        item = _serialize_trade_read_model(trade)
+        item = _serialize_trade_read_model(
+            trade, is_admin=str(telegram_id) == str(
+                settings.TELEGRAM_ADMIN_CHAT_ID or ""))
         item['chart'] = chart_plan(entry=trade.entry, stop=trade.stop_loss, side=trade.side,
                                    targets=trade.targets, events=item.get('timeline', ()))
         result = recorded_trade_chart_result(session, owner_id=user.id, trade=trade)
@@ -2699,6 +2710,10 @@ async def get_signal_details(rec_id: int, request: Request, *, actor_telegram_id
         # Format Timeline
         timeline = []
         for e in rec.events:
+            # Owner-only system events never reach the analyst's Web
+            # timeline (2026-12-30 08:04); the durable row stays.
+            if is_owner_only_event(e.event_type):
+                continue
             ts_str = e.event_timestamp.strftime("%H:%M")
             # Arabic event name from the one dictionary, never a raw
             # title-cased internal type (items 20/18).

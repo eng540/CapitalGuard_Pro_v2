@@ -14,6 +14,8 @@ class ScalarCrossing:
     agg_trade_id: str | None = None
     source: str | None = None
     missing_reason: str = 'MISSING_POINT_EVIDENCE'
+    window_start_utc: str | None = None
+    window_end_utc: str | None = None
 
     @classmethod
     def from_stream_point(cls, payload: dict, market: str, symbol: str, low, high, close):
@@ -21,7 +23,24 @@ class ScalarCrossing:
         if payload.get('scalar_source_market') != market or market not in ('Spot', 'Futures'):
             return None
         if payload.get('window') is not None or payload.get('venue_ts_end') is not None or low != high:
-            return cls(missing_reason='COLLAPSED_WINDOW')
+            # Collapsed window: exact crossing print is unproven, but
+            # its venue interval is evidence -- record it, never the
+            # processing time (reviewer HOLD 2026-12-30).
+            def _iso(ms):
+                if type(ms) is not int or ms <= 0:
+                    return None
+                try:
+                    return (_EPOCH + timedelta(milliseconds=ms)).isoformat()
+                except (OverflowError, ValueError):
+                    return None
+            return cls(market=market if market in ('Spot', 'Futures') else None,
+                       symbol=symbol.upper() if symbol else None,
+                       agg_trade_id=(str(payload['agg_id'])
+                                     if type(payload.get('agg_id')) is int else None),
+                       source='ORDERED_REPLAY_AGGTRADE' if payload.get('replay') else None,
+                       missing_reason='COLLAPSED_WINDOW',
+                       window_start_utc=_iso(payload.get('venue_ts_start', payload.get('venue_ts'))),
+                       window_end_utc=_iso(payload.get('venue_ts_end')))
         stamp, sequence = payload.get('venue_ts'), payload.get('agg_id')
         if (not symbol or close != low or type(stamp) is not int or stamp <= 0
                 or type(sequence) is not int or sequence < 0):
@@ -35,7 +54,17 @@ class ScalarCrossing:
 
     def record(self) -> dict[str, Any]:
         if self.observed_at_utc is None:
-            return {'status': 'UNAVAILABLE', 'reason': self.missing_reason}
+            out = {'status': 'UNAVAILABLE', 'reason': self.missing_reason}
+            if self.window_start_utc or self.window_end_utc:
+                out.update({
+                    'venue': 'BINANCE', 'market': self.market,
+                    'symbol': self.symbol,
+                    'window_start_utc': self.window_start_utc,
+                    'window_end_utc': self.window_end_utc,
+                    'agg_trade_id': self.agg_trade_id,
+                    'source': self.source,
+                })
+            return out
         return {'status': 'OBSERVED', 'venue': 'BINANCE', 'market': self.market, 'symbol': self.symbol,
                 'observed_at_utc': self.observed_at_utc, 'agg_trade_id': self.agg_trade_id, 'source': self.source}
 
@@ -70,6 +99,10 @@ def scalar_event_clock(event_type: str, data: dict) -> dict | None:
                 return {key: clock[key] for key in ('status', 'venue', 'market', 'symbol', 'observed_at_utc', 'agg_trade_id', 'source')}
         except (TypeError, ValueError):
             return unavailable
+    if isinstance(clock, dict) and clock.get('reason') == 'COLLAPSED_WINDOW':
+        for key in ('window_start_utc', 'window_end_utc'):
+            if isinstance(clock.get(key), str):
+                unavailable[key] = clock[key]
     return unavailable
 
 

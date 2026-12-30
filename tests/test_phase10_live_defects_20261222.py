@@ -137,8 +137,11 @@ def test_reread_when_written_shares_not_carried():
     assert not [u for u in unread if str(u).startswith("carry:")]
 
 
-# --- ب: weighted entry never becomes a zone ---
-def test_weighted_entry_misread_as_zone_runs_per_level():
+# --- ب: the reading's declared shape stands; no template reshaping ---
+def test_zone_reading_is_never_reshaped_into_levels_by_entry_template():
+    # Contract decision 2026-12-29: entry + entry_high declared ZONE by the
+    # AI reading stays a zone even when entry-line template evidence matches
+    # both prices; only a reading-declared LADDER/levels shape runs per level.
     rec = {"final_reading": {"asset": "BTCUSDT", "side": "LONG", "entry": 46800,
                              "entry_high": 45400, "entry_kind": "ZONE", "stop_loss": 43600,
                              "stop_close": "1h", "market": "FUTURES",
@@ -146,8 +149,7 @@ def test_weighted_entry_misread_as_zone_runs_per_level():
                                                  [25] * 4)["targets"]}}
     review = source_review(rec, PREMIUM_BTC_LONG)
     assert ("MULTI_ENTRY", "entry") not in review["issues"]
-    assert review["entry_levels_all"] == [
-        {"price": "46800", "weight_pct": None}, {"price": "45400", "weight_pct": None}]
+    assert review["entry_levels_all"] == [] and review["entry_levels"] == []
     assert review["data_contract"]["shares"]["status"] == "COMPLETE"
 
 

@@ -1,0 +1,164 @@
+"""Weighted text preview observations 2026-12-30 (preview only, no creation).
+
+1. A stated average line between two weighted legs is derived from the
+   carried legs, not an unread number demanding confirmation.
+3. Target shares written ``@50.0`` bind as share evidence exactly like
+   ``50%``; a gain percent beside them never wins over the @ share.
+4. The evidence-source label never stands in for a named unread blocker:
+   free text and the structured template name the same specific reason.
+"""
+from decimal import Decimal
+
+from capitalguard.application.services.correction_blockers import _written_target_shares
+from capitalguard.application.services.historical_ai_routing import _mark_stated_splits
+from capitalguard.application.services.historical_reading_completeness import unread_numbers
+from capitalguard.application.services.historical_structured_review import _target_share_evidence
+from capitalguard.interfaces.telegram import text_signal_handler as tsh
+
+TEXT = (
+    "BTCUSDT LONG Futures\n"
+    "Entry: 48500 @50, 48400 @50\n"
+    "Average: 48450\n"
+    "Stop: 47800\n"
+    "TP1: 49400 @50.0\n"
+    "TP2: 49900 @50.0"
+)
+READING = {
+    "asset": "BTCUSDT", "side": "LONG", "entry": 48500, "stop_loss": 47800,
+    "targets": [{"price": 49400, "close_percent": 50.0},
+                {"price": 49900, "close_percent": 50.0}],
+    "entry_levels": [{"price": 48500, "weight_pct": 50},
+                     {"price": 48400, "weight_pct": 50}],
+}
+
+
+def test_stated_average_of_carried_legs_is_not_unread():
+    assert unread_numbers(TEXT, READING) == []
+
+
+def test_average_line_with_wrong_value_still_flags():
+    wrong = TEXT.replace("Average: 48450", "Average: 48460")
+    assert unread_numbers(wrong, READING) == ["48460"]
+
+
+def test_unlabelled_midpoint_level_still_flags():
+    # Only a labelled average is derived; a bare midpoint could be a leg.
+    bare = TEXT.replace("Average: 48450", "48450")
+    assert unread_numbers(bare, READING) == ["48450"]
+
+
+def test_at_shares_bind_as_target_share_evidence():
+    info = _target_share_evidence(TEXT, READING)
+    assert info["bound"] == [Decimal("50.0"), Decimal("50.0")]
+    assert info["conflicting"] is False
+    assert info["share_explicit"] is True
+
+
+def test_at_shares_are_observed_printed_shares():
+    marked = _mark_stated_splits(dict(READING), TEXT)
+    assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
+
+
+def test_at_share_wins_over_gain_percent_beside_it():
+    text = "TP1: 49400 (2.06%) @50.0\nTP2: 49900 (3.09%) @50.0"
+    assert _written_target_shares({"raw_text": text},
+                                   [Decimal(49400), Decimal(49900)]) == [Decimal("50.0")] * 2
+
+
+def _preview(**kw):
+    preview = {
+        "pid": "p", "asset": "BTCUSDT", "side": "LONG", "market": "Futures",
+        "entry": 48500, "stop_loss": 47800, "order_type": "LIMIT",
+        "targets": [{"price": 49400, "close_percent": 50},
+                    {"price": 49900, "close_percent": 50}],
+        "entry_terms": [{"price": 48500, "weight": 50},
+                        {"price": 48400, "weight": 50}],
+        "entry_kind": "LADDER", "raw_text": TEXT,
+    }
+    preview.update(kw)
+    return preview
+
+
+def test_weighted_preview_has_no_blockers():
+    assert tsh.preview_blockers(_preview()) == []
+
+
+def test_unread_number_names_itself_without_evidence_label():
+    blockers = tsh.preview_blockers(_preview(unread_numbers=["48450"]))
+    assert any("لم تحملها القراءة" in b for b in blockers)
+    assert not any("مصدر الأدلة غير متاح" in b for b in blockers)
+
+
+# --- HOLD 19168: @ share equal to the price move; partial-weight average;
+# explicit MARKET (= form) with multiple levels ---
+
+EQ_TEXT = "BTCUSDT LONG Futures\nEntry: 100\nStop: 90\nTP1: 150 @50.0\nTP2: 200 @50.0"
+EQ_READING = {
+    "asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90,
+    "targets": [{"price": 150, "close_percent": 50.0},
+                {"price": 200, "close_percent": 50.0}],
+}
+
+
+def test_at_share_equal_to_price_move_still_binds():
+    # TP1 move 100->150 is exactly 50%; @50.0 is an explicit share marker,
+    # never erased as a gain percent.
+    info = _target_share_evidence(EQ_TEXT, EQ_READING)
+    assert info["bound"] == [Decimal("50.0"), Decimal("50.0")]
+    marked = _mark_stated_splits(dict(EQ_READING), EQ_TEXT)
+    assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
+
+
+def test_at_percent_share_equal_to_price_move_still_binds():
+    # HOLD 19179: "@50%" is the same explicit share marker as "@50.0"
+    # (the target-row parser accepts both); at equality with the move
+    # (100->150 = 50%) it must not be erased as a gain percent.
+    text = EQ_TEXT.replace("@50.0", "@50%")
+    info = _target_share_evidence(text, EQ_READING)
+    assert info["bound"] == [Decimal("50"), Decimal("50")]
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
+
+
+def test_single_at_percent_share_is_not_double_counted():
+    # One printed "@50%" is one printed share: it never satisfies a
+    # two-target 50/50 split on its own.
+    text = "BTCUSDT LONG Futures\nEntry: 100\nStop: 90\nTP1: 150 @50%\nTP2: 200"
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [False, False]
+
+
+def test_unmarked_percent_equal_to_move_stays_gain_not_share():
+    text = EQ_TEXT.replace("@50.0", "(50%)")
+    info = _target_share_evidence(text, EQ_READING)
+    assert info["bound"][0] is None
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [False, False]
+
+
+def test_partial_weights_average_is_not_derived_simple_mean():
+    reading = dict(READING)
+    reading["entry_levels"] = [{"price": 48500, "weight_pct": 60},
+                               {"price": 48400, "weight_pct": None}]
+    assert unread_numbers(TEXT, reading) == ["48450"]
+
+
+def test_order_type_equals_form_is_recognised():
+    from capitalguard.application.services.signal_text_facts import (
+        draft_order_type_mentioned, explicit_market_and_order_type)
+    assert draft_order_type_mentioned("order_type=MARKET") is True
+    assert explicit_market_and_order_type("order_type=MARKET")[1] == "MARKET"
+
+
+def test_explicit_market_with_multiple_levels_blocked_named():
+    blockers = tsh.preview_blockers(_preview(
+        order_type="LIMIT",
+        raw_text="BTCUSDT LONG Futures\norder_type=MARKET\n"
+                 "Entry: 48500 @50, 48400 @50\nStop: 47800\n"
+                 "TP1: 49400 @50.0\nTP2: 49900 @50.0"))
+    assert any("MARKET" in b and "مستوى" in b for b in blockers)
+
+
+def test_reading_market_with_multiple_levels_blocked_named():
+    blockers = tsh.preview_blockers(_preview(order_type="MARKET"))
+    assert any("MARKET" in b and "مستوى" in b for b in blockers)

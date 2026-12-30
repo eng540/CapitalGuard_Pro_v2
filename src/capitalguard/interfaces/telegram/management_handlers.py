@@ -39,7 +39,7 @@ from capitalguard.interfaces.telegram.session import SessionContext
 from capitalguard.interfaces.telegram.helpers import get_service
 from capitalguard.interfaces.telegram.keyboards import (
     CallbackNamespace, CallbackAction, CallbackBuilder,
-    analyst_control_panel_keyboard, build_open_recs_keyboard,
+    analyst_control_panel_keyboard, refresh_only_keyboard, build_open_recs_keyboard,
     build_user_trade_control_keyboard, build_channels_list_keyboard,
     build_trade_data_edit_keyboard, build_close_options_keyboard,
     build_partial_close_keyboard, build_exit_management_keyboard,
@@ -64,6 +64,7 @@ from capitalguard.application.services.scalar_target_terms import HIT_TARGET_CHA
 # ✅ CENTRAL PARSERS INTEGRATION
 from capitalguard.interfaces.telegram.parsers import parse_number, parse_targets_list, normalize_edit_targets_text, parse_trailing_distance
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.interfaces.telegram.handler_flow import end_dialogues_for_inline_nav
 
 log = logging.getLogger(__name__)
 
@@ -506,8 +507,18 @@ class PortfolioController:
         status = getattr(pos, "unified_status", "CLOSED")
         is_trade = getattr(pos, "is_user_trade", False)
         kb = None
-        if (status in ["ACTIVE", "WATCHLIST"] and getattr(pos, 'native_order_kind', None) != 'PLAN'):
-            kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
+        if status in ["ACTIVE", "WATCHLIST"]:
+            if getattr(pos, 'native_order_kind', None) == 'PLAN':
+                # Item 16: a structured plan's state-changing panel stays
+                # hidden (its lifecycle is the ordered plan engine's and
+                # manual actions are refused without an ordered exit
+                # proof), but refreshing the observed price changes no
+                # state, so the refresh button alone is offered instead
+                # of leaving the card with no way to update its price.
+                if not is_trade:
+                    kb = refresh_only_keyboard(pos)
+            else:
+                kb = build_user_trade_control_keyboard(p_id, getattr(pos, "orm_status_value", None), getattr(pos, "market_assumed", None) is True) if is_trade else analyst_control_panel_keyboard(pos)
         back = [InlineKeyboardButton("⬅️ رجوع", callback_data=CallbackBuilder.create(CallbackNamespace.MGMT, "show_list", source, page))]
         if kb:
             new_kb = list(kb.inline_keyboard)
@@ -982,15 +993,36 @@ class ActionRouter:
             from capitalguard.interfaces.telegram.conversation_handlers import AWAITING_CHANNELS
             return await _answer_orphan_creation_callback(update, context, owner_state=AWAITING_CHANNELS)
 
-        # Normal Private Chat Handling
+        # Normal Private Chat Handling. Inline navigation/display presses
+        # (hub, lists incl. «📜 السجل», back, position card, submenus)
+        # end armed text-input dialogues first (creation draft spared:
+        # see handler_flow.end_dialogues_for_inline_nav), like typed
+        # main-menu navigation: no armed input survives behind the
+        # screen the user moved to. Dialogue-owned buttons
+        # (confirm/cancel edit, confirm market, review-card and
+        # channel-picker buttons above, pos:cl:trade which opens the
+        # user-trade close dialogue in group 0 of this same update)
+        # and immediate-execution buttons below do not end anything.
         if data.namespace == CallbackNamespace.MGMT.value:
-            if data.action == ManagementAction.HUB.value: return await PortfolioController.show_hub(update, context, db_session, db_user)
-            if data.action == ManagementAction.SHOW_LIST.value: return await PortfolioController.handle_list_navigation(update, context, db_session, db_user, data)
+            if data.action == ManagementAction.HUB.value:
+                end_dialogues_for_inline_nav(update, context)
+                return await PortfolioController.show_hub(update, context, db_session, db_user)
+            if data.action == ManagementAction.SHOW_LIST.value:
+                end_dialogues_for_inline_nav(update, context)
+                return await PortfolioController.handle_list_navigation(update, context, db_session, db_user, data)
             if data.action in ("confirm_edit", "cancel_edit"):
                 return await PortfolioController.handle_edit_confirm(update, context, db_session, db_user, data)
         if data.namespace == CallbackNamespace.POSITION.value:
             if data.action == CallbackAction.CONFIRM_MARKET.value:
                 return await PortfolioController.confirm_market(update, context, db_session, db_user, data)
+            # Only the display action (pos:sh, the position card / back /
+            # refresh) is navigation. pos:cl:trade opened the user-trade
+            # close dialogue in group 0 of this same update — ending
+            # dialogues here would kill the just-opened close-price
+            # input (reviewer HOLD 2026-12-29 20:01 Aden); execution
+            # actions (activate_trade) likewise end nothing.
+            if data.action == CallbackAction.SHOW.value:
+                end_dialogues_for_inline_nav(update, context)
             return await PortfolioController.show_position(update, context, db_session, db_user, data)
         
         if data.namespace == CallbackNamespace.RECOMMENDATION.value or data.namespace == CallbackNamespace.EXIT_STRATEGY.value:
@@ -1014,7 +1046,8 @@ class ActionRouter:
                 return await PortfolioController.handle_immediate_action(update, context, db_session, db_user, data)
             if data.action == ManagementAction.PARTIAL.value:
                 return await PortfolioController.handle_partial_close_fixed(update, context, db_session, db_user, data)
-            if data.action in ["edit_menu", "close_menu", "partial_close_menu", "show_menu", ManagementAction.EDIT_MENU.value, ManagementAction.CLOSE_MENU.value, ManagementAction.PARTIAL_CLOSE_MENU.value, ManagementAction.SHOW_MENU.value]: 
+            if data.action in ["edit_menu", "close_menu", "partial_close_menu", "show_menu", ManagementAction.EDIT_MENU.value, ManagementAction.CLOSE_MENU.value, ManagementAction.PARTIAL_CLOSE_MENU.value, ManagementAction.SHOW_MENU.value]:
+                end_dialogues_for_inline_nav(update, context)
                 return await PortfolioController.show_submenu(update, context, db_session, db_user, data)
 
 @uow_transaction

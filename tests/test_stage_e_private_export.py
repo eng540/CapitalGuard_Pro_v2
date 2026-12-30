@@ -56,7 +56,7 @@ def test_analyst_full_scope_csv_retains_all_statuses_denominator_and_true_zero(d
     assert result['outcome']['lifecycle_counts'] == original['inputs']['breakdown']
     content = list(csv.reader(io.StringIO(ledger_csv(result).decode('utf-8-sig'))))
     meta = {label: value for section, label, value, *_ in content[1:] if section == 'الملخص'}
-    assert json.loads(meta['المقام']) == 1 and json.loads(meta['المنهج']) == 'summary_c_v1'
+    assert json.loads(meta['المقام المجمع (مجموع للعدّ فقط)']) == 1 and json.loads(meta['المنهج']) == 'summary_c_v1'
     records = [r for r in content if r[0] == 'السجل']
     assert len(records) == 109 and {r[7] for r in records} == {'PENDING','ACTIVE','CANCELLED','CLOSED'}
     assert all(r[3] == '' for r in records)  # no stored ref -> explicit absence, never legacy-<id>
@@ -167,7 +167,7 @@ async def test_web_route_is_private_and_echoes_same_metadata_as_csv(monkeypatch,
     read.assert_called_once_with(40301)
     table = list(csv.reader(io.StringIO(ledger_csv(snapshot).decode('utf-8-sig'))))
     lines = {label: value for section, label, value, *_ in table if section == 'الملخص'}
-    assert json.loads(lines['المقام']) == received.json()['outcome']['denominator']
+    assert json.loads(lines['المقام المجمع (مجموع للعدّ فقط)']) == received.json()['outcome']['denominator']
     assert json.loads(lines['المنهج']) == received.json()['outcome']['method']
     assert json.loads(lines['أعداد الحالات']) == received.json()['outcome']['lifecycle_counts']
 

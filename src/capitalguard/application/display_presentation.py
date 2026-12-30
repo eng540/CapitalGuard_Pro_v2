@@ -28,6 +28,8 @@ __all__ = [
     "direction_label_ar",
     "reason_label_ar",
     "event_label_ar",
+    "OWNER_ONLY_EVENT_TYPES",
+    "is_owner_only_event",
     "mode_label_ar",
     "source_label_ar",
     "plan_event_clock",
@@ -182,6 +184,19 @@ _STATUS_LABELS_AR = {
 def status_label_ar(value: Any) -> str:
     """Arabic status label; an unknown status is named unavailable, never raw."""
     return _STATUS_LABELS_AR.get(_key(value), "الحالة غير متاحة")
+
+
+# Owner-only system events (owner decision 2026-12-30 08:04): feed /
+# evidence gaps, degradation and recovery are the system owner's alone
+# and never reach users, analysts or followers in cards, notices or
+# Web. The durable event row stays in the database for owner/audit;
+# every non-owner event feed filters these types out server-side.
+OWNER_ONLY_EVENT_TYPES = frozenset({"PLAN_EVIDENCE_HELD"})
+
+
+def is_owner_only_event(value: Any) -> bool:
+    """True for a system-gap event only the owner (admin) may see."""
+    return _key(value) in OWNER_ONLY_EVENT_TYPES
 
 
 _EVENT_LABELS_AR = {

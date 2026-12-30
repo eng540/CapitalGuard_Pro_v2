@@ -50,7 +50,16 @@ def _share_pct(ev: str) -> Optional[Decimal]:
     return _to_decimal(next(g for g in m.groups() if g is not None))
 _LONG = ("long", "buy", "لونج", "شراء")
 _SHORT = ("short", "sell", "شورت", "بيع")
-_MARKET = re.compile(r"\bspot\b|\bfutures?\b|\bperp\w*\b|سبوت|فيوتشر", re.I)
+# Same breadth rule as historical_ai_first_adapter.market_statement
+# (2026-12-30): singular "future" and the verb/idiom "spot" ("spot the
+# breakout", "on the spot") name no market, so they cannot evidence one
+# either; "the spot market" and an explicit label value "Market: Future" do.
+_MARKET = re.compile(
+    r"\bspot\s+market\b"
+    r"|(?<!on the )\bspot\b(?!\s+(?:the|a|an|this|that|these|those|it|them)\b)"
+    r"|\bfutures\b|\bfuture\s+contracts?\b"
+    r"|\bmarket\s*[:：\-–—=]\s*future\b(?![^\S\r\n]+(?:updates?|outlook|forecast|plans?|price|targets?)\b)"
+    r"|\bperp\w*\b|سبوت|فيوتشر", re.I)
 _PLAN_WORDS = re.compile(r"\b(entry|stop ?loss|invalidation|tp ?\d?|targets?|leverage|lev)\b", re.I)
 
 
@@ -126,6 +135,14 @@ class Outcome:
 # ---------------------------------------------------------------- numbers
 def _norm(text: Any) -> str:
     return re.sub(r"\s+", " ", str(text or "").translate(_DIGITS)).strip().lower()
+
+
+def _norm_lines(text: Any) -> str:
+    # _norm with line breaks kept: the market check's same-line exclusion
+    # after a "Market: Future" label must not see the next line's first
+    # word (Target/Price/Update) as if it followed on the same line.
+    return re.sub(r"[^\S\r\n]+", " ",
+                  str(text or "").translate(_DIGITS)).strip().lower()
 
 
 def _to_decimal(token: str) -> Optional[Decimal]:
@@ -511,7 +528,7 @@ def verify(text: str, r: Reading) -> list:
                 out.append(Failure("SIDE_AMBIGUOUS", "side", "your evidence holds both a long and a short word"))
             elif (r.side == "LONG") != lo:
                 out.append(Failure("SIDE_EVIDENCE_MISMATCH", "side", "your side does not match the direction word in your evidence"))
-    if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm(r.market_evidence)) or not _MARKET.search(t)):
+    if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm_lines(r.market_evidence)) or not _MARKET.search(_norm_lines(text))):
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
     if r.order_type:
         # Evidence-bound like market: the quoted words must be in the message
