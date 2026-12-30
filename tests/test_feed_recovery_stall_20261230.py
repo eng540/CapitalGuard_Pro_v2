@@ -96,7 +96,12 @@ async def test_replay_tick_into_full_symbol_queue_is_never_dropped():
 
 async def test_parked_symbol_does_not_block_other_symbol_dispatch():
     """While BTC replay is parked behind a full queue, ETH dispatch
-    proceeds immediately (one symbol must not disable the rest)."""
+    proceeds immediately (one symbol must not disable the rest).
+
+    CI 19067: asserting the ETH tick still sits in its queue raced
+    the ETH worker (Python 3.11 scheduling let it consume and
+    evaluate the tick before get_nowait -> QueueEmpty). The proven
+    outcome is evaluation itself, with BTC still parked."""
     svc = _svc()
     svc.active_triggers = {KEY: [_trig()], ETH_KEY: [_trig("ETHUSDT")]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
@@ -107,9 +112,15 @@ async def test_parked_symbol_does_not_block_other_symbol_dispatch():
         await asyncio.wait_for(svc._dispatch_to_symbol(KEY, _replay(42)), 2)
         await asyncio.wait_for(
             svc._dispatch_to_symbol(ETH_KEY, _replay(7, "ETHUSDT")), 2)
-        eth_q = svc._symbol_queues[ETH_KEY]
-        assert eth_q.get_nowait()["agg_id"] == 7
-        eth_q.task_done()
+        deadline = asyncio.get_running_loop().time() + 5
+        while not any(c[0].get("asset") == "ETHUSDT"
+                      for c in svc.core_eval_calls):
+            assert asyncio.get_running_loop().time() < deadline, \
+                "ETH tick was not evaluated while BTC was parked"
+            await asyncio.sleep(0.01)
+        # BTC evidence is still parked behind its full queue, in order.
+        assert [p["agg_id"] for p in svc._dispatch_parked()[KEY]] == [42]
+        assert q.qsize() == 1
     finally:
         await _stop_workers(svc)
 

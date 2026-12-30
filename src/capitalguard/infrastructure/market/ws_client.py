@@ -297,6 +297,17 @@ class BinanceWSClient:
 
         # Per-symbol stream integrity state.
         self._last_agg_id: Dict[str, int] = {}
+        # Durable watermark seed restored after a restart, per symbol:
+        # the saved mark the consumer may keep claiming until its own
+        # evaluated frontier passes it (HOLD 19065: the saved mark
+        # must never exceed what was evaluated; the transport mark
+        # above advances on queue acceptance alone).
+        self._restored_watermarks: Dict[str, int] = {}
+        # Agg interval starts currently inside _emit per symbol
+        # (handler not yet returned: the payload is in no consumer
+        # queue yet, so it is unevaluated by construction), counted
+        # because emits for one symbol may overlap.
+        self._emit_inflight: Dict[str, Dict[int, int]] = {}
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -403,7 +414,8 @@ class BinanceWSClient:
         # and never reaches here.
         if name == "_removed_symbols":
             value: Any = set()
-        elif name in ("_sync_gen", "_backfill_task_by_symbol"):
+        elif name in ("_sync_gen", "_backfill_task_by_symbol",
+                      "_restored_watermarks", "_emit_inflight"):
             value = {}
         else:
             raise AttributeError(name)
@@ -588,6 +600,12 @@ class BinanceWSClient:
             "pending_unsubscribe": sorted(s.upper() for s in self._pending_unsubscribe),
             "degraded_symbols": sorted(self._degraded),
             "watermarks": {k: int(v) for k, v in sorted(self._last_agg_id.items())},
+            "restored_watermarks": {
+                k: int(v) for k, v in sorted(
+                    getattr(self, "_restored_watermarks", {}).items())},
+            "emit_inflight": {
+                k: int(min(v)) for k, v in sorted(
+                    getattr(self, "_emit_inflight", {}).items()) if v},
             "observed_heads": {k: int(v) for k, v in sorted(self._observed_head.items())},
             "backfill_running": sorted(self._backfill_running),
             "backfill_failures": dict(sorted(self._backfill_failures.items())),
@@ -641,6 +659,7 @@ class BinanceWSClient:
             if key in self._removed_symbols or key in self._last_agg_id:
                 continue
             self._last_agg_id[key] = watermark
+            self._restored_watermarks[key] = watermark
             self._observed_head.setdefault(key, watermark)
             if key in {str(s).upper() for s in (degraded or ())}:
                 self._degraded.add(key)
@@ -2031,8 +2050,32 @@ class BinanceWSClient:
             self._start_resync(symbol)
 
     async def _emit(self, payload: dict) -> None:
-        if self.handler:
-            await self.handler(payload)
+        # Track the oldest in-flight agg interval per symbol: while
+        # the handler has not returned, the payload sits in no
+        # consumer queue and is unevaluated, so the durable saved
+        # watermark must stay below it (HOLD 19065). A collapsed
+        # window's interval starts at agg_id - window + 1.
+        symbol = str(payload.get("symbol") or "").upper()
+        agg_id = payload.get("agg_id")
+        start = None
+        if symbol and type(agg_id) is int:
+            window = payload.get("window")
+            start = agg_id - window + 1 if type(window) is int \
+                and window > 0 else agg_id
+            starts = self._emit_inflight.setdefault(symbol, {})
+            starts[start] = starts.get(start, 0) + 1
+        try:
+            if self.handler:
+                await self.handler(payload)
+        finally:
+            if start is not None:
+                starts = self._emit_inflight.get(symbol) or {}
+                if starts.get(start, 0) > 1:
+                    starts[start] -= 1
+                else:
+                    starts.pop(start, None)
+                if not starts:
+                    self._emit_inflight.pop(symbol, None)
 
     # Venue hooks. Futures keeps today's behaviour (no gate, payloads unchanged).
     async def _rest_gate(self) -> None:

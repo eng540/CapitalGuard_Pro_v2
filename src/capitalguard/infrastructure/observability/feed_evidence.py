@@ -204,7 +204,9 @@ def sanitize_snapshot(feed: Any) -> Dict[str, Any]:
                                  list(client.get("degraded_symbols") or [])[:16]],
             # Durable watermarks: a restart during an outage must resume
             # recovery from the covered agg id, not seed from the
-            # post-restart price and erase the gap (2026-12-30).
+            # post-restart price and erase the gap (2026-12-30). The
+            # producer caps these at the EVALUATED frontier (HOLD
+            # 19065); transport_watermarks are never persisted here.
             "watermarks": {str(k)[:32]: int(v) for k, v in
                            list((client.get("watermarks") or {}).items())[:64]
                            if type(v) is int},

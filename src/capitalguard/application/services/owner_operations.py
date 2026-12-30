@@ -1010,7 +1010,10 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
         # proven cursor trails the newest live agg id seen. This is
         # the number that says whether recovery is catching up; it
         # lives only on this owner face, never on the public /ready.
-        watermarks = client.get("watermarks")
+        # Recovery distance is judged on the transport mark; the
+        # capped "watermarks" are the durable evaluated mark.
+        watermarks = client.get("transport_watermarks") or client.get(
+            "watermarks")
         heads = client.get("observed_heads")
         if isinstance(watermarks, Mapping) and isinstance(heads, Mapping):
             distance_entries = []
