@@ -761,12 +761,10 @@ class PublicationOutboxService:
                 or data.get('revision') != revision):
             return None
         if row.event_type == 'PLAN_EVIDENCE_HELD':
-            identity = session.query(Recommendation.asset, Recommendation.side).filter(
-                Recommendation.id == recommendation_id).one_or_none()
-            asset, side = identity if identity else (None, None)
-            return event_line('⏸️', asset, side,
-                              'توقف التتبع المرتب: الدليل غير متصل ولا يُخمَّن ترتيب؛ '
-                              'يلزم تدخل المحلل أو عودة دليل متصل')
+            # Owner-only (2026-12-30 08:04): system gaps never reach
+            # the channel/analyst/follower, including operations
+            # queued by an older build.
+            return None
         if not isinstance(data.get('plan_effect'), dict):
             return None
         effect = data['plan_effect']

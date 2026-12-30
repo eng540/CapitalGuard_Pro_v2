@@ -2045,8 +2045,10 @@ class BinanceWSClient:
                                      limit: int = 1000) -> List[dict]:
         """Budget-admitted timed aggTrades page.
 
-        Binance documented bounds: Futures aggTrades retention is the
-        last 24h and a startTime/endTime window must be < 1h; callers
+        Binance documented bounds: Futures aggTrades retention is
+        48h (developer changelog 2026-08-11, effective 2026-08-13,
+        extended from 24h) and a startTime/endTime window must be
+        < 1h; callers
         page in <1h windows and treat anything older as unproven
         (held), never invented."""
         if type(start_ms) is not int or type(end_ms) is not int \

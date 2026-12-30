@@ -302,6 +302,87 @@ class BoundedLivePlanEvidence:
             return False
         return self.bind(item_id, revision, *self.key, point.venue_ts_ms + 1, interval_ms)
 
+    def rebind_durable(self, item_id, revision, *, eligible_at_ms,
+                       interval_ms, prior, first_eligible, checkpoint):
+        """Re-attach an activated plan after a process restart from
+        its durable fence/checkpoint (reviewer HOLD 2026-12-30
+        10:44, blocker 2). The registry starts empty on boot; without
+        this the plan never recovers. Seeds exactly the durably
+        verified checkpoint point -- no historical prefix is
+        invented: points after the checkpoint must still arrive
+        contiguously (live or exact backfill from the retained
+        tail), and any discontinuity holds as before. ``checkpoint``
+        may be None when only the fence/cut was committed; then the
+        prior point seeds the tail and the first eligible point must
+        be re-proved by contiguous arrival."""
+        if item_id in self._accepted:
+            return False
+        # A discontinuity hold taken before rebind (live points
+        # arrived first) does not block seeding the durable tail:
+        # held recovery backfills from that tail and only a
+        # contiguous resync clears the hold.
+        if self.held_reason not in (None, 'PLAN_STREAM_DISCONTINUITY',
+                                    'PLAN_INDIVIDUAL_SEQUENCE_GAP',
+                                    'PLAN_RECONNECT_PREFIX_UNPROVED'):
+            return False
+        series = StageBSeries(self.SOURCES[self.key[0]], *self.key,
+                              'TRADE', 0)
+        for point in (prior, first_eligible, checkpoint):
+            if point is not None and not _point_matches_series(
+                    point, series):
+                return False
+        if prior is None:
+            return False
+        if first_eligible is not None and \
+                verify_stage_b_eligibility_boundary(
+                    series=series, eligible_at_ms=eligible_at_ms,
+                    prior=prior,
+                    first_eligible=first_eligible) is None:
+            return False
+        if checkpoint is not None and (
+                first_eligible is None
+                or checkpoint.sequence < first_eligible.sequence
+                or type(checkpoint.last_trade_id) is not int):
+            return False
+        if self.held_reason is None:
+            if not self.bind(item_id, revision, *self.key,
+                             eligible_at_ms, interval_ms):
+                return False
+        else:
+            if len(self._accepted) >= self.MAX_PLAN_BINDINGS:
+                return False
+            self._accepted[item_id] = (
+                revision, self.key, eligible_at_ms, interval_ms)
+        stored = StageBStoredAcceptance(
+            revision, eligible_at_ms, series,
+            StageBEligibilityBoundary(prior, first_eligible)) \
+            if first_eligible is not None else None
+        seed = checkpoint if checkpoint is not None else prior
+        existing = self._points.get(seed.sequence)
+        if existing is not None and existing != seed:
+            del self._accepted[item_id]
+            return False
+        # Keep points before the seed (other bindings' witness) and
+        # only the contiguous run from the seed onward; a later
+        # point past a gap is dropped and must be re-proved by
+        # backfill, never mixed in as history.
+        kept = {s: p for s, p in sorted(self._points.items())
+                if s < seed.sequence}
+        seq = seed.sequence
+        while True:
+            kept[seq] = seed if seq == seed.sequence \
+                else self._points[seq]
+            seq += 1
+            if seq not in self._points:
+                break
+        self._points = kept
+        tail = next(reversed(self._points.values()))
+        if type(tail.last_trade_id) is int:
+            self._individual_tail = tail.last_trade_id
+        if checkpoint is not None:
+            self._sealed[item_id] = stored, checkpoint
+        return True
+
     def finish_live(self, item_id, revision):
         binding = self._accepted.get(item_id)
         if binding is not None and binding[0] == revision:
@@ -411,13 +492,26 @@ class BoundedLivePlanEvidence:
                 self._held_head_seq = max(point.sequence, self._held_head_seq or 0)
             return
         if True:
-            # Both venues: the individual trade-id interval must be contiguous.
-            # Futures aggTrade omits insurance/ADL classes; if such a print
-            # consumed ids, the interval gaps and the plan holds unproved
-            # instead of guessing an order across the omission.
+            # Individual trade-id intervals must never overlap or go
+            # backwards. A forward jump differs by venue: Spot
+            # aggTrade carries every trade, so a jump proves missing
+            # evidence and holds. Futures aggTrade omits insurance/ADL
+            # classes by design (Binance documented), so a forward
+            # jump with a contiguous agg sequence is a natural
+            # omission, not a stream gap -- the agg sequence itself
+            # (checked above) is the continuity proof, and holding
+            # for it suspended untouched plans (BTC weighted plan,
+            # 2026-12-30). A real Futures gap still holds via agg
+            # discontinuity / reconnect above.
             start, end = point.first_trade_id, point.last_trade_id
-            if (type(start) is not int or type(end) is not int or not 0 <= start <= end
-                    or (self._individual_tail is not None and start != self._individual_tail + 1)):
+            jump = (self._individual_tail is not None
+                    and start != self._individual_tail + 1)
+            overlap = (self._individual_tail is not None
+                       and type(start) is int
+                       and start <= self._individual_tail)
+            if (type(start) is not int or type(end) is not int
+                    or not 0 <= start <= end or overlap
+                    or (jump and market != 'Futures')):
                 self.held_reason = 'PLAN_INDIVIDUAL_SEQUENCE_GAP'
                 if type(point.sequence) is int:
                     self._held_head_seq = max(point.sequence, self._held_head_seq or 0)

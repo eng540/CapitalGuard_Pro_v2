@@ -85,6 +85,14 @@ log = logging.getLogger(__name__)
 
 # ── Constants ──────────────────────────────────────────────────────────────
 # حجم الـ routing queue (الطبقة 1)
+def _decimal_or_none(value: Any):
+    try:
+        out = Decimal(str(value)) if value is not None else None
+    except (InvalidOperation, ValueError, TypeError):
+        return None
+    return out if out is not None and out.is_finite() and out > 0 else None
+
+
 def _stop_in_force(points: list, venue_ts_ms: Any):
     """The stop in force at a venue trade time, from an ordered list of
     (stamp_ms, stop) points; the first point (stamp 0) is the pre-edit stop.
@@ -697,17 +705,33 @@ class AlertService:
         return (key, trigger.get("item_type"), trigger.get("id")) in self._held_map()
 
     def _hold_evidence_gap(self, records) -> list:
-        """Add holds to the in-process mirror; returns the new records."""
+        """Add holds to the in-process mirror; returns changed records.
+
+        A second gap on an already-held identity merges by union
+        (reviewer HOLD 2026-12-30 10:44, blocker 1): the marker
+        extends to cover both periods and the merged record is
+        returned so the caller persists it -- clearing then requires
+        re-simulating the union, never only the first period."""
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
         held = self._held_map()
-        new = []
+        changed = []
         for record in records or ():
             identity = (record.get("key"), record.get("item_type"),
                         record.get("id"))
-            if identity[0] and identity[1] and type(identity[2]) is int \
-                    and identity not in held:
+            if not (identity[0] and identity[1]
+                    and type(identity[2]) is int):
+                continue
+            existing = held.get(identity)
+            if existing is None:
                 held[identity] = dict(record)
-                new.append(dict(record))
-        return new
+                changed.append(dict(record))
+            else:
+                merged = merge_hold(existing, dict(record))
+                if merged != existing:
+                    held[identity] = merged
+                    changed.append(dict(merged))
+        return changed
 
     @staticmethod
     def _persist_holds_sync(records) -> None:
@@ -796,11 +820,29 @@ class AlertService:
                 new_holds = self._hold_evidence_gap(extra)
                 if new_holds:
                     await self._persist_evidence_holds(new_holds)
-            if scope not in self._saturation_pending():
-                self._degraded_symbols.discard(scope)
-                for worker_key in list(self._worker_degraded):
-                    if self._scope_of_key(worker_key) == scope:
-                        self._worker_degraded.discard(worker_key)
+            # The symbol gate itself lifts only when the ordered
+            # replay of the held period completes (blocker 3), via
+            # _maybe_lift_symbol_gate -- not on the write alone.
+            self._maybe_lift_symbol_gate(scope)
+
+    def _maybe_lift_symbol_gate(self, scope) -> None:
+        """Lift a symbol's live gate once nothing holds it: no
+        unpersisted hold write, no legacy migration pending, no
+        saturation drop, and no held trigger left on the scope."""
+        if scope in self.__dict__.get(
+                "_hold_persist_blocked_symbols", ()):
+            return
+        if scope in self.__dict__.get("_legacy_gap_scopes", {}):
+            return
+        if scope in self._saturation_pending():
+            return
+        if any(self._scope_of_key(k) == scope
+               for k, _t, _i in self._held_map()):
+            return
+        self._degraded_symbols.discard(scope)
+        for worker_key in list(self._worker_degraded):
+            if self._scope_of_key(worker_key) == scope:
+                self._worker_degraded.discard(worker_key)
 
     def _schedule_hold_persist_retry(self, records) -> None:
         pending = self.__dict__.setdefault("_hold_persist_pending", [])
@@ -843,7 +885,8 @@ class AlertService:
                            _exc, level=logging.WARNING)
 
     def _stop_history_snapshot(self) -> dict:
-        return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
+        return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts
+                                 if stop is not None]
                 for (it, iid), pts in list(
                     (getattr(self, "_stop_edits", None) or {}).items())}
 
@@ -853,22 +896,42 @@ class AlertService:
         Fail closed (reviewer HOLD 2026-12-30, blocker 3): on any read
         failure ``_holds_ready`` stays False and the caller must not
         start evaluation; corruption is never read as "no holds".
-        Legacy d2e in-memory holds found only as snapshot strings are
-        migrated into the durable store here, before evaluation."""
+        Legacy d2e holds were memory-only and its snapshot never
+        wrote them (blocker 5, 10:44): when the snapshot proves a
+        declared gap but the durable store was never written, the
+        gap scopes stay gated here and every active trigger on them
+        is held and re-simulated from its recorded history once the
+        index is built -- fail closed, never a guessed identity."""
         try:
             from capitalguard.infrastructure.observability.feed_evidence import (
-                add_holds, legacy_holds_from_snapshot, load_evidence,
-                load_holds, stop_history_from_evidence)
+                add_holds, holds_store_exists, legacy_gap_scopes,
+                load_evidence, load_holds, stop_history_from_evidence)
             with session_scope() as session:
                 data = load_evidence(session) or {}
                 records = load_holds(session)
-                if not records:
-                    legacy = legacy_holds_from_snapshot(data)
+                if not holds_store_exists(session):
+                    scopes, legacy = legacy_gap_scopes(data)
                     if legacy:
                         records = add_holds(session, legacy)
+                    if scopes:
+                        pending = self.__dict__.setdefault(
+                            "_legacy_gap_scopes", {})
+                        for scope in scopes:
+                            name = self._scope(scope["symbol"],
+                                               scope["market"])
+                            pending[name] = scope
+                            self._degraded_symbols.add(name)
                         log.warning(
-                            "AlertService: migrated %d legacy evidence-gap "
-                            "hold(s) into the durable store.", len(records))
+                            "AlertService: pre-durable declared gap on "
+                            "%s with no durable holds; scope gated "
+                            "until active triggers are held and "
+                            "re-simulated from recorded history.",
+                            sorted(pending))
+                    elif legacy:
+                        log.warning(
+                            "AlertService: migrated %d legacy "
+                            "evidence-gap hold(s) into the durable "
+                            "store.", len(records))
                 stop_points = self._stop_history_from_events(session)
             self._hold_evidence_gap(records)
             held = self._held_map()
@@ -894,8 +957,14 @@ class AlertService:
             edits = self.__dict__.setdefault("_stop_edits", {})
             for identity, pts in stop_points.items():
                 existing = edits.get(identity) or []
-                initial = [pt for pt in existing if pt[0] == 0]
-                edits[identity] = initial + pts
+                # Event origin (first edit's replaced stop) governs;
+                # a snapshot initial only fills an unknown origin.
+                if pts and pts[0][0] == 0 and pts[0][1] is None:
+                    snap_initial = [pt for pt in existing
+                                    if pt[0] == 0 and pt[1] is not None]
+                    if snap_initial:
+                        pts = snap_initial + pts[1:]
+                edits[identity] = pts
             if held:
                 log.warning(
                     "AlertService: restored %d evidence-gap hold(s) after restart; held recommendations stay held.",
@@ -910,15 +979,103 @@ class AlertService:
                 type(_exc).__name__)
             return False
 
+    def _schedule_legacy_migration(self) -> None:
+        if not self.__dict__.get("_legacy_gap_scopes"):
+            return
+        task = self.__dict__.get("_legacy_migration_task")
+        if task is not None and not task.done():
+            return
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            return
+        self.__dict__["_legacy_migration_task"] = asyncio.ensure_future(
+            self._migrate_legacy_gaps())
+
+    async def _migrate_legacy_gaps(self) -> None:
+        """Blocker 5: hold every active trigger on a pre-durable
+        declared-gap scope and re-simulate it from recorded history.
+        The scope stays gated until the holds are durable; writing
+        the store (even empty) marks the migration done."""
+        while getattr(self, "_index_built_at", None) is None \
+                and not getattr(self, "_stopping", False):
+            await asyncio.sleep(0.05)
+        scopes = dict(self.__dict__.get("_legacy_gap_scopes") or {})
+        if not scopes:
+            return
+        records = []
+        for scope_name, scope in scopes.items():
+            dropped = self.__dict__.get(
+                "_hold_blocked_dropped", {}).get(scope_name)
+            for key, triggers in list(self.active_triggers.items()):
+                if self._scope_of_key(key) != scope_name:
+                    continue
+                for trigger in triggers:
+                    record = {
+                        "key": key,
+                        "item_type": trigger.get("item_type")
+                        or "recommendation",
+                        "id": trigger.get("id"),
+                        "symbol": scope["symbol"],
+                        "market": scope["market"],
+                        "reason": "LEGACY_EVIDENCE_GAP",
+                        "declared_at_ms": int(time.time() * 1000)}
+                    if type(scope.get("watermark_agg_id")) is int \
+                            and type(scope.get(
+                                "observed_head_agg_id")) is int:
+                        record["watermark_agg_id"] = \
+                            scope["watermark_agg_id"]
+                        record["observed_head_agg_id"] = \
+                            scope["observed_head_agg_id"]
+                    if dropped is not None:
+                        # Union with live ticks dropped while gated.
+                        record["watermark_agg_id"] = min(
+                            record.get("watermark_agg_id",
+                                       dropped[0] - 1), dropped[0] - 1)
+                        record["observed_head_agg_id"] = max(
+                            record.get("observed_head_agg_id",
+                                       dropped[1]), dropped[1])
+                    records.append(record)
+        changed = self._hold_evidence_gap(records)
+        # Persist even when nothing is active: the store's existence
+        # is the one-time migration marker. On failure the scope
+        # stays gated and the persist retry owns recovery.
+        persisted = await self._persist_evidence_holds(changed or records)
+        if persisted and not records:
+            try:
+                await asyncio.to_thread(self._persist_holds_sync, [])
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:legacy_marker",
+                               _exc, level=logging.WARNING)
+                persisted = False
+        if persisted:
+            for scope_name in scopes:
+                self.__dict__.get("_legacy_gap_scopes", {}).pop(
+                    scope_name, None)
+                self._maybe_lift_symbol_gate(scope_name)
+            log.warning(
+                "AlertService: legacy declared-gap migration held %d "
+                "active trigger(s) for ordered re-simulation.",
+                len(records))
+        else:
+            # Keep scopes gated; retry the migration shortly.
+            await asyncio.sleep(5)
+            self.__dict__.pop("_legacy_migration_task", None)
+            self._schedule_legacy_migration()
+
     @staticmethod
     def _stop_history_from_events(session) -> dict:
         """Stop-edit points from durable SL_UPDATED events.
 
         Each event commits in the same transaction as its edit and
-        carries the actual edit time, so no separate history write is
-        needed on the trailing-move path (that write was the extra
-        telegram_persistence DML/commits in CI). Only items that can
-        still be evaluated are read."""
+        carries the actual edit time and the stop it replaced
+        (``old``), so no separate history write is needed on the
+        trailing-move path (that write was the extra
+        telegram_persistence DML/commits in CI). The first event's
+        ``old`` is the origin point (blocker 4, 10:44): without it
+        the pre-edit stop is unknown -- recorded as (0, None) so
+        replay holds instead of judging the past with the new stop.
+        Only items that can still be evaluated are read."""
         from capitalguard.infrastructure.db.models import (
             Recommendation, RecommendationEvent, UserTrade,
             UserTradeEvent)
@@ -946,8 +1103,11 @@ class AlertService:
                     _log_swallowed(log, "alert_service:stop_history_event",
                                    _exc, level=logging.WARNING)
                     continue
-                out.setdefault(("recommendation", row.recommendation_id),
-                               []).append((int(stamp.timestamp() * 1000), stop))
+                points = out.setdefault(
+                    ("recommendation", row.recommendation_id), [])
+                if not points:
+                    points.append((0, _decimal_or_none(data.get("old"))))
+                points.append((int(stamp.timestamp() * 1000), stop))
         active_ut = [r[0] for r in session.query(UserTrade.id).filter(
             UserTrade.status.in_((UserTradeStatusEnum.WATCHLIST,
                                   UserTradeStatusEnum.PENDING_ACTIVATION,
@@ -971,8 +1131,11 @@ class AlertService:
                     _log_swallowed(log, "alert_service:stop_history_event",
                                    _exc, level=logging.WARNING)
                     continue
-                out.setdefault(("user_trade", row.user_trade_id),
-                               []).append((int(stamp.timestamp() * 1000), stop))
+                points = out.setdefault(
+                    ("user_trade", row.user_trade_id), [])
+                if not points:
+                    points.append((0, _decimal_or_none(data.get("old"))))
+                points.append((int(stamp.timestamp() * 1000), stop))
         return out
 
     # ── Held replay consumer (reviewer HOLD 2026-12-30, blocker 1) ──
@@ -1000,6 +1163,11 @@ class AlertService:
         for key, group in by_key.items():
             task = tasks.get(key)
             if task is not None and not task.done():
+                # A gap declared/extended while replay runs: the
+                # running group re-reads the merged holds and loops
+                # over the union instead of clearing on stale bounds.
+                self.__dict__.setdefault(
+                    "_held_replay_dirty", set()).add(key)
                 continue
             try:
                 asyncio.get_running_loop()
@@ -1017,64 +1185,116 @@ class AlertService:
                 self._replay_held_group(key, group))
 
     async def _iter_held_pages(self, key, records):
-        """Ordered aggTrade rows covering the held period, or raise.
+        """Ordered aggTrade rows covering the UNION of held periods.
 
-        Cursor holds page by agg id from the durable pre-gap cursor to
-        the observed head. Window/legacy holds page timed aggTrades
-        in <1h windows (Binance documented bound; Futures retention
-        24h -- older than that raises and the hold stands)."""
+        Reviewer HOLD 2026-12-30 10:44, blocker 1: cursor holds,
+        window-only holds and legacy holds in one group are all
+        re-simulated -- none is dropped because another kind exists.
+        Each segment enforces its own contiguity; segments merge by
+        agg id (true event order) with duplicates emitted once.
+        Futures aggTrades retention is 48h (Binance developer
+        changelog 2026-08-11, effective 2026-08-13: lookback
+        extended 24h -> 48h); timed windows stay <1h. Older than
+        retention raises and the hold stands -- never invented."""
         symbol = key.partition(":")[0]
         market = key.partition(":")[2] or "Futures"
-        client = self._held_client(market)
-        fetcher = self.__dict__.get("_held_replay_rest")
-        timed = self.__dict__.get("_held_replay_timed_rest")
+        segments = []
         cursors = [r["watermark_agg_id"] for r in records
                    if type(r.get("watermark_agg_id")) is int]
         heads = [r["observed_head_agg_id"] for r in records
                  if type(r.get("observed_head_agg_id")) is int]
-        if cursors and heads:
-            cursor, head = min(cursors), max(heads)
-            expected = cursor + 1
-            while expected <= head:
-                if fetcher is not None:
-                    page = await fetcher(symbol, expected, 1000)
-                elif client is not None:
-                    page = await client.fetch_agg_trades_from(
-                        symbol, expected, 1000)
-                else:
-                    raise RuntimeError("held replay client unavailable")
-                if not page:
-                    raise RuntimeError("held replay evidence missing")
-                page_rows = []
-                for row in page:
-                    agg_id = row.get("a") if isinstance(row, dict) else None
-                    if type(agg_id) is not int or agg_id != expected:
-                        raise RuntimeError("held replay evidence missing")
-                    page_rows.append(row)
-                    expected += 1
-                    if expected > head:
-                        break
-                yield page_rows
-            return
-        starts = [r["window_start_ms"] for r in records
-                  if type(r.get("window_start_ms")) is int]
-        ends = [r["window_end_ms"] for r in records
-                if type(r.get("window_end_ms")) is int]
-        if starts and ends:
-            start_ms, end_ms = min(starts), max(ends)
-        else:
-            # Legacy hold: no cursor was ever stored. Re-pull from the
-            # item's own creation (bounded by venue retention below).
+        if cursors and heads and max(heads) > min(cursors):
+            segments.append(self._held_cursor_rows(
+                symbol, market, min(cursors), max(heads)))
+        windows = sorted(
+            (r["window_start_ms"], r["window_end_ms"]) for r in records
+            if type(r.get("window_start_ms")) is int
+            and type(r.get("window_end_ms")) is int
+            and r["window_end_ms"] >= r["window_start_ms"])
+        merged_windows = []
+        for start_ms, end_ms in windows:
+            if merged_windows and start_ms <= merged_windows[-1][1] + 1:
+                merged_windows[-1][1] = max(merged_windows[-1][1], end_ms)
+            else:
+                merged_windows.append([start_ms, end_ms])
+        for start_ms, end_ms in merged_windows:
+            segments.append(self._held_timed_rows(
+                symbol, market, start_ms, end_ms))
+        legacy = [r for r in records
+                  if type(r.get("watermark_agg_id")) is not int
+                  and type(r.get("window_start_ms")) is not int]
+        if legacy:
             start_ms = await asyncio.to_thread(
-                self._held_replay_start_ms, records)
-            end_ms = int(time.time() * 1000)
+                self._held_replay_start_ms, legacy)
+            segments.append(self._held_timed_rows(
+                symbol, market, start_ms, int(time.time() * 1000)))
+        if not segments:
+            raise RuntimeError("held replay evidence missing")
+        # K-way merge by agg id, page-bounded.
+        iterators = [segment.__aiter__() for segment in segments]
+        heads_rows = []
+        for iterator in iterators:
+            try:
+                heads_rows.append(await iterator.__anext__())
+            except StopAsyncIteration:
+                heads_rows.append(None)
+        page = []
+        last_emitted = None
+        while any(row is not None for row in heads_rows):
+            next_id = min(row["a"] for row in heads_rows if row is not None)
+            chosen = None
+            for index, row in enumerate(heads_rows):
+                if row is not None and row["a"] == next_id:
+                    if chosen is None:
+                        chosen = row
+                    try:
+                        heads_rows[index] = \
+                            await iterators[index].__anext__()
+                    except StopAsyncIteration:
+                        heads_rows[index] = None
+            if last_emitted is not None and next_id <= last_emitted:
+                continue
+            last_emitted = next_id
+            page.append(chosen)
+            if len(page) >= 1000:
+                yield page
+                page = []
+        if page:
+            yield page
+        if last_emitted is None:
+            raise RuntimeError("held replay evidence missing")
+
+    async def _held_cursor_rows(self, symbol, market, cursor, head):
+        """Exact agg-id rows (cursor, head], contiguous or raise."""
+        client = self._held_client(market)
+        fetcher = self.__dict__.get("_held_replay_rest")
+        expected = cursor + 1
+        while expected <= head:
+            if fetcher is not None:
+                page = await fetcher(symbol, expected, 1000)
+            elif client is not None:
+                page = await client.fetch_agg_trades_from(
+                    symbol, expected, 1000)
+            else:
+                raise RuntimeError("held replay client unavailable")
+            if not page:
+                raise RuntimeError("held replay evidence missing")
+            for row in page:
+                agg_id = row.get("a") if isinstance(row, dict) else None
+                if type(agg_id) is not int or agg_id != expected:
+                    raise RuntimeError("held replay evidence missing")
+                yield row
+                expected += 1
+                if expected > head:
+                    break
+
+    async def _held_timed_rows(self, symbol, market, start_ms, end_ms):
+        """Timed aggTrade rows in <1h windows, contiguous or raise."""
+        client = self._held_client(market)
+        timed = self.__dict__.get("_held_replay_timed_rest")
         if market == "Futures":
-            retention_floor = int(time.time() * 1000) - 24 * 3600 * 1000
+            retention_floor = int(time.time() * 1000) - 48 * 3600 * 1000
             if start_ms < retention_floor:
-                # Older than Futures aggTrades retention: the part
-                # before the floor is unprovable from this source.
-                # Replay what remains only if the item itself started
-                # inside retention; otherwise stay held.
                 raise RuntimeError(
                     "held replay beyond Futures aggTrades retention")
         expected = None
@@ -1093,7 +1313,6 @@ class AlertService:
                     raise RuntimeError("held replay client unavailable")
                 if not page:
                     break
-                page_rows = []
                 for row in page:
                     agg_id = row.get("a") if isinstance(row, dict) else None
                     if type(agg_id) is not int:
@@ -1102,11 +1321,9 @@ class AlertService:
                         if agg_id < expected:
                             continue
                         raise RuntimeError("held replay evidence missing")
-                    page_rows.append(row)
-                    expected = agg_id + 1
-                if page_rows:
                     yielded = True
-                    yield page_rows
+                    yield row
+                    expected = agg_id + 1
                 if len(page) < 1000:
                     break
                 last_ts = page[-1].get("T")
@@ -1160,10 +1377,15 @@ class AlertService:
                 while getattr(self, "_index_built_at", None) is None \
                         and not getattr(self, "_stopping", False):
                     await asyncio.sleep(0.05)
-                held = [r for r in records
-                        if (r.get("key"), r.get("item_type"), r.get("id"))
-                        in self._held_map()]
+                # Fresh merged records every pass: a second gap may
+                # have extended a hold while the previous pass ran.
+                self.__dict__.setdefault(
+                    "_held_replay_dirty", set()).discard(key)
+                held = [dict(r) for (k, _t, _i), r
+                        in self._held_map().items() if k == key]
                 if not held:
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(key))
                     return
                 triggers = {t.get("id"): t for t in
                             self.active_triggers.get(key, ())}
@@ -1172,15 +1394,25 @@ class AlertService:
                 if ended:
                     await self._clear_holds(ended)
                 if not active:
+                    self._maybe_lift_symbol_gate(
+                        self._scope_of_key(key))
                     return
                 head = await self._stream_held_replay(key, active)
                 if await self._held_replay_proven(key, active, head):
-                    await self._clear_holds(active)
+                    cleared = await self._clear_holds(active)
+                    if cleared == len(active) and key not in \
+                            self.__dict__.get("_held_replay_dirty", ()):
+                        log.warning(
+                            "AlertService: held replay complete for %s; "
+                            "%d hold(s) cleared after ordered "
+                            "re-simulation.", key, len(active))
+                        self._maybe_lift_symbol_gate(
+                            self._scope_of_key(key))
+                        return
                     log.warning(
-                        "AlertService: held replay complete for %s; "
-                        "%d hold(s) cleared after ordered re-simulation.",
-                        key, len(active))
-                    return
+                        "AlertService: held replay for %s extended "
+                        "during replay; re-simulating the union.", key)
+                    continue
                 log.warning(
                     "AlertService: held replay for %s not yet proven "
                     "applied; holds stand.", key)
@@ -1188,9 +1420,8 @@ class AlertService:
                 raise
             except Exception as _exc:
                 log.warning(
-                    "AlertService: held replay for %s unresolved (%s: %s); "
-                    "holds stand, retrying.", key, type(_exc).__name__,
-                    _exc if isinstance(_exc, RuntimeError) else "")
+                    "AlertService: held replay for %s unresolved (%s); "
+                    "holds stand, retrying.", key, type(_exc).__name__)
             await asyncio.sleep(
                 self.__dict__.get("_held_replay_retry_seconds", 30.0))
 
@@ -1288,19 +1519,51 @@ class AlertService:
                 checkpoint, dict) else None
             return type(sequence) is int and sequence >= head
 
-    async def _clear_holds(self, records) -> None:
-        """Clear holds durably first, then in memory."""
-        identities = [(r["key"], r["item_type"], r["id"]) for r in records]
+    async def _clear_holds(self, records) -> int:
+        """Clear holds durably first, then in memory.
+
+        A hold extended by a newer gap since the replay snapshot is
+        NOT cleared (blocker 1): its union period is not yet proven.
+        Returns how many were actually cleared."""
+        held = self._held_map()
+        clearable = []
+        for record in records:
+            identity = (record["key"], record["item_type"],
+                        record["id"])
+            current = held.get(identity)
+            if current is None:
+                continue
+            extended = (
+                (type(current.get("observed_head_agg_id")) is int
+                 and type(record.get("observed_head_agg_id")) is int
+                 and current["observed_head_agg_id"]
+                 > record["observed_head_agg_id"])
+                or (type(current.get("window_end_ms")) is int
+                    and type(record.get("window_end_ms")) is int
+                    and current["window_end_ms"]
+                    > record["window_end_ms"])
+                or (type(current.get("watermark_agg_id")) is int
+                    and type(record.get("watermark_agg_id")) is int
+                    and current["watermark_agg_id"]
+                    < record["watermark_agg_id"])
+                or (type(current.get("window_start_ms")) is int
+                    and type(record.get("window_start_ms")) is int
+                    and current["window_start_ms"]
+                    < record["window_start_ms"]))
+            if not extended:
+                clearable.append(identity)
+        if not clearable:
+            return 0
 
         def _remove():
             from capitalguard.infrastructure.observability.feed_evidence import (
                 remove_holds)
             with session_scope() as session:
-                remove_holds(session, identities)
+                remove_holds(session, clearable)
         await asyncio.to_thread(_remove)
-        held = self._held_map()
-        for identity in identities:
+        for identity in clearable:
             held.pop(identity, None)
+        return len(clearable)
 
     def _note_held_replay_complete(self, payload) -> None:
         if isinstance(payload, dict):
@@ -1952,6 +2215,9 @@ class AlertService:
         لا يقوم بأي معالجة — router خالص.
         """
         log.info("AlertService: Tick Router started.")
+        if getattr(self, "_holds_ready", True):
+            self._schedule_held_replay()
+            self._schedule_legacy_migration()
         while True:
             try:
                 while not getattr(self, "_holds_ready", True):
@@ -1960,6 +2226,7 @@ class AlertService:
                     await asyncio.to_thread(self._restore_held_and_history)
                     if getattr(self, "_holds_ready", True):
                         self._schedule_held_replay()
+                        self._schedule_legacy_migration()
                     else:
                         await asyncio.sleep(5)
                 payload = await self.price_queue.get()
@@ -2411,6 +2678,13 @@ class AlertService:
         self._clear_routed_horizon(symbol)
         self._pending_resync_completion.pop(symbol, None)
         self._saturation_pending().pop(symbol, None)
+        if symbol in self.__dict__.get(
+                "_hold_persist_blocked_symbols", ()) \
+                or symbol in self.__dict__.get("_legacy_gap_scopes", {}):
+            # Blocker 3: a resync control never opens the gate while
+            # a hold write is unpersisted or a legacy migration is
+            # pending; only save + completed replay lifts it.
+            return
         for k in [k for k in self._worker_degraded if self._scope_of_key(k) == symbol]:
             self._worker_degraded.discard(k)
         self._degraded_symbols.discard(symbol)
@@ -2636,8 +2910,9 @@ class AlertService:
     async def _timed_window_points(self, key, payload):
         """Recover timed aggTrade points for a collapsed window.
 
-        Within Binance's documented bounds (Futures retention 24h,
-        timed windows <1h) the exact crossing print is recoverable
+        Within Binance's documented bounds (Futures retention 48h
+        since 2026-08-13, timed windows <1h) the exact crossing
+        print is recoverable
         from the same aggTrades source the backfill already uses --
         no parallel system. Returns point payloads in order, or None
         when recovery is unavailable/incomplete; the caller then
@@ -2681,7 +2956,7 @@ class AlertService:
                         or end < start or end - start >= 3_600_000:
                     return None
                 if market == "Futures" and start < \
-                        int(time.time() * 1000) - 24 * 3600 * 1000:
+                        int(time.time() * 1000) - 48 * 3600 * 1000:
                     return None
                 page_start, expected = start, None
                 while True:
@@ -3082,7 +3357,16 @@ class AlertService:
                         # accepted awaiting its cycle's resync_start) is
                         # outside this episode: keep this worker gated
                         # until the covering cycle's own resync_done.
-                        if sym not in self._saturation_pending():
+                        # Same for an unpersisted evidence hold
+                        # (blocker 3): a resync control never opens
+                        # the gate while the durable hold write has
+                        # not succeeded -- the gate lifts only after
+                        # the write lands and replay completes.
+                        if sym not in self._saturation_pending() \
+                                and sym not in self.__dict__.get(
+                                    "_hold_persist_blocked_symbols", ()) \
+                                and sym not in self.__dict__.get(
+                                    "_legacy_gap_scopes", {}):
                             self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
                         if ctrl == "resync_done" and self.unverified_windows():
@@ -3166,13 +3450,21 @@ class AlertService:
                 # while triggers created during the gap stay outside.
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
 
-                if not is_replay and key in self._worker_degraded:
-                    if self._scope_of_key(key) in self.__dict__.get(
-                            "_hold_persist_blocked_symbols", ()):
+                _gate_scope = self._scope_of_key(key)
+                if not is_replay and (key in self._worker_degraded
+                        or _gate_scope in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ())
+                        or _gate_scope in self.__dict__.get(
+                            "_legacy_gap_scopes", {})):
+                    if _gate_scope in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ()) \
+                            or _gate_scope in self.__dict__.get(
+                                "_legacy_gap_scopes", {}):
                         # Live tick dropped while the symbol is held
-                        # for an unpersisted hold write: remember the
-                        # dropped agg range so every active trigger
-                        # re-simulates it after the write succeeds.
+                        # for an unpersisted hold write (or a pending
+                        # legacy migration): remember the dropped agg
+                        # range so every active trigger re-simulates
+                        # it after the write/migration succeeds.
                         agg_id = payload.get("agg_id") \
                             if isinstance(payload, dict) else None
                         if type(agg_id) is int:
@@ -3259,7 +3551,35 @@ class AlertService:
                                 continue
                             if pts:
                                 eff = _stop_in_force(pts, window_start)
-                                if eff is not None and eff != t.get("stop_loss"):
+                                if eff is None:
+                                    # Pre-edit stop unknown (legacy
+                                    # event without its replaced
+                                    # stop): hold, never judge the
+                                    # past with the new stop.
+                                    _new = self._hold_evidence_gap([{
+                                        "key": key,
+                                        "item_type": t.get("item_type")
+                                        or "recommendation",
+                                        "id": t.get("id"),
+                                        "symbol": key.partition(":")[0],
+                                        "market": key.partition(":")[2]
+                                        or "Futures",
+                                        "reason":
+                                            "STOP_HISTORY_ORIGIN_UNKNOWN",
+                                        "window_start_ms":
+                                            int(window_start)
+                                            if window_start is not None
+                                            else None,
+                                        "window_end_ms":
+                                            int(window_end)
+                                            if window_end is not None
+                                            else int(window_start)
+                                            if window_start is not None
+                                            else None,
+                                    }])
+                                    _window_new_holds.extend(_new)
+                                    continue
+                                if eff != t.get("stop_loss"):
                                     t = dict(t)
                                     t["stop_loss"] = eff
                             substituted.append(t)
@@ -4775,6 +5095,16 @@ class AlertService:
                     if status in (RecommendationStatusEnum.PENDING, RecommendationStatusEnum.ACTIVE) and owner is not None:
                         revision = trigger.get("native_acceptance_revision")
                         runtime_plan = is_plan and isinstance(revision, str) and revision.startswith('telegram-plan:')
+                        if runtime_plan and item_id not in getattr(
+                                owner, '_accepted', {}):
+                            # Restart: registry starts empty; rebind
+                            # from the durable fence/checkpoint
+                            # before judging anything (blocker 2).
+                            def _rebind():
+                                with session_scope() as session:
+                                    return self.lifecycle_service.rebind_live_plan_evidence(
+                                        session, item_id, revision, owner)
+                            await asyncio.to_thread(_rebind)
                         held_reason = getattr(owner, 'held_reason', None)
                         if runtime_plan and held_reason:
                             # Pure DB segment: worker thread, never this loop.

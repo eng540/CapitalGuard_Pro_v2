@@ -53,11 +53,13 @@ def _clean_record(record: Any) -> Optional[Dict[str, Any]]:
     if not isinstance(record, Mapping):
         return None
     out: Dict[str, Any] = {}
-    for field in ("symbol", "outcome", "error_type", "reason_code", "phase"):
+    for field in ("symbol", "market", "outcome", "error_type",
+                  "reason_code", "phase"):
         value = record.get(field)
         if isinstance(value, str) and value and len(value) <= 64:
             out[field] = value
-    for field in ("http_status", "close_code", "venue_code", "attempts"):
+    for field in ("http_status", "close_code", "venue_code", "attempts",
+                  "watermark_agg_id", "observed_head_agg_id"):
         value = record.get(field)
         if type(value) is int:
             out[field] = value
@@ -284,10 +286,41 @@ def load_holds(session) -> list:
             raise HoldStoreError("evidence-gap hold record invalid")
         identity = (clean["key"], clean["item_type"], clean["id"])
         if identity in seen:
+            for index, existing in enumerate(holds):
+                if (existing["key"], existing["item_type"],
+                        existing["id"]) == identity:
+                    holds[index] = merge_hold(existing, clean)
+                    break
             continue
         seen.add(identity)
         holds.append(clean)
     return holds
+
+
+def merge_hold(existing: Dict[str, Any],
+               record: Dict[str, Any]) -> Dict[str, Any]:
+    """Union of two holds for one identity (reviewer HOLD 2026-12-30
+    10:44, blocker 1): a second gap on an already-held item extends
+    the marker, never replaces it -- earliest cursor/window start,
+    latest head/window end -- so clearing requires re-simulating the
+    union of both periods, not only the first."""
+    merged = dict(existing)
+    for field in ("symbol", "market", "reason"):
+        if not merged.get(field) and record.get(field):
+            merged[field] = record[field]
+    for field in ("watermark_agg_id", "window_start_ms",
+                  "declared_at_ms", "replay_from_ms"):
+        values = [v for v in (existing.get(field), record.get(field))
+                  if type(v) is int]
+        if values:
+            merged[field] = min(values)
+    for field in ("observed_head_agg_id", "window_end_ms",
+                  "cancel_stamp_ms"):
+        values = [v for v in (existing.get(field), record.get(field))
+                  if type(v) is int]
+        if values:
+            merged[field] = max(values)
+    return merged
 
 
 def add_holds(session, new_holds) -> list:
@@ -309,11 +342,12 @@ def add_holds(session, new_holds) -> list:
             raise HoldStoreError("evidence-gap hold record invalid")
         identity = (clean["key"], clean["item_type"], clean["id"])
         if identity in seen:
-            # Refresh cursor/window facts on the existing hold.
-            for existing in holds:
+            # Union cursor/window facts: a second gap extends the
+            # existing hold, it never narrows it.
+            for index, existing in enumerate(holds):
                 if (existing["key"], existing["item_type"],
                         existing["id"]) == identity:
-                    existing.update(clean)
+                    holds[index] = merge_hold(existing, clean)
                     break
             continue
         seen.add(identity)
@@ -354,13 +388,42 @@ def remove_holds(session, identities) -> list:
     return holds
 
 
-def legacy_holds_from_snapshot(data) -> list:
-    """Migrate pre-durable (d2e) in-memory holds recorded only as
-    ``KEY#id`` strings in the feed snapshot. Their pre-gap cursor was
-    never stored, so the record carries no watermark: the replay
-    consumer re-pulls timed aggTrades from the item's own start
-    instead of trusting a post-gap cursor."""
+def holds_store_exists(session) -> bool:
+    """True once any build with the durable hold store has run."""
+    return _holds_row(session) is not None
+
+
+def legacy_gap_scopes(data) -> list:
+    """Declared-gap scopes a pre-durable (d2e) build left behind.
+
+    Reviewer HOLD 2026-12-30 10:44, blocker 5: d2e holds lived in
+    memory only -- its snapshot never wrote an ``evidence_gap_held``
+    field, so reading one migrates nothing. What d2e did persist is
+    the declared gap itself (``last_unrecovered_gap`` per client).
+    When that evidence exists and the durable hold store was never
+    written, the held identities are unknowable: fail closed by
+    holding every active trigger on the gap scope and re-simulating
+    it from its recorded history. Exact ``KEY#id`` strings, when a
+    later diagnostic snapshot carries them, name held items directly
+    and are returned as records too."""
     snap = _snapshot_of(data)
+    scopes = []
+    for client in snap.get("clients") or []:
+        if not isinstance(client, Mapping):
+            continue
+        gap = client.get("last_unrecovered_gap")
+        if not isinstance(gap, Mapping):
+            continue
+        symbol = gap.get("symbol")
+        if not isinstance(symbol, str) or not symbol:
+            continue
+        market = gap.get("market") or client.get("market") or "Futures"
+        scope = {"symbol": symbol.upper(), "market": str(market)}
+        for field in ("watermark_agg_id", "observed_head_agg_id"):
+            if type(gap.get(field)) is int:
+                scope[field] = gap[field]
+        if scope not in scopes:
+            scopes.append(scope)
     records = []
     for entry in snap.get("evidence_gap_held") or []:
         if not isinstance(entry, str) or "#" not in entry:
@@ -374,7 +437,7 @@ def legacy_holds_from_snapshot(data) -> list:
             "market": key.partition(":")[2] or "Futures",
             "reason": "LEGACY_EVIDENCE_GAP",
         })
-    return records
+    return scopes, records
 
 
 def _snapshot_of(data):
