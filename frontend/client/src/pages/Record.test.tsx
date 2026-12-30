@@ -167,3 +167,62 @@ it("verified gate enables the record read", () => {
   expect(screen.getByText("ETHUSDT")).toBeTruthy();
   expect((useQuery.mock.calls.at(-1)?.[1] as { enabled?: boolean }).enabled).toBe(true);
 });
+
+// D36: a weighted plan's record shows every level with its share, the
+// completion average and the Weighted tag — never the first level
+// alone as "Entry". Values are the reported live cases.
+function weightedRecord(asset: string, entry: string, legs: Array<[string, string]>, average: string) {
+  return { ...follower, record: { ...follower.record, asset, entry,
+    entry_plan: { kind: "weighted", label_ar: "خطة دخول موزونة · Weighted",
+      legs: legs.map(([price, share], index) => ({ n: index + 1,
+        label: `Entry ${index + 1}`, price, price_to: null, share })),
+      average_entry: average, planned_share: "100%", unfunded_share: null } } };
+}
+
+it("D36 ETH weighted record shows both levels, shares, average and tag", () => {
+  state = { data: weightedRecord("ETHUSDT", "1530", [["1530", "60%"], ["1525", "40%"]], "1528") };
+  page();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("خطة دخول موزونة · Weighted");
+  expect(text).toContain("Entry 1");
+  expect(text).toContain("1,530");
+  expect(text).toContain("60%");
+  expect(text).toContain("Entry 2");
+  expect(text).toContain("1,525");
+  expect(text).toContain("40%");
+  expect(text).toContain("Avg Entry");
+  expect(text).toContain("1,528");
+});
+
+it("D36 BTC weighted record shows both levels, shares and average", () => {
+  state = { data: weightedRecord("BTCUSDT", "48400", [["48400", "60%"], ["48300", "40%"]], "48360") };
+  page();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("48,400");
+  expect(text).toContain("48,300");
+  expect(text).toContain("Avg Entry");
+  expect(text).toContain("48,360");
+});
+
+it("D36 single MARKET record keeps its scalar Entry face, no plan block", () => {
+  state = { data: { ...follower, record: { ...follower.record, entry_plan: null } } };
+  page();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("Entry");
+  expect(text).toContain("2,000");
+  expect(text).not.toContain("Weighted");
+  expect(text).not.toContain("Avg Entry");
+});
+
+it("D36 zone record shows both edges, no average", () => {
+  state = { data: { ...follower, record: { ...follower.record, entry: "1530",
+    entry_plan: { kind: "zone", label_ar: "منطقة الدخول · Zone",
+      legs: [{ n: 1, label: "Entry", price: "1530", price_to: "1520", share: "100%" }],
+      average_entry: null, planned_share: "100%", unfunded_share: null } } } };
+  page();
+  const text = document.body.textContent ?? "";
+  expect(text).toContain("منطقة الدخول · Zone");
+  expect(text).toContain("1,530");
+  expect(text).toContain("1,520");
+  expect(text).not.toContain("Avg Entry");
+});

@@ -47,6 +47,51 @@ function Targets({ targets }: { targets?: Array<{ n: number; label: string; pric
   </ol>;
 }
 
+type EntryPlanView = {
+  kind: "weighted" | "zone" | "unavailable"; label_ar: string;
+  legs: Array<{ n: number; label: string; price: string | null;
+    price_to: string | null; share: string | null }>;
+  average_entry: string | null; planned_share: string | null;
+  unfunded_share: string | null;
+};
+
+// D36: a weighted plan's scalar entry is only its first level. The
+// record shows every written level with its share and the completion
+// average, matching the signed preview and the channel card; a zone
+// shows both edges with no average. A single entry has no plan block
+// and keeps its existing face.
+function EntryPlan({ plan }: { plan?: EntryPlanView | null }) {
+  if (!plan) return null;
+  return <section aria-label="خطة الدخول" className="mt-3 rounded-xl bg-slate-950/50 p-3">
+    <h3 className="text-sm font-semibold">{plan.label_ar}</h3>
+    {plan.kind === "unavailable" || !plan.legs.length
+      ? <p className={`mt-1 ${muted}`}>تفاصيل خطة الدخول غير متاحة في هذا السجل؛ لا يُعرض المستوى الأول وحده كأنه الدخول كله.</p>
+      : <>
+        <ol className="mt-2 space-y-1" aria-label="مستويات الدخول">
+          {plan.legs.map(leg => <li key={leg.n} className="flex flex-wrap gap-x-2 text-sm">
+            <span className="font-medium">{leg.label}</span>
+            <bdi dir="ltr" className={num}>{facePrice(leg.price) ?? leg.price}</bdi>
+            {leg.price_to ? <><span className={muted}>إلى</span>
+              <bdi dir="ltr" className={num}>{facePrice(leg.price_to) ?? leg.price_to}</bdi></> : null}
+            {plan.kind === "weighted"
+              ? leg.share
+                ? <span className={muted}>الحصة <bdi dir="ltr" className="tabular-nums">{leg.share}</bdi></span>
+                : <span className={muted}>حصة غير مذكورة</span>
+              : null}
+          </li>)}
+        </ol>
+        {plan.kind === "weighted" ? <p className="mt-2 text-sm">
+          {plan.average_entry
+            ? <>Avg Entry <bdi dir="ltr" className={num}>{facePrice(plan.average_entry) ?? plan.average_entry}</bdi></>
+            : <span className={muted}>متوسط الدخول غير متاح: حصص المستويات غير مذكورة كاملة.</span>}
+          {plan.planned_share ? <span className={muted}> · المخطط <bdi dir="ltr" className="tabular-nums">{plan.planned_share}</bdi>
+            {plan.unfunded_share ? <> · الباقي غير الممول المعلن <bdi dir="ltr" className="tabular-nums">{plan.unfunded_share}</bdi> من رأس المال المخطط</> : null}
+          </span> : null}
+        </p> : <p className={`mt-2 ${muted}`}>المنطقة أمر واحد عند أول حافة ملموسة، بلا تقسيم ولا متوسط.</p>}
+      </>}
+  </section>;
+}
+
 const RECORD_LAYERS: RecordLayer[] = ["follower", "trader", "analyst", "admin"];
 // Without an explicit layer, the authorized layers are tried in this
 // order: a trader-only reader (own trade, no publication membership)
@@ -137,11 +182,12 @@ export default function Record() {
           </h2>
           {record.status_label ? <p className="mt-1 text-sm font-medium">{record.status_label}</p> : null}
           <dl className="mt-3 grid grid-cols-2 gap-2 text-sm sm:grid-cols-3">
-            {record.entry ? <div><dt className={muted}>Entry</dt><dd><bdi dir="ltr" className={num}>{facePrice(record.entry) ?? record.entry}</bdi></dd></div> : null}
+            {record.entry && !record.entry_plan ? <div><dt className={muted}>Entry</dt><dd><bdi dir="ltr" className={num}>{facePrice(record.entry) ?? record.entry}</bdi></dd></div> : null}
             {record.stop_loss ? <div><dt className={muted}>Stop Loss</dt><dd><bdi dir="ltr" className={num}>{facePrice(record.stop_loss) ?? record.stop_loss}</bdi></dd></div> : null}
             {record.remaining ? <div><dt className={muted}>Remaining</dt><dd><bdi dir="ltr" className={num}>{record.remaining}</bdi></dd></div> : null}
             {record.exit_price ? <div><dt className={muted}>Exit</dt><dd><bdi dir="ltr" className={num}>{facePrice(record.exit_price) ?? record.exit_price}</bdi></dd></div> : null}
           </dl>
+          <EntryPlan plan={record.entry_plan} />
           <Targets targets={record.targets} />
           {record.final_target_note_ar ? <p className={`mt-2 ${muted}`}>{record.final_target_note_ar}</p> : null}
           {record.margin_risk ? <p className={`mt-2 ${muted}`}>{record.margin_risk.label}: <bdi dir="ltr" className="tabular-nums">{record.margin_risk.value_pct}</bdi></p> : null}
