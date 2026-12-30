@@ -339,6 +339,13 @@ class BinanceWSClient:
         # int|None, wired by the alert service; recovery delivery
         # backpressures against it (see _REPLAY_UNEVALUATED_MAX_IDS).
         self._evaluated_frontier_provider = None
+        # Recovery attempt generation per symbol (HOLD 19143):
+        # every backfill attempt bumps it and stamps its
+        # resync_start and replay payloads, so the consumer can
+        # drop the previous attempt's parked copy of the span
+        # this attempt re-fetches instead of stacking a duplicate
+        # span per stall retry behind a slow worker.
+        self._recovery_gen: Dict[str, int] = {}
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -447,7 +454,7 @@ class BinanceWSClient:
             value: Any = set()
         elif name in ("_sync_gen", "_backfill_task_by_symbol",
                       "_restored_watermarks", "_emit_inflight",
-                      "_seed_watermarks"):
+                      "_seed_watermarks", "_recovery_gen"):
             value = {}
         else:
             raise AttributeError(name)
@@ -1686,6 +1693,10 @@ class BinanceWSClient:
         A superseded episode (unsubscribed mid-delivery, possibly
         already re-added with a fresh watermark that happens to equal
         ``prior``) must not advance the current watermark."""
+        attempt_gen = self.__dict__.setdefault(
+            "_recovery_gen", {}).get(symbol)
+        if attempt_gen is not None and payload.get("replay"):
+            payload["replay_gen"] = attempt_gen
         await self._await_evaluation_headroom(
             symbol, payload["agg_id"], gen, prior=prior)
         self._check_backfill_current(symbol, gen)
@@ -1816,13 +1827,22 @@ class BinanceWSClient:
         """
         gen = self._sync_gen.get(symbol, 0)
         retry_armed = False
+        # This attempt supersedes every earlier attempt's parked
+        # copy of the span it re-fetches (HOLD 19143).
+        attempt_gen = self.__dict__.setdefault(
+            "_recovery_gen", {}).get(symbol, 0) + 1
+        self._recovery_gen[symbol] = attempt_gen
         try:
             # First, in order: the consumer snapshots its per-id horizon from
             # this point (FIFO) before any replay tick for this symbol.
+            _watermark = self._last_agg_id.get(symbol)
             await self._emit({
                 "control": "resync_start",
                 "symbol": symbol,
                 "gap_started_mono": self._gap_start_mono.get(symbol) or time.monotonic(),
+                "replay_gen": attempt_gen,
+                "replay_from": (_watermark + 1
+                                if type(_watermark) is int else None),
             })
             self._check_backfill_current(symbol, gen)
 
@@ -2045,7 +2065,8 @@ class BinanceWSClient:
             # nothing new, even while the resync_done emit below is
             # still waiting on a full consumer queue.
             self.__dict__.setdefault("_backfill_finalizing", set()).add(symbol)
-            complete = {"control": "resync_done", "symbol": symbol}
+            complete = {"control": "resync_done", "symbol": symbol,
+                        "replay_gen": attempt_gen}
             if symbol.lower() in self._plan_watch_symbols:
                 complete['plan_resync_through'] = self._last_agg_id.get(symbol)
             await self._emit(complete)

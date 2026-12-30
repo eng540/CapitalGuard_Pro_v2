@@ -753,6 +753,7 @@ class PriceStreamer:
             "legs":     payload.get("legs"),  # ordered turning-point legs of a collapsed window
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
+            "replay_gen": payload.get("replay_gen"),
             "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,
             "_held_replay_ids": payload.get("_held_replay_ids"),
             "_held_replay_complete": payload.get("_held_replay_complete"),

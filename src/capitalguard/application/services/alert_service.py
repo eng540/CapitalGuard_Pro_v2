@@ -3048,6 +3048,13 @@ class AlertService:
                         continue
                     sym = self._scope(str(payload.get("symbol") or "").upper(), payload.get("market"))
                     if ctrl == "resync_start" and sym:
+                        _gen = payload.get("replay_gen")
+                        if type(_gen) is int:
+                            _gens = self._replay_generations()
+                            if _gen > (_gens.get(sym) or (0, None))[0]:
+                                _gens[sym] = (
+                                    _gen, payload.get("replay_from"))
+                                self._drop_superseded_replay(sym)
                         # Compute the per-id replay horizon NOW (FIFO point):
                         # ids loaded into the index at or before the gap start.
                         # Trigger created during the gap -> loaded after the gap
@@ -3670,6 +3677,80 @@ class AlertService:
 
     def _dispatch_parked(self) -> Dict[str, Any]:
         return self.__dict__.setdefault("_dispatch_pending", {})
+
+    def _replay_generations(self) -> Dict[str, Any]:
+        """Latest recovery attempt generation per scope, with the
+        agg id that attempt re-fetches from: (generation, from_id)."""
+        return self.__dict__.setdefault("_replay_generation", {})
+
+    def _is_superseded_replay(self, scope, payload) -> bool:
+        """True for a replay payload from an earlier recovery
+        attempt whose interval the current attempt re-fetches
+        (HOLD 19143): the parked copy is a duplicate of evidence
+        already on its way again, and keeping it stacks one
+        duplicate span per stall retry behind a slow worker --
+        the memory pressure that restarted the live process.
+        Payloads without a generation (held replay, live ticks)
+        and intervals before the current attempt's start (not
+        re-fetched) are never superseded."""
+        if not isinstance(payload, dict) or not payload.get("replay"):
+            return False
+        gen = payload.get("replay_gen")
+        if type(gen) is not int:
+            return False
+        current = self.__dict__.get("_replay_generation", {}).get(scope)
+        if current is None or gen >= current[0]:
+            return False
+        replay_from = current[1]
+        if type(replay_from) is not int:
+            return True
+        interval = self._payload_agg_interval(payload)
+        return interval is not None and interval[0] >= replay_from
+
+    def _drop_superseded_replay(self, scope) -> None:
+        """Drop the previous attempt's parked copy wherever the
+        router parked it: dispatch-pending and the symbol queues.
+        A copy already in the worker's hands is dropped by the
+        worker's own generation check before disposition."""
+        dropped_ids = 0
+        for key in [k for k in list(self._symbol_queues)
+                    if self._scope_of_key(k) == scope]:
+            parked = self.__dict__.get("_dispatch_pending", {}).get(key)
+            if parked:
+                kept = deque()
+                for payload in parked:
+                    if self._is_superseded_replay(scope, payload):
+                        interval = self._payload_agg_interval(payload)
+                        dropped_ids += (interval[1] - interval[0] + 1
+                                        if interval else 1)
+                    else:
+                        kept.append(payload)
+                if len(kept) != len(parked):
+                    if kept:
+                        self._dispatch_parked()[key] = kept
+                    else:
+                        self._dispatch_parked().pop(key, None)
+            queue = self._symbol_queues.get(key)
+            inner = getattr(queue, "_queue", None)
+            if inner:
+                kept = []
+                for payload in list(inner):
+                    if self._is_superseded_replay(scope, payload):
+                        interval = self._payload_agg_interval(payload)
+                        dropped_ids += (interval[1] - interval[0] + 1
+                                        if interval else 1)
+                        queue.task_done()
+                    else:
+                        kept.append(payload)
+                if len(kept) != len(inner):
+                    inner.clear()
+                    inner.extend(kept)
+        if dropped_ids:
+            log.warning(
+                "AlertService: %s dropped %d parked replay id(s) "
+                "from a superseded recovery attempt; the current "
+                "attempt re-fetches that span.",
+                scope, dropped_ids)
 
     def _flush_dispatch_pending(self) -> None:
         """Move parked replay/control payloads into their symbol queues
@@ -4548,6 +4629,17 @@ class AlertService:
                             pending_live = payload
                             continue
 
+                if self._is_superseded_replay(
+                        self._scope_of_key(key), payload):
+                    # Parked copy of a span the current recovery
+                    # attempt re-fetches (HOLD 19143): drop it
+                    # unevaluated; the new copy decides the
+                    # interval, the frontier never jumps it.
+                    if not replaying and not (
+                            from_legs
+                            and not payload.get("_window_last_leg")):
+                        queue.task_done()
+                    continue
                 if not replaying:
                     pause_replay_through = None
                 if check_live:
