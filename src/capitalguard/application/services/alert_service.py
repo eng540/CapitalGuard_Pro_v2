@@ -745,7 +745,6 @@ class AlertService:
         with session_scope() as session:
             add_holds(session, records)
 
-
     @staticmethod
     def _hold_identity(record):
         return (record.get("key"), record.get("item_type"),
