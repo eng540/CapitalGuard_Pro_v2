@@ -157,6 +157,16 @@ class PriceStreamer:
         """
         self.active_triggers_ref = triggers_dict
 
+    def set_evaluated_frontier_provider(self, provider) -> None:
+        """Wire the consumer's evaluated frontier into every venue
+        client so recovery fetching backpressures against it."""
+        for client in (getattr(self, "client", None),
+                       getattr(self, "spot_client", None)):
+            setter = getattr(client, "set_evaluated_frontier_provider",
+                             None)
+            if callable(setter):
+                setter(provider)
+
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         """يبدأ WebSocket + Initial Load + Pub/Sub listener + Safety Sweep."""
         if self._running:

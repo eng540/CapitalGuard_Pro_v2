@@ -2706,6 +2706,15 @@ class AlertService:
             "resync_request_debt": sorted(
                 sym for sym, p in self._saturation_pending().items()
                 if not (len(p) > 3 and p[3])),
+            # Owner-only: evaluated frontier per key -- the mark the
+            # durable snapshot saves, readable while catch-up runs
+            # so its advance is proven from the saved value itself,
+            # not only from the in-memory transport distance
+            # (reviewer 19131).
+            "evaluated_frontiers": {
+                k: entry[0] for k, entry in sorted(
+                    self.__dict__.get("_evaluated_state", {}).items())
+                if entry and type(entry[0]) is int},
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -2866,6 +2875,11 @@ class AlertService:
                 # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
                 if hasattr(self.streamer, "set_active_triggers_ref"):
                     self.streamer.set_active_triggers_ref(self.active_triggers)
+                if hasattr(self.streamer,
+                           "set_evaluated_frontier_provider"):
+                    self.streamer.set_evaluated_frontier_provider(
+                        lambda sym, market: self._evaluated_frontier(
+                            f"{sym}:{market}"))
 
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues

@@ -195,6 +195,16 @@ class BinanceWSClient:
     # saturation resyncs, so the flush itself could never catch the
     # live head.
     _BACKFILL_BUFFER_COLLAPSE_OVER = 1000
+    # Fetch backpressure (live 2026-12-30 evening): recovery
+    # delivery may not run more than this many agg ids ahead of
+    # the consumer's evaluated frontier. Without it the transport
+    # watermark raced ~1M ids ahead, replay parked unevaluated in
+    # memory, and an hourly platform restart lost the parked
+    # replay so the distance regressed by the whole fetched span
+    # (BTC 908,929 -> 1,989,821) -- a catch-up longer than the
+    # restart period could never land. Bounded ahead-of-frontier
+    # delivery bounds parked memory and restart regression alike.
+    _REPLAY_UNEVALUATED_MAX_IDS = 60_000
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
@@ -314,6 +324,10 @@ class BinanceWSClient:
         # or evaluated still leaves a recovery point a crash can
         # replay from. Never advances; cleared on unsubscribe.
         self._seed_watermarks: Dict[str, int] = {}
+        # Consumer evaluated-frontier provider (symbol, market) ->
+        # int|None, wired by the alert service; recovery delivery
+        # backpressures against it (see _REPLAY_UNEVALUATED_MAX_IDS).
+        self._evaluated_frontier_provider = None
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -1587,12 +1601,40 @@ class BinanceWSClient:
             return {}
         return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
 
+    def set_evaluated_frontier_provider(self, provider) -> None:
+        self._evaluated_frontier_provider = provider
+
+    async def _await_evaluation_headroom(self, symbol: str,
+                                         agg_id: int,
+                                         gen: Optional[int] = None) -> None:
+        """Wait until delivering ``agg_id`` stays within the bounded
+        unevaluated span ahead of the consumer's evaluated frontier.
+        No provider / no frontier yet: no wait (nothing evaluated
+        this process; the seed/restored mark governs durability)."""
+        provider = getattr(self, "_evaluated_frontier_provider", None)
+        if provider is None:
+            return
+        bound = self._REPLAY_UNEVALUATED_MAX_IDS
+        while True:
+            self._check_backfill_current(symbol, gen)
+            try:
+                frontier = provider(symbol, self.MARKET)
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:frontier_provider", _exc,
+                               level=logging.WARNING)
+                return
+            if type(frontier) is not int or agg_id - frontier <= bound:
+                return
+            await asyncio.sleep(0.2)
+
     async def _deliver_recovery(self, symbol: str, prior: int, payload: dict,
                                 gen: Optional[int] = None) -> None:
         """Advance only after enqueueing; preserve any concurrent rewind.
         A superseded episode (unsubscribed mid-delivery, possibly
         already re-added with a fresh watermark that happens to equal
         ``prior``) must not advance the current watermark."""
+        await self._await_evaluation_headroom(
+            symbol, payload["agg_id"], gen)
         self._check_backfill_current(symbol, gen)
         if self._last_agg_id.get(symbol) != prior:
             raise RuntimeError("continuity")
