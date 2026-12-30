@@ -28,7 +28,9 @@ Requesting a layer the caller does not own is an Arabic refusal with no
 data from any other layer. Times in this record are Asia/Aden, declared
 once by the surface (``timezone`` below); the channel card face stays
 UTC by the owner's 2026-12-23 decision. Nothing internal is deleted by
-being hidden from a user face.
+being hidden from a user face. Owner-only system events (feed/evidence
+gaps, degradation, recovery — 2026-12-30 08:04) are filtered out of
+every non-owner layer server-side; only the admin (owner) sees them.
 """
 from __future__ import annotations
 
