@@ -9,6 +9,8 @@
 """
 from decimal import Decimal
 
+import pytest
+
 from capitalguard.application.services.correction_blockers import _written_target_shares
 from capitalguard.application.services.historical_ai_routing import _mark_stated_splits
 from capitalguard.application.services.historical_reading_completeness import unread_numbers
@@ -206,11 +208,63 @@ def test_edit_confirmation_of_unchanged_entry_and_targets_clears_stale_warnings(
     assert not any("مصدر الأدلة غير متاح" in b for b in blockers)
 
 
-def test_long_limit_levels_above_observed_price_warn_named():
+def _observed_preview(side, order_type, level, **kw):
+    long = side == "LONG"
     preview = _preview(
-        entry=49500,
-        entry_terms=[{"price": 49500, "weight": 50}, {"price": 49200, "weight": 50}],
-        entry_market_source={"price": 48600, "source": "Binance", "asset": "BTCUSDT",
-                             "market": "Futures", "at": "2026-12-31T01:22:00+03:00"})
-    blockers = tsh.preview_blockers(preview)
-    assert any("فوق السعر المرصود" in b and "48600" in b for b in blockers)
+        side=side, order_type=order_type, entry=level,
+        entry_terms=[{"price": level, "weight": 100}],
+        stop_loss=47000 if long else 51000,
+        targets=[{"price": 51000 if long else 47000, "close_percent": 100}],
+        entry_market_source={"price": 48600, "source": "Binance",
+                             "asset": "BTCUSDT", "market": "Futures",
+                             "candle_at": "2026-12-20T10:00:00+00:00"})
+    preview.update(kw)
+    return preview
+
+
+@pytest.mark.parametrize("side,level", [("LONG", 49500), ("SHORT", 47800)])
+def test_stop_market_breakout_level_is_not_warned_or_blocked(side, level):
+    # A breakout entry sits ahead of the observed price by design:
+    # LONG above it, SHORT below it. The LIMIT comparison must not
+    # be applied to STOP_MARKET (creation logic: entry_side_valid).
+    preview = _observed_preview(side, "STOP_MARKET", level)
+    assert tsh.preview_warnings(preview) == []
+    assert not any("المرصود" in b for b in tsh.preview_blockers(preview))
+
+
+@pytest.mark.parametrize("side,level", [("LONG", 47800), ("SHORT", 49500)])
+def test_stop_market_wrong_side_warns_nonblocking(side, level):
+    preview = _observed_preview(side, "STOP_MARKET", level)
+    warnings = tsh.preview_warnings(preview)
+    assert any("STOP_MARKET" in w and "48600" in w for w in warnings)
+    assert not any("المرصود" in b for b in tsh.preview_blockers(preview))
+
+
+@pytest.mark.parametrize("side,level", [("LONG", 49500), ("SHORT", 47800)])
+def test_limit_wrong_side_warns_nonblocking_with_price_time(side, level):
+    # entry_market_source is a candle price at its own time, possibly
+    # stale for an old post: it warns with its time shown, never
+    # blocks; creation re-checks against the live price.
+    preview = _observed_preview(side, "LIMIT", level)
+    warnings = tsh.preview_warnings(preview)
+    assert any("48600" in w and "2026-12-20 13:00" in w for w in warnings)
+    assert not any("المرصود" in b for b in tsh.preview_blockers(preview))
+    assert any(w in tsh.render_preview_card(preview) for w in warnings)
+
+
+def test_entry_edit_clears_only_resolved_unread_numbers():
+    # Confirming the entry legs resolves their derived average only;
+    # an unresolved stop/target number stays named and blocking.
+    preview = _preview(unread_numbers=["48450", "47000", "51000"])
+    edited = tsh.apply_preview_value_fields(
+        preview, {"entry": "48500@50 48400@50"})
+    assert edited["unread_numbers"] == ["47000", "51000"]
+    blockers = tsh.preview_blockers(edited)
+    assert any("47000" in b and "51000" in b for b in blockers)
+
+
+def test_stop_and_targets_edit_clear_only_their_unread_numbers():
+    preview = _preview(unread_numbers=["47000", "51000", "48450"])
+    edited = tsh.apply_preview_value_fields(preview, {
+        "stop": "47000", "targets": "49400@50% 51000@50%"})
+    assert edited["unread_numbers"] == ["48450"]
