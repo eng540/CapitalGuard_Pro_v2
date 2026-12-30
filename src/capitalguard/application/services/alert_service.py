@@ -4239,18 +4239,22 @@ class AlertService:
         # write) still has to land; clearing here made the
         # unevaluated interval vanish from degraded_symbols()
         # and /ready for the whole wait. The clear happens at
-        # each final disposition: proven tape, persisted hold,
-        # or settled gap. Timeout / no-recordable-trigger /
-        # cancellation restore the pause with degraded standing.
+        # each final disposition: proven tape evaluated by the
+        # worker (HOLD 19196), persisted hold, or settled gap.
+        # Timeout / no-recordable-trigger / cancellation restore
+        # the pause with degraded standing.
         if reason is None and fence is not None \
                 and pause.replay_first is None:
             # The last paused venue point is known from its original live ingress;
             # after pause it is an ordered recovered observation, not a fresh live one.
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
-            if pause.transport_started:
-                self._clear_symbol_resync_state(
-                    self._scope_of_key(key))
+            # HOLD 19196: do NOT clear the degraded state here.
+            # The tape is only proven, not yet evaluated; clearing
+            # on return lifted /ready while the interval was still
+            # unevaluated on the live path. The worker clears it
+            # when the tape drains evaluated (pause_range claim in
+            # done()), or the interval is durably held instead.
             return True, fence, tape, True
         if reason is None:
             # Replay evidence reached the cursor while the prefix
@@ -4680,6 +4684,13 @@ class AlertService:
         # Paused range whose disposition completes when the proven
         # tape drains (evaluated frontier, HOLD 19065).
         pause_range = [None]
+        # HOLD 19196: a proven tape from a transport-started pause
+        # keeps the symbol degraded until the tape drains
+        # evaluated; only then is the resync state cleared.
+        pause_clear_pending = [False]
+        # Proven-tape payload expanded into ordered legs: the
+        # last leg's completion claims the pause range instead.
+        pause_tape_legs = [False]
         while True:
             replaying = bool(cold)
             handoff = check_live = False
@@ -4698,6 +4709,8 @@ class AlertService:
                         pause_replay_through = pause.through if tape else None
                         if tape:
                             pause_range[0] = (pause.first, pause.through)
+                            pause_clear_pending[0] = bool(
+                                pause.transport_started)
                         elif settled and pause.first is not None \
                                 and pause.through is not None:
                             # Resumed with no tape and a settled
@@ -4814,6 +4827,12 @@ class AlertService:
                     from_legs and not payload.get("_window_last_leg")) \
                     else queue.task_done
                 _done_payload, _done_replaying = payload, replaying
+                _done_tape_leg = bool(
+                    from_legs and pause_tape_legs[0]
+                    and isinstance(payload, dict)
+                    and payload.get("_window_last_leg"))
+                _done_in_tape_legs = bool(
+                    from_legs and pause_tape_legs[0])
                 # A swallowed evaluation/hold-persist failure during
                 # this payload flips this off (HOLD 19073): the tick
                 # was not evaluated, so its interval must not complete
@@ -4838,18 +4857,30 @@ class AlertService:
                         else:
                             self._note_evaluated_payload(
                                 key, _done_payload)
-                        if _done_replaying and not cold \
+                        if (_done_replaying or _done_tape_leg) \
+                                and not cold and not legs_pending \
                                 and pause_range[0] is not None:
                             _first, _through = pause_range[0]
                             pause_range[0] = None
+                            pause_tape_legs[0] = False
                             if _first is not None and _through is not None:
                                 self._note_evaluated_interval(
                                     key, _first, _through)
-                    elif _done_replaying:
+                            # HOLD 19196: the proven tape has now
+                            # drained evaluated; only here may the
+                            # degraded state lift.
+                            if pause_clear_pending[0]:
+                                pause_clear_pending[0] = False
+                                self._clear_symbol_resync_state(
+                                    self._scope_of_key(key))
+                    elif _done_replaying or _done_in_tape_legs:
                         # Incomplete disposition: the pause range was
                         # not proven evaluated; never let a later
-                        # payload claim it.
+                        # payload claim it, and the degraded state
+                        # stands for the recovery that covers it.
                         pause_range[0] = None
+                        pause_tape_legs[0] = False
+                        pause_clear_pending[0] = False
                     if _queue_done is not None:
                         _queue_done()
 
@@ -4861,6 +4892,8 @@ class AlertService:
                         and payload.get("legs"):
                     expanded = await self._expand_window_legs(key, payload)
                     if expanded:
+                        if replaying and pause_range[0] is not None:
+                            pause_tape_legs[0] = True
                         legs_pending.extend(expanded)
                         continue
                 if not from_legs and isinstance(payload, dict) \
@@ -4869,6 +4902,8 @@ class AlertService:
                         and payload.get("low") != payload.get("high"):
                     points = await self._timed_window_points(key, payload)
                     if points:
+                        if replaying and pause_range[0] is not None:
+                            pause_tape_legs[0] = True
                         legs_pending.extend(points)
                         continue
 
@@ -5289,6 +5324,7 @@ class AlertService:
                 unresolved = [payload, *cold] if replaying else ()
                 cold.clear()
                 pause_range[0] = None
+                pause_tape_legs[0] = False
                 bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                 refreshed = await self._abandon_trailing_restart(key, fence, str(exc), bounds=bounds)
                 fence = None
@@ -5299,6 +5335,19 @@ class AlertService:
                 if not refreshed or self._paused_symbol(key) is not None:
                     self._pause_trailing_db(key, queue, pending_live, replay=unresolved)
                     pending_live = None
+                    if pause_clear_pending[0] \
+                            and queue.trailing_db_pause is not None:
+                        # HOLD 19196: the transport episode stays
+                        # open across the re-pause; its final
+                        # disposition clears the degraded state.
+                        queue.trailing_db_pause.transport_started = True
+                        pause_clear_pending[0] = False
+                elif pause_clear_pending[0]:
+                    # Gap declared settled by the abandon above:
+                    # final disposition, degraded state may lift.
+                    pause_clear_pending[0] = False
+                    self._clear_symbol_resync_state(
+                        self._scope_of_key(key))
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
                 if self._stopping:
@@ -5312,6 +5361,7 @@ class AlertService:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
                     pause_range[0] = None
+                    pause_tape_legs[0] = False
                     bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                     refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
                     fence = None
@@ -5319,6 +5369,14 @@ class AlertService:
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
                         pending_live = None
+                        if pause_clear_pending[0] \
+                                and queue.trailing_db_pause is not None:
+                            queue.trailing_db_pause.transport_started = True
+                            pause_clear_pending[0] = False
+                    elif pause_clear_pending[0]:
+                        pause_clear_pending[0] = False
+                        self._clear_symbol_resync_state(
+                            self._scope_of_key(key))
                     if handoff and not paused:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         self._note_evaluated_payload(key, payload)
