@@ -376,6 +376,7 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     if not preview.get("order_type") and not _is_forward(preview):
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
     _terms = preview.get("entry_terms") or []
+    _market_multi_named = False
     if len(_terms) > 1 and not _is_forward(preview):
         # Explicit MARKET cannot carry multiple entry levels: a market
         # order fills once at the current price. Name the incompatibility
@@ -390,10 +391,15 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         except Exception:
             _explicit_order = None
         if _explicit_order == "MARKET" or str(preview.get("order_type") or "").upper() == "MARKET":
+            # Held, not finally rejected: a first MARKET entry followed
+            # by additional LIMIT levels is an owner design still to be
+            # decided (2026-12-31). Until then the structure must be
+            # named and chosen, never silently shown as plain LIMIT.
+            _market_multi_named = True
             blockers.append(
-                "نوع الطلب MARKET لا يتوافق مع أكثر من مستوى دخول: "
-                "التنفيذ السوقي يملأ مرة واحدة بالسعر الحالي، فإما مستوى "
-                "واحد مع MARKET أو نوع طلب محدد للمستويات الموزونة.")
+                "MARKET مع أكثر من مستوى دخول يحتاج حسم بنية الدخول قبل الاعتماد: "
+                "دخول أول MARKET ثم مستويات إضافية LIMIT تصميم لم يُعتمد بعد، "
+                "فاختر مستوى واحداً مع MARKET أو نوع طلب محدداً للمستويات الموزونة.")
     if _is_spot(preview) and str(preview.get("side") or "").upper() == "SHORT":
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):
@@ -404,8 +410,9 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
             blockers.append("حصة دخول غير مذكورة: اذكر حصة كل مستوى من «تعديل القيم» "
                             "(مثل 100@40 95@35 90@25، والمجموع لا يتجاوز 100% والباقي معلن غير ممول). "
                             "غير المذكورة ليست صفراً ولن تُستبدل.")
-        elif not (preview.get("entry_unread") or preview.get("unread_numbers")
-                  or preview.get("stop_condition_unread")):
+        elif not _market_multi_named and not (
+                preview.get("entry_unread") or preview.get("unread_numbers")
+                or preview.get("stop_condition_unread")):
             # The evidence label names only a truly unavailable source.
             # When a named unread blocker below already says why the plan
             # cannot be approved, the generic label would misstate the
@@ -452,6 +459,71 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
                         "(كما كُتبت ببقية معلنة، أو سيناريو متساوٍ منفصل خارج المقام، أو إكمال يدوي). "
                         "لن تُستبدل الحصص بـ0% و100% قبل اختيارك.")
     return blockers
+
+
+def _source_time_stamp(source: Dict[str, Any]) -> str:
+    """Aden stamp of a sourced price: the candle's own open when known,
+    else the message time — never relabelled as the candle minute."""
+    from datetime import timedelta
+
+    raw_at = source.get("candle_at") or source.get("at")
+    if not raw_at:
+        return ""
+    try:
+        moment = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
+    except ValueError:
+        return ""
+    if moment.tzinfo is None:
+        moment = moment.replace(tzinfo=timezone.utc)
+    # Asia/Aden is UTC+3 year-round; a fixed offset avoids a tzdata dependency.
+    stamp = moment.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M")
+    return (f"افتتاح شمعتها {stamp} بتوقيت عدن" if source.get("candle_at")
+            else f"وقت الرسالة {stamp} بتوقيت عدن")
+
+
+def preview_warnings(preview: Dict[str, Any]) -> List[str]:
+    """Non-blocking Arabic warnings shown on the card, never approval gates.
+
+    Entry levels against the observed price already on the preview use
+    the creation logic itself (``entry_side_valid``): a LIMIT level waits
+    on the limit side (LONG at/below, SHORT at/above), while a
+    STOP_MARKET breakout level sits ahead of the price (LONG above,
+    SHORT below) and is correct there. The observed price is a candle
+    price at its own time and may be stale for an old post, so a
+    wrong-side level only warns — with the price's time shown — and
+    creation re-checks against the live price. No price is fetched or
+    invented here."""
+    source = preview.get("entry_market_source")
+    if not isinstance(source, dict) or _is_forward(preview):
+        return []
+    order = str(preview.get("order_type") or "").upper()
+    side = str(preview.get("side") or "").upper()
+    observed = _positive_decimal(source.get("price"))
+    if observed is None or order not in ("LIMIT", "STOP_MARKET") \
+            or side not in ("LONG", "SHORT"):
+        return []
+    levels = [p for p in (_positive_decimal(t.get("price"))
+                          for t in preview.get("entry_terms") or []
+                          if isinstance(t, dict)) if p is not None]
+    if not levels:
+        single = _positive_decimal(preview.get("entry"))
+        levels = [single] if single is not None else []
+    from capitalguard.application.services.activation_contract import entry_side_valid
+    if not any(not entry_side_valid(side, order, p, observed) for p in levels):
+        return []
+    when = _source_time_stamp(source)
+    observed_label = f"السعر المرصود {_fmt(observed)}" + (f" ({when})" if when else "")
+    if order == "LIMIT":
+        detail = (f"مستويات دخول LONG فوق {observed_label} ليست مستويات انتظار LIMIT دون السوق"
+                  if side == "LONG" else
+                  f"مستويات دخول SHORT دون {observed_label} ليست مستويات انتظار LIMIT فوق السوق")
+    else:
+        detail = (f"مستوى اختراق STOP_MARKET لشراء LONG عند {observed_label} أو دونه يفعّل فوراً، "
+                  "لا ينتظر اختراقاً فوقه" if side == "LONG" else
+                  f"مستوى اختراق STOP_MARKET لبيع SHORT عند {observed_label} أو فوقه يفعّل فوراً، "
+                  "لا ينتظر اختراقاً دونه")
+    return [f"تنبيه غير حاجز: {detail}. سعر الشمعة قد لا يكون السعر الحالي، "
+            "والتحقق الحاسم عند الإنشاء بالسعر الحي؛ صحّح المستويات أو نوع الطلب إن لم تقصد ذلك."]
 
 
 def _plan_needs_review(preview: Dict[str, Any]) -> bool:
@@ -934,6 +1006,21 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     ]
     if not fwd and not review_only:
         lines.append(_funded_basis_preview_line(preview))
+        _avg_terms = [t for t in terms if isinstance(t, dict)
+                      and t.get("price") not in (None, "") and not t.get("price_to")]
+        if len(_avg_terms) > 1:
+            _avg_weights = [_canonical_number(t.get("weight")) for t in _avg_terms]
+            _avg_prices = [_canonical_number(t.get("price")) for t in _avg_terms]
+            if all(isinstance(v, Decimal) and v.is_finite() and v > 0
+                   for v in _avg_weights + _avg_prices):
+                # Calculation from the carried legs only; partial weights
+                # declare no average instead of a simple mean.
+                _planned = sum(_avg_weights, Decimal(0))
+                _average = sum((p * w for p, w in zip(_avg_prices, _avg_weights)),
+                               Decimal(0)) / _planned
+                lines.append(
+                    f"متوسط الدخول الموزون: <code>{_fmt(_average)}</code> "
+                    f"(على المخطط {_fmt(_planned)}%).")
     if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
         from capitalguard.domain.preview_binding import market_slippage_pct
         lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
@@ -991,6 +1078,10 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
             lines.append("شرط الوقف المقروء: إغلاق شمعة " + _fmt(preview["stop_close"]))
         lines.append("عدّل ما يلزم ثم اضغط «تأكيد القيم ومتابعة المحاكاة».")
     blockers = [] if review_only else preview_blockers(preview)
+    warnings = [] if review_only else preview_warnings(preview)
+    if warnings:
+        lines.append("")
+        lines.extend("ℹ️ " + w for w in warnings)
     if blockers:
         lines.append("")
         lines.extend("⚠️ " + b for b in blockers)
@@ -2122,6 +2213,31 @@ def _apply_values_text(preview, text):
     return apply_preview_value_fields(preview, parts)
 
 
+def _clear_resolved_unread_numbers(result, resolved_values) -> None:
+    """Drop only the unread numbers the entered values themselves resolve.
+
+    One entered value settles one unread occurrence of that value; every
+    other unread number — an unresolved stop or target beside a confirmed
+    entry, say — stays named and blocking. A cut-off number (``2.``) is
+    never settled by entering its integer part."""
+    unread = result.get("unread_numbers")
+    if not unread or not resolved_values:
+        return
+    remaining = list(resolved_values)
+    kept = []
+    for number in unread:
+        canonical = _canonical_number(number)
+        if isinstance(canonical, Decimal) and not str(number).strip().endswith(".") \
+                and canonical in remaining:
+            remaining.remove(canonical)
+        else:
+            kept.append(number)
+    if kept:
+        result["unread_numbers"] = kept
+    else:
+        result.pop("unread_numbers", None)
+
+
 def apply_preview_value_fields(preview, parts):
     """One existing draft validator for both Web controls and the hidden text fallback."""
     from capitalguard.application.services.stop_close_evidence import normalize_stop_close
@@ -2130,9 +2246,17 @@ def apply_preview_value_fields(preview, parts):
         raise ValueError("لا توجد حقول صالحة للتعديل.")
     base = _value_terms(preview)
     changes = {key: val for key, val in parts.items() if val and val != _template_value(base[key])}
+    # Explicitly submitting entry/targets/stop is the analyst's documented
+    # confirmation of those values even when unchanged: reapplying them
+    # clears only the unread evidence those entered values themselves
+    # resolve, never every unread number.
+    for key in ("entry", "targets", "stop"):
+        if parts.get(key):
+            changes.setdefault(key, parts[key])
     if not changes:
         raise ValueError("لا توجد قيم جديدة.")
     result = dict(preview, values_edited=True)
+    resolved_unread_values: List[Decimal] = []
     for key, val in changes.items():
         if key == "market":
             market = {v.lower(): v for v in _MARKETS}.get(val.lower())
@@ -2156,6 +2280,7 @@ def apply_preview_value_fields(preview, parts):
                     raise ValueError("أدخل حدّين موجبين ومختلفين للنطاق. مثال: 95..100.")
                 result.update(entry=lower, entry_high=upper, entry_kind="ZONE",
                               entry_terms=[{"price": lower, "price_to": upper}])
+                resolved_unread_values += [lower, upper]
             else:
                 rows = _weights(val, max_rows=12, allow_unstated=True)
                 if any(w == 0 for _, w in rows if w is not None):
@@ -2167,8 +2292,15 @@ def apply_preview_value_fields(preview, parts):
                 result.pop("entry_terms", None)
                 if len(rows) > 1:
                     result["entry_terms"] = [{"price": p, "weight": w} for p, w in rows]
+                resolved_unread_values += [p for p, _ in rows]
+                if len(rows) > 1 and all(w is not None for _, w in rows):
+                    # Confirming the legs also resolves a stated average
+                    # derived from exactly those legs and weights.
+                    planned = sum((w for _, w in rows), Decimal(0))
+                    if planned > 0:
+                        resolved_unread_values.append(
+                            sum((p * w for p, w in rows), Decimal(0)) / planned)
             result.pop("entry_unread", None)
-            result.pop("unread_numbers", None)  # analyst explicitly confirmed/replaced the plan entry
             result.pop("entry_note", None)  # Old range/ladder text would misdescribe an explicitly replaced entry.
             result.pop("entry_resolved_from_market", None)
             result.pop("entry_market_source", None)
@@ -2184,6 +2316,7 @@ def apply_preview_value_fields(preview, parts):
             if any(w is not None and not share_precision_is_storable(w) for _, w in rows):
                 raise ValueError(SHARE_PRECISION_REFUSAL_AR)
             result["targets"] = targets
+            resolved_unread_values += [p for p, _ in rows]
         elif key == "stop_condition":
             close = normalize_stop_close(val)
             if val.lower() != "touch" and (not close or int(close[:-1]) <= 0):
@@ -2199,6 +2332,9 @@ def apply_preview_value_fields(preview, parts):
             if key == "notes" and value and len(value) > 500:
                 raise ValueError("الملاحظات لا تتجاوز 500 حرف.")
             result[field] = value
+            if key == "stop" and isinstance(value, Decimal):
+                resolved_unread_values.append(value)
+    _clear_resolved_unread_numbers(result, resolved_unread_values)
     if _is_forward(result) or str(result.get('order_type')).upper() != 'MARKET':
         if 'market_slippage_pct' in changes:
             raise ValueError('الانزلاق المسموح لأمر MARKET فقط.')
