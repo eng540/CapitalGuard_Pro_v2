@@ -649,8 +649,22 @@ async def _run_trailing_pause_replay_interval(live_after_fetch):
         for t in (task, router, worker, *extra, *held_tasks):
             if not t.done():
                 t.cancel()
-        await asyncio.gather(task, router, worker, *extra,
-                             *held_tasks, return_exceptions=True)
+        # Bounded teardown: a task that swallows cancellation
+        # must name itself in the log with its stack instead of
+        # parking this gather until the CI step cap (the
+        # 120s+ hangs on this helper, 2026-12-31).
+        teardown = (task, router, worker, *extra, *held_tasks)
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(*teardown, return_exceptions=True),
+                timeout=10)
+        except asyncio.TimeoutError:
+            stuck = [t for t in teardown if not t.done()]
+            for t in stuck:
+                print(f"TEARDOWN STUCK {t.get_name()} {t.get_coro()}")
+                t.print_stack()
+            raise AssertionError(
+                f"teardown tasks swallowed cancellation: {stuck}")
 
 
 async def test_trailing_pause_replay_interval_resimulated_not_skipped():
@@ -663,6 +677,106 @@ async def test_trailing_pause_replay_with_live_tick_not_skipped():
     # the cursor forces the durable hold / re-simulation either
     # way, so the in-interval peak and stop crossing decide.
     await _run_trailing_pause_replay_interval(live_after_fetch=True)
+
+
+async def test_held_replay_page_eval_failure_aborts_promptly():
+    # A page-end tick whose core evaluation raises was dropped
+    # without noting page completion, so _emit_held_points sat
+    # in its 120s page wait and the whole held replay retried
+    # from the start only after that wait -- one failing tick
+    # stalls recovery 120s per attempt (the 120s+ CI hangs on
+    # the two tests above). The page must abort promptly with
+    # the hold standing, never clear on an unevaluated page.
+    from decimal import Decimal
+    from types import SimpleNamespace
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    svc.price_queue = asyncio.Queue()
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [{
+        "id": 1, "item_type": "recommendation", "user_id": "111",
+        "status": RecommendationStatusEnum.ACTIVE, "side": "LONG",
+        "entry": Decimal("100"), "stop_loss": Decimal("95"),
+        "targets": [{"price": Decimal("130"),
+                     "close_percent": 100.0}],
+        "asset": "BTCUSDT", "market": "Futures",
+        "native_order_kind": None,
+        "profit_stop_mode": "NONE", "profit_stop_active": False}]}
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(
+            request_resync=MagicMock(return_value="launched")),
+        replay_snapshot={})
+
+    async def evaluate_strategy(key_, triggers, tick):
+        return []
+
+    async def evaluate_core(trig, high, low, close=None, **kw):
+        raise RuntimeError("core evaluation failed")
+
+    svc._evaluate_strategy_actions = evaluate_strategy
+    svc._evaluate_core_triggers = evaluate_core
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    router = asyncio.ensure_future(svc._route_ticks())
+    worker = asyncio.ensure_future(svc._symbol_worker(key, queue))
+    svc._symbol_workers[key] = worker
+    rows = [{"a": i, "T": 1000 + i, "p": "100"} for i in (1, 2, 3)]
+    try:
+        with pytest.raises(RuntimeError):
+            await asyncio.wait_for(
+                svc._emit_held_points(
+                    key, [{"id": 1, "key": key}], rows),
+                timeout=5)
+    finally:
+        router.cancel()
+        worker.cancel()
+        await asyncio.gather(router, worker,
+                             return_exceptions=True)
+
+
+async def test_held_replay_cancel_at_page_boundary_not_lost():
+    # Cancellation delivered while the page wait completes is
+    # suppressed by wait_for: the emitter then fetched and
+    # emitted the NEXT page into a dead router/worker and
+    # parked in its 120s wait, so teardown (and live shutdown)
+    # gathered for ~120s before the retry loop noticed the
+    # trigger had ended -- the pass-after-120s CI signature on
+    # the two tests above. A cancelling emitter must stop at
+    # the page boundary instead of resurrecting recovery.
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc.price_queue = asyncio.Queue()
+    key = "BTCUSDT:Futures"
+    rows = [{"a": i, "T": 1000 + i, "p": "100"} for i in (1, 2, 3)]
+    task = asyncio.ensure_future(
+        svc._emit_held_points(key, [{"id": 1, "key": key}], rows))
+    assert await _wait_for(
+        lambda: bool(svc.__dict__.get("_held_replay_events")))
+    task.cancel()
+    # Page completes in the same loop turn as the cancellation.
+    svc._note_held_replay_complete(
+        {"_held_replay_complete": (key, frozenset({1}), 3)})
+    with pytest.raises(asyncio.CancelledError):
+        await asyncio.wait_for(task, timeout=5)
 
 
 async def test_trailing_pause_resume_never_hangs_on_triggers_lock():

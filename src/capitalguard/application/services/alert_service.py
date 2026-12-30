@@ -2080,6 +2080,12 @@ class AlertService:
                 "market": market})
         head = None
         async for page in self._iter_held_pages(key, records):
+            # Never start another page after cancellation was
+            # requested, even if a page-boundary wait suppressed
+            # it (Python 3.11 wait_for).
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
             head = page[-1].get("a")
             await self._emit_held_points(key, records, page)
         if owner is not None and head is not None:
@@ -2122,8 +2128,29 @@ class AlertService:
                         "plan_exact_replay": True})
                 await self.price_queue.put(payload)
             await asyncio.wait_for(event.wait(), timeout=120)
+            # A cancellation landing as the page completes can be
+            # suppressed by wait_for (Python 3.11): without this
+            # check the emitter fetched and emitted the next page
+            # into a stopping router/worker and parked in the
+            # next 120s page wait -- shutdown/teardown gathered
+            # ~120s and recovery resurrected after its cancel
+            # (CI pass-after-120s, 2026-12-31). Stop at the page
+            # boundary whenever cancellation was requested.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
+            if token in self.__dict__.get(
+                    "_held_replay_failed", ()):
+                # The page-end disposition failed or was dropped
+                # unevaluated: abort promptly so the hold stands
+                # and the group retries, instead of sitting out
+                # the full 120s page wait per attempt.
+                raise RuntimeError(
+                    "held replay page not evaluated")
         finally:
             self.__dict__.get("_held_replay_events", {}).pop(token, None)
+            self.__dict__.get(
+                "_held_replay_failed", set()).discard(token)
 
     async def _held_replay_proven(self, key, records, head) -> bool:
         """Scalar holds: ordered emission evaluated = proven. Plan
@@ -2269,12 +2296,27 @@ class AlertService:
             self._maybe_lift_symbol_gate(scope)
         return fully_cleared
 
-    def _note_held_replay_complete(self, payload) -> None:
+    def _note_held_replay_complete(self, payload,
+                                   failed: bool = False) -> None:
+        """Wake the held-replay page emitter on page-end
+        disposition. Every disposition must note -- evaluated,
+        failed, dropped, gated, paused, or cancelled -- or the
+        emitter sits out its 120s page wait and the whole
+        interval retries only after that stall. A failed note
+        is sticky: a later success note for the same page never
+        clears it, so a hold can never clear on a page whose
+        end was not evaluated."""
         if isinstance(payload, dict):
             token = payload.get("_held_replay_complete")
             if token is not None:
                 event = self.__dict__.get(
                     "_held_replay_events", {}).get(token)
+                if failed and event is not None:
+                    # Only a live page can fail: a stale note for
+                    # an already-finished page must not poison
+                    # the retry that reuses its token.
+                    self.__dict__.setdefault(
+                        "_held_replay_failed", set()).add(token)
                 if event is not None:
                     event.set()
 
@@ -3753,6 +3795,8 @@ class AlertService:
                         interval = self._payload_agg_interval(payload)
                         dropped_ids += (interval[1] - interval[0] + 1
                                         if interval else 1)
+                        self._note_held_replay_complete(
+                            payload, failed=True)
                     else:
                         kept.append(payload)
                 if len(kept) != len(parked):
@@ -3769,6 +3813,8 @@ class AlertService:
                         interval = self._payload_agg_interval(payload)
                         dropped_ids += (interval[1] - interval[0] + 1
                                         if interval else 1)
+                        self._note_held_replay_complete(
+                            payload, failed=True)
                         queue.task_done()
                     else:
                         kept.append(payload)
@@ -3802,7 +3848,10 @@ class AlertService:
             pause = self._paused_symbol(key)
             while pending:
                 if pause is not None:
-                    pause.collect(key, pending.popleft())
+                    collected = pending.popleft()
+                    pause.collect(key, collected)
+                    self._note_held_replay_complete(
+                        collected, failed=True)
                 elif not queue.full():
                     queue.put_nowait(pending.popleft())
                 else:
@@ -3824,6 +3873,7 @@ class AlertService:
             pause = self._paused_symbol(key)
             if pause is not None and not self._dispatch_parked().get(key):
                 pause.collect(key, payload)
+                self._note_held_replay_complete(payload, failed=True)
                 return  # never block the shared router on a paused symbol's queue
             # إنشاء queue + worker عند الحاجة
             if key not in self._symbol_queues:
@@ -3846,6 +3896,8 @@ class AlertService:
                 self._flush_dispatch_pending()
                 if not self._dispatch_parked().get(key):
                     pause.collect(key, payload)
+                    self._note_held_replay_complete(
+                        payload, failed=True)
                     return
 
         # A saturation drop not yet accepted for resync is retried on the
@@ -4220,10 +4272,14 @@ class AlertService:
         finally:
             queue.trailing_check_in_progress = False
 
-    @staticmethod
-    def _drain_paused_symbol(key, queue, pause):
+    def _drain_paused_symbol(self, key, queue, pause):
         while not queue.empty():
-            pause.collect(key, queue.get_nowait())
+            collected = queue.get_nowait()
+            pause.collect(key, collected)
+            # Collected into the cursor unevaluated: a held
+            # page ending here aborts promptly, never parks
+            # its emitter in the 120s page wait.
+            self._note_held_replay_complete(collected, failed=True)
             queue.task_done()
 
     def _pause_trailing_db(self, key, queue, pending=None, *, replay=()):
@@ -4234,9 +4290,11 @@ class AlertService:
             log.warning('TRAILING_DB_PAUSE scope=%s: decision suspended until current stop is verified', key)
         if pending is not None:
             pause.collect(key, pending)
+            self._note_held_replay_complete(pending, failed=True)
             queue.task_done()
         for payload in replay:
             pause.collect(key, payload)
+            self._note_held_replay_complete(payload, failed=True)
         self._drain_paused_symbol(key, queue, pause)
         return pause
 
@@ -4853,6 +4911,8 @@ class AlertService:
                             from_legs
                             and not payload.get("_window_last_leg")):
                         queue.task_done()
+                    self._note_held_replay_complete(
+                        payload, failed=True)
                     continue
                 if not replaying:
                     pause_replay_through = None
@@ -4897,6 +4957,14 @@ class AlertService:
                 _interval_complete = [True]
 
                 def done(complete: bool = True):
+                    # Page-end disposition always wakes the held
+                    # emitter; an incomplete interval notes failed
+                    # so the page aborts promptly instead of the
+                    # emitter sitting out its 120s wait.
+                    self._note_held_replay_complete(
+                        _done_payload,
+                        failed=not (complete
+                                    and _interval_complete[0]))
                     if complete and _interval_complete[0]:
                         if isinstance(_done_payload, dict) and \
                                 _done_payload.get("control"):
@@ -5270,6 +5338,10 @@ class AlertService:
                     if not triggers_for_key:
                         # Keep the symbol worker and its control FIFO healthy;
                         # a held recommendation remains visible in the index.
+                        # Unevaluated for the held triggers: a held
+                        # page ending here aborts, never clears.
+                        self._note_held_replay_complete(
+                            payload, failed=True)
                         done()
                         continue
 
@@ -5380,6 +5452,8 @@ class AlertService:
                 done()
 
             except TrailingRecoveryStale as exc:
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 unresolved = [payload, *cold] if replaying else ()
                 cold.clear()
                 pause_range[0] = None
@@ -5410,6 +5484,11 @@ class AlertService:
                         self._scope_of_key(key), episode=_episode)
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
+                # A held page ending on this payload was not
+                # evaluated: wake its emitter to abort promptly
+                # instead of parking in the 120s page wait.
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 if self._stopping:
                     break
                 if waiting_without_fence:
@@ -5417,6 +5496,11 @@ class AlertService:
                 raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
+                # Dropped unevaluated: a held page ending here
+                # aborts promptly instead of parking its emitter
+                # in the 120s page wait.
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 if replaying or handoff:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
