@@ -120,7 +120,8 @@ async def test_pullback_inside_level_invents_no_crossing(registry):
     from tests.test_alert_loop_lifecycle_e2e import _Env
     path = await _collapsed_window_payload([100.0, 104.0, 96.0, 104.0])
     env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
-               "100", "95", [{"price": "105", "close_percent": 100}], True)
+               "100", "95", [{"price": "105", "close_percent": 100}], True,
+               created_days_ago=2)
     await env.start()
     try:
         await env.svc.price_queue.put({**path, "market": "Futures"})
@@ -142,7 +143,8 @@ async def test_entry_touch_during_outage_activates_then_target(registry):
     from tests.test_alert_loop_lifecycle_e2e import _Env
     path = await _collapsed_window_payload([102.0, 99.0, 106.0])
     env = _Env(registry, "LONG", RecommendationStatusEnum.PENDING,
-               "100", "95", [{"price": "105", "close_percent": 100}], True)
+               "100", "95", [{"price": "105", "close_percent": 100}], True,
+               created_days_ago=2)
     await env.start()
     try:
         await env.svc.price_queue.put({**path, "market": "Futures"})
@@ -169,3 +171,114 @@ async def test_gap_language_owner_only_not_user_face():
     src = pathlib.Path(
         "src/capitalguard/application/services/alert_service.py").read_text()
     assert '"evidence_gap_held": self.evidence_gap_held()' in src
+
+
+async def test_gap_hold_and_stop_history_survive_restart(registry):
+    """Reviewer HOLD 1: holds/history are durable; a fresh service
+    restores them before live evaluation, other symbols unaffected."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        add_holds, save_stop_history)
+    with registry() as session:
+        add_holds(session, [{"key": "BTCUSDT:Futures",
+                             "item_type": "recommendation", "id": 7,
+                             "reason": "EVIDENCE_MISSING"}])
+        save_stop_history(
+            session,
+            {"recommendation#7": [[0, "95"], [1_700_000_000_000, "96"]]})
+        session.commit()
+    svc = AlertService(None, None, None, StrategyEngine(lifecycle_service=None))
+    svc._restore_held_and_history()
+    assert svc.evidence_gap_held() == ["BTCUSDT:Futures#7"]
+    assert svc._stop_edits[("recommendation", 7)][-1][1] == Decimal("96")
+    # Snapshot round-trip keeps them too (60s persist path).
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        sanitize_snapshot)
+    snap = sanitize_snapshot({
+        "evidence_gap_held": svc.evidence_gap_held(),
+        "stop_edit_history": svc._stop_history_snapshot()})
+    assert snap["evidence_gap_held"] == ["BTCUSDT:Futures#7"]
+    assert snap["stop_edit_history"]["recommendation#7"][-1] == [
+        1_700_000_000_000, "96"]
+
+
+async def test_stop_edit_inside_window_holds_never_live_closes(registry):
+    """Reviewer HOLD 2: stop edited inside a collapsed window whose
+    extremes cross both stops: held for owner treatment, and the
+    next live tick beyond the new stop does not close it."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    path = await _collapsed_window_payload([100.0, 94.0])
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", [{"price": "105", "close_percent": 100}], True,
+               created_days_ago=2)
+    await env.start()
+    try:
+        # Edit stamped inside the window interval.
+        start = path["legs"][0][3]
+        env.svc._stop_edits[("recommendation", env.rec_id)] = [
+            (0, Decimal("95")), (start + 1, Decimal("96"))]
+        for t in env.svc.active_triggers["BTCUSDT:Futures"]:
+            t["stop_loss"] = Decimal("96")
+        await env.svc.price_queue.put({**path, "market": "Futures"})
+        await asyncio.wait_for(env.svc.price_queue.join(), 5)
+        queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), 5)
+        assert env.svc.evidence_gap_held() == [
+            f"BTCUSDT:Futures#{env.rec_id}"]
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        # Live tick beyond both stops must not close a held rec.
+        await env.feed(90, 90, 90)
+        assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert not any(r == "SL_HIT" for _t, r in env.events())
+    finally:
+        await env.stop()
+
+
+async def test_collapsed_window_event_carries_venue_interval(registry):
+    """Reviewer HOLD 2: event evidence carries the venue window
+    interval, never processing time as the crossing time."""
+    from capitalguard.infrastructure.db.models import RecommendationEvent
+    path = {**await _collapsed_window_payload([110.0, 90.0]), "scalar_source_market": "Futures"}
+    events, exit_price = await _feed_window_to_real_lifecycle(
+        registry, path, entry="80", stop="90",
+        targets=[{"price": "110", "close_percent": 100}])
+    assert exit_price == Decimal("110"), events
+    with registry() as session:
+        rows = session.query(RecommendationEvent).all()
+        crossings = [(r.event_data or {}).get("venue_crossing")
+                     for r in rows]
+    windowed = [c for c in crossings if isinstance(c, dict)
+                and c.get("window_start_utc")]
+    assert windowed, crossings
+    assert windowed[0]["window_end_utc"] >= windowed[0]["window_start_utc"]
+
+
+async def test_cancel_between_crossings_never_replayed(registry):
+    """Reviewer HOLD 2: a recommendation cancelled before replay is
+    out of the index and no folded window can close it afterwards."""
+    from capitalguard.infrastructure.db.models import (
+        RecommendationStatusEnum)
+    from tests.test_alert_loop_lifecycle_e2e import _Env
+    path = await _collapsed_window_payload([100.0, 90.0])
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", [{"price": "105", "close_percent": 100}], True,
+               created_days_ago=2)
+    await env.start()
+    try:
+        rec = env.rec()
+        rec.status = RecommendationStatusEnum.CANCELLED
+        env.s.commit()
+        env.svc.active_triggers["BTCUSDT:Futures"] = []
+        await env.svc.price_queue.put({**path, "market": "Futures"})
+        await asyncio.wait_for(env.svc.price_queue.join(), 5)
+        queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+        if queue is not None:
+            await asyncio.wait_for(queue.join(), 5)
+        assert env.rec().status == RecommendationStatusEnum.CANCELLED
+        assert not any(r == "SL_HIT" for _t, r in env.events())
+    finally:
+        await env.stop()

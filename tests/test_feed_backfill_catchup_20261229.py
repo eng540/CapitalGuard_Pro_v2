@@ -543,7 +543,9 @@ class _Life:
 async def _collapsed_window_payload(prices):
     """One collapsed REST page carrying `prices` (ids 11..), emitted by
     the real client; returns its window payload."""
-    base_ts = int(time.time() * 1000)
+    # A replay window is in the past: stamp it an hour ago so wall-clock
+    # actions during the test never fall inside its interval.
+    base_ts = int(time.time() * 1000) - 3_600_000
 
     async def rest(symbol, from_id, limit):
         return [{"a": 11 + i, "p": str(p), "T": base_ts + i}
@@ -632,7 +634,8 @@ async def _feed_window_to_real_lifecycle(
 
     env = _Env(registry, side, RecommendationStatusEnum.ACTIVE,
                entry, stop,
-               targets or [{"price": "105", "close_percent": 100}], True)
+               targets or [{"price": "105", "close_percent": 100}], True,
+               created_days_ago=2)
     if trailing_distance is not None:
         rec = env.rec()
         rec.profit_stop_mode = "TRAILING"

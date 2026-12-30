@@ -99,6 +99,10 @@ def scalar_event_clock(event_type: str, data: dict) -> dict | None:
                 return {key: clock[key] for key in ('status', 'venue', 'market', 'symbol', 'observed_at_utc', 'agg_trade_id', 'source')}
         except (TypeError, ValueError):
             return unavailable
+    if isinstance(clock, dict) and clock.get('reason') == 'COLLAPSED_WINDOW':
+        for key in ('window_start_utc', 'window_end_utc'):
+            if isinstance(clock.get(key), str):
+                unavailable[key] = clock[key]
     return unavailable
 
 

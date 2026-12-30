@@ -117,11 +117,6 @@ def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
         if isinstance(created, datetime):
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
-            if created.microsecond == 0:
-                # Second-precision stamp: order inside that second is
-                # unprovable; the replay horizon governs in-cycle, and
-                # out-of-band replay stays fail-open within the second.
-                return int(created.timestamp()) > ts_ms // 1000
             return created.timestamp() * 1000 > ts_ms
     except (TypeError, ValueError, OSError):
         return False
@@ -773,42 +768,33 @@ class AlertService:
             pass
 
     def _stop_history_snapshot(self) -> dict:
-        with self._diag_lock:
-            return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
-                    for (it, iid), pts in list(
-                        (getattr(self, "_stop_edits", None) or {}).items())}
+        return {f"{it}#{iid}": [[int(st), str(stop)] for st, stop in pts]
+                for (it, iid), pts in list(
+                    (getattr(self, "_stop_edits", None) or {}).items())}
 
-    def _persist_held_and_history(self) -> None:
-        """Immediate durable save of holds + stop-edit history.
-
-        Reviewer HOLD 2026-12-30: neither may live only in process
-        memory -- a restart/deploy must not let a live price close a
-        held recommendation or judge a gap tick by the newest stop.
+    def _persist_stop_history(self) -> None:
+        """Immediate durable save of stop-edit history (holds have
+        their own single durable path: add_holds/load_holds).
         Never raises into evaluation."""
         try:
             from capitalguard.infrastructure.observability.feed_evidence import (
-                save_held_and_stop_history)
+                save_stop_history)
             with session_scope() as session:
-                save_held_and_stop_history(
-                    session, self.evidence_gap_held(),
-                    self._stop_history_snapshot())
+                save_stop_history(session, self._stop_history_snapshot())
         except Exception as _exc:
-            _log_swallowed(log, "alert_service:persist_held", _exc,
+            _log_swallowed(log, "alert_service:persist_stop_history", _exc,
                            level=logging.WARNING)
 
     def _restore_held_and_history(self) -> None:
         """Restore durable holds/history before any live evaluation."""
         try:
             from capitalguard.infrastructure.observability.feed_evidence import (
-                held_from_evidence, load_evidence,
-                stop_history_from_evidence)
+                load_evidence, load_holds, stop_history_from_evidence)
             with session_scope() as session:
                 data = load_evidence(session) or {}
-            held = self.__dict__.setdefault("_evidence_gap_held", set())
-            for entry in held_from_evidence(data):
-                key, _, tid = str(entry).rpartition("#")
-                if key and tid.isdigit():
-                    held.add((key, int(tid)))
+                records = load_holds(session)
+            self._hold_evidence_gap(records)
+            held = self._held_map()
             for entry, pts in stop_history_from_evidence(data).items():
                 item_type, _, tid = str(entry).rpartition("#")
                 if not item_type or not tid.isdigit():
@@ -820,7 +806,8 @@ class AlertService:
                     except Exception:
                         continue
                 if parsed:
-                    self._stop_edits[(item_type, int(tid))] = parsed
+                    self.__dict__.setdefault("_stop_edits", {})[
+                        (item_type, int(tid))] = parsed
             if held:
                 log.warning(
                     "AlertService: restored %d evidence-gap hold(s) after restart; held recommendations stay held.",
@@ -1559,24 +1546,43 @@ class AlertService:
                             # never close it; other triggers/symbols
                             # keep evaluating. Held ids are declared in
                             # diagnostics, never silently dropped.
-                            held = self.__dict__.setdefault("_evidence_gap_held", set())
                             snap = self._replay_snapshot_map()
+                            records = []
                             captured = False
                             for k, ids in list(snap.items()):
                                 if self._scope_of_key(k) == sym:
                                     captured = True
+                                    by_id = {t.get("id"): t for t in
+                                             self.active_triggers.get(k, ())}
                                     for tid in ids or ():
-                                        held.add((k, tid))
+                                        t = by_id.get(tid) or {}
+                                        records.append({
+                                            "key": k,
+                                            "item_type": t.get("item_type") or "recommendation",
+                                            "id": tid,
+                                            "symbol": k.partition(":")[0],
+                                            "market": k.partition(":")[2] or "Futures",
+                                            "reason": "EVIDENCE_MISSING",
+                                            "watermark_agg_id": payload.get("watermark_agg_id"),
+                                            "observed_head_agg_id": payload.get("observed_head_agg_id"),
+                                        })
                             if not captured:
                                 for k, trigs in list(self.active_triggers.items()):
                                     if self._scope_of_key(k) == sym:
                                         for t in trigs:
-                                            held.add((k, t.get("id")))
+                                            records.append({
+                                                "key": k,
+                                                "item_type": t.get("item_type") or "recommendation",
+                                                "id": t.get("id"),
+                                                "symbol": k.partition(":")[0],
+                                                "market": k.partition(":")[2] or "Futures",
+                                                "reason": "EVIDENCE_MISSING",
+                                            })
+                            new_holds = self._hold_evidence_gap(records)
                             log.error(
                                 "AlertService: %s evidence gap declared; %d trigger(s) held from live evaluation (no invented result).",
-                                sym, len(held))
-                            await asyncio.to_thread(
-                                self._persist_held_and_history)
+                                sym, len(self._held_map()))
+                            await self._persist_evidence_holds(new_holds)
                         keys = [k for k in list(self._symbol_queues) if self._scope_of_key(k) == sym]
                         if keys:
                             # Close the router's horizon at this FIFO boundary.
@@ -2573,7 +2579,7 @@ class AlertService:
                         stop_edits = {k: list(v) for k, v in (getattr(self, "_stop_edits", None) or {}).items()}
                     window_end = payload.get("venue_ts_end") if isinstance(payload, dict) else None
                     window_start = payload.get("venue_ts_start", venue_ts) if isinstance(payload, dict) else venue_ts
-                    _held_before = len(self.__dict__.get("_evidence_gap_held") or set())
+                    _window_new_holds = []
                     if stop_edits:
                         substituted = []
                         for t in triggers_for_key:
@@ -2588,9 +2594,17 @@ class AlertService:
                                 # with either stop and never let the next
                                 # live tick close it on a post-return price.
                                 self._unverified_windows = getattr(self, "_unverified_windows", 0) + 1
-                                self.__dict__.setdefault(
-                                    "_evidence_gap_held", set()).add(
-                                        (key, t.get("id")))
+                                _new = self._hold_evidence_gap([{
+                                    "key": key,
+                                    "item_type": t.get("item_type") or "recommendation",
+                                    "id": t.get("id"),
+                                    "symbol": key.partition(":")[0],
+                                    "market": key.partition(":")[2] or "Futures",
+                                    "reason": "STOP_EDIT_INSIDE_WINDOW",
+                                    "window_start_ms": int(window_start) if window_start is not None else None,
+                                    "window_end_ms": int(window_end) if window_end is not None else None,
+                                }])
+                                _window_new_holds.extend(_new)
                                 log.warning(
                                     "AlertService: UNVERIFIED replay window for %s trigger id=%s: stop edited inside window [%s..%s] ms; recommendation held for owner treatment (total unverified: %d).",
                                     key, t.get("id"), window_start, window_end, self._unverified_windows,
@@ -2603,15 +2617,15 @@ class AlertService:
                                     t["stop_loss"] = eff
                             substituted.append(t)
                         triggers_for_key = substituted
-                    if len(self.__dict__.get("_evidence_gap_held") or set()) > _held_before:
-                        await asyncio.to_thread(self._persist_held_and_history)
+                    if _window_new_holds:
+                        await self._persist_evidence_holds(_window_new_holds)
                 else:
                     triggers_for_key = current
 
-                _held = self.__dict__.get("_evidence_gap_held") or set()
+                _held = self._held_map()
                 if _held:
                     triggers_for_key = [t for t in triggers_for_key
-                                        if (key, t.get("id")) not in _held]
+                                        if not self._is_evidence_held(key, t)]
                 if not triggers_for_key:
                     done()
                     if is_replay or _held:
@@ -3438,6 +3452,13 @@ class AlertService:
                 for k, lst in list(self.active_triggers.items()):
                     for t in list(lst):
                         if t.get("id") == item_id and t.get("item_type") == item_type:
+                            if t.get("stop_loss") == stop:
+                                # Re-asserting the same stop (e.g. on
+                                # activation during replay) is not an
+                                # edit; recording it would falsely hold
+                                # the window it happens inside.
+                                patched = True
+                                continue
                             # Stamp the edit at the symbol's last observed venue
                             # trade time (feed watermark) so replay judges each gap
                             # tick against the stop in force at its venue_ts; the
@@ -3455,7 +3476,7 @@ class AlertService:
                             # not empty replay horizons computed for an open gap.
                             patched = True
             if patched:
-                self._persist_held_and_history()
+                self._persist_stop_history()
             return patched
         except Exception as _e:
             log.error("apply_committed_stop failed (%s)", type(_e).__name__)
