@@ -47,7 +47,7 @@ from capitalguard.infrastructure.market.aggtrades_budget import (
     FUTURES_BUDGET_CALLS_PER_MINUTE, FUTURES_WEIGHT_LIMIT_PER_MINUTE,
     SPOT_AGGTRADES_WEIGHT, SPOT_BUDGET_BURST_CALLS,
     SPOT_BUDGET_CALLS_PER_MINUTE, SPOT_WEIGHT_LIMIT_PER_MINUTE,
-    aggtrades_budget)
+    AggTradesBudgetWaitRefused, aggtrades_budget)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
 
 log = logging.getLogger(__name__)
@@ -373,14 +373,25 @@ class BinanceWSClient:
         # Test hook: injectable REST getter async (symbol, from_id, limit) -> list[dict]
         self._rest_get = rest_get or self._http_get_agg_trades
 
-    async def _acquire_rest_budget(self) -> None:
+    async def _acquire_rest_budget(
+            self, max_wait: float | None = None) -> None:
         """Admit one aggTrades REST call under the venue budget.
 
         The budget is the ONE process-wide executor for this venue
         (aggtrades_budget.py), shared across symbols and with the
         non-WS aggTrades callers (timed Spot price, historical
-        fetch_agg_trades) -- never a per-client bucket."""
-        await aggtrades_budget(self.MARKET).acquire()
+        fetch_agg_trades) -- never a per-client bucket. With
+        ``max_wait`` set, a longer queue refuses admission (nothing
+        reserved, AggTradesBudgetWaitRefused) instead of parking the
+        caller behind backfill paging: the window-expansion refetch
+        is an exactness optimisation with an ordered-legs fallback,
+        never a reason to stall a symbol worker or burn a token on
+        a timeout cancellation."""
+        admitted = await aggtrades_budget(self.MARKET).acquire(
+            max_wait=max_wait)
+        if not admitted:
+            raise AggTradesBudgetWaitRefused(
+                "aggTrades budget wait exceeds the caller bound")
 
     def __getattr__(self, name: str) -> Any:
         # The sync-guard state above is also lazily created for a
@@ -2035,14 +2046,18 @@ class BinanceWSClient:
     # ─────────────────────────────────────────────────────────────
 
     async def fetch_agg_trades_from(self, symbol: str, from_id: int,
-                                    limit: int = 1000) -> List[dict]:
+                                    limit: int = 1000,
+                                    max_wait: float | None = None
+                                    ) -> List[dict]:
         """Budget-admitted aggTrades page from an agg id (held replay)."""
-        await self._acquire_rest_budget()
+        await self._acquire_rest_budget(max_wait=max_wait)
         return await self._rest_get(symbol, from_id, limit)
 
     async def fetch_timed_agg_trades(self, symbol: str, start_ms: int,
                                      end_ms: int,
-                                     limit: int = 1000) -> List[dict]:
+                                     limit: int = 1000,
+                                     max_wait: float | None = None
+                                     ) -> List[dict]:
         """Budget-admitted timed aggTrades page.
 
         Binance documented bounds: Futures aggTrades retention is
@@ -2054,7 +2069,7 @@ class BinanceWSClient:
         if type(start_ms) is not int or type(end_ms) is not int \
                 or end_ms < start_ms or end_ms - start_ms >= 3_600_000:
             raise ValueError("timed aggTrades window must be < 1h")
-        await self._acquire_rest_budget()
+        await self._acquire_rest_budget(max_wait=max_wait)
         getter = getattr(self, "_rest_get_timed", None)
         if getter is not None:
             return await getter(symbol, start_ms, end_ms, limit)

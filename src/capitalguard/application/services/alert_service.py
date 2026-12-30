@@ -136,6 +136,16 @@ ROUTER_QUEUE_SIZE = 5_000
 # حجم كل symbol queue (الطبقة 2)
 # كل رمز يحصل على تيك واحد في الثانية → 10 تيكات كافية
 SYMBOL_QUEUE_SIZE = 1000
+# Parked replay/control payloads per symbol key while its worker queue
+# is full. Replay evidence and controls are NEVER saturation-dropped
+# (live 2026-12-30: an exact-page burst of 5000 ticks on a 1000 queue
+# dropped replay ticks, the drop lowered the transport watermark
+# mid-attempt, and recovery failed continuity / re-degraded after
+# every success). They park in FIFO and drain as the worker frees
+# slots, while the router keeps serving other symbols. The bound
+# absorbs a full exact burst plus buffer-flush windows; beyond it the
+# router applies plain backpressure (blocking put) rather than drop.
+DISPATCH_PARKED_MAX_PER_KEY = 20_000
 PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
 PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
@@ -2876,8 +2886,13 @@ class AlertService:
         if getattr(self, "_holds_ready", True):
             self._schedule_held_replay()
             self._schedule_legacy_migration()
+        _pending_get = None
         while True:
             try:
+                # Parked replay/control payloads (full symbol queue)
+                # drain in FIFO as workers free slots; routing other
+                # symbols never waits behind one symbol's backlog.
+                self._flush_dispatch_pending()
                 while not getattr(self, "_holds_ready", True):
                     # Fail closed: hold the queue (backpressure), never
                     # evaluate before durable holds are read.
@@ -2887,7 +2902,22 @@ class AlertService:
                         self._schedule_legacy_migration()
                     else:
                         await asyncio.sleep(5)
-                payload = await self.price_queue.get()
+                if self.__dict__.get("_dispatch_pending"):
+                    # Wake periodically to flush parked payloads even
+                    # when no new tick arrives. The get task is reused
+                    # until it completes, so no payload is ever lost
+                    # to a timeout cancellation.
+                    if _pending_get is None:
+                        _pending_get = asyncio.ensure_future(
+                            self.price_queue.get())
+                    done, _ = await asyncio.wait(
+                        {_pending_get}, timeout=0.05)
+                    if not done:
+                        continue
+                    payload = _pending_get.result()
+                    _pending_get = None
+                else:
+                    payload = await self.price_queue.get()
                 self._last_pull_at = time.monotonic()
                 self._router_pulled = getattr(self, "_router_pulled", 0) + 1
 
@@ -3106,6 +3136,8 @@ class AlertService:
                     self.price_queue.task_done()
 
             except asyncio.CancelledError:
+                if _pending_get is not None:
+                    _pending_get.cancel()
                 log.info("AlertService: Tick Router cancelled.")
                 break
             except Exception as _e:
@@ -3190,6 +3222,37 @@ class AlertService:
         pending[symbol] = (key, earliest, logged, False)
         return False
 
+    def _dispatch_parked(self) -> Dict[str, Any]:
+        return self.__dict__.setdefault("_dispatch_pending", {})
+
+    def _flush_dispatch_pending(self) -> None:
+        """Move parked replay/control payloads into their symbol queues
+        in FIFO as slots free. Router-owned (single producer), so a
+        full() check followed by put_nowait cannot race another put;
+        workers only take. A paused symbol's parked payloads collect
+        into the pause in order, exactly as a direct dispatch would."""
+        parked = self.__dict__.get("_dispatch_pending")
+        if not parked:
+            return
+        for key in list(parked):
+            pending = parked.get(key)
+            if not pending:
+                parked.pop(key, None)
+                continue
+            queue = self._symbol_queues.get(key)
+            if queue is None:
+                continue
+            pause = self._paused_symbol(key)
+            while pending:
+                if pause is not None:
+                    pause.collect(key, pending.popleft())
+                elif not queue.full():
+                    queue.put_nowait(pending.popleft())
+                else:
+                    break
+            if not pending:
+                parked.pop(key, None)
+
     async def _dispatch_to_symbol(self, key: str, payload: Any) -> None:
         """
         يُرسل التيك لـ queue الرمز.
@@ -3198,7 +3261,7 @@ class AlertService:
         """
         async with self._workers_lock:
             pause = self._paused_symbol(key)
-            if pause is not None:
+            if pause is not None and not self._dispatch_parked().get(key):
                 pause.collect(key, payload)
                 return  # never block the shared router on a paused symbol's queue
             # إنشاء queue + worker عند الحاجة
@@ -3216,8 +3279,13 @@ class AlertService:
             if isinstance(q, _SymbolQueue) and q.trailing_check_in_progress and q.full():
                 # A read may hang before it can report failure. Promote only this
                 # key before a full queue can block the common router on a control.
-                self._pause_trailing_db(key, q).collect(key, payload)
-                return
+                # Parked payloads collect into the pause first, in FIFO;
+                # this payload never overtakes them.
+                pause = self._pause_trailing_db(key, q)
+                self._flush_dispatch_pending()
+                if not self._dispatch_parked().get(key):
+                    pause.collect(key, payload)
+                    return
 
         # A saturation drop not yet accepted for resync is retried on the
         # next dispatch for the symbol, so recovery does not wait for
@@ -3232,14 +3300,59 @@ class AlertService:
             if _retry_id is not None:
                 self._request_saturation_resync(key, self._scope_of_key(key), _retry_id)
 
-        # Controls are rare and delimit evaluation windows: they are NEVER
-        # dropped. A bounded blocking put is safe because workers always drain.
-        if isinstance(payload, dict) and payload.get("control"):
-            await q.put(payload)
+        # Controls delimit evaluation windows and replay ticks are the
+        # recovered evidence itself: neither is EVER saturation-dropped.
+        # Dropping a replay tick requested a resync that lowered the
+        # transport watermark mid-attempt and failed the attempt's
+        # continuity (or re-degraded the symbol right after a success),
+        # so recovery could never complete for a busy symbol (live
+        # 2026-12-30). They park in per-key FIFO while the worker queue
+        # is full and drain as slots free; the router keeps serving
+        # other symbols meanwhile (one symbol's backlog must not blind
+        # the rest). Anything for a key with parked payloads queues
+        # behind them, live ticks included, so FIFO order per symbol
+        # is never violated. Only a live tick with no parked payload
+        # ahead of it keeps the saturation-drop contract below, and
+        # only parking beyond the declared bound falls back to plain
+        # backpressure on the router instead of a drop.
+        _parked = self._dispatch_parked().get(key)
+        _is_evidence = isinstance(payload, dict) and bool(
+            payload.get("control") or payload.get("replay"))
+        if _parked or (_is_evidence and q.full()):
+            if _parked is None:
+                _parked = self._dispatch_parked()[key] = deque()
+            if len(_parked) >= DISPATCH_PARKED_MAX_PER_KEY:
+                if not _is_evidence:
+                    # Live tick beyond the parking bound: fall through
+                    # to the saturation contract below (drop + resync).
+                    pass
+                else:
+                    # Evidence beyond the bound: backpressure, never
+                    # drop. Flush first so the wait is only for the
+                    # worker, in FIFO behind everything parked.
+                    self._flush_dispatch_pending()
+                    if self._dispatch_parked().get(key):
+                        _parked.append(payload)
+                        while self._dispatch_parked().get(key):
+                            await asyncio.sleep(0.01)
+                            self._flush_dispatch_pending()
+                        return
+                    await q.put(payload)
+                    return
+            if _is_evidence or len(_parked) < DISPATCH_PARKED_MAX_PER_KEY:
+                _parked.append(payload)
+                self._flush_dispatch_pending()
+                return
+        if _is_evidence:
+            q.put_nowait(payload)
             return
 
         # لا تسقط الملاحظة بصمت عند saturation؛ اجعل الفشل مرئيًا للمشغل.
         try:
+            if self._dispatch_parked().get(key):
+                # Live tick beyond the parking bound, behind parked
+                # evidence it must not overtake: saturation contract.
+                raise asyncio.QueueFull
             q.put_nowait(payload)
         except asyncio.QueueFull:
             # Fail-closed AND self-healing: the dropped tick is an unfilled
@@ -3594,9 +3707,15 @@ class AlertService:
                         page = await asyncio.wait_for(
                             fetcher(symbol, expected, 1000), timeout=15)
                     else:
+                        # Bounded budget wait: exact prints are an
+                        # optimisation over the ordered legs, never a
+                        # reason to park this worker behind backfill
+                        # paging or burn a budget token on the 15s
+                        # cancellation (live 2026-12-30 stall).
                         page = await asyncio.wait_for(
                             client.fetch_agg_trades_from(
-                                symbol, expected, 1000), timeout=15)
+                                symbol, expected, 1000, max_wait=5.0),
+                            timeout=15)
                     if not page:
                         return None
                     for row in page:
@@ -3624,7 +3743,8 @@ class AlertService:
                     elif client is not None:
                         page = await asyncio.wait_for(
                             client.fetch_timed_agg_trades(
-                                symbol, page_start, end, 1000), timeout=15)
+                                symbol, page_start, end, 1000,
+                                max_wait=5.0), timeout=15)
                     else:
                         return None
                     if not page:
@@ -4550,6 +4670,8 @@ class AlertService:
         async with self._workers_lock:
             if self._symbol_queues.get(key) is not queue or not queue.empty() or self.active_triggers.get(key):
                 return False
+            if self.__dict__.get("_dispatch_pending", {}).get(key):
+                return False  # parked evidence still owes this worker
             self._unregister_symbol_worker(key)
         return True
 

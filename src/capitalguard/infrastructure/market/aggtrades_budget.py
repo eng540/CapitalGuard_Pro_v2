@@ -26,8 +26,12 @@ Admission is a reservation: the token is taken under the lock (the
 balance may go negative) and the caller sleeps outside the lock for its
 computed wait, so async and sync callers share one FIFO order and no
 caller blocks the event loop or another thread while waiting. A caller
-cancelled while waiting has still spent its reservation -- conservative
-for the venue limit, never an over-admission.
+cancelled while waiting never sends, so its reservation is refunded
+(capped at the burst): burning it would let repeated bounded-wait
+cancellations (the window-expansion refetch) accumulate budget debt
+that stalls backfill paging for minutes (live 2026-12-30). The refund
+cannot over-admit: venue weight is spent only by an actual send, and
+the balance never exceeds the declared burst.
 
 Reviewer HOLD 2026-12-29, cause 2 (third round): a reservation queue
 is unbounded, so BinancePricing.get_timed_spot_price -- whose 4s
@@ -66,6 +70,10 @@ SPOT_BUDGET_BURST_CALLS = 3
 # 16/min + burst 1 that no backfill can spend (see module docstring).
 SPOT_RESERVED_CALLS_PER_MINUTE = 16.0
 SPOT_RESERVED_BURST_CALLS = 1
+
+
+class AggTradesBudgetWaitRefused(RuntimeError):
+    """A bounded budget wait refused admission; nothing was reserved."""
 
 
 class AggTradesBudget:
@@ -141,13 +149,36 @@ class AggTradesBudget:
                 self._tokens = tokens - 1.0
             return wait
 
+    def _refund(self, *, reserved: bool = False) -> None:
+        """Return one never-sent reservation, capped at the burst."""
+        with self._lock:
+            now = time.monotonic()
+            if reserved:
+                rate = self.reserved_calls_per_minute / 60.0
+                burst = float(self.reserved_burst_calls)
+                tokens = min(burst, self._reserved_tokens
+                             + (now - self._reserved_updated) * rate)
+                self._reserved_tokens = min(burst, tokens + 1.0)
+                self._reserved_updated = now
+            else:
+                rate = self.bulk_calls_per_minute / 60.0
+                burst = float(self.bulk_burst_calls)
+                tokens = min(burst, self._tokens
+                             + (now - self._updated) * rate)
+                self._tokens = min(burst, tokens + 1.0)
+                self._updated = now
+
     async def acquire(self, max_wait: float | None = None) -> bool:
         """Bulk lane admission; False only when a bounded wait refused."""
         wait = self._reserve(max_wait=max_wait)
         if wait is None:
             return False
         if wait > 0:
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
+                self._refund()
+                raise
         return True
 
     def acquire_sync(self, max_wait: float | None = None) -> bool:
@@ -172,7 +203,11 @@ class AggTradesBudget:
         if wait is None:
             return None
         if wait > 0:
-            await asyncio.sleep(wait)
+            try:
+                await asyncio.sleep(wait)
+            except asyncio.CancelledError:
+                self._refund(reserved=True)
+                raise
         return wait
 
 
