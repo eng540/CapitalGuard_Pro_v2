@@ -87,3 +87,59 @@ def test_unread_number_names_itself_without_evidence_label():
     blockers = tsh.preview_blockers(_preview(unread_numbers=["48450"]))
     assert any("لم تحملها القراءة" in b for b in blockers)
     assert not any("مصدر الأدلة غير متاح" in b for b in blockers)
+
+
+# --- HOLD 19168: @ share equal to the price move; partial-weight average;
+# explicit MARKET (= form) with multiple levels ---
+
+EQ_TEXT = "BTCUSDT LONG Futures\nEntry: 100\nStop: 90\nTP1: 150 @50.0\nTP2: 200 @50.0"
+EQ_READING = {
+    "asset": "BTCUSDT", "side": "LONG", "entry": 100, "stop_loss": 90,
+    "targets": [{"price": 150, "close_percent": 50.0},
+                {"price": 200, "close_percent": 50.0}],
+}
+
+
+def test_at_share_equal_to_price_move_still_binds():
+    # TP1 move 100->150 is exactly 50%; @50.0 is an explicit share marker,
+    # never erased as a gain percent.
+    info = _target_share_evidence(EQ_TEXT, EQ_READING)
+    assert info["bound"] == [Decimal("50.0"), Decimal("50.0")]
+    marked = _mark_stated_splits(dict(EQ_READING), EQ_TEXT)
+    assert [t["pct_observed"] for t in marked["targets"]] == [True, True]
+
+
+def test_unmarked_percent_equal_to_move_stays_gain_not_share():
+    text = EQ_TEXT.replace("@50.0", "(50%)")
+    info = _target_share_evidence(text, EQ_READING)
+    assert info["bound"][0] is None
+    marked = _mark_stated_splits(dict(EQ_READING), text)
+    assert [t["pct_observed"] for t in marked["targets"]] == [False, False]
+
+
+def test_partial_weights_average_is_not_derived_simple_mean():
+    reading = dict(READING)
+    reading["entry_levels"] = [{"price": 48500, "weight_pct": 60},
+                               {"price": 48400, "weight_pct": None}]
+    assert unread_numbers(TEXT, reading) == ["48450"]
+
+
+def test_order_type_equals_form_is_recognised():
+    from capitalguard.application.services.signal_text_facts import (
+        draft_order_type_mentioned, explicit_market_and_order_type)
+    assert draft_order_type_mentioned("order_type=MARKET") is True
+    assert explicit_market_and_order_type("order_type=MARKET")[1] == "MARKET"
+
+
+def test_explicit_market_with_multiple_levels_blocked_named():
+    blockers = tsh.preview_blockers(_preview(
+        order_type="LIMIT",
+        raw_text="BTCUSDT LONG Futures\norder_type=MARKET\n"
+                 "Entry: 48500 @50, 48400 @50\nStop: 47800\n"
+                 "TP1: 49400 @50.0\nTP2: 49900 @50.0"))
+    assert any("MARKET" in b and "مستوى" in b for b in blockers)
+
+
+def test_reading_market_with_multiple_levels_blocked_named():
+    blockers = tsh.preview_blockers(_preview(order_type="MARKET"))
+    assert any("MARKET" in b and "مستوى" in b for b in blockers)
