@@ -713,3 +713,73 @@ async def test_trailing_pause_resume_never_hangs_on_triggers_lock():
     # Not resumed, not settled: the pause stands for retry.
     assert result == (False, None, [], False)
     assert queue.trailing_db_pause is pause
+
+
+async def test_trailing_pause_lock_wait_keeps_symbol_degraded():
+    # HOLD 19193: with transport_started the pause was detached
+    # and the degraded state cleared BEFORE the bounded triggers-
+    # lock wait, so the unevaluated interval vanished from
+    # degraded_symbols() (and /ready) for the whole wait, until
+    # the durable hold landed. The symbol must stay visibly
+    # degraded until the hold is persisted or evaluation settles
+    # it -- including when the worker is cancelled mid-wait.
+    from capitalguard.application.services.alert_service import (
+        AlertService, _SymbolQueue)
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._triggers_lock = asyncio.Lock()
+    svc._trailing_pause_lock_timeout_seconds = 5.0
+    key = "BTCUSDT:Futures"
+    svc.active_triggers = {key: [{"id": 1,
+                                  "item_type": "recommendation"}]}
+
+    async def build_index():
+        return True
+
+    svc.build_triggers_index_preserving_state = build_index
+    queue = _SymbolQueue(maxsize=1000)
+    svc._symbol_queues[key] = queue
+    svc._degraded_symbols.add("BTCUSDT")
+    svc._worker_degraded.add(key)
+    pause = svc._pause_trailing_db(key, queue)
+    pause.collect(key, {"symbol": "BTCUSDT", "market": "Futures",
+                        "low": "114", "high": "114", "close": "114",
+                        "agg_id": 10, "venue_ts": 1010,
+                        "replay": True})
+    # resync_done reaches the pause cursor: transport free again
+    # (market_busy False) with transport_started set, while the
+    # symbol degraded state still stands until disposition.
+    pause.collect(key, {"control": "resync_done",
+                        "symbol": "BTCUSDT", "market": "Futures"})
+    assert pause.transport_started and not pause.market_busy
+    assert pause.replay_first == 10
+    assert svc.degraded_symbols() == ["BTCUSDT"]
+
+    await svc._triggers_lock.acquire()
+    task = asyncio.ensure_future(
+        svc._check_paused_trailing_db(key, queue, pause))
+    try:
+        await asyncio.sleep(0.2)
+        assert not task.done()
+        # Mid-wait: the unevaluated interval is still owner-visible.
+        assert svc.degraded_symbols() == ["BTCUSDT"], (
+            svc.degraded_symbols())
+        assert "BTCUSDT" in svc._degraded_symbols
+        assert key in svc._worker_degraded
+        # Cancelling the worker mid-wait must not lose the pause
+        # or its degraded visibility either.
+        task.cancel()
+        with pytest.raises(asyncio.CancelledError):
+            await task
+        assert queue.trailing_db_pause is pause
+        assert svc.degraded_symbols() == ["BTCUSDT"]
+    finally:
+        svc._triggers_lock.release()
+        if not task.done():
+            task.cancel()
+            await asyncio.gather(task, return_exceptions=True)
