@@ -38,6 +38,156 @@ def _scope_lock(scope: tuple) -> threading.Lock:
         return _SCOPE_LOCKS.setdefault(scope, threading.Lock())
 
 
+def anchor_fingerprint(scope: tuple, *, batch_seq: int,
+                       head_fingerprint: str, id_max: int,
+                       event_total: int,
+                       prev_anchor_fingerprint: str) -> str:
+    """Canonical fingerprint of one tail-anchor state."""
+    canonical = "|".join([
+        "event_log_anchor", *scope, str(batch_seq), head_fingerprint,
+        str(id_max), str(event_total), prev_anchor_fingerprint])
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def upsert_tail_anchor(session, scope: tuple, *, batch_seq: int,
+                       head_fingerprint: str, id_max: int,
+                       event_count: int) -> None:
+    """Advance the scope tail anchor inside the batch transaction.
+
+    Called by the writer in the same session/transaction that adds
+    the batch head and its events, so anchor and batch commit or
+    roll back together: the anchor can never name a batch that did
+    not land, and a landed batch is never left unanchored.  Only
+    flushes; the caller commits.  Idempotent for a replayed batch:
+    re-anchoring the identical tail state changes nothing.
+
+    Honest adoption of a pre-anchor log: the first anchored write
+    over batches written before the anchor existed (no anchor row,
+    the production state at migration) counts every existing head
+    up to this batch into ``anchored_event_total`` -- never just
+    the current batch, which made ``tail_anchor_problems`` report
+    a false ``anchored_event_total_mismatch`` on the first write
+    after migration and block a healthy live scope.  The same
+    recount applies when the anchor lags the heads by more than
+    this batch (heads landed while no anchored writer ran), so
+    re-adoption is cumulative and exact, not incremental-blind."""
+    from datetime import datetime, timezone
+
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventBatchHead, MarketEventLogAnchor)
+    row = (session.query(MarketEventLogAnchor)
+           .filter_by(venue=scope[0], market=scope[1], symbol=scope[2])
+           .first())
+    if row is not None and row.anchored_batch_seq >= batch_seq:
+        if row.anchored_batch_seq == batch_seq and \
+                row.anchored_head_fingerprint != head_fingerprint:
+            raise ValueError(
+                f"event_log_anchor_conflict:{':'.join(scope)}:{batch_seq}")
+        return
+    prev_anchor_fp = row.anchor_fingerprint if row is not None else ""
+    if row is not None and row.anchored_batch_seq == batch_seq - 1:
+        # Normal contiguous advance: the adopted total is already
+        # exact, so no recount scan on every write.
+        event_total = row.anchored_event_total + int(event_count)
+    else:
+        # Adoption / re-adoption: sum the event counts of all heads
+        # up to this batch.  The caller has added this batch's head
+        # in this transaction (autoflush makes it visible); if a
+        # caller anchors before adding the head, its declared count
+        # is added instead -- either way the total names every
+        # event in every head up to the anchored tail, legacy
+        # heads included.
+        heads = (session.query(MarketEventBatchHead.batch_seq,
+                               MarketEventBatchHead.event_count)
+                 .filter_by(venue=scope[0], market=scope[1],
+                            symbol=scope[2])
+                 .filter(MarketEventBatchHead.batch_seq <= batch_seq)
+                 .all())
+        event_total = sum(int(head.event_count) for head in heads)
+        if all(head.batch_seq != batch_seq for head in heads):
+            event_total += int(event_count)
+    fingerprint = anchor_fingerprint(
+        scope, batch_seq=batch_seq, head_fingerprint=head_fingerprint,
+        id_max=id_max, event_total=event_total,
+        prev_anchor_fingerprint=prev_anchor_fp)
+    if row is None:
+        session.add(MarketEventLogAnchor(
+            venue=scope[0], market=scope[1], symbol=scope[2],
+            anchored_batch_seq=batch_seq,
+            anchored_head_fingerprint=head_fingerprint,
+            anchored_id_max=id_max, anchored_event_total=event_total,
+            anchor_fingerprint=fingerprint,
+            prev_anchor_fingerprint=prev_anchor_fp,
+            updated_at=datetime.now(timezone.utc)))
+    else:
+        row.anchored_batch_seq = batch_seq
+        row.anchored_head_fingerprint = head_fingerprint
+        row.anchored_id_max = id_max
+        row.anchored_event_total = event_total
+        row.anchor_fingerprint = fingerprint
+        row.prev_anchor_fingerprint = prev_anchor_fp
+        row.updated_at = datetime.now(timezone.utc)
+    session.flush()
+
+
+def tail_anchor_problems(session, scope: tuple, heads: list) -> list:
+    """Anchor-vs-chain problems for one scope (verify-before-use).
+
+    ``heads`` is the scope's batch heads in batch_seq order.  Heads
+    with no anchor row are the pre-anchor legacy state (batches
+    written before the anchor existed, e.g. every production scope
+    at migration): that is the named blocker
+    ``tail_anchor_missing``, never a silently consumable chain --
+    a truncated unanchored tail would otherwise look like a
+    shorter valid chain and be consumed with no named barrier.
+    Consumption stays blocked until the next anchored write adopts
+    the legacy heads (see ``upsert_tail_anchor``) or the scope is
+    otherwise verified; an empty scope has nothing to anchor and
+    is not blocked.  With an anchor, the anchored batch must still
+    exist with its anchored fingerprint, the anchor fingerprint
+    must recompute, the cumulative event total must match, and no
+    head may sit beyond the anchored tail unanchored."""
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventLogAnchor)
+    row = (session.query(MarketEventLogAnchor)
+           .filter_by(venue=scope[0], market=scope[1], symbol=scope[2])
+           .first())
+    if row is None:
+        return ["tail_anchor_missing"] if heads else []
+    problems = []
+    if anchor_fingerprint(
+            scope, batch_seq=row.anchored_batch_seq,
+            head_fingerprint=row.anchored_head_fingerprint,
+            id_max=row.anchored_id_max,
+            event_total=row.anchored_event_total,
+            prev_anchor_fingerprint=row.prev_anchor_fingerprint) \
+            != row.anchor_fingerprint:
+        problems.append("anchor_tampered")
+    by_seq = {head.batch_seq: head for head in heads}
+    anchored = by_seq.get(row.anchored_batch_seq)
+    if anchored is None:
+        problems.append(
+            f"tail_batch_deleted:{row.anchored_batch_seq}")
+    elif anchored.fingerprint != row.anchored_head_fingerprint \
+            or anchored.id_max != row.anchored_id_max:
+        problems.append(
+            f"anchored_head_mismatch:{row.anchored_batch_seq}")
+    total = sum(head.event_count for head in heads
+                if head.batch_seq <= row.anchored_batch_seq)
+    if total != row.anchored_event_total:
+        problems.append(
+            f"anchored_event_total_mismatch:{total}"
+            f"!={row.anchored_event_total}")
+    # Heads beyond the anchored tail are unanchored data (landed
+    # while no anchored writer ran): named and blocking, exactly
+    # like a missing anchor row, until an anchored write adopts
+    # them -- never consumed on the strength of an older anchor.
+    for head in heads:
+        if head.batch_seq > row.anchored_batch_seq:
+            problems.append(f"unanchored_tail_batch:{head.batch_seq}")
+    return problems
+
+
 class EventLogShadowWriter:
     def __init__(self, session_factory: Callable, *, enabled: bool = False,
                  enabled_provider: Optional[Callable[[], bool]] = None,
@@ -387,16 +537,25 @@ class EventLogShadowWriter:
                             legs_json=event.legs_json,
                             fingerprint=event.fingerprint(),
                             batch_seq=batch_seq, position=position))
+                    head_fp = batch_fingerprint(
+                        scope=scope, batch_seq=batch_seq,
+                        id_min=id_min, id_max=id_max,
+                        event_fingerprints=fingerprints,
+                        prev_fingerprint=prev_fp)
                     session.add(MarketEventBatchHead(
                         venue=scope[0], market=scope[1], symbol=scope[2],
                         batch_seq=batch_seq, id_min=id_min, id_max=id_max,
                         event_count=len(fresh),
-                        fingerprint=batch_fingerprint(
-                            scope=scope, batch_seq=batch_seq,
-                            id_min=id_min, id_max=id_max,
-                            event_fingerprints=fingerprints,
-                            prev_fingerprint=prev_fp),
+                        fingerprint=head_fp,
                         prev_fingerprint=prev_fp))
+                    # Tail anchor in the SAME transaction: batch and
+                    # anchor commit or roll back together, so a later
+                    # tail-batch deletion is detectable instead of
+                    # leaving a shorter valid-looking chain.
+                    upsert_tail_anchor(
+                        session, scope, batch_seq=batch_seq,
+                        head_fingerprint=head_fp, id_max=id_max,
+                        event_count=len(fresh))
                     total_written += len(fresh)
                     pending["approx_bytes"] += sum(
                         len(e.canonical()) + 64 for e in fresh)
@@ -554,16 +713,39 @@ class EventLogShadowWriter:
                 if recomputed != head.fingerprint:
                     problems.append(f"batch_tampered:{head.batch_seq}")
                 prev_fp = head.fingerprint
+            problems.extend(tail_anchor_problems(session, scope, heads))
+            from capitalguard.infrastructure.db.models.event_log import (
+                MarketEventLogAnchor)
+            anchor_row = session.query(MarketEventLogAnchor).filter_by(
+                venue=scope[0], market=scope[1],
+                symbol=scope[2]).first()
+            # Anchored means an anchor row naming the actual tail:
+            # a missing row, or heads beyond the anchored batch,
+            # is unanchored data (blocked above), never claimed
+            # anchored on the strength of an older row.
+            anchored = anchor_row is not None and all(
+                head.batch_seq <= anchor_row.anchored_batch_seq
+                for head in heads)
             return {"scope": ":".join(scope), "batches": len(heads),
                     "out_of_order_batches": out_of_order_batches,
                     "ok": not problems, "problems": problems,
-                    # Recorded limit: deleting the TAIL batch (head and
-                    # its events) leaves a shorter valid chain, so
-                    # verify_chain cannot detect it without an external
-                    # anchor (owner-held head fingerprint / count).
+                    "tail_anchored": anchored,
+                    # Recorded limits: a pre-anchor tail is blocked
+                    # (tail_anchor_missing) until the next anchored
+                    # write adopts it with its cumulative total;
+                    # truncation that already happened before that
+                    # adoption cannot be detected without an
+                    # external reference; and whole-database write
+                    # access can rewrite the anchor too -- external
+                    # publication of the anchor fingerprint is the
+                    # owner-decision step in the blueprint.
                     "limitations": [
-                        "tail_batch_deletion_not_detected_"
-                        "without_external_anchor"]}
+                        "pre_anchor_tail_blocked_until_adopted_by_"
+                        "next_anchored_write",
+                        "pre_anchor_truncation_before_adoption_not_"
+                        "detectable_without_external_anchor",
+                        "anchor_rewritable_with_whole_database_write_"
+                        "access_without_external_publication"]}
         finally:
             session.close()
 

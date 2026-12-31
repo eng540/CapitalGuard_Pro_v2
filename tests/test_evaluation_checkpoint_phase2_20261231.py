@@ -28,13 +28,15 @@ from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead,
     MarketEventLog,
+    MarketEventLogAnchor,
 )
 
 KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
 TABLES = [EvaluationCheckpoint.__table__,
           EvaluationIntervalDeposit.__table__,
           EvaluationResult.__table__, MarketEventLog.__table__,
-          MarketEventBatchHead.__table__]
+          MarketEventBatchHead.__table__,
+          MarketEventLogAnchor.__table__]
 
 
 @pytest.fixture(autouse=True)
@@ -82,13 +84,31 @@ def ensure_batch(session, start, end, batch_seq=None, key=KEY):
         sources="live", sequence_state="window", window_n=end - start + 1,
         low="99", high="101", event_time_end_ms=1000, legs_json=None,
         fingerprint=event.fingerprint(), batch_seq=batch_seq, position=0))
+    previous = (session.query(MarketEventBatchHead)
+                .filter_by(venue=key.venue, market=key.market,
+                           symbol=key.symbol)
+                .filter(MarketEventBatchHead.batch_seq < batch_seq)
+                .order_by(MarketEventBatchHead.batch_seq.desc()).first())
+    prev_fp = previous.fingerprint if previous is not None else ""
+    head_fp = batch_fingerprint(
+        scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
+        event_fingerprints=[event.fingerprint()],
+        prev_fingerprint=prev_fp)
     session.add(MarketEventBatchHead(
         venue=key.venue, market=key.market, symbol=key.symbol,
         batch_seq=batch_seq, id_min=start, id_max=end, event_count=1,
-        fingerprint=batch_fingerprint(
-            scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
-            event_fingerprints=[event.fingerprint()], prev_fingerprint=""),
-        prev_fingerprint=""))
+        fingerprint=head_fp,
+        prev_fingerprint=prev_fp))
+    session.flush()
+    # A batch as the production writer lands it: tail anchor in the
+    # same transaction.  Heads seeded without an anchor are the
+    # blocked pre-anchor legacy state (tail_anchor_missing), which
+    # the anchor-recovery tests exercise explicitly.
+    from capitalguard.application.services.event_log_shadow import (
+        upsert_tail_anchor)
+    upsert_tail_anchor(session, key.scope, batch_seq=batch_seq,
+                       head_fingerprint=head_fp, id_max=end,
+                       event_count=1)
     session.flush()
     return batch_seq
 
@@ -321,7 +341,7 @@ def test_model_registered_and_single_alembic_head():
                 if parent:
                     downs.add(parent)
     heads = set(revisions) - downs
-    assert heads == {"20261231_evaluation_checkpoints"}
+    assert heads == {"20261231_event_log_anchor"}
     assert revisions["20261231_evaluation_checkpoints"] == \
         "20261231_market_event_log"
 

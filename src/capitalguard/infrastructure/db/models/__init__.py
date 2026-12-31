@@ -58,7 +58,8 @@ from .temporal_forward_decision import TemporalForwardDecision
 from .web_command_audit import WebCommandAudit
 from .native_spot_probe import NativeSpotProbeGate
 from .owner_surface_control import OwnerSurfaceControl
-from .event_log import MarketEventLog, MarketEventBatchHead
+from .event_log import (MarketEventLog, MarketEventBatchHead,
+                        MarketEventLogAnchor)
 from .evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from .role_menu_scope import RoleMenuScope
@@ -132,6 +133,7 @@ __all__ = [
     "AnalystUpgradeRequest",
     "MarketEventLog",
     "MarketEventBatchHead",
+    "MarketEventLogAnchor",
     "EvaluationCheckpoint",
     "EvaluationIntervalDeposit",
     "EvaluationResult",
