@@ -77,6 +77,7 @@ class EventLogShadowWriter:
         self._conflicts = 0
         self._overflow_dropped = 0
         self._write_failures = 0
+        self._last_write_error = None
         self._degraded_scopes: set = set()
         self._latencies: deque = deque(maxlen=200)
         self._started_mono = time.monotonic()
@@ -209,6 +210,7 @@ class EventLogShadowWriter:
             self._pending = events + self._pending
             with self._lock:
                 self._write_failures += 1
+                self._last_write_error = type(exc).__name__
                 self._degraded_scopes.update(
                     ":".join(e.scope) for e in events)
             log.warning("event_log_shadow write failed, batch retained: %s",
@@ -293,7 +295,6 @@ class EventLogShadowWriter:
                         "shadow writes stopped, nothing deleted", scope)
                     fresh = []
                 if fresh:
-                    fresh.sort(key=lambda e: (e.first_agg_id, e.agg_id))
                     last_head = (session.query(MarketEventBatchHead)
                                  .filter_by(venue=scope[0], market=scope[1],
                                             symbol=scope[2])
@@ -302,27 +303,52 @@ class EventLogShadowWriter:
                     # Order between batches is enforced, not assumed:
                     # a fresh interval overlapping already-covered ids
                     # (other than an exact duplicate, merged above) is
-                    # rejected whole; a fresh interval landing in an
-                    # open gap or below the covered minimum is a late
-                    # refill, accepted and named.  Open gaps are
+                    # rejected and named, and so is a fresh interval
+                    # overlapping another fresh interval in this batch
+                    # (exact ticks win over a folded window covering
+                    # them).  Rejection is per event, never whole
+                    # batch: raising here retained the whole batch in
+                    # flush_once, so one overlapping replay window
+                    # poisoned every later flush with the same
+                    # ValueError and stopped the log writing at all
+                    # (live, 2026-12-31).  A fresh interval landing in
+                    # an open gap or below the covered minimum is a
+                    # late refill, accepted and named.  Open gaps are
                     # recomputed from covered intervals after the
                     # write, so a refill that closes the last gap
                     # clears the gap degradation instead of leaving a
-                    # stale marker behind.
+                    # stale marker behind; ids a rejected window
+                    # would have covered stay a named open gap.
                     covered = self._covered_intervals(session, scope)
-                    for event in fresh:
-                        for cov_start, cov_end in covered:
-                            if event.first_agg_id <= cov_end and \
-                                    event.agg_id >= cov_start:
-                                with self._lock:
-                                    self._out_of_order_rejected += 1
-                                    self._degraded_scopes.add(
-                                        ":".join(scope))
-                                raise ValueError(
-                                    "event_log_shadow out-of-order "
-                                    f"interval {event.first_agg_id}.."
-                                    f"{event.agg_id} overlaps covered "
-                                    f"{cov_start}..{cov_end} in {scope}")
+                    accepted_intervals = list(covered)
+                    accepted = []
+                    rejected = 0
+                    for event in sorted(
+                            fresh,
+                            key=lambda e: ((e.window_n or 1) > 1,
+                                           e.first_agg_id, e.agg_id)):
+                        if any(event.first_agg_id <= cov_end and
+                               event.agg_id >= cov_start
+                               for cov_start, cov_end
+                               in accepted_intervals):
+                            rejected += 1
+                            continue
+                        accepted.append(event)
+                        accepted_intervals.append(
+                            (event.first_agg_id, event.agg_id))
+                    if rejected:
+                        with self._lock:
+                            self._out_of_order_rejected += rejected
+                            self._degraded_scopes.add(":".join(scope))
+                        log.warning(
+                            "event_log_shadow out-of-order intervals "
+                            "rejected in %s: %s event(s) overlap "
+                            "covered ids, rest of batch written",
+                            scope, rejected)
+                    fresh = sorted(
+                        accepted,
+                        key=lambda e: (e.first_agg_id, e.agg_id))
+                if fresh:
                     if covered and fresh[0].first_agg_id <= covered[-1][1]:
                         with self._lock:
                             self._late_refills += 1
@@ -570,6 +596,7 @@ class EventLogShadowWriter:
                 "enabled_provider_failures":
                     self._enabled_provider_failures,
                 "write_failures": self._write_failures,
+                "last_write_error": self._last_write_error,
                 "sequence_gaps": self._sequence_gaps,
                 "open_gaps": {":".join(k): [list(g) for g in v]
                               for k, v in self._open_gaps.items()},
