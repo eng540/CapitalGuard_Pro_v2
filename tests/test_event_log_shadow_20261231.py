@@ -361,12 +361,14 @@ def test_events_ordered_by_agg_id_and_gap_named(writer):
     report = writer.report()
     assert report["sequence_gaps"] == 1
     assert report["degraded_scopes"]
-    # report() wires verify_chain: tampering surfaces without a
-    # direct verify_chain call (cache reset to force re-verify).
+    # report() never verifies on the caller's thread (2026-12-31
+    # slowness: it parked the API loop re-hashing the whole log);
+    # it starts the bounded background verifier, and one explicit
+    # verification cycle surfaces the tampering in the report.
     row = session.query(MarketEventLog).filter_by(agg_id=5).one()
     row.price = "999"
     session.commit()
-    writer._chain_verified_mono = 0.0
+    writer.run_chain_verification_once()
     report = writer.report()
     assert report["chain_problems"]
 

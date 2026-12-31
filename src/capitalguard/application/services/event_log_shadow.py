@@ -10,10 +10,27 @@ its batch silently: events stay pending for the next flush and the
 failure is owner-visible.  Queue bytes and total retained bytes are
 hard-capped; hitting the retention cap stops the shadow and degrades
 the owner face instead of deleting raw events (no automatic deletion).
+
+Resource bound (2026-12-31 live slowness): no per-flush or per-report
+work may scan the whole log.  The writer enabled that morning grew
+the table for ~12 hours while every 1s flush re-read every covered
+interval of its scope twice, re-aggregated the whole table for the
+retention cap, and report() re-verified (re-hashed) the entire chain
+synchronously on the API event loop once a minute via the
+feed-evidence snapshot -- /live and the bot waited tens of seconds
+behind work proportional to total log size.  Coverage checks are now
+bounded to the batch range, open gaps are maintained incrementally
+(full SQL snapshot at most once a minute per scope, in the writer
+thread), the retention aggregate is cached for a minute plus local
+writes since, and chain verification for the owner report runs in a
+background thread in bounded, duty-capped chunks cycling the whole
+chain; report() itself never verifies.  verify_chain() remains the
+explicit full check for callers that ask for it.
 """
 from __future__ import annotations
 
 import asyncio
+import bisect
 import logging
 import hashlib
 import threading
@@ -25,6 +42,13 @@ from capitalguard.domain.market_event import (
     MarketEvent, batch_fingerprint, event_from_payload)
 
 log = logging.getLogger(__name__)
+
+# Bounds for the formerly whole-log scans (see module docstring).
+_GAP_SNAPSHOT_SECONDS = 60.0
+_RETENTION_CACHE_SECONDS = 60.0
+_CHAIN_VERIFY_INTERVAL_SECONDS = 60.0
+_CHAIN_VERIFY_CHUNK_HEADS = 20
+_CHAIN_VERIFY_CHUNK_EVENTS = 10_000
 
 # Same-process writers on non-PostgreSQL dialects serialize per scope
 # here; PostgreSQL writers (the production dialect, possibly several
@@ -212,6 +236,15 @@ class EventLogShadowWriter:
         self._out_of_order_rejected = 0
         self._chain_problems: dict = {}
         self._chain_verified_mono = 0.0
+        self._chain_state: dict = {}
+        self._chain_verify_thread: Optional[threading.Thread] = None
+        # Serializes background and explicit verification cycles so
+        # they never advance the same cursor concurrently.
+        self._chain_verify_lock = threading.RLock()
+        self._gap_state: dict = {}
+        self._retention_cache: Optional[tuple] = None
+        self._retention_local_added = 0
+        self._retention_lock = threading.Lock()
         self._known_scopes: set = set()
         self._enabled_provider_failed = False
         self._batch_size = max(1, int(batch_size))
@@ -391,7 +424,9 @@ class EventLogShadowWriter:
             pending = {"duplicates_merged": 0, "conflicts": 0,
                        "retention_blocked": 0, "out_of_order_rejected": 0,
                        "late_refills": 0, "approx_bytes": 0,
+                       "retention_bytes": 0,
                        "degraded": False, "known": False}
+            accepted_intervals: list = []
             # Dedupe inside the batch, preserving delivery order; a
             # conflicting copy of the same id is named, never chosen.
             unique: dict = {}
@@ -481,23 +516,53 @@ class EventLogShadowWriter:
                     # clears the gap degradation instead of leaving a
                     # stale marker behind; ids a rejected window
                     # would have covered stay a named open gap.
-                    covered = self._covered_intervals(session, scope)
-                    accepted_intervals = list(covered)
+                    # Bounded coverage: only stored intervals that
+                    # intersect this batch's id range can reject an
+                    # event in it, so only those are read (index
+                    # range on the unique key), never the whole
+                    # scope.  Covered intervals are merged/disjoint,
+                    # so the one interval starting at or before the
+                    # event's end is the only possible overlap.
+                    batch_lo = min(e.first_agg_id for e in fresh)
+                    batch_hi = max(e.agg_id for e in fresh)
+                    covered = self._covered_intervals(
+                        session, scope, lo=batch_lo, hi=batch_hi)
+                    covered_starts = [start for start, _ in covered]
                     accepted = []
+                    accepted_point_ids: list = []
+                    accepted_window_max_end: Optional[int] = None
                     rejected = 0
                     for event in sorted(
                             fresh,
                             key=lambda e: ((e.window_n or 1) > 1,
                                            e.first_agg_id, e.agg_id)):
-                        if any(event.first_agg_id <= cov_end and
-                               event.agg_id >= cov_start
-                               for cov_start, cov_end
-                               in accepted_intervals):
+                        lo, hi = event.first_agg_id, event.agg_id
+                        idx = bisect.bisect_right(covered_starts, hi) - 1
+                        overlaps = idx >= 0 and covered[idx][1] >= lo
+                        if not overlaps and (event.window_n or 1) > 1:
+                            # Windows sort after exact ticks and by
+                            # start: overlap with an accepted tick is
+                            # a bisect, with an accepted window the
+                            # running max end decides (its start is
+                            # at or before this window's start).
+                            pos = bisect.bisect_left(
+                                accepted_point_ids, lo)
+                            overlaps = (
+                                pos < len(accepted_point_ids)
+                                and accepted_point_ids[pos] <= hi) or (
+                                accepted_window_max_end is not None
+                                and accepted_window_max_end >= lo)
+                        if overlaps:
                             rejected += 1
                             continue
                         accepted.append(event)
-                        accepted_intervals.append(
-                            (event.first_agg_id, event.agg_id))
+                        accepted_intervals.append((lo, hi))
+                        if (event.window_n or 1) > 1:
+                            accepted_window_max_end = max(
+                                accepted_window_max_end or hi, hi)
+                        else:
+                            # Exact ticks arrive in agg_id order.
+                            accepted_point_ids.append(hi)
                     if rejected:
                         pending["out_of_order_rejected"] += rejected
                         pending["degraded"] = True
@@ -510,7 +575,14 @@ class EventLogShadowWriter:
                         accepted,
                         key=lambda e: (e.first_agg_id, e.agg_id))
                 if fresh:
-                    if covered and fresh[0].first_agg_id <= covered[-1][1]:
+                    covered_max_end = (session.query(
+                        MarketEventLog.agg_id)
+                        .filter_by(venue=scope[0], market=scope[1],
+                                   symbol=scope[2])
+                        .order_by(MarketEventLog.agg_id.desc())
+                        .limit(1).scalar())
+                    if covered_max_end is not None and \
+                            fresh[0].first_agg_id <= covered_max_end:
                         pending["late_refills"] += 1
                         log.warning(
                             "event_log_shadow late refill in %s: "
@@ -522,7 +594,8 @@ class EventLogShadowWriter:
                     fingerprints = [e.fingerprint() for e in fresh]
                     id_min = min(e.first_agg_id for e in fresh)
                     id_max = max(e.agg_id for e in fresh)
-                    for position, event in enumerate(fresh):
+                    for position, (event, fingerprint) in enumerate(
+                            zip(fresh, fingerprints)):
                         session.add(MarketEventLog(
                             venue=event.venue, market=event.market,
                             symbol=event.symbol, agg_id=event.agg_id,
@@ -535,7 +608,7 @@ class EventLogShadowWriter:
                             high=event.high,
                             event_time_end_ms=event.event_time_end_ms,
                             legs_json=event.legs_json,
-                            fingerprint=event.fingerprint(),
+                            fingerprint=fingerprint,
                             batch_seq=batch_seq, position=position))
                     head_fp = batch_fingerprint(
                         scope=scope, batch_seq=batch_seq,
@@ -559,6 +632,8 @@ class EventLogShadowWriter:
                     total_written += len(fresh)
                     pending["approx_bytes"] += sum(
                         len(e.canonical()) + 64 for e in fresh)
+                    pending["retention_bytes"] += sum(
+                        192 + len(e.legs_json or "") for e in fresh)
                 session.commit()
                 with self._lock:
                     self._duplicates_merged += pending["duplicates_merged"]
@@ -572,7 +647,20 @@ class EventLogShadowWriter:
                         self._degraded_scopes.add(":".join(scope))
                     if pending["known"]:
                         self._known_scopes.add(scope)
-                self._refresh_open_gaps(scope, session)
+                if pending["retention_bytes"]:
+                    with self._retention_lock:
+                        self._retention_local_added += pending[
+                            "retention_bytes"]
+                # Gap bookkeeping after commit must never fail the
+                # committed write (a raise here would retain and
+                # retry an already-landed batch as duplicates).
+                try:
+                    self._update_open_gaps(
+                        scope, session, accepted_intervals)
+                except Exception as exc:
+                    log.warning(
+                        "event_log_shadow gap update failed in %s: %s",
+                        scope, type(exc).__name__)
             except Exception:
                 session.rollback()
                 raise
@@ -584,13 +672,36 @@ class EventLogShadowWriter:
         return total_written
 
     @staticmethod
-    def _covered_intervals(session, scope: tuple) -> list:
+    def _covered_intervals(session, scope: tuple, *,
+                           lo: Optional[int] = None,
+                           hi: Optional[int] = None) -> list:
+        """Merged stored intervals, bounded to [lo, hi] when given.
+
+        Only intervals intersecting the range can overlap a batch in
+        it: rows ending inside the range, plus folded windows ending
+        above hi whose start reaches back into it.  The unbounded
+        form remains for explicit callers; the write path always
+        passes its batch range, so per-flush cost follows batch size,
+        never total log size.
+        """
+        from sqlalchemy import and_, or_
+
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventLog)
-        rows = (session.query(MarketEventLog.agg_id,
-                              MarketEventLog.window_n)
-                .filter_by(venue=scope[0], market=scope[1],
-                           symbol=scope[2]).all())
+        query = (session.query(MarketEventLog.agg_id,
+                               MarketEventLog.window_n)
+                 .filter_by(venue=scope[0], market=scope[1],
+                            symbol=scope[2]))
+        if lo is not None and hi is not None:
+            query = query.filter(or_(
+                and_(MarketEventLog.agg_id >= lo,
+                     MarketEventLog.agg_id <= hi),
+                and_(MarketEventLog.window_n > 1,
+                     MarketEventLog.agg_id > hi,
+                     MarketEventLog.agg_id
+                     - MarketEventLog.window_n + 1 <= hi),
+            ))
+        rows = query.all()
         intervals = sorted(
             (agg_id - (window_n - 1 if type(window_n) is int
                        and window_n > 1 else 0), agg_id)
@@ -603,24 +714,118 @@ class EventLogShadowWriter:
                 merged.append((start, end))
         return merged
 
-    def _refresh_open_gaps(self, scope: tuple, session) -> None:
-        covered = self._covered_intervals(session, scope)
-        gaps = [(covered[i][1] + 1, covered[i + 1][0] - 1)
-                for i in range(len(covered) - 1)
-                if covered[i + 1][0] > covered[i][1] + 1]
+    @staticmethod
+    def _gap_snapshot(session, scope: tuple) -> tuple:
+        """(bounds, gaps) from SQL: only gap rows cross the wire.
+
+        Stored intervals are non-overlapping by the writer's own
+        acceptance invariant, so ordering by agg_id (the unique
+        index) and comparing each start with the running max end
+        names exactly the merged-coverage gaps.
+        """
+        from sqlalchemy import case, func, select
+
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventLog)
+        start = case(
+            (MarketEventLog.window_n > 1,
+             MarketEventLog.agg_id - MarketEventLog.window_n + 1),
+            else_=MarketEventLog.agg_id)
+        scoped = (MarketEventLog.venue == scope[0],
+                  MarketEventLog.market == scope[1],
+                  MarketEventLog.symbol == scope[2])
+        inner = select(
+            start.label("start"),
+            func.max(MarketEventLog.agg_id).over(
+                order_by=MarketEventLog.agg_id,
+                rows=(None, -1)).label("prev_max"),
+        ).where(*scoped).subquery()
+        gaps = [[int(prev_max) + 1, int(row_start) - 1]
+                for prev_max, row_start in session.execute(
+                    select(inner.c.prev_max, inner.c.start).where(
+                        inner.c.prev_max.is_not(None),
+                        inner.c.start > inner.c.prev_max + 1,
+                    ).order_by(inner.c.start))]
+        lo, hi = session.execute(
+            select(func.min(start), func.max(MarketEventLog.agg_id))
+            .where(*scoped)).one()
+        bounds = [int(lo), int(hi)] if lo is not None else None
+        return bounds, gaps
+
+    def _publish_gaps(self, scope: tuple, gaps: list) -> None:
+        previous = self._open_gaps.get(scope)
         with self._lock:
             if gaps:
-                self._open_gaps[scope] = gaps
+                self._open_gaps[scope] = [tuple(g) for g in gaps]
                 self._gap_scopes.add(":".join(scope))
             else:
                 self._open_gaps.pop(scope, None)
                 self._gap_scopes.discard(":".join(scope))
             self._sequence_gaps = sum(
                 len(v) for v in self._open_gaps.values())
-        for gap_start, gap_end in gaps:
-            log.warning(
-                "event_log_shadow sequence gap in %s: ids %s..%s "
-                "not in log", scope, gap_start, gap_end)
+        if [tuple(g) for g in gaps] != (previous or []):
+            for gap_start, gap_end in gaps:
+                log.warning(
+                    "event_log_shadow sequence gap in %s: ids %s..%s "
+                    "not in log", scope, gap_start, gap_end)
+
+    def _update_open_gaps(self, scope: tuple, session,
+                          accepted_intervals: list) -> None:
+        """Maintain open gaps without scanning the scope per flush.
+
+        First write for a scope (and at most once a minute after,
+        bounding staleness from another writer) takes the SQL gap
+        snapshot in this writer thread; every other write applies
+        only its own accepted intervals to the cached bounds/gaps,
+        so a refill still clears its gap marker immediately.
+        """
+        state = self._gap_state.get(scope)
+        now = time.monotonic()
+        if state is None or now - state["refreshed_mono"] \
+                >= _GAP_SNAPSHOT_SECONDS:
+            bounds, gaps = self._gap_snapshot(session, scope)
+            state = {"bounds": bounds, "gaps": gaps,
+                     "refreshed_mono": now}
+            self._gap_state[scope] = state
+            self._publish_gaps(scope, gaps)
+            return
+        bounds, gaps = state["bounds"], state["gaps"]
+        for lo, hi in sorted(accepted_intervals):
+            if bounds is None:
+                bounds = [lo, hi]
+                continue
+            if hi < bounds[0]:
+                if hi + 1 < bounds[0]:
+                    gaps.insert(0, [hi + 1, bounds[0] - 1])
+                bounds[0] = lo
+                continue
+            if lo > bounds[1]:
+                if lo > bounds[1] + 1:
+                    gaps.append([bounds[1] + 1, lo - 1])
+                bounds[1] = hi
+                continue
+            bounds[0] = min(bounds[0], lo)
+            bounds[1] = max(bounds[1], hi)
+            kept = []
+            for gap_lo, gap_hi in gaps:
+                if gap_hi < lo or gap_lo > hi:
+                    kept.append([gap_lo, gap_hi])
+                    continue
+                if gap_lo < lo:
+                    kept.append([gap_lo, lo - 1])
+                if gap_hi > hi:
+                    kept.append([hi + 1, gap_hi])
+            gaps = kept
+        state["bounds"], state["gaps"] = bounds, gaps
+        self._publish_gaps(scope, gaps)
+
+    def _refresh_open_gaps(self, scope: tuple, session) -> None:
+        """Force a full SQL gap snapshot for one scope."""
+        bounds, gaps = self._gap_snapshot(session, scope)
+        self._gap_state[scope] = {
+            "bounds": bounds, "gaps": gaps,
+            "refreshed_mono": time.monotonic()}
+        self._publish_gaps(scope, gaps)
 
     @staticmethod
     def _acquire_db_scope_lock(session, scope: tuple) -> None:
@@ -637,15 +842,32 @@ class EventLogShadowWriter:
                 {"k1": key1, "k2": key2})
 
     def _retention_exceeded(self, session, fresh: list) -> bool:
+        """Retention cap without aggregating the whole table per flush.
+
+        The table aggregate is cached for a minute; bytes this
+        process writes after the aggregate are added locally, so
+        enforcement stays monotonic within the process and exact at
+        each refresh.  Another writer's bytes inside the cache
+        minute are the declared staleness bound.
+        """
         from sqlalchemy import func
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventLog)
-        row = session.query(
-            func.count(MarketEventLog.id),
-            func.coalesce(func.sum(func.length(
-                func.coalesce(MarketEventLog.legs_json, ""))), 0),
-        ).one()
-        retained = int(row[0]) * 192 + int(row[1])
+        with self._retention_lock:
+            now = time.monotonic()
+            if self._retention_cache is None or \
+                    now - self._retention_cache[0] \
+                    >= _RETENTION_CACHE_SECONDS:
+                row = session.query(
+                    func.count(MarketEventLog.id),
+                    func.coalesce(func.sum(func.length(
+                        func.coalesce(MarketEventLog.legs_json, ""))), 0),
+                ).one()
+                self._retention_cache = (
+                    now, int(row[0]) * 192 + int(row[1]))
+                self._retention_local_added = 0
+            retained = self._retention_cache[1] \
+                + self._retention_local_added
         incoming = sum(len(e.canonical()) + 64 for e in fresh)
         return retained + incoming > self._max_total_bytes
 
@@ -749,26 +971,262 @@ class EventLogShadowWriter:
         finally:
             session.close()
 
-    # -- owner report --------------------------------------------------
-    def report(self) -> dict:
-        # Chain verification is wired, not dead code: owner report
-        # verifies known scopes at most once a minute and names any
-        # problem (tail deletion remains the recorded limitation).
-        now_mono = time.monotonic()
-        if now_mono - self._chain_verified_mono >= 60.0 and self._known_scopes:
-            self._chain_verified_mono = now_mono
+    # -- background chain verification for the owner report -----------
+    def _chain_state_for(self, scope: tuple) -> dict:
+        return self._chain_state.setdefault(scope, {
+            "next_seq": 1, "prev_fp": "", "prev_id_max": None,
+            "through_seq": 0, "problems_by_seq": {},
+            "anchor_problems": [], "cycle_complete_mono": None,
+        })
+
+    def _publish_chain_problems(self, scope: tuple) -> None:
+        state = self._chain_state_for(scope)
+        problems = [problem
+                    for seq in sorted(state["problems_by_seq"])
+                    for problem in state["problems_by_seq"][seq]]
+        problems.extend(state["anchor_problems"])
+        with self._lock:
+            if problems:
+                self._chain_problems[":".join(scope)] = problems
+                self._degraded_scopes.add(":".join(scope))
+            else:
+                self._chain_problems.pop(":".join(scope), None)
+
+    @staticmethod
+    def _tail_anchor_problems_bounded(session, scope: tuple) -> list:
+        """tail_anchor_problems semantics with bounded queries only."""
+        from sqlalchemy import func
+
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventBatchHead, MarketEventLogAnchor)
+        row = (session.query(MarketEventLogAnchor)
+               .filter_by(venue=scope[0], market=scope[1],
+                          symbol=scope[2]).first())
+        heads = (session.query(MarketEventBatchHead)
+                 .filter_by(venue=scope[0], market=scope[1],
+                            symbol=scope[2]))
+        if row is None:
+            return ["tail_anchor_missing"] \
+                if heads.limit(1).first() is not None else []
+        problems = []
+        if anchor_fingerprint(
+                scope, batch_seq=row.anchored_batch_seq,
+                head_fingerprint=row.anchored_head_fingerprint,
+                id_max=row.anchored_id_max,
+                event_total=row.anchored_event_total,
+                prev_anchor_fingerprint=row.prev_anchor_fingerprint) \
+                != row.anchor_fingerprint:
+            problems.append("anchor_tampered")
+        anchored = heads.filter(
+            MarketEventBatchHead.batch_seq
+            == row.anchored_batch_seq).first()
+        if anchored is None:
+            problems.append(
+                f"tail_batch_deleted:{row.anchored_batch_seq}")
+        elif anchored.fingerprint != row.anchored_head_fingerprint \
+                or anchored.id_max != row.anchored_id_max:
+            problems.append(
+                f"anchored_head_mismatch:{row.anchored_batch_seq}")
+        total = session.query(
+            func.coalesce(func.sum(
+                MarketEventBatchHead.event_count), 0)).filter_by(
+            venue=scope[0], market=scope[1], symbol=scope[2]).filter(
+            MarketEventBatchHead.batch_seq
+            <= row.anchored_batch_seq).scalar()
+        if int(total) != row.anchored_event_total:
+            problems.append(
+                f"anchored_event_total_mismatch:{int(total)}"
+                f"!={row.anchored_event_total}")
+        unanchored = [seq for (seq,) in session.query(
+            MarketEventBatchHead.batch_seq).filter_by(
+            venue=scope[0], market=scope[1], symbol=scope[2]).filter(
+            MarketEventBatchHead.batch_seq
+            > row.anchored_batch_seq).order_by(
+            MarketEventBatchHead.batch_seq).limit(101)]
+        problems.extend(
+            f"unanchored_tail_batch:{seq}" for seq in unanchored[:100])
+        if len(unanchored) > 100:
+            problems.append("unanchored_tail_batch:+more")
+        return problems
+
+    def _verify_chain_chunk(self, scope: tuple) -> bool:
+        """Verify one bounded chunk; True when a full cycle completed.
+
+        Same checks as verify_chain (missing seq, prev link, count,
+        event and batch fingerprints, tail anchor at cycle end),
+        spread over chunks so no caller or loop ever pays for the
+        whole log at once.  Problems are kept per batch_seq and
+        replaced when a later cycle re-verifies that batch, so a
+        repaired batch clears and a newly tampered old batch is
+        found on the next cycle.
+        """
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventBatchHead, MarketEventLog)
+        state = self._chain_state_for(scope)
+        session = self._session_factory()
+        try:
+            heads = (session.query(MarketEventBatchHead)
+                     .filter_by(venue=scope[0], market=scope[1],
+                                symbol=scope[2])
+                     .filter(MarketEventBatchHead.batch_seq
+                             >= state["next_seq"])
+                     .order_by(MarketEventBatchHead.batch_seq)
+                     .limit(_CHAIN_VERIFY_CHUNK_HEADS).all())
+            events_done = 0
+            for head in heads:
+                problems = []
+                if head.batch_seq != state["next_seq"]:
+                    problems.append(
+                        f"missing_batch_seq:{state['next_seq']}")
+                if head.prev_fingerprint != state["prev_fp"]:
+                    problems.append(
+                        f"prev_link_broken:{head.batch_seq}")
+                rows = (session.query(MarketEventLog)
+                        .filter_by(venue=scope[0], market=scope[1],
+                                   symbol=scope[2],
+                                   batch_seq=head.batch_seq)
+                        .order_by(MarketEventLog.position).all())
+                if len(rows) != head.event_count:
+                    problems.append(
+                        f"count_mismatch:{head.batch_seq}")
+                fingerprints = []
+                for row in rows:
+                    event = MarketEvent(
+                        venue=row.venue, market=row.market,
+                        symbol=row.symbol, agg_id=row.agg_id,
+                        price=row.price, qty=row.qty,
+                        event_time_ms=row.event_time_ms,
+                        receive_time_ms=row.receive_time_ms,
+                        source="live", sequence_state=row.sequence_state,
+                        window_n=row.window_n, low=row.low,
+                        high=row.high,
+                        event_time_end_ms=row.event_time_end_ms,
+                        legs_json=row.legs_json)
+                    if event.fingerprint() != row.fingerprint:
+                        problems.append(
+                            f"event_tampered:{head.batch_seq}"
+                            f":{row.agg_id}")
+                    fingerprints.append(row.fingerprint)
+                if batch_fingerprint(
+                        scope=scope, batch_seq=head.batch_seq,
+                        id_min=head.id_min, id_max=head.id_max,
+                        event_fingerprints=fingerprints,
+                        prev_fingerprint=head.prev_fingerprint) \
+                        != head.fingerprint:
+                    problems.append(f"batch_tampered:{head.batch_seq}")
+                if problems:
+                    state["problems_by_seq"][head.batch_seq] = problems
+                else:
+                    state["problems_by_seq"].pop(head.batch_seq, None)
+                state["prev_fp"] = head.fingerprint
+                state["prev_id_max"] = max(
+                    state["prev_id_max"] or head.id_max, head.id_max)
+                state["through_seq"] = head.batch_seq
+                state["next_seq"] = head.batch_seq + 1
+                events_done += len(rows)
+                if events_done >= _CHAIN_VERIFY_CHUNK_EVENTS:
+                    break
+            self._publish_chain_problems(scope)
+            if len(heads) == _CHAIN_VERIFY_CHUNK_HEADS and \
+                    events_done < _CHAIN_VERIFY_CHUNK_EVENTS:
+                return False
+            # Chunk drained the heads visible at its start; the cycle
+            # is complete only if no head sits beyond the cursor.
+            beyond = (session.query(MarketEventBatchHead.batch_seq)
+                      .filter_by(venue=scope[0], market=scope[1],
+                                 symbol=scope[2])
+                      .filter(MarketEventBatchHead.batch_seq
+                              >= state["next_seq"])
+                      .limit(1).first())
+            if beyond is not None:
+                return False
+            state["anchor_problems"] = \
+                self._tail_anchor_problems_bounded(session, scope)
+            state["cycle_complete_mono"] = time.monotonic()
+            self._chain_verified_mono = state["cycle_complete_mono"]
+            # Next cycle re-verifies from the first batch, in chunks.
+            state["next_seq"] = 1
+            state["prev_fp"] = ""
+            state["prev_id_max"] = None
+            self._publish_chain_problems(scope)
+            return True
+        finally:
+            session.close()
+
+    def run_chain_verification_once(self) -> None:
+        """One full verification cycle per known scope, synchronously.
+
+        For explicit callers and tests only; report() never calls
+        this -- it starts the duty-capped background thread instead.
+        """
+        with self._chain_verify_lock:
             for scope in sorted(self._known_scopes):
                 try:
-                    result = self.verify_chain(scope)
+                    while not self._verify_chain_chunk(scope):
+                        pass
                 except Exception as exc:
-                    result = {"ok": False,
-                              "problems": [f"verify_failed:{type(exc).__name__}"]}
-                with self._lock:
-                    if result.get("problems"):
-                        self._chain_problems[":".join(scope)] = result["problems"]
+                    with self._lock:
+                        self._chain_problems[":".join(scope)] = [
+                            f"verify_failed:{type(exc).__name__}"]
                         self._degraded_scopes.add(":".join(scope))
-                    else:
-                        self._chain_problems.pop(":".join(scope), None)
+
+    def _chain_verification_worker(self) -> None:
+        with self._chain_verify_lock:
+            self._chain_verification_worker_locked()
+
+    def _chain_verification_worker_locked(self) -> None:
+        try:
+            for scope in sorted(self._known_scopes):
+                while True:
+                    started = time.monotonic()
+                    try:
+                        complete = self._verify_chain_chunk(scope)
+                    except Exception as exc:
+                        with self._lock:
+                            self._chain_problems[":".join(scope)] = [
+                                f"verify_failed:{type(exc).__name__}"]
+                            self._degraded_scopes.add(":".join(scope))
+                        break
+                    if complete:
+                        break
+                    # Duty cap: verification may use at most ~20%
+                    # of one core, however large the log grows.
+                    chunk_seconds = time.monotonic() - started
+                    time.sleep(min(30.0, max(1.0, 4.0 * chunk_seconds)))
+        finally:
+            with self._chain_verify_lock:
+                self._chain_verify_thread = None
+
+    def _maybe_start_chain_verification(self) -> None:
+        if not self._known_scopes:
+            return
+        with self._chain_verify_lock:
+            if self._chain_verify_thread is not None and \
+                    self._chain_verify_thread.is_alive():
+                return
+            now = time.monotonic()
+            if now - self._chain_verified_mono \
+                    < _CHAIN_VERIFY_INTERVAL_SECONDS and \
+                    self._chain_state:
+                return
+            self._chain_verified_mono = now
+            thread = threading.Thread(
+                target=self._chain_verification_worker,
+                name="event-log-chain-verify", daemon=True)
+            self._chain_verify_thread = thread
+            thread.start()
+
+    # -- owner report --------------------------------------------------
+    def report(self) -> dict:
+        # Chain verification is wired, not dead code, but it never
+        # runs on the caller's thread: report() is called from the
+        # API event loop (feed-evidence snapshot) and /ops_status,
+        # and re-hashing the whole log there parked both for tens of
+        # seconds (2026-12-31).  It starts the bounded background
+        # verifier at most once a minute and names the last known
+        # problems plus verification progress (tail deletion remains
+        # the recorded limitation).
+        self._maybe_start_chain_verification()
         with self._lock:
             latencies = sorted(self._latencies)
             p95 = (latencies[min(len(latencies) - 1,
@@ -799,6 +1257,20 @@ class EventLogShadowWriter:
                 "late_refills": self._late_refills,
                 "out_of_order_rejected": self._out_of_order_rejected,
                 "chain_problems": dict(self._chain_problems),
+                "chain_verification": {
+                    "pending": bool(
+                        self._chain_verify_thread is not None
+                        and self._chain_verify_thread.is_alive()),
+                    "through_batch_seq": {
+                        ":".join(scope): state["through_seq"]
+                        for scope, state in self._chain_state.items()},
+                    "cycle_complete_age_seconds": {
+                        ":".join(scope): (
+                            round(time.monotonic()
+                                  - state["cycle_complete_mono"], 1)
+                            if state["cycle_complete_mono"] else None)
+                        for scope, state in self._chain_state.items()},
+                },
                 "degraded_scopes": sorted(
                     self._degraded_scopes | self._gap_scopes),
                 "write_p95_seconds": (round(p95, 4) if p95 is not None
