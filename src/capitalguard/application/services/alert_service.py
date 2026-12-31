@@ -1141,11 +1141,13 @@ class AlertService:
     async def _hold_cleanup_owner(self, identity) -> None:
         delay = self.__dict__.get("_hold_persist_retry_seconds", 5.0)
         try:
-            while True:
+            while not getattr(self, "_stopping", False):
                 seq = self.__dict__.get(
                     "_hold_cleanup_seq", {}).get(identity, 0)
                 try:
                     while True:
+                        if getattr(self, "_stopping", False):
+                            return
                         # Recapture per pass (HOLD 19030): a
                         # cleanup request arriving during the
                         # awaited remove/replace bumps the
@@ -1399,8 +1401,10 @@ class AlertService:
             "_hold_persist_retry_seconds", 5.0)
         async def _retry():
             delay = base_delay
-            while True:
+            while not getattr(self, "_stopping", False):
                 await asyncio.sleep(delay)
+                if getattr(self, "_stopping", False):
+                    return
                 batch = list(self.__dict__.get("_hold_persist_pending") or [])
                 if not batch:
                     return
@@ -7123,13 +7127,28 @@ class AlertService:
                                      getattr(self, "_heartbeat_task", None),
                                      self._price_cache_task,
                                      self._index_sync_task,
-                                     *self._symbol_workers.values()) if t is not None]
+                                     *self._symbol_workers.values(),
+                                     self.__dict__.get(
+                                         "_evidence_hold_retry_task"),
+                                     self.__dict__.get(
+                                         "_legacy_migration_task"),
+                                     *self.__dict__.get(
+                                         "_held_replay_tasks", {}).values(),
+                                     *self.__dict__.get(
+                                         "_hold_cleanup_tasks", {}).values(),
+                                     *self.__dict__.get(
+                                         "_hold_late_write_tasks", ()))
+                         if t is not None]
                 loop = self._bg_loop
                 def _schedule_shutdown():
                     async def _shutdown():
                         for task in owned:
                             task.cancel()
-                        await asyncio.gather(*owned, return_exceptions=True)
+                        await asyncio.gather(
+                            *[t if isinstance(t, asyncio.Task)
+                              else asyncio.wrap_future(t, loop=loop)
+                              for t in owned],
+                            return_exceptions=True)
                         loop.stop()
                     loop.create_task(_shutdown())
                 loop.call_soon_threadsafe(_schedule_shutdown)

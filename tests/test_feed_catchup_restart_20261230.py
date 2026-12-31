@@ -64,6 +64,43 @@ async def _await_named(awaitable, timeout, label):
             "task stacks printed above")
 
 
+def _service_background_tasks(svc):
+    """Every svc-owned background task a test can leave pending:
+    held replay, hold-persist retry, stale-write cleanup, late
+    hold writes and legacy migration. Cancelling only the
+    router/worker leaked these (CI 52906139850: the held-replay
+    task was destroyed pending in
+    test_trailing_db_pause_catchup_over_bound_completes)."""
+    tasks = [svc.__dict__.get("_evidence_hold_retry_task"),
+             svc.__dict__.get("_legacy_migration_task")]
+    tasks += list(svc.__dict__.get("_held_replay_tasks", {}).values())
+    tasks += list(svc.__dict__.get("_hold_cleanup_tasks", {}).values())
+    tasks += list(svc.__dict__.get("_hold_late_write_tasks", ()))
+    return [t for t in tasks
+            if isinstance(t, asyncio.Task) and not t.done()]
+
+
+async def _cancel_service_background(svc):
+    tasks = _service_background_tasks(svc)
+    for task in tasks:
+        task.cancel()
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=10)
+    except asyncio.TimeoutError:
+        stuck = [t for t in tasks if not t.done()]
+        for task in stuck:
+            print(f"TEARDOWN STUCK {task.get_name()} "
+                  f"{task.get_coro()}")
+            task.print_stack()
+        raise AssertionError(
+            f"service background tasks swallowed cancellation: "
+            f"{stuck}")
+
+
 async def test_backfill_never_runs_far_ahead_of_evaluated_frontier():
     frontier = {"value": 0}
     emitted = []
@@ -374,6 +411,7 @@ async def test_slow_worker_repeated_failure_parked_stays_under_bound():
             worker.cancel()
         await asyncio.gather(router, *workers,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 # ── HOLD 19147: trailing DB pause must not deadlock catch-up.
@@ -428,6 +466,21 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
         return db_up["value"]
 
     svc.build_triggers_index_preserving_state = build_index
+    # Deterministic durable-hold store (as in the sibling helper
+    # below): without it the resume write hits the real DB, and
+    # whichever way it lands a svc-owned task stays pending past
+    # teardown -- the held-replay task when the write succeeds
+    # (CI 52906139850), the persist-retry task when it fails.
+    durable_holds = []
+
+    async def hold_store(records):
+        durable_holds.extend(dict(r) for r in records)
+
+    async def hold_remove(identities):
+        pass
+
+    svc._evidence_hold_store = hold_store
+    svc._evidence_hold_remove_store = hold_remove
 
     # Active trailing DB pause on a real _SymbolQueue, with an
     # evaluated frontier already established at 0 (the bound
@@ -485,6 +538,10 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
         # Bound re-engages against the true frontier on resume.
         assert svc._backpressure_frontier(
             "BTCUSDT", "Futures") == svc._evaluated_frontier(key)
+        # The paused replay interval was durably held, not spent.
+        assert await _wait_for(lambda: any(
+            r.get("observed_head_agg_id") == head
+            for r in durable_holds)), durable_holds
     finally:
         for handle in list(client._retry_timers.values()):
             handle.cancel()
@@ -494,6 +551,8 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
                 t.cancel()
         await asyncio.gather(task, router, worker, *extra,
                              return_exceptions=True)
+        svc.stop()
+        await _cancel_service_background(svc)
 
 
 # ── HOLD 19152: breaking the pause deadlock must not spend the
@@ -664,9 +723,7 @@ async def _run_trailing_pause_replay_interval(live_after_fetch):
     finally:
         for handle in list(client._retry_timers.values()):
             handle.cancel()
-        held_tasks = [t for t in svc.__dict__.get(
-            "_held_replay_tasks", {}).values()
-            if isinstance(t, asyncio.Task)]
+        held_tasks = _service_background_tasks(svc)
         extra = [t for t in client._backfill_tasks if t is not task]
         for t in (task, router, worker, *extra, *held_tasks):
             if not t.done():
@@ -767,6 +824,7 @@ async def test_held_replay_page_eval_failure_aborts_promptly():
         worker.cancel()
         await asyncio.gather(router, worker,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 async def test_held_replay_cancel_at_page_boundary_not_lost():
@@ -1054,6 +1112,7 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
             raise AssertionError(
                 "proven-tape teardown timed out after 10s; "
                 "task stacks printed above")
+        await _cancel_service_background(svc)
 
 
 def _overlap_service():
@@ -1190,6 +1249,7 @@ async def test_newer_episode_survives_proven_tape_clear():
         router.cancel()
         await asyncio.gather(worker, router,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 async def test_newer_episode_survives_hold_persist_clear():
@@ -1291,3 +1351,44 @@ async def test_newer_episode_survives_hold_persist_clear():
         router.cancel()
         await asyncio.gather(worker, router,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
+
+
+async def test_stop_ends_hold_background_tasks_without_cancellation():
+    # CI 52906139850: a svc-owned held-replay task outlived its
+    # test and was destroyed pending. stop() must end the
+    # service's own background loops (held replay waiting on the
+    # trigger index, hold-persist retry sleeping between writes)
+    # by itself, not leave them for the loop to destroy.
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(), replay_snapshot={})
+    svc._hold_persist_retry_seconds = 0.05
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    async def failing_store(records):
+        raise RuntimeError("durable store down")
+
+    svc._evidence_hold_store = failing_store
+    svc._hold_evidence_gap([record])
+    svc._schedule_hold_persist_retry([record])
+    svc._schedule_held_replay([record])
+    background = _service_background_tasks(svc)
+    assert len(background) == 2, background
+    await asyncio.sleep(0.1)
+    assert all(not t.done() for t in background)
+    svc.stop()
+    await asyncio.wait_for(
+        asyncio.gather(*background, return_exceptions=True),
+        timeout=2)
+    assert all(t.done() and not t.cancelled() for t in background)
