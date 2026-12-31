@@ -34,6 +34,9 @@ class EvaluationCheckpoint(Base):
     venue = Column(String(32), nullable=False)
     market = Column(String(16), nullable=False)
     symbol = Column(String(32), nullable=False)
+    # Start of the last evaluated interval: idempotent replay must match
+    # start, end, batch and fingerprint, not the end alone.
+    interval_start_agg_id = Column(BigInteger, nullable=True)
     # Last agg_id whose evaluation is durably recorded; NULL before the
     # first proven interval on this path.
     last_evaluated_agg_id = Column(BigInteger, nullable=True)

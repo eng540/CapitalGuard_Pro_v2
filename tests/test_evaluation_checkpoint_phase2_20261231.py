@@ -1,12 +1,15 @@
 """Architecture phase 2 acceptance: durable checkpoints, restart resume.
 
-Covers blueprint 6.5 continuity outcomes that belong to the marker:
-crash between evaluation and marker commit replays idempotently, three
-restarts during one catch-up lose and duplicate nothing, a gap never
-moves the marker, a conflicting fingerprint is rejected, and a stale
-owner generation is fenced out after an ownership transfer.
+Covers blueprint 6.5 continuity outcomes that belong to the marker, plus
+the reviewer HOLD on the first head: first-acquisition concurrency, exact
+generation token (future rejected), explicit acquisition, idempotent
+identity on start+end+batch+fingerprint, phase-1 batch verification,
+model registration, a single Alembic head chained after phase 1, and the
+store wired into AlertService's evaluated-frontier path.
 """
-import hashlib
+import ast
+import threading
+from pathlib import Path
 
 import pytest
 from sqlalchemy import create_engine
@@ -17,49 +20,96 @@ from capitalguard.application.services.evaluation_checkpoint import (
     CheckpointKey,
     EvaluationCheckpointStore,
 )
+from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint,
 )
+from capitalguard.infrastructure.db.models.event_log import (
+    MarketEventBatchHead,
+    MarketEventLog,
+)
 
-KEY = CheckpointKey("binance", "futures", "BTCUSDT")
-FP = lambda start, end: hashlib.sha256(f"{start}:{end}".encode()).hexdigest()
+KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
+TABLES = [EvaluationCheckpoint.__table__, MarketEventLog.__table__,
+          MarketEventBatchHead.__table__]
 
 
 @pytest.fixture()
 def db_path(tmp_path):
     path = tmp_path / "checkpoints.db"
     engine = create_engine(f"sqlite:///{path}")
-    Base.metadata.create_all(engine, tables=[EvaluationCheckpoint.__table__])
+    Base.metadata.create_all(engine, tables=TABLES)
     engine.dispose()
     return path
 
 
 def open_session(db_path):
-    engine = create_engine(f"sqlite:///{db_path}")
-    return engine, sessionmaker(bind=engine)()
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)()
 
 
-def advance(store, session, start, end, generation=1, fingerprint=None):
+def ensure_batch(session, start, end, batch_seq=None, key=KEY):
+    """One verified phase-1 batch: a single window row covering [start,end]."""
+    batch_seq = end if batch_seq is None else batch_seq
+    existing = (session.query(MarketEventBatchHead)
+                .filter_by(venue=key.venue, market=key.market,
+                           symbol=key.symbol, batch_seq=batch_seq).first())
+    if existing is not None:
+        return batch_seq
+    event = MarketEvent(
+        venue=key.venue, market=key.market, symbol=key.symbol, agg_id=end,
+        price="100", qty="1", event_time_ms=1000, receive_time_ms=1000,
+        source="live", sequence_state="window", window_n=end - start + 1,
+        low="99", high="101", event_time_end_ms=1000, legs_json=None)
+    session.add(MarketEventLog(
+        venue=key.venue, market=key.market, symbol=key.symbol, agg_id=end,
+        price="100", qty="1", event_time_ms=1000, receive_time_ms=1000,
+        sources="live", sequence_state="window", window_n=end - start + 1,
+        low="99", high="101", event_time_end_ms=1000, legs_json=None,
+        fingerprint=event.fingerprint(), batch_seq=batch_seq, position=0))
+    session.add(MarketEventBatchHead(
+        venue=key.venue, market=key.market, symbol=key.symbol,
+        batch_seq=batch_seq, id_min=start, id_max=end, event_count=1,
+        fingerprint=batch_fingerprint(
+            scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
+            event_fingerprints=[event.fingerprint()], prev_fingerprint=""),
+        prev_fingerprint=""))
+    session.flush()
+    return batch_seq
+
+
+def advance(store, session, start, end, generation=1, fingerprint=None,
+            batch_seq=None, create_batch=True, key=KEY):
+    if create_batch:
+        batch_seq = ensure_batch(session, start, end, batch_seq, key)
+    if fingerprint is None:
+        fingerprint = store.verified_interval_fingerprint(
+            session, key, start=start, end=end, batch_seq=batch_seq) or "0" * 64
     return store.advance(
-        session, KEY,
-        interval_start_agg_id=start, interval_end_agg_id=end,
-        batch_seq=end // 1000,
-        interval_fingerprint=fingerprint or FP(start, end),
-        generation=generation,
-    )
+        session, key, interval_start_agg_id=start, interval_end_agg_id=end,
+        batch_seq=batch_seq, interval_fingerprint=fingerprint,
+        generation=generation)
+
+
+def acquired(store, session):
+    generation = store.acquire(session, KEY)
+    session.commit()
+    return generation
 
 
 def test_restart_resumes_after_last_evaluated(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
     assert store.resume_after(session, KEY) is None
-    assert advance(store, session, 100, 199).outcome is AdvanceOutcome.ADVANCED
+    gen = acquired(store, session)
+    assert advance(store, session, 100, 199, gen).outcome is AdvanceOutcome.ADVANCED
     session.commit(); session.close(); engine.dispose()
-    # Restart: a fresh engine/session resumes exactly after 199.
     engine, session = open_session(db_path)
     assert store.resume_after(session, KEY) == 199
-    assert advance(store, session, 200, 299).outcome is AdvanceOutcome.ADVANCED
+    gen = acquired(store, session)
+    assert advance(store, session, 200, 299, gen).outcome is AdvanceOutcome.ADVANCED
     session.commit(); session.close(); engine.dispose()
 
 
@@ -70,7 +120,8 @@ def test_three_restarts_during_catchup_no_loss_no_duplicate(db_path):
         engine, session = open_session(db_path)
         resume = store.resume_after(session, KEY)
         nxt = start if resume is None else resume + 1
-        assert advance(store, session, nxt, nxt + 99).outcome is AdvanceOutcome.ADVANCED
+        gen = acquired(store, session)
+        assert advance(store, session, nxt, nxt + 99, gen).outcome is AdvanceOutcome.ADVANCED
         session.commit(); session.close(); engine.dispose()
     engine, session = open_session(db_path)
     assert store.resume_after(session, KEY) == 1299
@@ -80,14 +131,14 @@ def test_three_restarts_during_catchup_no_loss_no_duplicate(db_path):
 def test_crash_before_commit_replays_idempotently(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
-    advance(store, session, 100, 199)
-    session.rollback(); session.close(); engine.dispose()  # crash: nothing durable
+    gen = acquired(store, session)
+    advance(store, session, 100, 199, gen)
+    session.rollback(); session.close(); engine.dispose()
     engine, session = open_session(db_path)
     assert store.resume_after(session, KEY) is None
-    assert advance(store, session, 100, 199).outcome is AdvanceOutcome.ADVANCED
+    assert advance(store, session, 100, 199, gen).outcome is AdvanceOutcome.ADVANCED
     session.commit()
-    # Same interval again after commit: already recorded, marker unmoved.
-    again = advance(store, session, 100, 199)
+    again = advance(store, session, 100, 199, gen)
     assert again.outcome is AdvanceOutcome.ALREADY_RECORDED
     assert again.last_evaluated_agg_id == 199
     session.close(); engine.dispose()
@@ -96,8 +147,9 @@ def test_crash_before_commit_replays_idempotently(db_path):
 def test_gap_never_moves_marker(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
-    advance(store, session, 100, 199); session.commit()
-    result = advance(store, session, 300, 399)
+    gen = acquired(store, session)
+    advance(store, session, 100, 199, gen); session.commit()
+    result = advance(store, session, 300, 399, gen)
     assert result.outcome is AdvanceOutcome.GAP
     assert result.last_evaluated_agg_id == 199
     session.rollback(); session.close(); engine.dispose()
@@ -106,8 +158,9 @@ def test_gap_never_moves_marker(db_path):
 def test_conflicting_fingerprint_rejected(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
-    advance(store, session, 100, 199); session.commit()
-    result = advance(store, session, 100, 199, fingerprint=FP(0, 0))
+    gen = acquired(store, session)
+    advance(store, session, 100, 199, gen); session.commit()
+    result = advance(store, session, 100, 199, gen, fingerprint="f" * 64)
     assert result.outcome is AdvanceOutcome.CONFLICT
     assert store.resume_after(session, KEY) == 199
     session.rollback(); session.close(); engine.dispose()
@@ -116,25 +169,168 @@ def test_conflicting_fingerprint_rejected(db_path):
 def test_stale_generation_fenced_after_transfer(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
-    gen1 = store.acquire(session, KEY); session.commit()
-    advance(store, session, 100, 199, generation=gen1); session.commit()
-    gen2 = store.acquire(session, KEY); session.commit()
+    gen1 = acquired(store, session)
+    advance(store, session, 100, 199, gen1); session.commit()
+    gen2 = acquired(store, session)
     assert gen2 == gen1 + 1
-    # Frozen old owner wakes and tries to advance: rejected whole.
-    stale = advance(store, session, 200, 299, generation=gen1)
+    stale = advance(store, session, 200, 299, gen1)
     assert stale.outcome is AdvanceOutcome.STALE_GENERATION
     assert store.resume_after(session, KEY) == 199
     session.rollback()
-    # Current owner advances normally.
-    assert advance(store, session, 200, 299, generation=gen2).outcome is AdvanceOutcome.ADVANCED
+    assert advance(store, session, 200, 299, gen2).outcome is AdvanceOutcome.ADVANCED
     session.commit(); session.close(); engine.dispose()
 
 
 def test_paths_are_isolated(db_path):
     store = EvaluationCheckpointStore()
     engine, session = open_session(db_path)
-    advance(store, session, 100, 199); session.commit()
-    other = CheckpointKey("binance", "futures", "ETHUSDT")
+    gen = acquired(store, session)
+    advance(store, session, 100, 199, gen); session.commit()
+    other = CheckpointKey("binance", "Futures", "ETHUSDT")
     assert store.resume_after(session, other) is None
-    assert store.resume_after(session, CheckpointKey("BINANCE", "Futures", "btcusdt")) == 199
+    assert store.resume_after(
+        session, CheckpointKey("BINANCE", "futures", "btcusdt")) == 199
     session.close(); engine.dispose()
+
+
+def test_first_acquisition_race_no_collision(db_path):
+    """Two workers racing the first acquire get tokens 1 and 2, no error."""
+    store = EvaluationCheckpointStore()
+    barrier = threading.Barrier(2)
+    results, errors = [], []
+
+    def racer():
+        engine, session = open_session(db_path)
+        try:
+            barrier.wait(timeout=10)
+            results.append(store.acquire(session, KEY))
+            session.commit()
+        except Exception as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+            session.rollback()
+        finally:
+            session.close(); engine.dispose()
+
+    threads = [threading.Thread(target=racer) for _ in range(2)]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join(timeout=30)
+    assert errors == []
+    assert sorted(results) == [1, 2]
+
+
+def test_advance_requires_acquisition_and_exact_generation(db_path):
+    store = EvaluationCheckpointStore()
+    engine, session = open_session(db_path)
+    # No implicit ownership creation on advance.
+    result = advance(store, session, 100, 199, generation=1)
+    assert result.outcome is AdvanceOutcome.NOT_ACQUIRED
+    session.rollback()
+    gen = acquired(store, session)
+    # A future token was never issued: rejected like a stale one.
+    future = advance(store, session, 100, 199, generation=gen + 5)
+    assert future.outcome is AdvanceOutcome.STALE_GENERATION
+    assert store.resume_after(session, KEY) is None
+    session.rollback(); session.close(); engine.dispose()
+
+
+def test_idempotent_identity_includes_start_and_batch(db_path):
+    store = EvaluationCheckpointStore()
+    engine, session = open_session(db_path)
+    gen = acquired(store, session)
+    advance(store, session, 100, 199, gen); session.commit()
+    recorded_fp = store.get(session, KEY).interval_fingerprint
+    # Same end, different start: conflict (identity checked before batch).
+    other_start = advance(store, session, 150, 199, gen, batch_seq=199,
+                          fingerprint=recorded_fp, create_batch=False)
+    assert other_start.outcome is AdvanceOutcome.CONFLICT
+    session.rollback()
+    # Same start/end, different batch: conflict.
+    other_batch = advance(store, session, 100, 199, gen, batch_seq=778,
+                          fingerprint=recorded_fp, create_batch=False)
+    assert other_batch.outcome is AdvanceOutcome.CONFLICT
+    assert store.resume_after(session, KEY) == 199
+    session.rollback(); session.close(); engine.dispose()
+
+
+def test_unverified_or_tampered_batch_never_advances(db_path):
+    store = EvaluationCheckpointStore()
+    engine, session = open_session(db_path)
+    gen = acquired(store, session)
+    # No phase-1 batch head at all.
+    missing = advance(store, session, 100, 199, gen, batch_seq=4242,
+                      create_batch=False, fingerprint="a" * 64)
+    assert missing.outcome is AdvanceOutcome.UNVERIFIED_BATCH
+    session.rollback()
+    # Batch exists but its head fingerprint was tampered with.
+    ensure_batch(session, 100, 199)
+    head = session.query(MarketEventBatchHead).one()
+    head.fingerprint = "b" * 64
+    session.flush()
+    tampered = advance(store, session, 100, 199, gen, fingerprint="a" * 64)
+    assert tampered.outcome is AdvanceOutcome.UNVERIFIED_BATCH
+    assert store.resume_after(session, KEY) is None
+    session.rollback(); session.close(); engine.dispose()
+
+
+def test_model_registered_and_single_alembic_head():
+    from capitalguard.infrastructure.db import models
+    assert models.EvaluationCheckpoint is EvaluationCheckpoint
+    assert "evaluation_checkpoints" in Base.metadata.tables
+    versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
+    revisions, downs = {}, set()
+    for path in versions.glob("*.py"):
+        tree = ast.parse(path.read_text())
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name) \
+                    and node.targets[0].id in ("revision", "down_revision"):
+                values[node.targets[0].id] = ast.literal_eval(node.value)
+        if "revision" in values:
+            revisions[values["revision"]] = values.get("down_revision")
+            down = values.get("down_revision")
+            for parent in (down if isinstance(down, (list, tuple)) else [down]):
+                if parent:
+                    downs.add(parent)
+    heads = set(revisions) - downs
+    assert heads == {"20261231_evaluation_checkpoints"}
+    assert revisions["20261231_evaluation_checkpoints"] == \
+        "20261231_market_event_log"
+
+
+def test_alert_service_wires_checkpoint_to_evaluated_frontier(db_path):
+    """The store is wired: evaluated frontier + verified batch -> marker."""
+    from capitalguard.application.services.alert_service import AlertService
+    engine, session = open_session(db_path)
+    ensure_batch(session, 100, 199)
+    session.commit(); session.close(); engine.dispose()
+
+    service = AlertService.__new__(AlertService)
+    service.__dict__.update({
+        "_evaluated_state": {"BTCUSDT:Futures": [99, {}]},
+        "_evaluated_lock": threading.Lock(),
+        "_evaluation_checkpoint_enabled": False,  # flush driven directly
+        "_evaluation_checkpoint_session_factory": None,
+        "_evaluation_checkpoint_generations": {},
+        "_evaluation_checkpoint_outcomes": {},
+        "_evaluation_checkpoint_blocked": set(),
+        "_stopping": False,
+    })
+    factory_engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    factory = sessionmaker(bind=factory_engine, expire_on_commit=False)
+    service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == "advanced"
+    # Second flush is idempotent at the frontier, marker unmoved.
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == "already_recorded"
+    check = factory()
+    store = EvaluationCheckpointStore()
+    assert store.resume_after(check, KEY) == 199
+    row = store.get(check, KEY)
+    assert row.interval_start_agg_id == 100
+    assert row.batch_seq == 199
+    check.close(); factory_engine.dispose()

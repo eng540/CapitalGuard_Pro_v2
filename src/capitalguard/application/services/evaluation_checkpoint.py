@@ -4,22 +4,22 @@ The checkpoint is the single resume point per (venue, market, symbol)
 path.  Rules, from the approved blueprint (sections 3.3, 6.4 phase 2,
 6.5 continuity tests 4-7):
 
-* The marker advances only over a contiguous evaluated interval: the
-  first interval on a path sets the baseline, every later interval must
-  start exactly at ``last_evaluated_agg_id + 1``.  A gap never moves the
-  marker and is reported, never skipped.
-* Re-advancing the identical interval (same end, same fingerprint) is
-  idempotent: a crash between evaluation and marker commit replays the
-  interval with no second financial effect and the marker moves once.
-* The same end with a different fingerprint is a conflict: rejected and
-  reported, never silently chosen.
-* Ownership is fenced by a monotonic generation.  ``acquire`` raises the
-  generation on every ownership transfer; an advance carrying an older
-  generation is rejected whole, so a frozen worker that wakes after a
-  transfer cannot move the marker or overwrite the current owner's
-  progress.  The row is locked ``SELECT ... FOR UPDATE`` inside the
-  caller's transaction where the dialect supports it, serialising a
-  transfer against an in-flight advance.
+* Ownership is acquired explicitly.  ``acquire`` is safe when two workers
+  race to create the first row: the insert is ``ON CONFLICT DO NOTHING``
+  on the path unique key, so exactly one racer creates generation 1 and
+  the other then locks that row and takes generation 2 -- neither sees a
+  unique-violation and no generation is ever shared.  ``advance`` never
+  creates ownership implicitly and accepts only the row's exact current
+  generation: a stale *or future* token is rejected whole.
+* The marker advances only over a contiguous evaluated interval carried
+  by a verified phase-1 event-log batch: the batch head must exist for
+  this scope, its fingerprint must recompute from its rows, and its rows
+  must cover every agg id in the interval.  The interval fingerprint is
+  recomputed from the covering rows, never trusted from the caller.
+* Re-advancing the identical interval -- same start, same end, same
+  batch, same fingerprint -- is idempotent.  The same end with any of
+  those differing is a conflict, rejected and reported, never silently
+  chosen.  A gap never moves the marker.
 
 Transaction ownership: this service only flushes.  The caller commits the
 checkpoint advance in the same transaction as the interval's results, so
@@ -29,14 +29,22 @@ is read or changed here; this is progress bookkeeping only.
 
 from __future__ import annotations
 
+import hashlib
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from enum import Enum
 
 from sqlalchemy import select
+from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
+from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint,
+)
+from capitalguard.infrastructure.db.models.event_log import (
+    MarketEventBatchHead,
+    MarketEventLog,
 )
 
 
@@ -49,9 +57,13 @@ class CheckpointKey:
     def normalized(self) -> "CheckpointKey":
         return CheckpointKey(
             venue=self.venue.strip().lower(),
-            market=self.market.strip().lower(),
+            market=self.market.strip().capitalize(),
             symbol=self.symbol.strip().upper(),
         )
+
+    @property
+    def scope(self) -> tuple:
+        return (self.venue, self.market, self.symbol)
 
 
 class AdvanceOutcome(Enum):
@@ -60,6 +72,8 @@ class AdvanceOutcome(Enum):
     GAP = "gap"
     CONFLICT = "conflict"
     STALE_GENERATION = "stale_generation"
+    NOT_ACQUIRED = "not_acquired"
+    UNVERIFIED_BATCH = "unverified_batch"
     INVALID_INTERVAL = "invalid_interval"
 
 
@@ -68,6 +82,33 @@ class AdvanceResult:
     outcome: AdvanceOutcome
     last_evaluated_agg_id: int | None
     generation: int | None
+
+
+def interval_fingerprint(key: CheckpointKey, *, start: int, end: int,
+                         batch_seq: int, head_fingerprint: str,
+                         row_fingerprints: list) -> str:
+    """Canonical fingerprint of one evaluated interval in one batch."""
+    canonical = "|".join([
+        key.venue, key.market, key.symbol, str(start), str(end),
+        str(batch_seq), head_fingerprint, ",".join(row_fingerprints),
+    ])
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def _row_interval(row: MarketEventLog) -> tuple:
+    window = row.window_n if type(row.window_n) is int and row.window_n > 1 else 1
+    return (row.agg_id - window + 1, row.agg_id)
+
+
+def _row_event(row: MarketEventLog) -> MarketEvent:
+    return MarketEvent(
+        venue=row.venue, market=row.market, symbol=row.symbol,
+        agg_id=row.agg_id, price=row.price, qty=row.qty,
+        event_time_ms=row.event_time_ms,
+        receive_time_ms=row.receive_time_ms, source="live",
+        sequence_state=row.sequence_state, window_n=row.window_n,
+        low=row.low, high=row.high,
+        event_time_end_ms=row.event_time_end_ms, legs_json=row.legs_json)
 
 
 class EvaluationCheckpointStore:
@@ -79,7 +120,8 @@ class EvaluationCheckpointStore:
             EvaluationCheckpoint.market == key.market,
             EvaluationCheckpoint.symbol == key.symbol,
         )
-        if lock and session.bind is not None and session.bind.dialect.name == "postgresql":
+        if lock and session.bind is not None \
+                and session.bind.dialect.name == "postgresql":
             stmt = stmt.with_for_update()
         return session.execute(stmt).scalar_one_or_none()
 
@@ -94,20 +136,120 @@ class EvaluationCheckpointStore:
     def acquire(self, session: Session, key: CheckpointKey) -> int:
         """Take ownership of a path, raising its generation. Returns it.
 
-        The first acquisition creates the row at generation 1; every
-        later transfer increments it, fencing out the previous owner.
+        First-acquisition race: two workers acquiring a path with no row
+        yet must not collide on the unique key.  The insert therefore
+        conflicts-do-nothing; the loser of the race then locks the
+        winner's row (waiting for its transaction on PostgreSQL) and
+        increments it, so the two tokens are 1 and 2, never one shared
+        token and never a unique-violation escaping to the caller.
         """
         key = key.normalized()
         row = self._row(session, key, lock=True)
-        if row is None:
-            row = EvaluationCheckpoint(
-                venue=key.venue, market=key.market, symbol=key.symbol, generation=1
-            )
-            session.add(row)
-        else:
+        if row is not None:
             row.generation += 1
+            row.updated_at = datetime.now(timezone.utc)
+            session.flush()
+            return row.generation
+        if self._insert_first(session, key):
+            return 1
+        # Lost the first-insert race: the row now exists (possibly in a
+        # transaction that just committed); lock and take the next token.
+        session.expire_all()
+        row = self._row(session, key, lock=True)
+        if row is None:  # pragma: no cover - conflict implies a row
+            raise RuntimeError("checkpoint row vanished after insert conflict")
+        row.generation += 1
+        row.updated_at = datetime.now(timezone.utc)
         session.flush()
         return row.generation
+
+    @staticmethod
+    def _insert_first(session: Session, key: CheckpointKey) -> bool:
+        """Insert generation 1 iff absent; True when this caller created it."""
+        values = dict(venue=key.venue, market=key.market, symbol=key.symbol,
+                      generation=1, updated_at=datetime.now(timezone.utc))
+        dialect = session.bind.dialect.name if session.bind is not None else ""
+        if dialect in ("postgresql", "sqlite"):
+            if dialect == "postgresql":
+                from sqlalchemy.dialects.postgresql import insert
+            else:
+                from sqlalchemy.dialects.sqlite import insert
+            stmt = (
+                insert(EvaluationCheckpoint)
+                .values(**values)
+                .on_conflict_do_nothing(
+                    index_elements=["venue", "market", "symbol"])
+                .returning(EvaluationCheckpoint.id)
+            )
+            created = session.execute(stmt).scalar_one_or_none()
+            session.flush()
+            return created is not None
+        try:
+            with session.begin_nested():
+                session.add(EvaluationCheckpoint(**values))
+                session.flush()
+            return True
+        except IntegrityError:
+            return False
+
+    def verified_interval_fingerprint(self, session, key, *, start, end, batch_seq):
+        """Public recomputation used by the wired flusher before advance."""
+        return self._verified_interval_fingerprint(
+            session, key.normalized(), start=start, end=end, batch_seq=batch_seq)
+
+    def _verified_interval_fingerprint(
+            self, session: Session, key: CheckpointKey, *,
+            start: int, end: int, batch_seq) -> str | None:
+        """Recompute the interval fingerprint from the phase-1 batch, or
+        None when the batch does not verify: no head for this scope, the
+        interval escapes the head's range, a row or the head fingerprint
+        does not recompute, or the rows leave an agg id in the interval
+        uncovered (a marker must never claim an unevidenced id)."""
+        if type(batch_seq) is not int or batch_seq <= 0:
+            return None
+        head = session.execute(
+            select(MarketEventBatchHead).where(
+                MarketEventBatchHead.venue == key.venue,
+                MarketEventBatchHead.market == key.market,
+                MarketEventBatchHead.symbol == key.symbol,
+                MarketEventBatchHead.batch_seq == batch_seq,
+            )).scalar_one_or_none()
+        if head is None or start < head.id_min or end > head.id_max:
+            return None
+        rows = session.execute(
+            select(MarketEventLog).where(
+                MarketEventLog.venue == key.venue,
+                MarketEventLog.market == key.market,
+                MarketEventLog.symbol == key.symbol,
+                MarketEventLog.batch_seq == batch_seq,
+            ).order_by(MarketEventLog.position)).scalars().all()
+        if len(rows) != head.event_count:
+            return None
+        for row in rows:
+            if _row_event(row).fingerprint() != row.fingerprint:
+                return None
+        if batch_fingerprint(
+                scope=key.scope, batch_seq=head.batch_seq,
+                id_min=head.id_min, id_max=head.id_max,
+                event_fingerprints=[r.fingerprint for r in rows],
+                prev_fingerprint=head.prev_fingerprint) != head.fingerprint:
+            return None
+        covering = [r for r in rows
+                    if _row_interval(r)[0] <= end and _row_interval(r)[1] >= start]
+        cursor = start
+        for row in sorted(covering, key=lambda r: _row_interval(r)[0]):
+            row_start, row_end = _row_interval(row)
+            if row_start > cursor:
+                return None  # uncovered agg id inside the interval
+            cursor = max(cursor, row_end + 1)
+            if cursor > end:
+                break
+        if cursor <= end:
+            return None
+        return interval_fingerprint(
+            key, start=start, end=end, batch_seq=batch_seq,
+            head_fingerprint=head.fingerprint,
+            row_fingerprints=[r.fingerprint for r in covering])
 
     def advance(
         self,
@@ -121,33 +263,59 @@ class EvaluationCheckpointStore:
         generation: int,
     ) -> AdvanceResult:
         key = key.normalized()
-        if interval_end_agg_id < interval_start_agg_id:
+        if type(interval_start_agg_id) is not int \
+                or type(interval_end_agg_id) is not int \
+                or interval_end_agg_id < interval_start_agg_id:
             return AdvanceResult(AdvanceOutcome.INVALID_INTERVAL, None, None)
         row = self._row(session, key, lock=True)
         if row is None:
-            row = EvaluationCheckpoint(
-                venue=key.venue, market=key.market, symbol=key.symbol,
-                generation=generation,
-            )
-            session.add(row)
-            session.flush()
-        if generation < row.generation:
+            # Ownership is acquired explicitly; advance never creates it
+            # (that implicit create was the first-concurrency collision).
+            return AdvanceResult(AdvanceOutcome.NOT_ACQUIRED, None, None)
+        if generation != row.generation:
+            # Exact token only: a future generation is as invalid as a
+            # stale one -- it was never issued to this caller.
             return AdvanceResult(
                 AdvanceOutcome.STALE_GENERATION,
-                row.last_evaluated_agg_id,
-                row.generation,
-            )
+                row.last_evaluated_agg_id, row.generation)
         last = row.last_evaluated_agg_id
+        if last is not None and interval_end_agg_id == last:
+            # Idempotent identity is start+end+batch+fingerprint: any
+            # difference at the recorded end is a named conflict before
+            # batch verification (the phase-1 log cannot even hold a
+            # second copy of the end id under another batch).
+            if row.interval_start_agg_id != interval_start_agg_id \
+                    or row.batch_seq != batch_seq \
+                    or row.interval_fingerprint != interval_fingerprint:
+                return AdvanceResult(
+                    AdvanceOutcome.CONFLICT, last, row.generation)
+        verified = self._verified_interval_fingerprint(
+            session, key, start=interval_start_agg_id,
+            end=interval_end_agg_id, batch_seq=batch_seq)
+        if verified is None:
+            return AdvanceResult(
+                AdvanceOutcome.UNVERIFIED_BATCH,
+                row.last_evaluated_agg_id, row.generation)
+        if verified != interval_fingerprint:
+            return AdvanceResult(
+                AdvanceOutcome.CONFLICT,
+                row.last_evaluated_agg_id, row.generation)
         if last is not None:
-            if interval_end_agg_id == last and interval_fingerprint == row.interval_fingerprint:
-                return AdvanceResult(AdvanceOutcome.ALREADY_RECORDED, last, row.generation)
             if interval_end_agg_id == last:
-                return AdvanceResult(AdvanceOutcome.CONFLICT, last, row.generation)
+                return AdvanceResult(
+                    AdvanceOutcome.ALREADY_RECORDED, last, row.generation)
+            if interval_end_agg_id < last \
+                    or interval_start_agg_id <= last:
+                return AdvanceResult(
+                    AdvanceOutcome.CONFLICT, last, row.generation)
             if interval_start_agg_id != last + 1:
-                return AdvanceResult(AdvanceOutcome.GAP, last, row.generation)
+                return AdvanceResult(
+                    AdvanceOutcome.GAP, last, row.generation)
+        row.interval_start_agg_id = interval_start_agg_id
         row.last_evaluated_agg_id = interval_end_agg_id
         row.batch_seq = batch_seq
         row.interval_fingerprint = interval_fingerprint
-        row.generation = max(row.generation, generation)
+        row.updated_at = datetime.now(timezone.utc)
         session.flush()
-        return AdvanceResult(AdvanceOutcome.ADVANCED, interval_end_agg_id, row.generation)
+        return AdvanceResult(
+            AdvanceOutcome.ADVANCED, interval_end_agg_id, row.generation)

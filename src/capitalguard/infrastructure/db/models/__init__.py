@@ -59,6 +59,7 @@ from .web_command_audit import WebCommandAudit
 from .native_spot_probe import NativeSpotProbeGate
 from .owner_surface_control import OwnerSurfaceControl
 from .event_log import MarketEventLog, MarketEventBatchHead
+from .evaluation_checkpoint import EvaluationCheckpoint
 from .role_menu_scope import RoleMenuScope
 from .channel_audit_retry_job import ChannelAuditRetryJob
 from .telegram_persistence import TelegramPersistenceEntry
@@ -130,5 +131,6 @@ __all__ = [
     "AnalystUpgradeRequest",
     "MarketEventLog",
     "MarketEventBatchHead",
+    "EvaluationCheckpoint",
 ]
 # --- END of models init ---

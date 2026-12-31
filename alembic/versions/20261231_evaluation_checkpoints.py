@@ -10,7 +10,7 @@ import sqlalchemy as sa
 from alembic import op
 
 revision = '20261231_evaluation_checkpoints'
-down_revision = '20261228_resource_db_indexes'
+down_revision = '20261231_market_event_log'
 branch_labels = None
 depends_on = None
 
@@ -22,6 +22,7 @@ def upgrade():
         sa.Column('venue', sa.String(32), nullable=False),
         sa.Column('market', sa.String(16), nullable=False),
         sa.Column('symbol', sa.String(32), nullable=False),
+        sa.Column('interval_start_agg_id', sa.BigInteger(), nullable=True),
         sa.Column('last_evaluated_agg_id', sa.BigInteger(), nullable=True),
         sa.Column('batch_seq', sa.BigInteger(), nullable=True),
         sa.Column('interval_fingerprint', sa.String(64), nullable=True),

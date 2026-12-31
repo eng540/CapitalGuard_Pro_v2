@@ -388,6 +388,20 @@ class AlertService:
         # NOT evaluated, so a crash must replay them, never skip them.
         self._evaluated_state: Dict[str, Any] = {}
         self._evaluated_lock = threading.Lock()
+        # Architecture phase 2: durable evaluation checkpoints, wired
+        # beside the in-memory frontier.  A coalescing background thread
+        # advances the checkpoint only over phase-1 event-log batches
+        # whose whole range the frontier has evaluated and whose rows
+        # verify; it never blocks evaluation and never invents coverage
+        # the shadow log does not prove.  Owner diagnostics name the
+        # last outcome per key.
+        self._evaluation_checkpoint_enabled = True
+        self._evaluation_checkpoint_session_factory = None
+        self._evaluation_checkpoint_generations: Dict[str, int] = {}
+        self._evaluation_checkpoint_outcomes: Dict[str, str] = {}
+        self._evaluation_checkpoint_blocked: set = set()
+        self._evaluation_checkpoint_wake = threading.Event()
+        self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -2762,6 +2776,10 @@ class AlertService:
                 k: entry[0] for k, entry in sorted(
                     self.__dict__.get("_evaluated_state", {}).items())
                 if entry and type(entry[0]) is int},
+            # Owner-only: durable checkpoint outcome per key (phase 2).
+            "evaluation_checkpoints": dict(sorted(
+                self.__dict__.get(
+                    "_evaluation_checkpoint_outcomes", {}).items())),
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -3666,6 +3684,7 @@ class AlertService:
                 if entry is None:
                     entry = state[key] = [start - 1, {}]
                 self._merge_evaluated_interval(entry, start, end)
+            self._schedule_evaluation_checkpoint_flush()
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_interval", _exc,
                            level=logging.WARNING)
@@ -3723,6 +3742,145 @@ class AlertService:
         with self._evaluated_lock_get():
             entry = self.__dict__.get("_evaluated_state", {}).get(key)
             return entry[0] if entry is not None else None
+
+
+    # ── Durable evaluation checkpoints (architecture phase 2) ──────
+
+    def _schedule_evaluation_checkpoint_flush(self) -> None:
+        """Wake the coalescing checkpoint thread; never blocks caller."""
+        if not self.__dict__.get("_evaluation_checkpoint_enabled"):
+            return
+        # Wired to phase 1: without the shadow event log there is no
+        # verified batch to advance over, and its kill switch stops
+        # checkpoints too.  An injected session factory (tests) counts
+        # as the explicit wiring.
+        streamer = self.__dict__.get("streamer") or self.__dict__.get(
+            "_streamer_arg")
+        if self.__dict__.get("_evaluation_checkpoint_session_factory") is None \
+                and getattr(streamer, "event_log_shadow", None) is None:
+            return
+        wake = self.__dict__.setdefault(
+            "_evaluation_checkpoint_wake", threading.Event())
+        wake.set()
+        thread = self.__dict__.get("_evaluation_checkpoint_thread")
+        if thread is not None and thread.is_alive():
+            return
+        thread = threading.Thread(
+            target=self._evaluation_checkpoint_loop,
+            name="evaluation-checkpoints", daemon=True)
+        self.__dict__["_evaluation_checkpoint_thread"] = thread
+        thread.start()
+
+    def _evaluation_checkpoint_loop(self) -> None:
+        wake = self.__dict__["_evaluation_checkpoint_wake"]
+        while not self.__dict__.get("_stopping"):
+            wake.wait(timeout=5.0)
+            wake.clear()
+            if self.__dict__.get("_stopping"):
+                break
+            try:
+                self._flush_evaluation_checkpoints()
+            except Exception as _exc:
+                _log_swallowed(log, "alert_service:checkpoint_flush", _exc,
+                               level=logging.WARNING)
+
+    def _flush_evaluation_checkpoints(self, session_factory=None) -> Dict[str, str]:
+        """Advance durable checkpoints to the evaluated frontier.
+
+        Per key: acquire ownership once for this process, then walk
+        phase-1 batch heads in order, advancing only over batches fully
+        inside the evaluated frontier and contiguous with the marker.
+        A missing/unverified batch stops that key at its last proven
+        marker (named in owner diagnostics); a stale generation blocks
+        the key rather than stealing ownership back.  Returns the
+        per-key outcome names.
+        """
+        from capitalguard.application.services.evaluation_checkpoint import (
+            AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventBatchHead)
+        if session_factory is None:
+            session_factory = self.__dict__.get(
+                "_evaluation_checkpoint_session_factory")
+        if session_factory is None:
+            from capitalguard.infrastructure.db.uow import _session_factory
+            session_factory = _session_factory
+        store = EvaluationCheckpointStore()
+        generations = self.__dict__.setdefault(
+            "_evaluation_checkpoint_generations", {})
+        outcomes = self.__dict__.setdefault(
+            "_evaluation_checkpoint_outcomes", {})
+        blocked = self.__dict__.setdefault(
+            "_evaluation_checkpoint_blocked", set())
+        with self._evaluated_lock_get():
+            frontiers = {
+                k: entry[0] for k, entry in
+                self.__dict__.get("_evaluated_state", {}).items()
+                if entry and type(entry[0]) is int}
+        for key, frontier in sorted(frontiers.items()):
+            if key in blocked:
+                continue
+            symbol, _, market = key.partition(":")
+            ck = CheckpointKey("binance", market or "Futures", symbol)
+            session = session_factory()
+            try:
+                generation = generations.get(key)
+                if generation is None:
+                    generation = store.acquire(session, ck)
+                    generations[key] = generation
+                    session.commit()
+                row = store.get(session, ck)
+                last = row.last_evaluated_agg_id if row is not None else None
+                if last is not None and last >= frontier:
+                    outcomes[key] = AdvanceOutcome.ALREADY_RECORDED.value
+                    continue
+                heads = (session.query(MarketEventBatchHead)
+                         .filter_by(venue=ck.venue, market=ck.market,
+                                    symbol=ck.symbol)
+                         .order_by(MarketEventBatchHead.batch_seq).all())
+                outcome = "awaiting_batch"
+                for head in heads:
+                    if last is not None and head.id_max <= last:
+                        continue
+                    if head.id_max > frontier:
+                        break  # batch not fully evaluated yet
+                    start = head.id_min if last is None else last + 1
+                    if head.id_min > start:
+                        outcome = AdvanceOutcome.GAP.value
+                        break
+                    fingerprint = store.verified_interval_fingerprint(
+                        session, ck, start=start, end=head.id_max,
+                        batch_seq=head.batch_seq)
+                    if fingerprint is None:
+                        outcome = AdvanceOutcome.UNVERIFIED_BATCH.value
+                        break
+                    result = store.advance(
+                        session, ck, interval_start_agg_id=start,
+                        interval_end_agg_id=head.id_max,
+                        batch_seq=head.batch_seq,
+                        interval_fingerprint=fingerprint,
+                        generation=generation)
+                    outcome = result.outcome.value
+                    if result.outcome in (AdvanceOutcome.ADVANCED,
+                                          AdvanceOutcome.ALREADY_RECORDED):
+                        last = result.last_evaluated_agg_id
+                        continue
+                    if result.outcome is AdvanceOutcome.STALE_GENERATION:
+                        blocked.add(key)
+                    break
+                session.commit()
+                outcomes[key] = outcome
+            except Exception as _exc:
+                try:
+                    session.rollback()
+                except Exception:
+                    pass
+                outcomes[key] = f"error:{type(_exc).__name__}"
+                _log_swallowed(log, "alert_service:checkpoint_flush_key",
+                               _exc, level=logging.WARNING)
+            finally:
+                session.close()
+        return dict(outcomes)
 
     def _backpressure_frontier(self, symbol: str, market: str):
         """Frontier recovery delivery backpressures against, or
@@ -7040,6 +7198,9 @@ class AlertService:
 
     def stop(self) -> None:
         self._stopping = True
+        wake = self.__dict__.get("_evaluation_checkpoint_wake")
+        if wake is not None:
+            wake.set()
         self._guard_stopped_at = time.monotonic()
         self._loop_heartbeat_mono = None
         try:
