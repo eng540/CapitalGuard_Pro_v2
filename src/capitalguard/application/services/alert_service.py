@@ -3827,8 +3827,11 @@ class AlertService:
                 generation = generations.get(key)
                 if generation is None:
                     generation = store.acquire(session, ck)
-                    generations[key] = generation
                     session.commit()
+                    # Only a committed acquisition is remembered: a
+                    # failed commit must not leave a phantom generation
+                    # that makes every later advance NOT_ACQUIRED.
+                    generations[key] = generation
                 row = store.get(session, ck)
                 last = row.last_evaluated_agg_id if row is not None else None
                 if last is not None and last >= frontier:
@@ -3839,8 +3842,15 @@ class AlertService:
                                     symbol=ck.symbol)
                          .order_by(MarketEventBatchHead.batch_seq).all())
                 outcome = "awaiting_batch"
+                recorded_batch = row.batch_seq if row is not None else None
                 for head in heads:
                     if last is not None and head.id_max <= last:
+                        if recorded_batch is not None \
+                                and head.batch_seq > recorded_batch:
+                            # Late refill batch under the marker: named
+                            # owner-visible, never silently skipped.
+                            outcome = f"late_refill_batch:{head.batch_seq}"
+                            break
                         continue
                     if head.id_max > frontier:
                         break  # batch not fully evaluated yet
@@ -3854,7 +3864,7 @@ class AlertService:
                     if fingerprint is None:
                         outcome = AdvanceOutcome.UNVERIFIED_BATCH.value
                         break
-                    result = store.advance(
+                    result = store.advance_with_deposit(
                         session, ck, interval_start_agg_id=start,
                         interval_end_agg_id=head.id_max,
                         batch_seq=head.batch_seq,
@@ -3863,18 +3873,29 @@ class AlertService:
                     outcome = result.outcome.value
                     if result.outcome in (AdvanceOutcome.ADVANCED,
                                           AdvanceOutcome.ALREADY_RECORDED):
+                        # Deposit + marker commit atomically per batch.
+                        session.commit()
+                        recorded_batch = head.batch_seq
                         last = result.last_evaluated_agg_id
                         continue
+                    session.rollback()
                     if result.outcome is AdvanceOutcome.STALE_GENERATION:
                         blocked.add(key)
+                    if result.outcome is AdvanceOutcome.NOT_ACQUIRED:
+                        # Re-acquire next flush instead of sticking.
+                        generations.pop(key, None)
                     break
-                session.commit()
                 outcomes[key] = outcome
             except Exception as _exc:
                 try:
                     session.rollback()
-                except Exception:
-                    pass
+                except Exception as _rb_exc:
+                    _log_swallowed(log, "alert_service:checkpoint_rollback",
+                                   _rb_exc, level=logging.WARNING)
+                # A failed deposit/acquire leaves no phantom state:
+                # forget the generation so the next flush re-acquires
+                # and retries instead of sticking NOT_ACQUIRED forever.
+                generations.pop(key, None)
                 outcomes[key] = f"error:{type(_exc).__name__}"
                 _log_swallowed(log, "alert_service:checkpoint_flush_key",
                                _exc, level=logging.WARNING)

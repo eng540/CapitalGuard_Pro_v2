@@ -23,7 +23,7 @@ from capitalguard.application.services.evaluation_checkpoint import (
 from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationCheckpoint,
+    EvaluationCheckpoint, EvaluationIntervalDeposit,
 )
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead,
@@ -31,7 +31,8 @@ from capitalguard.infrastructure.db.models.event_log import (
 )
 
 KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
-TABLES = [EvaluationCheckpoint.__table__, MarketEventLog.__table__,
+TABLES = [EvaluationCheckpoint.__table__,
+          EvaluationIntervalDeposit.__table__, MarketEventLog.__table__,
           MarketEventBatchHead.__table__]
 
 
@@ -334,3 +335,53 @@ def test_alert_service_wires_checkpoint_to_evaluated_frontier(db_path):
     assert row.interval_start_agg_id == 100
     assert row.batch_seq == 199
     check.close(); factory_engine.dispose()
+
+
+def test_postgresql_atomic_deposit_and_fencing(tmp_path):
+    """Real PostgreSQL: deposit+marker commit or roll back together,
+    and a stale generation is fenced under SELECT ... FOR UPDATE."""
+    pgserver = pytest.importorskip("pgserver")
+    server = pgserver.get_server(str(tmp_path / "pgdata"))
+    try:
+        engine = create_engine(server.get_uri())
+        Base.metadata.create_all(engine, tables=TABLES)
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        store = EvaluationCheckpointStore()
+        session = factory()
+        generation = store.acquire(session, KEY)
+        ensure_batch(session, 1, 10, batch_seq=1)
+        session.commit()
+        fingerprint = store.verified_interval_fingerprint(
+            session, KEY, start=1, end=10, batch_seq=1)
+        # Rollback: neither marker nor deposit survives.
+        result = store.advance_with_deposit(
+            session, KEY, interval_start_agg_id=1,
+            interval_end_agg_id=10, batch_seq=1,
+            interval_fingerprint=fingerprint, generation=generation)
+        assert result.outcome is AdvanceOutcome.ADVANCED
+        session.rollback()
+        assert store.resume_after(session, KEY) is None
+        assert session.query(EvaluationIntervalDeposit).count() == 0
+        # Commit: both survive together.
+        result = store.advance_with_deposit(
+            session, KEY, interval_start_agg_id=1,
+            interval_end_agg_id=10, batch_seq=1,
+            interval_fingerprint=fingerprint, generation=generation)
+        assert result.outcome is AdvanceOutcome.ADVANCED
+        session.commit()
+        assert store.resume_after(session, KEY) == 10
+        assert session.query(EvaluationIntervalDeposit).count() == 1
+        # Ownership transfer fences the old generation on PostgreSQL.
+        other = factory()
+        new_generation = store.acquire(other, KEY)
+        other.commit()
+        assert new_generation == generation + 1
+        stale = store.advance_with_deposit(
+            session, KEY, interval_start_agg_id=11,
+            interval_end_agg_id=20, batch_seq=2,
+            interval_fingerprint="x" * 64, generation=generation)
+        assert stale.outcome is AdvanceOutcome.STALE_GENERATION
+        session.rollback()
+        session.close(); other.close(); engine.dispose()
+    finally:
+        server.cleanup()

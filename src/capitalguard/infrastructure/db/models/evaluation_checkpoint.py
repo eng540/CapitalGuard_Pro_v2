@@ -48,10 +48,38 @@ class EvaluationCheckpoint(Base):
     # Monotonic ownership generation (fencing token): every ownership
     # transfer raises it and it is never reused, so a stale worker's
     # late advance is rejected instead of moving the marker backwards.
-    generation = Column(BigInteger, nullable=False, default=1)
+    generation = Column(BigInteger, nullable=False, default=1, server_default="1")
     updated_at = Column(
         DateTime(timezone=True),
         nullable=False,
         default=lambda: datetime.now(timezone.utc),
         onupdate=lambda: datetime.now(timezone.utc),
     )
+
+
+class EvaluationIntervalDeposit(Base):
+    """Durable deposit of one evaluated interval, written in the SAME
+    transaction as the checkpoint advance that covers it: either both
+    commit or neither does, so the marker can never claim an interval
+    whose deposit rolled back (atomic deposit contract)."""
+
+    __tablename__ = "evaluation_interval_deposits"
+    __table_args__ = (
+        UniqueConstraint(
+            "venue", "market", "symbol", "interval_end_agg_id",
+            name="uq_evaluation_deposit_path_end",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    venue = Column(String(32), nullable=False)
+    market = Column(String(16), nullable=False)
+    symbol = Column(String(32), nullable=False)
+    interval_start_agg_id = Column(BigInteger, nullable=False)
+    interval_end_agg_id = Column(BigInteger, nullable=False)
+    batch_seq = Column(BigInteger, nullable=False)
+    interval_fingerprint = Column(String(64), nullable=False)
+    generation = Column(BigInteger, nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc))

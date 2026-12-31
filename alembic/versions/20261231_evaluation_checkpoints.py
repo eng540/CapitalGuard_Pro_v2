@@ -33,5 +33,24 @@ def upgrade():
     )
 
 
+    op.create_table(
+        'evaluation_interval_deposits',
+        sa.Column('id', sa.Integer(), primary_key=True),
+        sa.Column('venue', sa.String(32), nullable=False),
+        sa.Column('market', sa.String(16), nullable=False),
+        sa.Column('symbol', sa.String(32), nullable=False),
+        sa.Column('interval_start_agg_id', sa.BigInteger(), nullable=False),
+        sa.Column('interval_end_agg_id', sa.BigInteger(), nullable=False),
+        sa.Column('batch_seq', sa.BigInteger(), nullable=False),
+        sa.Column('interval_fingerprint', sa.String(64), nullable=False),
+        sa.Column('generation', sa.BigInteger(), nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint('venue', 'market', 'symbol',
+                            'interval_end_agg_id',
+                            name='uq_evaluation_deposit_path_end'),
+    )
+
+
 def downgrade():
+    op.drop_table('evaluation_interval_deposits')
     op.drop_table('evaluation_checkpoints')

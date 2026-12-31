@@ -40,7 +40,7 @@ from sqlalchemy.orm import Session
 
 from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationCheckpoint,
+    EvaluationCheckpoint, EvaluationIntervalDeposit,
 )
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead,
@@ -319,3 +319,24 @@ class EvaluationCheckpointStore:
         session.flush()
         return AdvanceResult(
             AdvanceOutcome.ADVANCED, interval_end_agg_id, row.generation)
+
+
+    def advance_with_deposit(self, session, key, **kwargs) -> AdvanceResult:
+        """Advance + interval deposit in the caller's one transaction.
+
+        The deposit row and the marker move together: the caller
+        commits both or rolls back both.  A replay of an already
+        recorded interval deposits nothing twice (unique path+end).
+        """
+        result = self.advance(session, key, **kwargs)
+        if result.outcome is AdvanceOutcome.ADVANCED:
+            k = key.normalized()
+            session.add(EvaluationIntervalDeposit(
+                venue=k.venue, market=k.market, symbol=k.symbol,
+                interval_start_agg_id=kwargs["interval_start_agg_id"],
+                interval_end_agg_id=kwargs["interval_end_agg_id"],
+                batch_seq=kwargs["batch_seq"],
+                interval_fingerprint=kwargs["interval_fingerprint"],
+                generation=kwargs["generation"]))
+            session.flush()
+        return result
