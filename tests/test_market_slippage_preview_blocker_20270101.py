@@ -23,6 +23,7 @@ from unittest.mock import AsyncMock, MagicMock, Mock
 import pytest
 from telegram.ext import ConversationHandler
 
+from capitalguard.application.services import web_venue_quote
 from capitalguard.infrastructure.db.models import UserType
 from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
 from capitalguard.interfaces.telegram import conversation_handlers as ch
@@ -308,3 +309,123 @@ def test_prices_state_refusal_carries_format_and_slippage_remedy(monkeypatch):
     assert outcome == ch.AWAITING_PRICES
     reply = message.reply_text.await_args.args[0]
     assert "slippage=0.05" in reply and "95 110@100" in reply
+
+
+# ---- values-save refresh scope (reviewer blocker 20053/20054) ----
+# A correction save used to fetch a live quote on EVERY save, even when
+# only stop/targets/slippage changed. The declared bound: a values save
+# fetches fresh only when the quote's identity changes (asset, market, or
+# entering MARKET); otherwise the band blocker recomputes on the stored
+# quote, as a Web values save does. These run the full correction flow
+# (values prompt -> reply -> text_signal_correction -> card re-render),
+# not apply_preview_value_fields alone.
+
+def _stored_quote(preview, price="100"):
+    preview[tsh.MARKET_QUOTE_KEY] = {
+        "price": price, "source": "BINANCE_WS", "asset": "BTCUSDT",
+        "market": "Futures",
+        "observed_at": datetime.now(timezone.utc).isoformat()}
+    return dict(preview[tsh.MARKET_QUOTE_KEY])
+
+
+def _correction_ctx(monkeypatch, preview, resolver):
+    monkeypatch.setattr(web_venue_quote, "resolve_web_venue_quote", resolver)
+    monkeypatch.setattr(tsh, "_is_analyst_user", lambda *_: True)
+    monkeypatch.setattr(tsh, "_resolve_db_user", lambda *_: NS(is_active=True))
+    ctx = _ctx({tsh.PREVIEW_KEY: preview})
+    ctx.bot.delete_message = AsyncMock()
+    preview["card_message_id"] = 77
+    tsh.record_displayed_version(preview, 77)
+    return ctx
+
+
+async def _save_values(ctx, preview, text):
+    """Open the values prompt on the card, then reply with the edit."""
+    query = NS(from_user=NS(id=_UID), answer=AsyncMock(),
+               message=NS(message_id=77, chat_id=_UID, chat=NS(type="private"),
+                          reply_html=AsyncMock(return_value=NS(message_id=91))))
+    await tsh._open_values_prompt(NS(callback_query=query), ctx,
+                                  NS(is_active=True), preview)
+    assert (_UID, 91) in tsh._EDIT_REGISTRY
+    message = NS(text=text, chat_id=_UID, chat=NS(type="private"),
+                 from_user=NS(id=_UID), reply_to_message=NS(message_id=91),
+                 reply_text=AsyncMock(),
+                 reply_html=AsyncMock(return_value=NS(message_id=555)))
+    await tsh.text_signal_correction(NS(message=message), ctx)
+    assert not message.reply_text.called, message.reply_text.await_args
+    ctx.bot.edit_message_text.assert_awaited_once()
+    return ctx.bot.edit_message_text.await_args.kwargs["text"]
+
+
+@pytest.mark.parametrize("initial_stop,text,expect_blocker", [
+    ("99.95", "stop=99.5", False),                 # stop leaves the band
+    ("95", "targets=100.05@100", True),            # target enters the band
+    ("99.95", "market_slippage_pct=0.01", False),  # narrower band clears it
+])
+def test_values_save_without_identity_change_never_calls_resolver(
+        monkeypatch, initial_stop, text, expect_blocker):
+    preview = _preview(stop=initial_stop)
+    stored = _stored_quote(preview)
+    assert bool(_band_blockers(preview)) is not expect_blocker
+    resolver = AsyncMock(side_effect=AssertionError(
+        "live quote fetch on a stop/targets/slippage save"))
+    ctx = _correction_ctx(monkeypatch, preview, resolver)
+    card = asyncio.run(_save_values(ctx, preview, text))
+    resolver.assert_not_awaited()
+    timed = ctx.bot_data["services"]["creation_service"].price_service
+    timed.get_timed_futures_quote.assert_not_awaited()
+    # The verdict recomputed on the stored quote, which is untouched.
+    assert preview[tsh.MARKET_QUOTE_KEY] == stored
+    assert bool(_band_blockers(preview)) is expect_blocker
+    assert ("نطاق الانزلاق يتجاوز الوقف أو أقرب هدف" in card) is expect_blocker
+
+
+def test_values_save_with_unavailable_quote_stays_named_without_fetch(monkeypatch):
+    preview = _preview(stop="95")
+    preview[tsh.MARKET_QUOTE_UNAVAILABLE_KEY] = True
+    resolver = AsyncMock(side_effect=AssertionError(
+        "live quote fetch on a stop-only save"))
+    ctx = _correction_ctx(monkeypatch, preview, resolver)
+    card = asyncio.run(_save_values(ctx, preview, "stop=94"))
+    resolver.assert_not_awaited()
+    assert preview[tsh.MARKET_QUOTE_UNAVAILABLE_KEY] is True
+    assert "لا يوجد سعر سوق موثّق وحديث الآن" in card
+
+
+@pytest.mark.parametrize("text,over,quote", [
+    ("asset=ETHUSDT", {},
+     CardObservedQuote("ETHUSDT", "Futures", "BINANCE_WS", Decimal("100"),
+                       datetime.now(timezone.utc))),
+    ("market=Spot", {},
+     CardObservedQuote("BTCUSDT", "Spot", "BINANCE_WS", Decimal("100"),
+                       datetime.now(timezone.utc))),
+    ("order_type=MARKET", {"order_type": "LIMIT", "entry": "100"}, _quote()),
+])
+def test_values_save_with_identity_change_fetches_fresh_quote_once(
+        monkeypatch, text, over, quote):
+    preview = _preview(stop="95", **over)
+    if preview["order_type"] == "MARKET":
+        _stored_quote(preview)
+    resolver = AsyncMock(return_value=(quote, 60000))
+    ctx = _correction_ctx(monkeypatch, preview, resolver)
+    asyncio.run(_save_values(ctx, preview, text))
+    resolver.assert_awaited_once()
+    assert resolver.await_args.args[2:] == (quote.symbol, quote.market)
+    assert resolver.await_args.kwargs == {"cached_only": False}
+    assert preview[tsh.MARKET_QUOTE_KEY]["asset"] == quote.symbol
+    assert preview[tsh.MARKET_QUOTE_KEY]["market"] == quote.market
+    assert tsh.MARKET_QUOTE_UNAVAILABLE_KEY not in preview
+    assert not _band_blockers(preview)
+
+
+def test_leaving_market_on_values_save_never_fetches(monkeypatch):
+    preview = _preview(stop="95")
+    _stored_quote(preview)
+    resolver = AsyncMock(side_effect=AssertionError(
+        "live quote fetch while leaving MARKET"))
+    ctx = _correction_ctx(monkeypatch, preview, resolver)
+    asyncio.run(_save_values(ctx, preview, "order_type=LIMIT\nentry=100"))
+    resolver.assert_not_awaited()
+    assert preview["order_type"] == "LIMIT"
+    assert tsh.MARKET_QUOTE_KEY not in preview
+    assert tsh.MARKET_QUOTE_UNAVAILABLE_KEY not in preview

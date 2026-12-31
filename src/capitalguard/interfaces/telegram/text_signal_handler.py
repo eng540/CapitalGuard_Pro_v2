@@ -620,6 +620,24 @@ async def refresh_market_quote(context, preview: Dict[str, Any], creation_servic
         preview[MARKET_QUOTE_UNAVAILABLE_KEY] = True
 
 
+def _market_quote_refresh_needed(preview: Dict[str, Any], changed: Dict[str, Any]) -> bool:
+    """Whether a values save must fetch a fresh documented quote.
+
+    The stored quote belongs to one asset/market/order type, so only a
+    change to that identity (asset, market, or entering MARKET) fetches
+    live — the same condition apply_preview_value_fields voids the quote
+    on, compared on the final values so clue inference counts too. Every
+    other save (stop, targets, slippage, notes, ...) recomputes the band
+    blocker on the stored quote, exactly as a Web values save does; a
+    save never fetches a fresh price just because values were saved.
+    """
+    if not _is_market_creation_preview(changed):
+        return False
+    return (str(changed.get("asset") or "").upper() != str(preview.get("asset") or "").upper()
+            or _market_preview_market(changed) != _market_preview_market(preview)
+            or str(preview.get("order_type") or "").upper() != "MARKET")
+
+
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     """Arabic, user-visible reasons the preview cannot be approved yet. Empty list = approvable."""
     blockers: List[str] = []
@@ -2716,10 +2734,12 @@ def apply_preview_value_fields(preview, parts):
     if blockers := _level_blockers(result):
         raise ValueError(blockers[0])
     # The documented quote belongs to one asset/market/order type: a change
-    # to any of them voids it (the correction save and the approve entry
-    # fetch a fresh one; until then the named unavailable blocker stands
-    # instead of a silent approvable card). Slippage/stop/target edits keep
-    # the quote and preview_blockers recomputes the band on it at once.
+    # to any of them voids it (the correction save fetches a fresh one for
+    # that identity change, and the approve entry always refreshes; until
+    # then the named unavailable blocker stands instead of a silent
+    # approvable card). Slippage/stop/target edits keep the quote and
+    # preview_blockers recomputes the band on it at once, with no live
+    # fetch on the save.
     result.pop("core_review_refusal", None)
     if not _is_market_creation_preview(result):
         result.pop(MARKET_QUOTE_KEY, None)
@@ -2846,9 +2866,12 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             reason = str(exc) if isinstance(exc, ValueError) else "القيم الرقمية غير صالحة."
             await message.reply_text(f"❌ {reason} ردّ مرة أخرى على رسالة التعديل.")
             return
-        # Fresh documented quote on every values save, so the re-rendered
-        # card's band verdict is current, not the build-time price.
-        await refresh_market_quote(context, changed)
+        # Fresh documented quote only when the quote's identity changed
+        # (asset/market/order type); a stop/targets/slippage save
+        # recomputes the band blocker on the stored quote instead of
+        # fetching a live price, as a Web values save does.
+        if _market_quote_refresh_needed(preview, changed):
+            await refresh_market_quote(context, changed)
         try:
             if not await save_preview_values(context.user_data, context.bot, message.chat_id, preview, changed,
                                              replacement=message.reply_html):
