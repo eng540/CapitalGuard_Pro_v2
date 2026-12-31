@@ -71,6 +71,20 @@ def test_found_unique_match_records_sent(db_session):
     assert row.telegram_message_id == 11
 
 
+def test_later_matching_post_never_settles_old_row_as_sent(db_session):
+    # Regression (reviewer 19682): the only identical post is well
+    # after the attempt window (attempt + 25m > attempt + _SKEW) yet
+    # inside the old read-anchored ceiling (read_at + _SKEW).  It must
+    # not settle this sealed row as sent_recorded; with no older post
+    # proving the window spans the attempt, the row stays sealed.
+    row = _row(db_session)
+    reader = _reader([_post(11, TEXT, ATTEMPT + timedelta(minutes=25))])
+    verdicts = reconcile_uncertain(db_session, reader=reader)
+    assert verdicts[0]["verdict"] == "inconclusive"
+    assert row.status == PublicationDeliveryStatus.FAILED.value
+    assert row.telegram_message_id is None
+
+
 def test_proven_absence_allows_one_resend(db_session):
     row = _row(db_session)
     reader = _reader([

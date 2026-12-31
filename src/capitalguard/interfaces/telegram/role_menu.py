@@ -32,7 +32,9 @@ ADMIN = {'admin': 'لوحة الإدارة', 'upgrade_requests': 'طلبات ا�
          'watch_items': 'عناصر المتابعة', 'protection_counts': 'عدادات الحماية', 'db_defaults': 'قيم قاعدة البيانات الافتراضية',
          'verify_gap': 'فحص فجوة', 'verify_sample': 'فحص عينة', 'golden_replay_audit': 'تدقيق الإعادة',
          'golden_replay_mae': 'قياس خطأ الإعادة', 'extracteval': 'تقييم استخراج النص', 'charteval': 'تقييم الرسم',
-         'purge_forwarded': 'إدارة سجل التحويل وفق الضوابط القائمة', 'inspect_receipt': 'فحص إيصال'}
+         'purge_forwarded': 'إدارة سجل التحويل وفق الضوابط القائمة', 'inspect_receipt': 'فحص إيصال',
+         'outbox_uncertain': 'الإرسالات غير المؤكدة المختومة', 'outbox_reconcile': 'مطابقة الإرسالات غير المؤكدة من القناة',
+         'outbox_settle': 'تسوية الإرسالات غير المؤكدة يدوياً بقرار المالك'}
 OWNER_ACTIVE = {'historical_forward_review': 'مراجعة الدفعة', 'historical_forward_ingest': 'إدخال الأدلة المعتمدة'}
 CONTEXTUAL = {'cancel': 'إلغاء الحوار الحالي'}
 

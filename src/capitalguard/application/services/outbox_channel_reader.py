@@ -80,11 +80,15 @@ def channel_evidence(session, row: PublicationDelivery, *,
         return ReconciliationEvidence(
             ReconciliationOutcome.INCONCLUSIVE,
             f"channel_reader:{snapshot.failure or 'empty'}")
+    # The match window is anchored to the send attempt, never to the
+    # read time: a later identical post (e.g. a re-publication long
+    # after this attempt) must not settle this sealed row as sent and
+    # thereby suppress its one safe resend.
     matches = [
         post for post in snapshot.posts
         if _normalize(post.raw_text) == wanted
         and post.published_at is not None
-        and attempt_at - _SKEW <= post.published_at <= snapshot.read_at + _SKEW
+        and attempt_at - _SKEW <= post.published_at <= attempt_at + _SKEW
     ]
     if len(matches) == 1:
         return ReconciliationEvidence(
