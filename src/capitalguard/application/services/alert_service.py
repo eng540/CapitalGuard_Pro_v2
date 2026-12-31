@@ -3124,6 +3124,18 @@ class AlertService:
                             self._saturation_pending().pop(sym, None)
                         self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
+                        _gap_walls = self.__dict__.setdefault(
+                            "_gap_started_wall", {})
+                        if isinstance(gap_mono, (int, float)) \
+                                and not isinstance(gap_mono, bool):
+                            _gap_walls[sym] = (
+                                time.time()
+                                - max(0.0, time.monotonic() - gap_mono))
+                        else:
+                            # Unknown gap start fails closed: never
+                            # let a stale start from an earlier
+                            # episode prove a trigger post-gap.
+                            _gap_walls.pop(sym, None)
                         self._degraded_symbols.add(sym)
                         log.critical(
                             "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
@@ -4054,6 +4066,40 @@ class AlertService:
                 ids.add(t.get("id"))
             horizons[k] = frozenset(ids)
         return horizons
+
+    def _post_gap_live_ids(self, key: str, triggers) -> set:
+        """Ids whose whole lifecycle lies inside the live stream's own
+        evidence during the current degradation: created after the gap
+        started and outside the replay horizon. Their live crossings are
+        proven by the connected stream itself, so live ticks evaluate
+        them even while the symbol stays degraded for the gap horizon.
+        (2026-12-31 live comparison, probable environmental diagnosis:
+        BTC MARKET / weighted BTC crossings went unrecorded, consistent
+        with creation during degradation, but no /ready reference older
+        than 13:32 UTC that day proves the degradation window.)
+        Unknown horizon or gap start fails closed (held for replay)."""
+        scope = self._scope_of_key(key)
+        horizon = self._replay_snapshot_map().get(key)
+        gap_wall = self.__dict__.get("_gap_started_wall", {}).get(scope)
+        if horizon is None or gap_wall is None:
+            return set()
+        ids = set()
+        for t in triggers:
+            if t.get("id") in horizon:
+                continue
+            created = t.get("created_at")
+            if not isinstance(created, datetime):
+                continue
+            if created.tzinfo is None:
+                created = created.replace(tzinfo=timezone.utc)
+            # Boundary fails closed, no tolerance: a creation even
+            # fractionally before the gap start stays held for
+            # ordered replay. A same-second post-gap creation whose
+            # stored timestamp truncates below the gap start is held
+            # too -- delayed, never judged on unproven evidence.
+            if created.timestamp() >= gap_wall:
+                ids.add(t.get("id"))
+        return ids
 
     def _clear_routed_horizon(self, symbol: str) -> None:
         snap = self._replay_snapshot_map()
@@ -5081,10 +5127,14 @@ class AlertService:
                                         self._eval_failure_outstanding_scope(
                                             sym):
                                     self._degraded_symbols.discard(sym)
-                    elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
+                    elif ctrl == "plan_candle_ready":
                         _TICK_COMMITS.set(set())
                         async with self._triggers_lock:
                             plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
+                        if key in self._worker_degraded:
+                            _eligible = self._post_gap_live_ids(key, plans)
+                            plans = [t for t in plans
+                                     if t.get("id") in _eligible]
                         if key.endswith(':Spot') and spot_feed_enabled():
                             cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
                             plans = [plan for plan in plans if not self._spot_cutover_held(plan, cutoff, now)]
@@ -5156,7 +5206,23 @@ class AlertService:
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
 
                 _gate_scope = self._scope_of_key(key)
-                if not is_replay and (key in self._worker_degraded
+                _live_partial_ids = None
+                if not is_replay and key in self._worker_degraded \
+                        and _gate_scope not in self.__dict__.get(
+                            "_hold_persist_blocked_symbols", ()) \
+                        and _gate_scope not in self.__dict__.get(
+                            "_legacy_gap_scopes", {}):
+                    async with self._triggers_lock:
+                        _gate_current = list(
+                            self.active_triggers.get(key, []))
+                    _eligible = self._post_gap_live_ids(
+                        key, _gate_current)
+                    if _eligible:
+                        # Post-gap triggers evaluate on this live tick;
+                        # the gap horizon stays held and the interval
+                        # stays incomplete for the watermark.
+                        _live_partial_ids = _eligible
+                if not is_replay and _live_partial_ids is None and (key in self._worker_degraded
                         or _gate_scope in self.__dict__.get(
                             "_hold_persist_blocked_symbols", ())
                         or _gate_scope in self.__dict__.get(
@@ -5313,6 +5379,10 @@ class AlertService:
                             _interval_complete[0] = False
                 else:
                     triggers_for_key = current
+                    if _live_partial_ids is not None:
+                        triggers_for_key = [
+                            t for t in triggers_for_key
+                            if t.get("id") in _live_partial_ids]
 
                 _held = self._held_map()
                 if _held:
@@ -5325,7 +5395,7 @@ class AlertService:
                             and t.get("id") in _held_replay_ids)]
                 if not triggers_for_key:
                     self._note_held_replay_complete(payload)
-                    done()
+                    done(complete=_live_partial_ids is None)
                     if is_replay or _held:
                         continue  # held/empty horizon: skip, keep the worker
                     if await self._cleanup_worker_if_idle(key, queue):
@@ -5342,7 +5412,7 @@ class AlertService:
                         # page ending here aborts, never clears.
                         self._note_held_replay_complete(
                             payload, failed=True)
-                        done()
+                        done(complete=_live_partial_ids is None)
                         continue
 
                 with self._diag_lock:
@@ -5421,7 +5491,7 @@ class AlertService:
                     self._mark_tick_finished(key)
                     if _interval_complete[0]:
                         self._note_held_replay_complete(payload)
-                    done()
+                    done(complete=_live_partial_ids is None)
                     continue
 
                 try:
@@ -5449,7 +5519,7 @@ class AlertService:
                     if _interval_complete[0]:
                         self._note_held_replay_complete(payload)
 
-                done()
+                done(complete=_live_partial_ids is None)
 
             except TrailingRecoveryStale as exc:
                 self._note_held_replay_complete(
