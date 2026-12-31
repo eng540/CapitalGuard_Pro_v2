@@ -239,7 +239,8 @@ _PIPE = re.compile(r"[|｜│]")
 _DISPLAY_HEADER = re.compile(rf"#?\w+\s+(?P<market>{_MARKET_TOKEN.pattern})", re.I)
 _SIDE_TOKEN = re.compile(r"LONG|SHORT", re.I)
 _TYPED_DRAFT_HEADER = re.compile(
-    rf"#?\w+\s+(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?"
+    rf"#?\w+\s+(?:(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?"
+    rf"|(?:{_MARKET_TOKEN.pattern})\s+(?:LONG|SHORT))"
     rf"(?:\s+(?:{_ORDER_TOKEN.pattern})"
     rf"|\s+(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*(?:{_ORDER_TOKEN.pattern}))?",
     re.I,
@@ -307,7 +308,8 @@ def explicit_market_reader_input(text: str) -> str:
 
 
 _PIPE_HEADLINE = re.compile(
-    rf"#?[A-Z0-9]{{3,24}}\s+(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?",
+    rf"#?[A-Z0-9]{{3,24}}\s+(?:(?:LONG|SHORT)(?:\s+(?:{_MARKET_TOKEN.pattern}))?"
+    rf"|(?:{_MARKET_TOKEN.pattern})\s+(?:LONG|SHORT))",
     re.I | re.ASCII)
 
 
@@ -325,6 +327,7 @@ def _selector_segments(line: str):
     elif (headline := _PIPE_HEADLINE.match(parts[0])) and (
             headline.end() == len(parts[0])
             or _ORDER_LABEL.fullmatch(parts[0][headline.end():].strip())
+            or _ORDER_TOKEN.fullmatch(parts[0][headline.end():].strip())
             or _MARKET_LABEL.fullmatch(parts[0][headline.end():].strip())):
         # The one-line weighted template: "BTCUSDT LONG Futures
         # order_type=MARKET | Entry: ... | TP1: ... @50%" or the same
@@ -468,7 +471,8 @@ _ENTRY_SEPARATOR = re.compile(r"[\s,;؛،/·|]+")
 
 def stated_multiple_entry_levels(text: str) -> bool:
     """True only when the author's own structured entry field writes two
-    or more entry levels (``Entry: 48500 @50, 48400 @50``, ``Entry1:`` /
+    or more entry levels (``Entry: 48500 @50, 48400 @50``, repeated
+    unnumbered ``Entry:`` fields one level each, ``Entry1:`` /
     ``Entry2:`` lines, pipe or multiline). Logic gate only, like
     ``explicit_market_and_order_type``: it never writes a level, a weight
     or an order type into any reading — it lets the preview name a
@@ -478,6 +482,7 @@ def stated_multiple_entry_levels(text: str) -> bool:
     and free prose is never parsed: the whole entry-field body must be
     level items and separators, nothing else."""
     indexed: set = set()
+    unindexed_levels = 0
     for line in (text or "").translate(_AR).splitlines():
         for segment in _PIPE.split(line):
             field = _ENTRY_FIELD.fullmatch(segment.strip())
@@ -498,6 +503,10 @@ def stated_multiple_entry_levels(text: str) -> bool:
                     break
                 levels += 1
                 pos = item.end()
-            if levels >= 2:
+            # Repeated unnumbered ``Entry:`` fields (one level per pipe
+            # segment or line) are written levels too: count them
+            # across fields, not only inside one field.
+            unindexed_levels += levels
+            if unindexed_levels >= 2:
                 return True
     return len(indexed) >= 2
