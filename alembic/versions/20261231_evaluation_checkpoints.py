@@ -44,8 +44,8 @@ def upgrade():
         sa.Column('batch_seq', sa.BigInteger(), nullable=False),
         sa.Column('interval_fingerprint', sa.String(64), nullable=False),
         sa.Column('generation', sa.BigInteger(), nullable=False),
-        sa.Column('effect_count', sa.BigInteger(), nullable=False, server_default='0'),
-        sa.Column('effect_fingerprint', sa.String(64), nullable=True),
+        sa.Column('result_count', sa.BigInteger(), nullable=False, server_default='0'),
+        sa.Column('result_fingerprint', sa.String(64), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
         sa.UniqueConstraint('venue', 'market', 'symbol',
                             'interval_end_agg_id',
@@ -53,23 +53,29 @@ def upgrade():
     )
 
     op.create_table(
-        'evaluation_effects',
+        'evaluation_results',
         sa.Column('id', sa.Integer(), primary_key=True),
         sa.Column('venue', sa.String(32), nullable=False),
         sa.Column('market', sa.String(16), nullable=False),
         sa.Column('symbol', sa.String(32), nullable=False),
         sa.Column('agg_start', sa.BigInteger(), nullable=False),
         sa.Column('agg_end', sa.BigInteger(), nullable=False),
-        sa.Column('kind', sa.String(32), nullable=False),
+        sa.Column('transition_key', sa.String(96), nullable=False),
+        sa.Column('subject_type', sa.String(32), nullable=False),
+        sa.Column('subject_id', sa.BigInteger(), nullable=True),
+        sa.Column('event_id', sa.BigInteger(), nullable=True),
+        sa.Column('action', sa.String(64), nullable=False),
+        sa.Column('result_status', sa.String(64), nullable=True),
+        sa.Column('payload_json', sa.Text(), nullable=False,
+                  server_default='{}'),
         sa.Column('fingerprint', sa.String(64), nullable=False),
+        sa.Column('checkpoint_batch_seq', sa.BigInteger(), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
-        sa.UniqueConstraint('venue', 'market', 'symbol', 'agg_start',
-                            'agg_end', 'kind',
-                            name='uq_evaluation_effect_path_interval_kind'),
+        sa.UniqueConstraint('venue', 'market', 'symbol', 'transition_key',
+                            name='uq_evaluation_result_path_transition'),
     )
 
-
 def downgrade():
-    op.drop_table('evaluation_effects')
+    op.drop_table('evaluation_results')
     op.drop_table('evaluation_interval_deposits')
     op.drop_table('evaluation_checkpoints')

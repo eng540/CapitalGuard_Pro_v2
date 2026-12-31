@@ -187,6 +187,13 @@ def _to_decimal(value: Any, default: Decimal = Decimal("0")) -> Decimal:
 # shared flag a foreign commit could leave behind.
 _TRAILING_DB_RECHECK = contextvars.ContextVar("cg_trailing_db_recheck", default=False)
 _TICK_COMMITS: "contextvars.ContextVar[Optional[set]]" = contextvars.ContextVar("cg_tick_commits", default=None)
+# Current tick's evaluation context for architecture phase 2: the path
+# key, its agg interval, and the lifecycle transitions staged as
+# individual result rows inside their own lifecycle transactions
+# during this tick.  Set by the worker per tick beside _TICK_COMMITS;
+# None outside a worker tick, so a foreign/manual commit stages no
+# evaluation result row.
+_TICK_CONTEXT: "contextvars.ContextVar[Optional[dict]]" = contextvars.ContextVar("cg_tick_context", default=None)
 _REBUILD_RETRY_DELAYS = (0, 1.0, 3.0)  # seconds before each rebuild attempt
 
 # A healthy DB index refreshes every 600s; stale reads cannot prove coverage.
@@ -400,15 +407,16 @@ class AlertService:
         self._evaluation_checkpoint_generations: Dict[str, int] = {}
         self._evaluation_checkpoint_outcomes: Dict[str, str] = {}
         self._evaluation_checkpoint_blocked: set = set()
-        # Per-key effect writer overrides: callable(session, start,
+        # Per-key result writer overrides: callable(session, start,
         # end) -> (count, fingerprint).  Production registers the
-        # real writer by default (_write_evaluation_effects): it
-        # deposits the actual evaluation effects buffered by
-        # _note_evaluated_interval in the checkpoint transaction, so
-        # the periodic flush moves the marker with no test injection
-        # and metadata alone never moves it.
-        self._evaluation_checkpoint_effect_writers: Dict[str, Any] = {}
-        self._evaluation_effect_buffer: Dict[str, list] = {}
+        # real writer by default (_write_evaluation_results): it
+        # links the actual per-transition result rows staged inside
+        # lifecycle transactions and deposits the evaluated action
+        # row for intervals with no transition, all in the checkpoint
+        # transaction, so the periodic flush moves the marker with no
+        # test injection and metadata alone never moves it.
+        self._evaluation_checkpoint_result_writers: Dict[str, Any] = {}
+        self._evaluation_result_buffer: Dict[str, list] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
 
@@ -3693,22 +3701,37 @@ class AlertService:
                 if entry is None:
                     entry = state[key] = [start - 1, {}]
                 self._merge_evaluated_interval(entry, start, end)
-                # Buffer the actual effect for the production effect
-                # writer: a lifecycle mutation committed during this
-                # tick's evaluation (noted right after its commit)
-                # makes it a lifecycle_commit effect, else a plain
-                # evaluated disposition.  Drained only after the
-                # checkpoint transaction covering it commits.
-                bag = _TICK_COMMITS.get()
-                kind = ("lifecycle_commit"
-                        if bag is not None and key in bag
-                        else "evaluated")
-                buffer = self.__dict__.setdefault(
-                    "_evaluation_effect_buffer", {})
-                records = buffer.setdefault(key, [])
-                record = (start, end, kind)
-                if record not in records:
-                    records.append(record)
+                # Buffer the evaluated action row for the production
+                # result writer -- unless this tick already staged
+                # individual per-transition result rows inside their
+                # lifecycle transactions for exactly this interval:
+                # those rows are the actual results, and no merged
+                # receipt (or duplicate evaluated row) is added.
+                # Drained only after the checkpoint transaction
+                # covering it commits.
+                ctx = _TICK_CONTEXT.get()
+                staged = bool(
+                    ctx is not None and ctx.get("key") == key
+                    and ctx.get("agg_start") == start
+                    and ctx.get("agg_end") == end
+                    and ctx.get("transitions"))
+                if staged:
+                    # Consume the tick context: a later note of the
+                    # same bounds (replay) must buffer its own
+                    # evaluated row, not reuse this tick's staging.
+                    ctx["transitions"] = []
+                if not staged:
+                    buffer = self.__dict__.setdefault(
+                        "_evaluation_result_buffer", {})
+                    records = buffer.setdefault(key, [])
+                    record = {
+                        "agg_start": start, "agg_end": end,
+                        "transition_key": f"evaluated:{start}-{end}",
+                        "subject_type": "path", "subject_id": None,
+                        "event_id": None, "action": "evaluated",
+                        "result_status": "evaluated", "payload": {}}
+                    if record not in records:
+                        records.append(record)
             self._schedule_evaluation_checkpoint_flush()
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_interval", _exc,
@@ -3809,50 +3832,165 @@ class AlertService:
                 _log_swallowed(log, "alert_service:checkpoint_flush", _exc,
                                level=logging.WARNING)
 
-    def _write_evaluation_effects(self, session, key, start, end):
-        """Production effect writer, registered by default.
+    def _evaluation_checkpoint_wired(self) -> bool:
+        """True when result staging/checkpointing is actually wired:
+        the checkpoint switch is on and either a session factory is
+        injected or the phase-1 shadow log is enabled.  With the
+        shadow kill switch off, lifecycle commits stage nothing and
+        behave exactly as before phase 2."""
+        if not self.__dict__.get("_evaluation_checkpoint_enabled"):
+            return False
+        if self.__dict__.get(
+                "_evaluation_checkpoint_session_factory") is not None:
+            return True
+        streamer = self.__dict__.get("streamer") or self.__dict__.get(
+            "_streamer_arg")
+        shadow = getattr(streamer, "event_log_shadow", None)
+        if shadow is None:
+            return False
+        enabled = getattr(shadow, "enabled", None)
+        try:
+            return bool(enabled()) if callable(enabled) else bool(shadow)
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:checkpoint_wired", _exc,
+                           level=logging.WARNING)
+            return False
 
-        Deposits the actual evaluation effects buffered for ``key``
-        whose interval ends at or below ``end`` as EvaluationEffect
-        rows in the caller's checkpoint transaction and returns
-        (count, fingerprint).  Records stay buffered until the flush
-        commits, so a rollback or failed commit re-deposits them on
-        the next flush exactly once (unique path+interval+kind)."""
+    def stage_tick_results(self, session, obj, transitions) -> int:
+        """Stage this tick's per-transition result rows in the
+        lifecycle transaction ``session`` (called by the lifecycle
+        right before its commit, so result rows commit or roll back
+        with the financial events they name).  One row per
+        transition, never merged.  Returns rows staged; 0 outside a
+        worker tick, for another path's commit, or when checkpointing
+        is not wired.  A staging failure raises into the lifecycle
+        transaction: the tick stays unevaluated and resync replays
+        it, rather than a result committing without its row."""
+        ctx = _TICK_CONTEXT.get()
+        if ctx is None or not transitions:
+            return 0
+        if type(ctx.get("agg_start")) is not int \
+                or type(ctx.get("agg_end")) is not int:
+            return 0
+        asset = str(getattr(getattr(obj, "asset", None), "value",
+                            getattr(obj, "asset", ""))).upper()
+        market = index_market(getattr(obj, "market", "Futures"))
+        if ctx.get("key") != f"{asset}:{market}":
+            return 0
+        if not self._evaluation_checkpoint_wired():
+            return 0
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey, stage_result_rows)
+        rows = stage_result_rows(
+            session, CheckpointKey("binance", market, asset),
+            agg_start=ctx["agg_start"], agg_end=ctx["agg_end"],
+            transitions=transitions)
+        ctx.setdefault("transitions", []).extend(
+            t["transition_key"] for t in transitions)
+        return len(rows)
+
+    def _write_evaluation_results(self, session, key, start, end,
+                                  batch_seq):
+        """Production result writer, registered by default.
+
+        In the caller's checkpoint transaction: deposits the buffered
+        evaluated action rows for ``key`` ending at or below ``end``
+        (skipping any interval a staged transition row already
+        covers, e.g. replay after a crash), then links every actual
+        result row for the path whose interval starts at or below
+        ``end`` and is not yet linked by stamping
+        ``checkpoint_batch_seq`` -- so the marker, the deposit and
+        the result linkage commit or roll back together.  Returns
+        (linked count, fingerprint over linked rows).  Buffered
+        records stay until the flush commits, so a rollback or
+        failed commit re-deposits them exactly once (unique
+        path+transition identity)."""
         import hashlib
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey, stage_result_rows)
         from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-            EvaluationEffect)
+            EvaluationResult)
         symbol, _, market = key.partition(":")
+        market = market or "Futures"
         with self._evaluated_lock_get():
             records = sorted(
-                r for r in self.__dict__.get(
-                    "_evaluation_effect_buffer", {}).get(key, [])
-                if r[1] <= end)
-        lines = []
-        for agg_start, agg_end, kind in records:
-            fingerprint = hashlib.sha256(
-                f"binance|{market or 'Futures'}|{symbol}|"
-                f"{agg_start}|{agg_end}|{kind}".encode()).hexdigest()
-            lines.append(fingerprint)
-            exists = (session.query(EvaluationEffect)
-                      .filter_by(venue="binance",
-                                 market=market or "Futures",
-                                 symbol=symbol, agg_start=agg_start,
-                                 agg_end=agg_end, kind=kind).first())
-            if exists is None:
-                session.add(EvaluationEffect(
-                    venue="binance", market=market or "Futures",
-                    symbol=symbol, agg_start=agg_start, agg_end=agg_end,
-                    kind=kind, fingerprint=fingerprint))
+                (r for r in self.__dict__.get(
+                    "_evaluation_result_buffer", {}).get(key, [])
+                 if r["agg_end"] <= end),
+                key=lambda r: (r["agg_start"], r["agg_end"]))
+        staged_rows = (session.query(EvaluationResult)
+                       .filter_by(venue="binance", market=market,
+                                  symbol=symbol)
+                       .filter(EvaluationResult.subject_type != "path")
+                       .all())
+        for record in records:
+            covered = any(
+                row.agg_start <= record["agg_end"]
+                and row.agg_end >= record["agg_start"]
+                for row in staged_rows)
+            if not covered:
+                stage_result_rows(
+                    session, CheckpointKey("binance", market, symbol),
+                    agg_start=record["agg_start"],
+                    agg_end=record["agg_end"], transitions=[record])
+        linked = (session.query(EvaluationResult)
+                  .filter_by(venue="binance", market=market, symbol=symbol)
+                  .filter(EvaluationResult.agg_start <= end,
+                          EvaluationResult.checkpoint_batch_seq.is_(None))
+                  .order_by(EvaluationResult.id).all())
+        for row in linked:
+            row.checkpoint_batch_seq = batch_seq
         session.flush()
-        return len(records), hashlib.sha256(
-            "|".join(lines).encode()).hexdigest()
+        return len(linked), hashlib.sha256(
+            "|".join(row.fingerprint for row in linked).encode()
+        ).hexdigest()
 
-    def _prune_evaluation_effects(self, key, through) -> None:
-        """Drop buffered effects only after their checkpoint commit."""
+    def _prune_evaluation_results(self, key, through) -> None:
+        """Drop buffered evaluated rows only after their checkpoint
+        commit (or after reconciliation proves them durable)."""
         with self._evaluated_lock_get():
-            buffer = self.__dict__.get("_evaluation_effect_buffer", {})
+            buffer = self.__dict__.get("_evaluation_result_buffer", {})
             if key in buffer:
-                buffer[key] = [r for r in buffer[key] if r[1] > through]
+                buffer[key] = [r for r in buffer[key]
+                               if r["agg_end"] > through]
+
+    def _reconcile_evaluation_results(self, session, key, through) -> int:
+        """Ambiguous-commit reconciliation: the marker already covers
+        ``through`` but the commit outcome was uncertain, so buffered
+        evaluated rows may or may not be durable.  Verify each
+        buffered row at or below ``through`` exists (or a staged
+        transition row covers its interval), prune the proven ones,
+        and return how many remain unproven -- named by the caller,
+        never silently dropped or re-deposited."""
+        from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+            EvaluationResult)
+        symbol, _, market = key.partition(":")
+        market = market or "Futures"
+        with self._evaluated_lock_get():
+            records = [r for r in self.__dict__.get(
+                "_evaluation_result_buffer", {}).get(key, [])
+                if r["agg_end"] <= through]
+        if not records:
+            return 0
+        rows = (session.query(EvaluationResult)
+                .filter_by(venue="binance", market=market, symbol=symbol)
+                .all())
+        keys = {row.transition_key for row in rows}
+        unproven = 0
+        for record in records:
+            covered = record["transition_key"] in keys or any(
+                row.subject_type != "path"
+                and row.agg_start <= record["agg_end"]
+                and row.agg_end >= record["agg_start"] for row in rows)
+            if covered:
+                with self._evaluated_lock_get():
+                    buffer = self.__dict__.get(
+                        "_evaluation_result_buffer", {})
+                    if key in buffer and record in buffer[key]:
+                        buffer[key].remove(record)
+            else:
+                unproven += 1
+        return unproven
 
     def _flush_evaluation_checkpoints(self, session_factory=None) -> Dict[str, str]:
         """Advance durable checkpoints to the evaluated frontier.
@@ -3905,7 +4043,16 @@ class AlertService:
                 row = store.get(session, ck)
                 last = row.last_evaluated_agg_id if row is not None else None
                 if last is not None and last >= frontier:
-                    outcomes[key] = AdvanceOutcome.ALREADY_RECORDED.value
+                    # Ambiguous-commit reconciliation: a prior flush
+                    # may have committed while reporting failure, so
+                    # buffered rows are verified durable and pruned,
+                    # or named unproven -- never re-deposited.
+                    unproven = self._reconcile_evaluation_results(
+                        session, key, last)
+                    outcomes[key] = (
+                        AdvanceOutcome.ALREADY_RECORDED.value
+                        if not unproven
+                        else f"missing_result_rows:{unproven}")
                     continue
                 heads = (session.query(MarketEventBatchHead)
                          .filter_by(venue=ck.venue, market=ck.market,
@@ -3935,13 +4082,21 @@ class AlertService:
                         outcome = AdvanceOutcome.UNVERIFIED_BATCH.value
                         break
                     writers = self.__dict__.get(
-                        "_evaluation_checkpoint_effect_writers") or {}
-                    # Production default: the real effect writer is
+                        "_evaluation_checkpoint_result_writers") or {}
+                    # Production default: the real result writer is
                     # registered for every key; an injected writer
                     # only overrides it.
-                    effect_writer = writers.get(key) or (
-                        lambda sess, s, e, _k=key:
-                        self._write_evaluation_effects(sess, _k, s, e))
+                    injected = writers.get(key)
+                    if injected is not None:
+                        result_writer = (
+                            lambda sess, _w=injected, _s=start,
+                            _e=head.id_max: _w(sess, _s, _e))
+                    else:
+                        result_writer = (
+                            lambda sess, _k=key, _s=start,
+                            _e=head.id_max, _b=head.batch_seq:
+                            self._write_evaluation_results(
+                                sess, _k, _s, _e, _b))
                     # A batch straddling the marker is consumed only
                     # above it; the overlap is named, never silent.
                     overlap = None
@@ -3954,8 +4109,7 @@ class AlertService:
                         batch_seq=head.batch_seq,
                         interval_fingerprint=fingerprint,
                         generation=generation,
-                        effect_writer=lambda sess, _w=effect_writer,
-                        _s=start, _e=head.id_max: _w(sess, _s, _e))
+                        result_writer=result_writer)
                     outcome = result.outcome.value
                     if overlap and result.outcome in (
                             AdvanceOutcome.ADVANCED,
@@ -3963,10 +4117,11 @@ class AlertService:
                         outcome = f"{outcome}:{overlap}"
                     if result.outcome in (AdvanceOutcome.ADVANCED,
                                           AdvanceOutcome.ALREADY_RECORDED):
-                        # Effects + deposit + marker commit atomically
-                        # per batch; buffered effects drain only now.
+                        # Result rows + deposit + marker commit
+                        # atomically per batch; buffered evaluated
+                        # rows drain only now.
                         session.commit()
-                        self._prune_evaluation_effects(
+                        self._prune_evaluation_results(
                             key, result.last_evaluated_agg_id)
                         recorded_batch = head.batch_seq
                         last = result.last_evaluated_agg_id
@@ -5355,6 +5510,9 @@ class AlertService:
                                     self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready" and key not in self._worker_degraded:
                         _TICK_COMMITS.set(set())
+                        _TICK_CONTEXT.set({"key": key, "agg_start": None,
+                                           "agg_end": None,
+                                           "transitions": []})
                         async with self._triggers_lock:
                             plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
                         if key.endswith(':Spot') and spot_feed_enabled():
@@ -5630,6 +5788,12 @@ class AlertService:
                             wm[sym] = int(vts)
 
                 _TICK_COMMITS.set(set())
+                _tick_interval = self._payload_agg_interval(payload)
+                _TICK_CONTEXT.set({
+                    "key": key,
+                    "agg_start": _tick_interval[0] if _tick_interval else None,
+                    "agg_end": _tick_interval[1] if _tick_interval else None,
+                    "transitions": []})
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
                 trailing_states = {a.rec_id: self.strategy_engine.snapshot_item(a.rec_id) for a in strategy_actions

@@ -14,7 +14,8 @@ flushes; the caller commits), so a crash either keeps both or neither.
 
 from datetime import datetime, timezone
 
-from sqlalchemy import BigInteger, Column, DateTime, Integer, String, UniqueConstraint
+from sqlalchemy import (
+    BigInteger, Column, DateTime, Integer, String, Text, UniqueConstraint)
 
 from .base import Base
 
@@ -80,33 +81,40 @@ class EvaluationIntervalDeposit(Base):
     batch_seq = Column(BigInteger, nullable=False)
     interval_fingerprint = Column(String(64), nullable=False)
     generation = Column(BigInteger, nullable=False)
-    # The interval's actual effect writes, deposited in this same
-    # transaction by the caller's effect writer: how many effect rows
-    # it wrote and their fingerprint.  A deposit with no effect
+    # The interval's actual result/action rows linked in this same
+    # transaction by the caller's result writer: how many result rows
+    # it linked and their fingerprint.  A deposit with no result
     # writer is refused by the store, never metadata alone.
-    effect_count = Column(BigInteger, nullable=False, default=0,
+    result_count = Column(BigInteger, nullable=False, default=0,
                           server_default="0")
-    effect_fingerprint = Column(String(64), nullable=True)
+    result_fingerprint = Column(String(64), nullable=True)
     created_at = Column(
         DateTime(timezone=True), nullable=False,
         default=lambda: datetime.now(timezone.utc))
 
 
-class EvaluationEffect(Base):
-    """One actual AlertService evaluation effect, deposited by the
-    production effect writer in the SAME transaction as the checkpoint
-    advance covering its agg interval.  ``kind`` is ``evaluated`` for a
-    completed disposition with no lifecycle write, or
-    ``lifecycle_commit`` when the tick's evaluation committed a
-    lifecycle mutation for this path (noted by the lifecycle service
-    right after its commit).  Unique per path+interval+kind so a
-    replayed deposit never duplicates an effect row."""
+class EvaluationResult(Base):
+    """One actual evaluation result/action row -- never a merged receipt.
 
-    __tablename__ = "evaluation_effects"
+    A lifecycle transition stages its own row inside the lifecycle
+    transaction itself (same session, same commit as the financial
+    event row it names), one row per transition: two transitions in
+    one tick are two rows with distinct subject/event identities, so
+    nothing is merged into a per-path receipt.  An evaluated interval
+    with no transition deposits one ``evaluated`` action row in the
+    checkpoint transaction.  ``checkpoint_batch_seq`` is stamped in
+    the same transaction that advances the marker over the row, so
+    marker and result linkage commit or roll back together; a row
+    staged by a lifecycle commit that then crashes the process is
+    already durable and is linked on replay without re-issuing the
+    transition.  Unique per path+transition_key so an ambiguous
+    commit retried later deposits nothing twice."""
+
+    __tablename__ = "evaluation_results"
     __table_args__ = (
         UniqueConstraint(
-            "venue", "market", "symbol", "agg_start", "agg_end", "kind",
-            name="uq_evaluation_effect_path_interval_kind",
+            "venue", "market", "symbol", "transition_key",
+            name="uq_evaluation_result_path_transition",
         ),
     )
 
@@ -116,8 +124,18 @@ class EvaluationEffect(Base):
     symbol = Column(String(32), nullable=False)
     agg_start = Column(BigInteger, nullable=False)
     agg_end = Column(BigInteger, nullable=False)
-    kind = Column(String(32), nullable=False)
+    # Stable identity of this one transition/action, e.g.
+    # ``recommendation_event:123`` or ``evaluated:100-199``.
+    transition_key = Column(String(96), nullable=False)
+    subject_type = Column(String(32), nullable=False)
+    subject_id = Column(BigInteger, nullable=True)
+    event_id = Column(BigInteger, nullable=True)
+    action = Column(String(64), nullable=False)
+    result_status = Column(String(64), nullable=True)
+    payload_json = Column(Text, nullable=False, default="{}",
+                          server_default="{}")
     fingerprint = Column(String(64), nullable=False)
+    checkpoint_batch_seq = Column(BigInteger, nullable=True)
     created_at = Column(
         DateTime(timezone=True), nullable=False,
         default=lambda: datetime.now(timezone.utc))

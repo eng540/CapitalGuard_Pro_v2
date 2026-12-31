@@ -30,6 +30,7 @@ is read or changed here; this is progress bookkeeping only.
 from __future__ import annotations
 
 import hashlib
+import json
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -40,7 +41,7 @@ from sqlalchemy.orm import Session
 
 from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationCheckpoint, EvaluationIntervalDeposit,
+    EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult,
 )
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead,
@@ -75,7 +76,7 @@ class AdvanceOutcome(Enum):
     NOT_ACQUIRED = "not_acquired"
     UNVERIFIED_BATCH = "unverified_batch"
     INVALID_INTERVAL = "invalid_interval"
-    EFFECT_WRITER_REQUIRED = "effect_writer_required"
+    RESULT_WRITER_REQUIRED = "result_writer_required"
 
 
 @dataclass(frozen=True)
@@ -322,31 +323,31 @@ class EvaluationCheckpointStore:
             AdvanceOutcome.ADVANCED, interval_end_agg_id, row.generation)
 
 
-    def advance_with_deposit(self, session, key, *, effect_writer=None,
+    def advance_with_deposit(self, session, key, *, result_writer=None,
                              **kwargs) -> AdvanceResult:
-        """Advance + interval effect deposit in ONE transaction.
+        """Advance + interval result deposit in ONE transaction.
 
-        ``effect_writer(session)`` writes the interval's actual
-        effect rows in this same session and returns
-        ``(effect_count, effect_fingerprint)``; it runs only when
+        ``result_writer(session)`` links/deposits the interval's
+        actual result/action rows in this same session and returns
+        ``(result_count, result_fingerprint)``; it runs only when
         the marker advances, before the deposit row is added, so
-        caller commit/rollback keeps or drops effects, deposit and
-        marker together.  Without an effect writer the advance is
-        refused whole: a metadata-only deposit in a separate
-        transaction from the effect writes is exactly the split
-        this contract forbids, so it is never silently allowed.
-        A replay of an already recorded interval writes no effect
-        and deposits nothing twice (unique path+end).
+        caller commit/rollback keeps or drops result linkage,
+        deposit and marker together.  Without a result writer the
+        advance is refused whole: a metadata-only deposit in a
+        separate transaction from the result rows is exactly the
+        split this contract forbids, so it is never silently
+        allowed.  A replay of an already recorded interval writes
+        no result and deposits nothing twice (unique path+end).
         """
-        if effect_writer is None:
+        if result_writer is None:
             row = self._row(session, key.normalized(), lock=False)
             return AdvanceResult(
-                AdvanceOutcome.EFFECT_WRITER_REQUIRED,
+                AdvanceOutcome.RESULT_WRITER_REQUIRED,
                 None if row is None else row.last_evaluated_agg_id,
                 None if row is None else row.generation)
         result = self.advance(session, key, **kwargs)
         if result.outcome is AdvanceOutcome.ADVANCED:
-            effect_count, effect_fingerprint = effect_writer(session)
+            result_count, result_fingerprint = result_writer(session)
             k = key.normalized()
             session.add(EvaluationIntervalDeposit(
                 venue=k.venue, market=k.market, symbol=k.symbol,
@@ -355,7 +356,82 @@ class EvaluationCheckpointStore:
                 batch_seq=kwargs["batch_seq"],
                 interval_fingerprint=kwargs["interval_fingerprint"],
                 generation=kwargs["generation"],
-                effect_count=int(effect_count),
-                effect_fingerprint=effect_fingerprint))
+                result_count=int(result_count),
+                result_fingerprint=result_fingerprint))
             session.flush()
         return result
+
+
+def canonical_payload(payload) -> str:
+    """Canonical JSON for a result payload (stable across retries)."""
+    return json.dumps(payload or {}, sort_keys=True, default=str,
+                      separators=(",", ":"))
+
+
+def result_fingerprint(key: CheckpointKey, *, agg_start: int, agg_end: int,
+                       transition_key: str, subject_type: str,
+                       subject_id, event_id, action: str,
+                       result_status, payload_json: str) -> str:
+    canonical = "|".join([
+        key.venue, key.market, key.symbol, str(agg_start), str(agg_end),
+        transition_key, subject_type, str(subject_id), str(event_id),
+        action, str(result_status), payload_json])
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
+def stage_result_rows(session: Session, key: CheckpointKey, *,
+                      agg_start: int, agg_end: int,
+                      transitions: list) -> list:
+    """Stage one actual result row per transition in ``session``.
+
+    Called inside the lifecycle transaction itself, so each result
+    row commits or rolls back with the financial event it names --
+    a process crash after that commit loses no result, and replay
+    links the durable row instead of re-issuing the transition.
+    Idempotent per transition identity: re-staging the identical
+    transition (ambiguous commit retried) returns the existing row;
+    the same identity with different content is a named conflict,
+    never silently chosen.  Only flushes; the caller commits.
+    """
+    key = key.normalized()
+    rows = []
+    for transition in transitions:
+        payload_json = canonical_payload(transition.get("payload"))
+        fingerprint = result_fingerprint(
+            key, agg_start=agg_start, agg_end=agg_end,
+            transition_key=transition["transition_key"],
+            subject_type=transition["subject_type"],
+            subject_id=transition.get("subject_id"),
+            event_id=transition.get("event_id"),
+            action=transition["action"],
+            result_status=transition.get("result_status"),
+            payload_json=payload_json)
+        existing = session.execute(
+            select(EvaluationResult).where(
+                EvaluationResult.venue == key.venue,
+                EvaluationResult.market == key.market,
+                EvaluationResult.symbol == key.symbol,
+                EvaluationResult.transition_key
+                == transition["transition_key"],
+            )).scalar_one_or_none()
+        if existing is not None:
+            if existing.fingerprint != fingerprint:
+                raise ValueError(
+                    "evaluation_result_conflict:"
+                    + transition["transition_key"])
+            rows.append(existing)
+            continue
+        row = EvaluationResult(
+            venue=key.venue, market=key.market, symbol=key.symbol,
+            agg_start=agg_start, agg_end=agg_end,
+            transition_key=transition["transition_key"],
+            subject_type=transition["subject_type"],
+            subject_id=transition.get("subject_id"),
+            event_id=transition.get("event_id"),
+            action=transition["action"],
+            result_status=transition.get("result_status"),
+            payload_json=payload_json, fingerprint=fingerprint)
+        session.add(row)
+        rows.append(row)
+    session.flush()
+    return rows
