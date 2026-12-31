@@ -543,3 +543,23 @@ def test_repeated_unnumbered_entry_lines_count_levels():
     assert stated_multiple_entry_levels(multiline) is True
     single = LITERAL_PIPE_TEXT.replace(" | Entry: 49200 @40%", "")
     assert stated_multiple_entry_levels(single) is False
+
+
+def test_unresolved_order_type_hides_approve_until_chosen():
+    # ن2 literal: single-entry STOP_MARKET stated in text, AI reading
+    # dropped it — the choose-order-type blocker stands alone and the
+    # approve button must stay hidden until the analyst chooses.
+    text = ("BTCUSDT Futures LONG order_type=STOP_MARKET | Entry: 51200 | "
+            "Stop: 50500 | TP1: 52200 @50% | TP2: 53200 @50%")
+    preview = _preview(raw_text=text, order_type=None, entry=51200,
+                       stop_loss=50500,
+                       targets=[{"price": 52200, "close_percent": 50},
+                                {"price": 53200, "close_percent": 50}],
+                       entry_kind=None,
+                       entry_terms=[])
+    blockers = tsh.preview_blockers(preview)
+    assert any("اختر نوع الطلب" in b for b in blockers)
+    assert not _approve_shown(preview)
+    chosen = tsh.apply_preview_value_fields(preview, {"order_type": "STOP_MARKET"})
+    assert not any("اختر نوع الطلب" in b for b in tsh.preview_blockers(chosen))
+    assert _approve_shown(chosen)
