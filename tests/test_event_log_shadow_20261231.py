@@ -338,7 +338,7 @@ def test_single_alembic_head_in_tree():
             elif down:
                 downs.add(down)
     heads = [r for r in revisions if r not in downs]
-    assert heads == ["20261231_market_event_log"]
+    assert heads == ["20261231_evaluation_checkpoints"]
 
 
 def test_events_ordered_by_agg_id_and_gap_named(writer):

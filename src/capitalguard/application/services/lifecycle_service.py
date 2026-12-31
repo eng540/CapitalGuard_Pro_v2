@@ -73,6 +73,10 @@ if False:
 
 logger = logging.getLogger(__name__)
 
+# Captured at import: staging checks event identity against the real
+# model classes even if a caller/test rebinds the module names above.
+_TICK_EVENT_TYPES = (RecommendationEvent, UserTradeEvent)
+
 # --- Helper Functions ---
 
 def _scoped_scalar_crossing(rec, crossing: ScalarCrossing | None) -> ScalarCrossing | None:
@@ -239,6 +243,26 @@ def _drop_follower_notices_on_rollback(session, previous_transaction) -> None:
     info = getattr(session, "info", None)
     if isinstance(info, dict):
         info.pop(FOLLOWER_NOTICES_KEY, None)
+        info.pop("cg_tick_events", None)
+
+
+@_sa_event.listens_for(Session, "before_flush")
+def _capture_tick_events(session, flush_context, instances) -> None:
+    """Architecture phase 2: remember financial events created in this
+    transaction (even if an earlier flush already assigned their ids)
+    so _stage_tick_result_rows can stage one result row per event in
+    the same commit.  Intent rows are not financial transitions."""
+    info = getattr(session, "info", None)
+    if not isinstance(info, dict):
+        return
+    captured = info.setdefault("cg_tick_events", [])
+    seen = {id(o) for o in captured}
+    for obj in list(getattr(session, "new", ())):
+        if isinstance(obj, _TICK_EVENT_TYPES) \
+                and getattr(obj, "event_type", None) \
+                != 'PRIVATE_NOTICE_INTENT' and id(obj) not in seen:
+            captured.append(obj)
+            seen.add(id(obj))
 
 
 # --- Main Service Class ---
@@ -487,6 +511,75 @@ class LifecycleService:
         except Exception as _e:
             logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
 
+    def _defer_tick_commit(self, session: Session, obj: Any) -> bool:
+        """True when the alert service fences this tick and defers an
+        early notice commit to the result transaction (phase 2)."""
+        defer = getattr(self.alert_service, "defer_tick_commit", None)
+        return bool(callable(defer) and defer(session, obj))
+
+    def _stage_tick_result_rows(self, session: Session, obj: Any) -> None:
+        """Architecture phase 2: stage one actual result row per new
+        financial event in THIS transaction, so each row commits or
+        rolls back with the event it names and no tick's transitions
+        are merged into a receipt.  No-op outside an evaluation tick
+        or when checkpointing is not wired (alert service decides);
+        a staging failure raises into the transaction so the tick
+        stays unevaluated and resync replays it."""
+        verify = getattr(self.alert_service, "verify_tick_generation",
+                         None)
+        stage = getattr(self.alert_service, "stage_tick_results", None)
+        if not callable(verify) or not callable(stage):
+            return  # checkpointing not wired into this alert service
+        # Fencing first (blueprint 3.3): verify this worker's
+        # generation under the checkpoint row lock in THIS
+        # transaction, before flushing the financial events, so a
+        # stale worker's transaction is rejected whole and the lock
+        # serializes any ownership transfer against this commit.
+        # None means not wired / not this tick: stage nothing and
+        # leave the commit exactly as it was before phase 2.
+        if verify(session, obj) is None:
+            info = getattr(session, "info", None)
+            if isinstance(info, dict):
+                info.pop("cg_tick_events", None)
+            return
+        info = getattr(session, "info", None)
+        captured = []
+        if isinstance(info, dict):
+            captured = info.pop("cg_tick_events", [])
+        seen = {id(o) for o in captured}
+        new_events = captured + [
+            o for o in list(getattr(session, "new", ()))
+            if isinstance(o, _TICK_EVENT_TYPES)
+            and getattr(o, "event_type", None) != 'PRIVATE_NOTICE_INTENT'
+            and id(o) not in seen]
+        if not new_events:
+            return
+        session.flush()  # assign event ids inside this transaction
+        status = getattr(obj, "status", None)
+        status = getattr(status, "value", status)
+        transitions = []
+        for event in new_events:
+            if isinstance(event, _TICK_EVENT_TYPES[0]):
+                subject_type, subject_id = (
+                    "recommendation", event.recommendation_id)
+            else:
+                subject_type, subject_id = "user_trade", event.user_trade_id
+            transitions.append({
+                "transition_key": f"{subject_type}_event:{event.id}",
+                "subject_type": subject_type,
+                "subject_id": subject_id,
+                "event_id": event.id,
+                "action": str(event.event_type),
+                # Only the committed object's own status is known
+                # here; another subject's transition in the same
+                # transaction carries no invented status.
+                "result_status": (str(status) if status is not None
+                                  and subject_id == getattr(obj, "id", None)
+                                  else None),
+                "payload": getattr(event, "event_data", None) or {},
+            })
+        stage(session, obj, transitions)
+
     async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
                                    post_commit_notify_nonfatal: bool = False,
                                    card_update: bool = True) -> bool:
@@ -505,6 +598,7 @@ class LifecycleService:
             # Event + private-notice rows commit atomically: a crash after
             # this commit cannot lose the notice, a rollback leaves none.
             self._stage_durable_notices(session)
+            self._stage_tick_result_rows(session, obj)
             session.commit()
             committed = True
             if self.alert_service is not None:
@@ -700,7 +794,27 @@ class LifecycleService:
                         notice_event_seq=analyst_seq,
                         notice_event_at=notice_event_at)
             if not defer_commit:
-                db_session.commit()
+                # Architecture phase 2 fencing: inside a wired tick
+                # this commit must not land the financial event
+                # before the generation check in the result
+                # transaction; defer to _commit_and_dispatch (the
+                # fence is verified here under the row lock, stale
+                # raises and rejects the whole transaction).
+                # Only fetch the recommendation when a deferral
+                # check can actually run: outside a wired tick the
+                # commit is exactly as before phase 2, and a
+                # session without .get (stub) must not break it.
+                deferred = False
+                if callable(getattr(self.alert_service,
+                                    "defer_tick_commit", None)):
+                    get = getattr(db_session, "get", None)
+                    rec_obj = (get(Recommendation, rec_id)
+                               if callable(get) else None)
+                    deferred = bool(
+                        rec_obj is not None
+                        and self._defer_tick_commit(db_session, rec_obj))
+                if not deferred:
+                    db_session.commit()
             return
         
         if msgs:
@@ -1066,7 +1180,13 @@ class LifecycleService:
                 return
             if staged:
                 if commit_durable:
-                    session.commit()
+                    # Same fencing deferral as notify_reply: a wired
+                    # tick's trade event commits with its result row
+                    # in the lifecycle transaction, never before the
+                    # generation check.
+                    deferred = self._defer_tick_commit(session, trade)
+                    if not deferred:
+                        session.commit()
                 return
             text = self._trade_notice_text(session, trade, title, detail, mode)
             await self._notify_user_trade_update(trade.user_id, text, session=session)
@@ -5534,6 +5654,7 @@ class LifecycleService:
                 f"الخطوة: تابع المراقبة أو حوّلها إلى صفقة شخصية.",
                 mode="AUTO", event_key=f"watch-tp:{trade.id}:{int(index)}")
             self._stage_durable_notices(s)
+            self._stage_tick_result_rows(s, trade)
             s.commit()
             await self._flush_follower_notices(s)
         return True
