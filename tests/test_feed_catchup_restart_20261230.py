@@ -42,6 +42,28 @@ async def _wait_for(predicate, timeout=5.0):
     return predicate()
 
 
+def _dump_task_stacks(label):
+    # Diagnostic (2026-12-31): the intermittent Core hang keeps
+    # moving its candidate; every wait in the current candidate
+    # names itself with all task stacks instead of parking the
+    # CI step until its 20-minute cap.
+    print(f"WAIT TIMEOUT {label}")
+    for task in asyncio.all_tasks():
+        print(f"TASK {task.get_name()} {task.get_coro()} "
+              f"done={task.done()} cancelling={task.cancelling()}")
+        task.print_stack()
+
+
+async def _await_named(awaitable, timeout, label):
+    try:
+        return await asyncio.wait_for(awaitable, timeout=timeout)
+    except asyncio.TimeoutError:
+        _dump_task_stacks(label)
+        raise AssertionError(
+            f"{label} timed out after {timeout}s; "
+            "task stacks printed above")
+
+
 async def test_backfill_never_runs_far_ahead_of_evaluated_frontier():
     frontier = {"value": 0}
     emitted = []
@@ -960,10 +982,14 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
     async def evaluate_strategy(key_, triggers, tick):
         if tick["agg_id"] == 20:
             newer_evaluating.set()
-            await newer_release.wait()
+            await _await_named(
+                newer_release.wait(), 10,
+                "proven-tape newer evaluation release")
         else:
             evaluating.set()
-            await release.wait()
+            await _await_named(
+                release.wait(), 10,
+                "proven-tape evaluation release")
         evaluated.append(tick["agg_id"])
         return []
 
@@ -993,7 +1019,8 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
         # Tape returned and its first point is being evaluated:
         # the interval is not settled yet, so the symbol must
         # still read degraded (owner face and /ready alike).
-        await asyncio.wait_for(evaluating.wait(), timeout=5)
+        await _await_named(
+            evaluating.wait(), 5, "proven-tape evaluating start")
         assert queue.trailing_db_pause is None
         assert svc.degraded_symbols() == ["BTCUSDT"], (
             svc.degraded_symbols())
@@ -1001,16 +1028,32 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
         assert key in svc._worker_degraded
         # Evaluation completes: only now the degraded state lifts.
         release.set()
-        assert await _wait_for(
-            lambda: svc.degraded_symbols() == [], timeout=5), (
-            svc.degraded_symbols(), evaluated)
+        if not await _wait_for(
+                lambda: svc.degraded_symbols() == [], timeout=5):
+            _dump_task_stacks("proven-tape degraded clear")
+            raise AssertionError(
+                "proven-tape degraded clear timed out after 5s; "
+                f"degraded={svc.degraded_symbols()} "
+                f"evaluated={evaluated}; task stacks printed above")
         assert evaluated == [9, 10]
         assert "BTCUSDT" not in svc._degraded_symbols
         assert key not in svc._worker_degraded
     finally:
         release.set()
+        newer_release.set()
         worker.cancel()
-        await asyncio.gather(worker, return_exceptions=True)
+        # Bounded teardown: a worker swallowing cancellation
+        # names itself with its stack instead of parking this
+        # gather until the CI step cap.
+        try:
+            await asyncio.wait_for(
+                asyncio.gather(worker, return_exceptions=True),
+                timeout=10)
+        except asyncio.TimeoutError:
+            _dump_task_stacks("proven-tape teardown")
+            raise AssertionError(
+                "proven-tape teardown timed out after 10s; "
+                "task stacks printed above")
 
 
 def _overlap_service():

@@ -7,7 +7,7 @@ from types import SimpleNamespace
 from capitalguard.infrastructure.db.models import PublicationDelivery
 from capitalguard.infrastructure.db.models.channel_catalog import ChannelCatalog
 from capitalguard.interfaces.api.routers import webapp
-from tests.test_stage_e2_analyst_dossier import _client, _params, _publish, _rec, _user, world
+from tests.test_stage_e2_analyst_dossier import START, _client, _params, _publish, _rec, _user, world
 
 
 def test_opt_in_discovery_obeys_approved_publication_scope_and_reports_coverage(db_session, monkeypatch):
@@ -63,7 +63,7 @@ def test_opt_in_discovery_obeys_approved_publication_scope_and_reports_coverage(
 async def test_approved_discovery_coordinates_feed_exact_proof_and_recheck_the_same_viewer(world, monkeypatch):
     db, author, visitor = world.db, world.owner, world.visitor
     db.add(ChannelCatalog(channel_code='YES', telegram_channel_id=-1001))
-    now = datetime.now(timezone.utc)
+    now = START
     rows = [_rec(db, author, 'SPOT-POINTER', at=now, market='Spot'),
             _rec(db, author, 'FUTURES-POINTER', at=now),
             _rec(db, author, 'UNSUPPORTED-MARKET', at=now, market='coin-m'),
@@ -76,7 +76,7 @@ async def test_approved_discovery_coordinates_feed_exact_proof_and_recheck_the_s
     monkeypatch.setattr(webapp, 'session_scope', lambda: nullcontext(db))
     monkeypatch.setattr(webapp.settings, 'PUBLIC_EVIDENCE_FILE_APPROVALS', {author.analyst_code:['YES']})
     async with _client(world) as client:
-        found = await client.get('/api/webapp/read-models/signals', params={'approved_scope_only':True})
+        found = await client.get('/api/webapp/read-models/signals', params={'approved_scope_only':True, 'window_days':3650})
         assert found.status_code == 200, found.text
         public = found.json()
         assert public['coverage']['examined_count'] == len(public['items']) == 4
