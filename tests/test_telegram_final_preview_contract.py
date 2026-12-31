@@ -242,8 +242,12 @@ async def test_private_authoring_routes_reach_one_review_then_persist(mode, raw,
     first_review = tsh.get_preview(context)
     assert first_review and first_review['asset'] == 'BTCUSDT'
     assert db.query(Recommendation).count() == 0
+    # The approve press comes from the preview card itself (reply id 8),
+    # whose displayed version the server recorded at send.
+    card = SimpleNamespace(message_id=8, chat_id=ACTOR, chat=chat, from_user=actor,
+                           reply_text=AsyncMock(), reply_html=message.reply_html)
     query = SimpleNamespace(id='fixture-query', data=f"txtrec:ok:{first_review['pid']}", from_user=actor,
-                            answer=AsyncMock(), message=message, edit_message_text=AsyncMock())
+                            answer=AsyncMock(), message=card, edit_message_text=AsyncMock())
     update.callback_query, update.message = query, None
     assert await unwrap(telegram.text_signal_approve_entry)(update, context, db_session=db, db_user=analyst) == telegram.AWAITING_REVIEW
     draft = context.user_data[telegram.DRAFT_KEY]

@@ -304,6 +304,114 @@ def pid_matches(preview: Optional[Dict[str, Any]], pid: str) -> bool:
     return bool(preview) and str(preview.get("pid")) == str(pid)
 
 
+# ---------- displayed-version binding (approval integrity, 2026-12-31) ----------
+# A card approves exactly the content version it displayed. The digest of the
+# approvable content is recorded per card message at send/re-render; an
+# approve/confirm press from a card whose recorded version no longer matches
+# the current preview (superseded, duplicate, or silently mutated) is refused
+# server-side and that card is shown expired. Button removal is presentation;
+# this check is the guarantee.
+
+def _digest_value(value):
+    number = _canonical_number(value)
+    if isinstance(number, Decimal):
+        return format(number.normalize(), "f") if number else "0"
+    if isinstance(value, (list, tuple)):
+        return [_digest_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_digest_value(v) for v in value), key=repr)
+    if isinstance(value, dict):
+        return {str(k): _digest_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+# Every preview field the card displays, a blocker/gate reads, the entry
+# plan or seeded draft carries, or the correction handoff proves. A change
+# to any of them after display must refuse approval from that card
+# (reviewer 19920/19926). Excluded by design, each with its own gate:
+# pid/issued_at (identity + freshness), card_message_id/_card_versions
+# (the binding itself), awaiting_field (transient edit routing, set after
+# render by the edit buttons; never displayed, never acceptance).
+_DIGEST_FIELDS = (
+    "asset", "side", "market", "order_type", "order_type_chosen",
+    "order_type_inferred", "entry", "entry_high", "entry_kind",
+    "entry_terms", "entry_note", "entry_unread", "unread_numbers",
+    "entry_market_conflict", "entry_market_source",
+    "entry_resolved_from_market", "stop_loss", "stop_close",
+    "stop_direction", "stop_condition_unread", "leverage", "notes",
+    "shares_choice", "valid_until", "market_slippage_pct", "source",
+    "review_only", "edit_reason", "raw_text", "reading_source",
+    "reader_failure", "inferred", "inference_notes", "inference_conflicts",
+    "values_edited", "channel_info", "message_id", "message_date",
+    "source_message_id", "original_source", "review_structure",
+    "review_missing", "review_conflicts", "review_field_evidence",
+    "review_market_resolution", "review_actor", "review_chat",
+    "form_actor", "edit_batch_id", "prior_values")
+
+
+def preview_content_digest(preview: Dict[str, Any]) -> str:
+    """Digest of every value the card displays and approval would seed."""
+    import hashlib
+    import json
+
+    content = {key: _digest_value(preview.get(key)) for key in _DIGEST_FIELDS}
+    content["targets"] = [
+        {**{str(k): _digest_value(v) for k, v in t.items()},
+         "close_percent": _digest_value(_canonical_share(t.get("close_percent")))}
+        if isinstance(t, dict) else _digest_value(t)
+        for t in preview.get("targets") or []]
+    return hashlib.sha256(json.dumps(
+        content, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        default=str).encode()).hexdigest()
+
+
+def record_displayed_version(preview: Dict[str, Any], message_id, *, main: bool = True) -> None:
+    """Bind one rendered card message to the content version it shows."""
+    if type(message_id) is not int or message_id <= 0:
+        return
+    versions = preview.setdefault("_card_versions", {})
+    versions[str(message_id)] = preview_content_digest(preview)
+    if main:
+        preview["card_message_id"] = message_id
+
+
+def displayed_version_matches(preview: Optional[Dict[str, Any]], message_id) -> bool:
+    """True only when the pressed card is a recorded rendering of the current
+    content. The legacy fallback covers ONLY a preview that was never sent
+    as a card (no card_message_id and no recorded version): it keeps its
+    existing pid/freshness gates. A real card without a recorded version —
+    e.g. persisted state surviving a restart that cleared conversations
+    while user/chat/bot/callback state stayed, so the old card's handler
+    starts again — is refused, never passed; likewise a callback carrying
+    no pressed-card identity while a card exists (reviewer 19920/19926)."""
+    if not preview:
+        return False
+    versions = preview.get("_card_versions")
+    if not isinstance(versions, dict) or not versions:
+        return not preview.get("card_message_id")
+    if type(message_id) is not int:
+        return False
+    return versions.get(str(message_id)) == preview_content_digest(preview)
+
+
+EXPIRED_CARD_TEXT = ("⌛ انتهت هذه البطاقة ولم يُنشر شيء منها. "
+                     "استخدم أحدث بطاقة معاينة أسفل المحادثة، أو أعد إرسال النص.")
+
+
+async def expire_pressed_card(query) -> None:
+    """Show the pressed card expired and strip its buttons; best effort in
+    two attempts — the server-side refusal stands even if both fail."""
+    try:
+        await query.edit_message_text(EXPIRED_CARD_TEXT, reply_markup=None)
+        return
+    except Exception as exc:
+        log.debug("pressed card expiry edit failed: error_type=%s", type(exc).__name__)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception as exc:
+        log.debug("pressed card button strip failed: error_type=%s", type(exc).__name__)
+
+
 # ---------- validation (shared by the card renderer and the approve entry: defense in depth) ----------
 
 
@@ -1145,12 +1253,23 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
     # its approve press unexplained (item 23 repeat). Strip its buttons
     # before installing the new card; failure never blocks the preview.
     if previous is not None and previous is not preview and previous.get("card_message_id"):
+        # Show the superseded card expired, not merely buttonless; if the
+        # text edit fails, strip its buttons. Either way the server refuses
+        # any press from it (pid/version mismatch), so a failed edit can
+        # never make the old card approvable.
         try:
-            await context.bot.edit_message_reply_markup(
+            await context.bot.edit_message_text(
                 chat_id=message.chat_id, message_id=previous["card_message_id"],
-                reply_markup=None)
+                text=EXPIRED_CARD_TEXT, reply_markup=None)
         except Exception as exc:
-            log.debug("superseded preview card strip failed: error_type=%s", type(exc).__name__)
+            log.debug("superseded preview card expiry failed: error_type=%s", type(exc).__name__)
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=message.chat_id, message_id=previous["card_message_id"],
+                    reply_markup=None)
+            except Exception as strip_exc:
+                log.debug("superseded preview card strip failed: error_type=%s",
+                          type(strip_exc).__name__)
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     try:
@@ -1160,6 +1279,7 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
             clear_preview(context)
         raise
     preview["card_message_id"] = getattr(sent, "message_id", None)
+    record_displayed_version(preview, preview["card_message_id"])
 
 
 def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
@@ -1491,10 +1611,19 @@ def _parse_cb(data: str):
     return parts  # [prefix, action, *rest, pid]
 
 
-async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
+async def _guard_preview(query, context, pid: str, action: str = None) -> Optional[Dict[str, Any]]:
     preview = get_preview(context)
     if not pid_matches(preview, pid):
         await query.answer("⚠️ هذه بطاقة سابقة لم تعد صالحة. استخدم أحدث بطاقة معاينة أسفل المحادثة، أو أعد إرسال النص.", show_alert=True)
+        await expire_pressed_card(query)
+        return None
+    if action != "back" and not displayed_version_matches(
+            preview, getattr(getattr(query, "message", None), "message_id", None)):
+        # The pressed card displays an older version than the current
+        # preview (duplicate/stale card or a mutation it never showed):
+        # refuse server-side and show that card expired.
+        await query.answer("⚠️ تغيّرت قيم هذه المعاينة بعد عرض هذه البطاقة، فلا تُعتمد منها. استخدم أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
+        await expire_pressed_card(query)
         return None
     if preview.get("review_only") is True and not _review_actor_matches(preview, query.from_user, query.message):
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
@@ -1596,22 +1725,28 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
-        if saved_pid:
-            await query.edit_message_text(
-                "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
-        else:
-            # Item 28: nothing was saved (the preview this button belonged
-            # to is no longer the active one, e.g. replaced after a
-            # direction-check rejection) — say so plainly instead of
-            # announcing a saved draft and offering a resume button that
-            # would open an older draft with different values.
-            await query.edit_message_text(
-                "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
-                "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
+        try:
+            if saved_pid:
+                await query.edit_message_text(
+                    "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
+            else:
+                # Item 28: nothing was saved (the preview this button belonged
+                # to is no longer the active one, e.g. replaced after a
+                # direction-check rejection) — say so plainly instead of
+                # announcing a saved draft and offering a resume button that
+                # would open an older draft with different values.
+                await query.edit_message_text(
+                    "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
+                    "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
+        except Exception as exc:
+            # A failed cancel edit must never leave a live-looking publish
+            # button behind (witnessed 2026-12-31): expire/strip the card.
+            log.debug("cancel card edit failed: error_type=%s", type(exc).__name__)
+            await expire_pressed_card(query)
         return
-    preview = await _guard_preview(query, context, pid)
+    preview = await _guard_preview(query, context, pid, action)
     if preview is None:
         return
     if action == "ai":
@@ -1655,7 +1790,8 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     log.debug("stale card button strip failed: %s", type(exc).__name__)
                 await send_creation_preview(query.message, context, fresh)
             else:
-                fresh["card_message_id"] = getattr(query.message, "message_id", None)
+                fresh["card_message_id"] = getattr(getattr(query, "message", None), "message_id", None)
+                record_displayed_version(fresh, fresh["card_message_id"])
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
@@ -1668,18 +1804,20 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if parts[2] == "manual":
             await _open_values_prompt(update, context, db_user, preview)
             return
+        tracked = preview.get("card_message_id")
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                       reply_markup=preview_keyboard(preview))
+        record_displayed_version(preview, query.message.message_id)
         # A duplicate card for the same preview (tracked id differs from
         # the pressed one) gets the same updated face, never left stale
         # with the old shares/approve buttons (item 23 repeat).
-        tracked = preview.get("card_message_id")
         if tracked and tracked != query.message.message_id:
             try:
                 await context.bot.edit_message_text(
                     chat_id=query.message.chat_id, message_id=tracked,
                     text=render_preview_card(preview), parse_mode="HTML",
                     reply_markup=preview_keyboard(preview))
+                record_displayed_version(preview, tracked, main=False)
             except Exception as exc:
                 log.debug("duplicate preview card sync failed: error_type=%s", type(exc).__name__)
         return
@@ -1711,6 +1849,7 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 preview["review_structure"] = structure
         await query.answer()
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML", reply_markup=preview_keyboard(preview))
+        record_displayed_version(preview, query.message.message_id)
         return
     if action == "ed" and len(parts) == 4:
         field = parts[2]
@@ -1810,6 +1949,7 @@ async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, previe
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
     preview["card_message_id"] = getattr(sent, "message_id", None)
+    record_displayed_version(preview, preview["card_message_id"])
 
 
 async def send_edit_reason_prompt(message, preview: Dict[str, Any]) -> None:
@@ -1946,6 +2086,7 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
         try:
             await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                           reply_markup=preview_keyboard(preview))
+            record_displayed_version(preview, query.message.message_id)
         except Exception as edit_exc:
             log.debug("text-signal handoff card restore failed: error_type=%s", type(edit_exc).__name__)
         await context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ " + reason)
@@ -2475,6 +2616,7 @@ async def save_preview_values(user_data, bot, actor, preview, changed, *, replac
         _unregister_pid(old_pid)
         preview.clear()
         preview.update(changed)
+        record_displayed_version(preview, preview.get("card_message_id"))
         return True
     finally:
         _VALUE_SAVES.discard(old_pid)
@@ -2561,6 +2703,7 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
                 chat_id=message.chat_id, message_id=card_id,
                 text=render_preview_card(preview), parse_mode="HTML",
                 reply_markup=preview_keyboard(preview))
+            record_displayed_version(preview, card_id)
             try:
                 await context.bot.delete_message(chat_id=message.chat_id, message_id=reply_to.message_id)
             except Exception as exc:
@@ -2568,7 +2711,8 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             return
         except Exception as exc:
             log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
-    await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+    sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+    record_displayed_version(preview, getattr(sent, "message_id", None))
 
 
 # ---------- registration ----------
