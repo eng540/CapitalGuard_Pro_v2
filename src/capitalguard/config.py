@@ -128,6 +128,24 @@ class Settings(BaseSettings):
     EVENT_LOG_SHADOW_MAX_TOTAL_BYTES: int = Field(
         default=256 * 1024 * 1024, ge=1048576, le=4 * 1024 * 1024 * 1024)
 
+    # Architecture phase 3: path partitioning platform x market x
+    # symbol at the PriceStreamer delivery point.  Each path owns a
+    # bounded queue and forwarder into the router queue, so one
+    # symbol's backlog or forwarder crash cannot stall the venue
+    # callback or the other paths.  Only the governing platform
+    # forwards to evaluation; another platform is a named witness.
+    PATH_PARTITIONS_ENABLED: bool = True
+    PATH_PARTITIONS_GOVERNING_PLATFORM: str = "binance"
+    PATH_PARTITIONS_MAX_QUEUE_PER_PATH: int = Field(
+        default=1000, ge=10, le=100000)
+    PATH_PARTITIONS_MAX_BYTES_PER_PATH: int = Field(
+        default=8 * 1024 * 1024, ge=65536, le=256 * 1024 * 1024)
+    PATH_PARTITIONS_MAX_TOTAL_BYTES: int = Field(
+        default=64 * 1024 * 1024, ge=1048576, le=1024 * 1024 * 1024)
+    PATH_PARTITIONS_CRASH_CAP: int = Field(default=3, ge=1, le=100)
+    PATH_PARTITIONS_QUARANTINE_SECONDS: float = Field(
+        default=30.0, ge=0.0, le=3600.0)
+
 
 settings = Settings()
 
