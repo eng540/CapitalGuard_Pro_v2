@@ -1,0 +1,56 @@
+"""Durable market event log tables (architecture phase 1, shadow writer)."""
+from datetime import datetime, timezone
+
+from sqlalchemy import (BigInteger, Column, DateTime, Integer, String,
+                        Text, UniqueConstraint)
+
+from .base import Base
+
+
+class MarketEventLog(Base):
+    __tablename__ = "market_event_log"
+    __table_args__ = (
+        UniqueConstraint("venue", "market", "symbol", "agg_id",
+                         name="uq_market_event_log_key"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    venue = Column(String(32), nullable=False, index=True)
+    market = Column(String(16), nullable=False)
+    symbol = Column(String(32), nullable=False, index=True)
+    agg_id = Column(BigInteger, nullable=False)
+    price = Column(String(64), nullable=False)
+    qty = Column(String(64), nullable=True)
+    event_time_ms = Column(BigInteger, nullable=False)
+    receive_time_ms = Column(BigInteger, nullable=False)
+    sources = Column(String(32), nullable=False)  # live / backfill / live+backfill
+    sequence_state = Column(String(16), nullable=False, default="point")
+    window_n = Column(Integer, nullable=False, default=1)
+    low = Column(String(64), nullable=True)
+    high = Column(String(64), nullable=True)
+    event_time_end_ms = Column(BigInteger, nullable=True)
+    legs_json = Column(Text, nullable=True)
+    fingerprint = Column(String(64), nullable=False)
+    batch_seq = Column(BigInteger, nullable=False, index=True)
+    position = Column(Integer, nullable=False)
+
+
+class MarketEventBatchHead(Base):
+    __tablename__ = "market_event_batch_head"
+    __table_args__ = (
+        UniqueConstraint("venue", "market", "symbol", "batch_seq",
+                         name="uq_market_event_batch_seq"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    venue = Column(String(32), nullable=False, index=True)
+    market = Column(String(16), nullable=False)
+    symbol = Column(String(32), nullable=False, index=True)
+    batch_seq = Column(BigInteger, nullable=False)
+    id_min = Column(BigInteger, nullable=False)
+    id_max = Column(BigInteger, nullable=False)
+    event_count = Column(Integer, nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    prev_fingerprint = Column(String(64), nullable=False, default="")
+    created_at = Column(DateTime(timezone=True), nullable=False,
+                        default=lambda: datetime.now(timezone.utc))

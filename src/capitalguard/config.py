@@ -113,6 +113,14 @@ class Settings(BaseSettings):
     HISTORY_SESSION_SECRET_REF: str | None = None
     HISTORY_ALLOWED_CHANNEL_IDS: str = ""
 
+    # Architecture phase 1: shadow market-event log beside the live path.
+    # Kill switch: set false to stop the writer without a deploy; no
+    # decision reads the log in this phase.
+    EVENT_LOG_SHADOW_ENABLED: bool = True
+    EVENT_LOG_SHADOW_MAX_QUEUE: int = Field(default=20000, ge=100, le=200000)
+    EVENT_LOG_SHADOW_BATCH_SIZE: int = Field(default=500, ge=10, le=5000)
+    EVENT_LOG_SHADOW_FLUSH_SECONDS: float = Field(default=1.0, ge=0.1, le=60.0)
+
 
 settings = Settings()
 
