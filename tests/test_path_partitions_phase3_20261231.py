@@ -256,3 +256,76 @@ async def test_streamer_delivery_never_blocks_on_full_router_queue():
     assert got[1]["symbol"] == "BTCUSDT"
     assert got[1]["agg_id"] == 7
     streamer.path_partitions.stop()
+
+
+@pytest.mark.asyncio
+async def test_saturation_resync_works_when_agg_id_equals_last():
+    """The dropped tick is the newest the transport emitted, so its
+    agg_id equals the client watermark; recovery must still start
+    (request_resync lowers the watermark to just before it)."""
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    from capitalguard.infrastructure.sched.price_streamer import PriceStreamer
+    client = BinanceWSClient.__new__(BinanceWSClient)
+    client._removed_symbols = set()
+    client._last_agg_id = {"BTCUSDT": 50}
+    client._gap_start_mono = {}
+    client._start_resync = lambda symbol: "launched"
+    streamer = PriceStreamer.__new__(PriceStreamer)
+    streamer.client_for_market = lambda market: client
+    key = PathKey("binance", "Futures", "BTCUSDT")
+    assert streamer._partition_resync(key, 50) is True
+    assert client._last_agg_id["BTCUSDT"] == 49
+
+
+@pytest.mark.asyncio
+async def test_inflight_counts_against_path_and_global_bounds():
+    sink = asyncio.Queue(maxsize=1)
+    sink.put_nowait(tick(symbol="SOLUSDT", agg_id=0))  # router full
+    sup = PathPartitionSupervisor(
+        sink, max_queue_per_path=1, resync_requester=lambda k, a: True)
+    assert sup.offer(tick(agg_id=1)) == "queued"
+    for _ in range(100):
+        if sup.report()["paths"]["binance:Futures:BTCUSDT"]["inflight"]:
+            break
+        await asyncio.sleep(0.01)
+    report = sup.report()
+    path = report["paths"]["binance:Futures:BTCUSDT"]
+    assert path["inflight"] is True
+    # The in-flight payload is still held memory: it counts in the
+    # per-path and global byte accounting, not excluded from both.
+    assert path["inflight_bytes"] > 0
+    assert report["total_queued_bytes"] >= path["inflight_bytes"]
+    assert report["total_inflight_bytes"] == path["inflight_bytes"]
+    # And against the per-path count bound: a second tick saturates.
+    assert sup.offer(tick(agg_id=2)) == "dropped_saturation"
+    got = await drain(sink, 2)
+    assert got[1]["agg_id"] == 1
+    sup.stop()
+
+
+@pytest.mark.asyncio
+async def test_supervisor_restarts_forwarder_that_exited_with_leftovers():
+    sink = asyncio.Queue(maxsize=1)
+    sink.put_nowait(tick(symbol="SOLUSDT", agg_id=0))  # router full
+    sup = PathPartitionSupervisor(
+        sink, restart_backoff_seconds=0.01,
+        resync_requester=lambda k, a: True)
+    assert sup.offer(tick(agg_id=1)) == "queued"
+    assert sup.offer(tick(agg_id=2)) == "queued"
+    part = sup._partitions[PathKey("binance", "Futures", "BTCUSDT")]
+    for _ in range(100):
+        if part.inflight is not None:
+            break
+        await asyncio.sleep(0.01)
+    # The worker exits (cancelled) with payloads still in its FIFO;
+    # no new offer arrives to revive it.
+    exited = part.forwarder
+    exited.cancel()
+    await asyncio.sleep(0.05)
+    assert exited.done()
+    # Router drains: the supervisor's replacement forwarder must
+    # deliver the leftovers in order without any new offer.
+    got = await drain(sink, 3, timeout=3.0)
+    assert [p["agg_id"] for p in got[1:]] == [1, 2]
+    assert sup.report()["paths"]["binance:Futures:BTCUSDT"]["restarts"] >= 1
+    sup.stop()

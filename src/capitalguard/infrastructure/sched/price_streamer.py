@@ -213,14 +213,23 @@ class PriceStreamer:
 
     def _partition_resync(self, key, agg_id) -> bool:
         """Recovery request for a saturated/crashed partition path,
-        through that market's own venue client."""
+        through that market's own venue client.
+
+        ``request_resync`` is the locally-dropped-tick entry point: it
+        lowers the watermark to just before ``agg_id`` and covers it,
+        including when ``agg_id`` equals the watermark (the dropped
+        tick is the newest the transport emitted -- the common
+        saturation case).  ``force_resync_from`` instead takes a
+        retained tail and refuses ``agg_id >= last``, so it could
+        never recover that tick."""
         if agg_id is None:
             return False
         client = self.client_for_market(key.market)
-        force = getattr(client, "force_resync_from", None)
-        if force is None:
+        request = getattr(client, "request_resync", None)
+        if request is None:
             return False
-        return force(key.symbol, agg_id) is True
+        return request(key.symbol, agg_id) in (
+            "launched", "scheduled", "running", True)
 
     async def _deliver(self, payload: dict, *,
                        source_market: Optional[str] = None) -> None:

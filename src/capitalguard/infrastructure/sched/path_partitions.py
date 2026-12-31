@@ -31,7 +31,12 @@ task; offering a payload never blocks the caller:
 * Worker crash isolation and redistribution: a forwarder that raises
   is restarted by the supervisor for that path alone, owning the
   same FIFO, so queued payloads keep their order and other paths
-  never notice.  The in-flight payload of a crashed forwarder is
+  never notice.  A forwarder that exits outright (cancelled or an
+  unexpected error) with payloads still queued is likewise
+  restarted by the supervisor without waiting for a future offer;
+  repeated exits quarantine the path instead of spinning.  The
+  in-flight payload counts against the per-path and global bounds
+  until its disposition, never excluded from them.  The in-flight payload of a crashed forwarder is
   not acked as delivered: the path degrades and a resync from its
   agg_id is requested.  Repeated crashes inside a window quarantine
   the path (offers refused by name, resync requested) while the
@@ -123,6 +128,7 @@ class _Partition:
     queued_bytes: int = 0
     control_count: int = 0
     inflight: Any = None
+    inflight_bytes: int = 0
     forwarder: Optional[asyncio.Task] = None
     generation: int = 0
     degraded: bool = False
@@ -229,8 +235,13 @@ class PathPartitionSupervisor:
             self._ensure_forwarder(part)
             return "control_queued"
         size = _estimate_bytes(payload, self._max_path_bytes)
-        if part.queued_tick_count >= self._max_queue \
-                or part.queued_bytes + size > self._max_path_bytes \
+        # The in-flight payload is still held memory awaiting the
+        # sink: it counts against the per-path count/byte bounds and
+        # the global byte bound, never excluded from them.
+        inflight_ticks = 1 if part.inflight_bytes else 0
+        if part.queued_tick_count + inflight_ticks >= self._max_queue \
+                or part.queued_bytes + part.inflight_bytes + size \
+                > self._max_path_bytes \
                 or self._total_queued_bytes + size > self._max_total_bytes:
             is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
             if is_replay:
@@ -255,6 +266,65 @@ class PathPartitionSupervisor:
 
     # -- forwarder worker ---------------------------------------------
 
+    def _start_forwarder(self, part: _Partition,
+                         loop: asyncio.AbstractEventLoop) -> None:
+        part.generation += 1
+        generation = part.generation
+        task = loop.create_task(
+            self._forward_loop(part, generation),
+            name=f"path-partition:{part.key}:g{generation}")
+        part.forwarder = task
+        task.add_done_callback(
+            lambda done, p=part, g=generation:
+            self._forwarder_exited(p, g, done))
+
+    def _forwarder_exited(self, part: _Partition, generation: int,
+                          task: asyncio.Task) -> None:
+        """Supervisor: a forwarder that exited with payloads still in
+        its FIFO is restarted for that path alone -- leftovers never
+        wait for a future offer to revive the worker.  Repeated
+        exits inside the crash window quarantine the path instead of
+        spinning."""
+        if self._stopped or part.forwarder is not task \
+                or generation != part.generation:
+            return  # shutdown, superseded, or a newer generation owns it
+        if not task.cancelled():
+            exc = task.exception()
+            if exc is not None:
+                part.last_crash = type(exc).__name__
+        if not part.queue:
+            return  # drained normally; next offer starts a forwarder
+        now = self._clock()
+        part.crash_times.append(now)
+        while part.crash_times \
+                and now - part.crash_times[0] > self._crash_window:
+            part.crash_times.popleft()
+        part.restarts += 1
+        if len(part.crash_times) >= self._crash_cap:
+            part.quarantined_until = now + self._quarantine_seconds
+            part.quarantine_resync_requested = True
+            self._degrade(part, "forwarder_exit_quarantine")
+            log.error("path_partitions: %s forwarder exited with %d "
+                      "queued payloads %d times in %.0fs; quarantined, "
+                      "other paths continue", part.key, len(part.queue),
+                      len(part.crash_times), self._crash_window)
+        else:
+            log.error("path_partitions: %s forwarder exited with %d "
+                      "queued payloads; supervisor restarting it for "
+                      "this path alone", part.key, len(part.queue))
+        try:
+            loop = task.get_loop()
+            if self._restart_backoff > 0:
+                loop.call_later(self._restart_backoff,
+                                self._ensure_forwarder, part)
+            else:
+                self._ensure_forwarder(part)
+        except RuntimeError as exc:
+            log.error("path_partitions: %s supervisor restart failed "
+                      "(%s); path stays degraded with %d queued",
+                      part.key, type(exc).__name__, len(part.queue))
+            self._degrade(part, "forwarder_restart_failed")
+
     def _ensure_forwarder(self, part: _Partition) -> None:
         if self._stopped:
             return
@@ -265,22 +335,14 @@ class PathPartitionSupervisor:
             loop = asyncio.get_running_loop()
         except RuntimeError:
             return  # attach() starts forwarders when a loop exists
-        part.generation += 1
-        generation = part.generation
-        part.forwarder = loop.create_task(
-            self._forward_loop(part, generation),
-            name=f"path-partition:{part.key}:g{generation}")
+        self._start_forwarder(part, loop)
 
     def attach(self, loop: asyncio.AbstractEventLoop) -> None:
         """Start forwarders for anything queued before a loop existed."""
         for part in list(self._partitions.values()):
             if part.queue and (part.forwarder is None
                                or part.forwarder.done()):
-                part.generation += 1
-                generation = part.generation
-                part.forwarder = loop.create_task(
-                    self._forward_loop(part, generation),
-                    name=f"path-partition:{part.key}:g{generation}")
+                self._start_forwarder(part, loop)
 
     async def _forward_loop(self, part: _Partition,
                             generation: int) -> None:
@@ -293,35 +355,42 @@ class PathPartitionSupervisor:
             if part.quarantined_until > self._clock():
                 await self._wait_out_quarantine(part, generation)
                 continue
-            payload = part.queue.popleft()
+            payload = part.queue[0]
             is_control = isinstance(payload, dict) \
                 and bool(payload.get("control"))
-            if is_control:
-                part.control_count -= 1
-            else:
-                size = _estimate_bytes(payload, self._max_path_bytes)
+            # In-flight stays inside every bound until disposition:
+            # queued accounting moves to inflight, the global held
+            # total only drops on delivery or crash, and the control
+            # count likewise only drops then.
+            size = 0 if is_control else _estimate_bytes(
+                payload, self._max_path_bytes)
+            part.queue.popleft()
+            if not is_control:
                 part.queued_tick_count -= 1
                 part.queued_bytes -= size
-                self._total_queued_bytes -= size
+                part.inflight_bytes = size
             part.inflight = payload
             try:
                 await self._sink.put(payload)
             except asyncio.CancelledError:
                 # Shutdown/cancel is not delivery: the payload goes
                 # back to the head of its own FIFO, named by the
-                # restart that will own it.
+                # restart that will own it; accounting moves back
+                # with it, never double-counted.
                 part.queue.appendleft(payload)
-                if is_control:
-                    part.control_count += 1
-                else:
-                    size = _estimate_bytes(payload, self._max_path_bytes)
+                if not is_control:
                     part.queued_tick_count += 1
                     part.queued_bytes += size
-                    self._total_queued_bytes += size
+                    part.inflight_bytes = 0
                 part.inflight = None
                 raise
             except Exception as exc:  # worker crash: isolate this path
                 part.inflight = None
+                if is_control:
+                    part.control_count -= 1
+                else:
+                    part.inflight_bytes = 0
+                    self._total_queued_bytes -= size
                 self._on_forwarder_crash(part, payload, exc)
                 if part.quarantined_until > self._clock():
                     await self._wait_out_quarantine(part, generation)
@@ -329,6 +398,11 @@ class PathPartitionSupervisor:
                     await asyncio.sleep(self._restart_backoff)
                 continue
             part.inflight = None
+            if is_control:
+                part.control_count -= 1
+            else:
+                part.inflight_bytes = 0
+                self._total_queued_bytes -= size
             part.delivered += 1
             self._note_delivered(part, payload)
 
@@ -426,6 +500,8 @@ class PathPartitionSupervisor:
                 "queued": len(part.queue),
                 "queued_bytes": part.queued_bytes,
                 "inflight": part.inflight is not None,
+                "inflight_bytes": part.inflight_bytes,
+                "held_bytes": part.queued_bytes + part.inflight_bytes,
                 "degraded": part.degraded,
                 "degraded_reason": part.degraded_reason,
                 "quarantined": part.quarantined_until > now,
@@ -447,6 +523,10 @@ class PathPartitionSupervisor:
             "paths": paths,
             "degraded_paths": sorted(
                 str(k) for k, p in self._partitions.items() if p.degraded),
+            # Held = queued + in-flight; in-flight is never excluded
+            # from the global bound.
             "total_queued_bytes": self._total_queued_bytes,
+            "total_inflight_bytes": sum(
+                p.inflight_bytes for p in self._partitions.values()),
             "unrouted_dropped": self._unrouted_dropped,
         }
