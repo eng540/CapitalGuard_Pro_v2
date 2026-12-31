@@ -21,6 +21,14 @@ path.  Rules, from the approved blueprint (sections 3.3, 6.4 phase 2,
   those differing is a conflict, rejected and reported, never silently
   chosen.  A gap never moves the marker.
 
+Verify-before-use (blueprint 3.1): no interval advances, and no
+recovery plan is handed out, over a batch whose chain segment from
+the checkpoint's recorded batch to the candidate does not verify --
+sequence, prev-fingerprint links, every head fingerprint recomputed
+from its rows -- or whose scope tail anchor names a deleted or
+mismatched batch.  A scope with no anchor row yet is the named
+legacy state, never claimed anchored.
+
 Transaction ownership: this service only flushes.  The caller commits the
 checkpoint advance in the same transaction as the interval's results, so
 results and marker are durable together or not at all.  No lifecycle rule
@@ -95,6 +103,30 @@ class AdvanceResult:
     outcome: AdvanceOutcome
     last_evaluated_agg_id: int | None
     generation: int | None
+
+
+
+@dataclass(frozen=True)
+class RecoveryInterval:
+    batch_seq: int
+    start_agg_id: int
+    end_agg_id: int
+
+
+@dataclass(frozen=True)
+class RecoveryPlan:
+    """Verified contiguous unevaluated intervals after the checkpoint.
+
+    ``blocked_reason`` names why the plan stops where it does (gap,
+    unverified batch, anchor problem, awaiting batch/frontier); the
+    plan never skips an unevaluated id and never repeats a recorded
+    interval, so replaying it after a restart cannot repeat a
+    financial effect -- advance itself is idempotent per interval."""
+    key: CheckpointKey
+    resume_after_agg_id: int | None
+    intervals: tuple
+    blocked_reason: str | None
+    tail_anchored: bool
 
 
 class StaleGenerationError(ValueError):
@@ -302,6 +334,144 @@ class EvaluationCheckpointStore:
             head_fingerprint=head.fingerprint,
             row_fingerprints=[r.fingerprint for r in covering])
 
+    def _verified_chain_segment(
+            self, session: Session, key: CheckpointKey, *,
+            from_batch_seq, to_batch_seq) -> bool:
+        """Verify-before-use over the chain segment ending at the
+        candidate batch: every existing head from the checkpoint's
+        recorded batch (exclusive) to the candidate recomputes from
+        its rows, consecutive heads link by prev_fingerprint, and
+        the scope tail anchor (when present) names an existing,
+        matching batch.  A missing candidate or a broken link is
+        unverified -- the marker never advances over it."""
+        if type(to_batch_seq) is not int or to_batch_seq <= 0:
+            return False
+        heads = session.execute(
+            select(MarketEventBatchHead).where(
+                MarketEventBatchHead.venue == key.venue,
+                MarketEventBatchHead.market == key.market,
+                MarketEventBatchHead.symbol == key.symbol,
+            ).order_by(MarketEventBatchHead.batch_seq)).scalars().all()
+        by_seq = {head.batch_seq: head for head in heads}
+        if to_batch_seq not in by_seq:
+            return False
+        from capitalguard.application.services.event_log_shadow import (
+            tail_anchor_problems)
+        if tail_anchor_problems(session, key.scope, heads):
+            return False
+        start_seq = 1 if type(from_batch_seq) is not int \
+            else from_batch_seq + 1
+        previous = None
+        for head in heads:
+            if head.batch_seq < start_seq:
+                previous = head
+                continue
+            if head.batch_seq > to_batch_seq:
+                break
+            seq = head.batch_seq
+            # Prev-link: each head in the segment must name the
+            # previous existing head's fingerprint (the first head
+            # of a scope names "").  A deleted intermediate batch
+            # breaks this link, and the tail anchor's event total
+            # independently counts it.
+            expected_prev = previous.fingerprint if previous else ""
+            if head.prev_fingerprint != expected_prev:
+                return False
+            rows = session.execute(
+                select(MarketEventLog).where(
+                    MarketEventLog.venue == key.venue,
+                    MarketEventLog.market == key.market,
+                    MarketEventLog.symbol == key.symbol,
+                    MarketEventLog.batch_seq == seq,
+                ).order_by(MarketEventLog.position)).scalars().all()
+            if len(rows) != head.event_count:
+                return False
+            for row in rows:
+                if _row_event(row).fingerprint() != row.fingerprint:
+                    return False
+            if batch_fingerprint(
+                    scope=key.scope, batch_seq=head.batch_seq,
+                    id_min=head.id_min, id_max=head.id_max,
+                    event_fingerprints=[r.fingerprint for r in rows],
+                    prev_fingerprint=head.prev_fingerprint) \
+                    != head.fingerprint:
+                return False
+            previous = head
+        return True
+
+    def verified_recovery_plan(
+            self, session: Session, key: CheckpointKey, *,
+            frontier_agg_id=None) -> RecoveryPlan:
+        """Restart/recovery entry: the verified contiguous intervals
+        still unevaluated after the checkpoint, in true event order.
+
+        Walks batch heads after the recorded batch, verifying each
+        head (rows, fingerprint, prev link, tail anchor) before
+        including it; stops at the first gap, unverified batch or
+        frontier bound and names the reason.  Already-recorded
+        intervals are excluded, so a restart replays only what was
+        never durably evaluated -- no loss, no skip, no repeat."""
+        key = key.normalized()
+        row = self._row(session, key, lock=False)
+        last = None if row is None else row.last_evaluated_agg_id
+        recorded_batch = None if row is None else row.batch_seq
+        heads = session.execute(
+            select(MarketEventBatchHead).where(
+                MarketEventBatchHead.venue == key.venue,
+                MarketEventBatchHead.market == key.market,
+                MarketEventBatchHead.symbol == key.symbol,
+            ).order_by(MarketEventBatchHead.batch_seq)).scalars().all()
+        from capitalguard.application.services.event_log_shadow import (
+            tail_anchor_problems)
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventLogAnchor)
+        anchored = session.execute(
+            select(MarketEventLogAnchor).where(
+                MarketEventLogAnchor.venue == key.venue,
+                MarketEventLogAnchor.market == key.market,
+                MarketEventLogAnchor.symbol == key.symbol,
+            )).scalar_one_or_none() is not None
+        problems = tail_anchor_problems(session, key.scope, heads)
+        if problems:
+            return RecoveryPlan(key, last, (), problems[0], anchored)
+        intervals = []
+        cursor = last
+        blocked = None
+        for head in heads:
+            if recorded_batch is not None \
+                    and head.batch_seq <= recorded_batch:
+                continue
+            if cursor is not None and head.id_max <= cursor:
+                blocked = f"late_refill_batch:{head.batch_seq}"
+                break
+            if frontier_agg_id is not None \
+                    and head.id_max > frontier_agg_id:
+                blocked = "awaiting_frontier"
+                break
+            start = head.id_min if cursor is None else cursor + 1
+            if head.id_min > start:
+                blocked = AdvanceOutcome.GAP.value
+                break
+            if not self._verified_chain_segment(
+                    session, key,
+                    from_batch_seq=(recorded_batch if not intervals
+                                    else intervals[-1].batch_seq),
+                    to_batch_seq=head.batch_seq):
+                blocked = AdvanceOutcome.UNVERIFIED_BATCH.value
+                break
+            if self._verified_interval_fingerprint(
+                    session, key, start=start, end=head.id_max,
+                    batch_seq=head.batch_seq) is None:
+                blocked = AdvanceOutcome.UNVERIFIED_BATCH.value
+                break
+            intervals.append(RecoveryInterval(
+                head.batch_seq, start, head.id_max))
+            cursor = head.id_max
+        if blocked is None and not intervals:
+            blocked = "awaiting_batch"
+        return RecoveryPlan(key, last, tuple(intervals), blocked,
+                            anchored)
+
     def advance(
         self,
         session: Session,
@@ -350,6 +520,19 @@ class EvaluationCheckpointStore:
         if verified != interval_fingerprint:
             return AdvanceResult(
                 AdvanceOutcome.CONFLICT,
+                row.last_evaluated_agg_id, row.generation)
+        # Verify-before-use: the chain segment from the recorded
+        # batch to this candidate, and the tail anchor, must verify
+        # before the marker moves -- a tampered/deleted batch or a
+        # deleted anchored tail stops this path named, never chosen
+        # silently.  Idempotent replay of the recorded interval is
+        # exempt: it moves nothing and writes no effect.
+        if not (last is not None and interval_end_agg_id == last) \
+                and not self._verified_chain_segment(
+                    session, key, from_batch_seq=row.batch_seq,
+                    to_batch_seq=batch_seq):
+            return AdvanceResult(
+                AdvanceOutcome.UNVERIFIED_BATCH,
                 row.last_evaluated_agg_id, row.generation)
         if last is not None:
             if interval_end_agg_id == last:

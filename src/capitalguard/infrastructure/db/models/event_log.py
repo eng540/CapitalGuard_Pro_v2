@@ -57,3 +57,36 @@ class MarketEventBatchHead(Base):
                               server_default="")
     created_at = Column(DateTime(timezone=True), nullable=False,
                         default=lambda: datetime.now(timezone.utc))
+
+
+class MarketEventLogAnchor(Base):
+    """Tail anchor for one scope, outside the log tables themselves.
+
+    Updated in the same transaction as every batch write, so deleting
+    the tail batch (head + events) leaves the anchor naming a batch
+    that no longer exists -- detectable, where the chain alone would
+    simply look shorter.  The anchor fingerprint chains each anchor
+    state to its predecessor.  Declared limit: an actor who can write
+    the whole database can delete/rewrite the anchor too; publishing
+    the anchor fingerprint outside the database is the external-anchor
+    step the blueprint leaves to an owner decision.
+    """
+    __tablename__ = "market_event_log_anchor"
+    __table_args__ = (
+        UniqueConstraint("venue", "market", "symbol",
+                         name="uq_market_event_log_anchor_scope"),
+    )
+
+    id = Column(Integer, primary_key=True)
+    venue = Column(String(32), nullable=False, index=True)
+    market = Column(String(16), nullable=False)
+    symbol = Column(String(32), nullable=False, index=True)
+    anchored_batch_seq = Column(BigInteger, nullable=False)
+    anchored_head_fingerprint = Column(String(64), nullable=False)
+    anchored_id_max = Column(BigInteger, nullable=False)
+    anchored_event_total = Column(BigInteger, nullable=False)
+    anchor_fingerprint = Column(String(64), nullable=False)
+    prev_anchor_fingerprint = Column(String(64), nullable=False,
+                                     default="", server_default="")
+    updated_at = Column(DateTime(timezone=True), nullable=False,
+                        default=lambda: datetime.now(timezone.utc))

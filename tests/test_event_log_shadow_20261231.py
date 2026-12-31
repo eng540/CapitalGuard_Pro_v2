@@ -11,7 +11,8 @@ from capitalguard.application.services.event_log_shadow import (
 from capitalguard.domain.market_event import event_from_payload
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.event_log import (
-    MarketEventBatchHead, MarketEventLog)
+    MarketEventBatchHead, MarketEventLog,
+    MarketEventLogAnchor)
 
 SCOPE = ("binance", "Futures", "BTCUSDT")
 
@@ -21,7 +22,8 @@ def writer(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'eventlog.sqlite'}")
     Base.metadata.create_all(
         engine, tables=[MarketEventLog.__table__,
-                        MarketEventBatchHead.__table__])
+                        MarketEventBatchHead.__table__,
+          MarketEventLogAnchor.__table__])
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     return EventLogShadowWriter(factory, enabled=True, max_queue=10, batch_size=5)
 
@@ -206,7 +208,7 @@ def test_retention_cap_stops_shadow_without_deleting(writer):
     assert small.report()["degraded_scopes"]
 
 
-def test_tail_batch_deletion_limit_recorded(writer):
+def test_tail_batch_deletion_detected_by_anchor(writer):
     writer.write_events(events([tick(1)]))
     writer.write_events(events([tick(2)]))
     session = writer._session_factory()
@@ -214,9 +216,14 @@ def test_tail_batch_deletion_limit_recorded(writer):
     session.query(MarketEventBatchHead).filter_by(batch_seq=2).delete()
     session.commit()
     result = writer.verify_chain(SCOPE)
-    # Known, recorded limit: a shorter valid chain remains.
-    assert result["ok"] is True
-    assert any("tail_batch_deletion_not_detected" in item
+    # The tail anchor (same transaction as the batch write) names
+    # the deleted batch; remaining declared limits are the
+    # pre-anchor tail and whole-database rewrite without external
+    # publication.
+    assert result["ok"] is False
+    assert "tail_batch_deleted:2" in result["problems"]
+    assert result["tail_anchored"] is True
+    assert any("pre_anchor_tail" in item
                for item in result["limitations"])
 
 
@@ -253,7 +260,8 @@ def test_two_writers_postgresql_advisory_lock():
         engine = create_engine(server.get_uri())
         Base.metadata.create_all(
             engine, tables=[MarketEventLog.__table__,
-                            MarketEventBatchHead.__table__])
+                            MarketEventBatchHead.__table__,
+          MarketEventLogAnchor.__table__])
         factory = sessionmaker(bind=engine, expire_on_commit=False)
         writers = [EventLogShadowWriter(factory, enabled=True),
                    EventLogShadowWriter(factory, enabled=True)]
@@ -338,7 +346,7 @@ def test_single_alembic_head_in_tree():
             elif down:
                 downs.add(down)
     heads = [r for r in revisions if r not in downs]
-    assert heads == ["20261231_evaluation_checkpoints"]
+    assert heads == ["20261231_event_log_anchor"]
 
 
 def test_events_ordered_by_agg_id_and_gap_named(writer):
