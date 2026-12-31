@@ -1705,7 +1705,8 @@ def build_channel_decision_text(rec, *, observed_quote: CardObservedQuote | None
         channel_url=channel_url, corrected=corrected)
 
 
-def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None) -> str:
+def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None = None,
+                                observed_quote_label: str = 'لقطة سعر عند التحرير') -> str:
     """The authorized source recommendation, without personal or management data."""
     from capitalguard.application.services.result_card_service import (
         recommendation_target_exit_evidence)
@@ -1768,7 +1769,7 @@ def build_channel_analysis_text(rec, *, observed_quote: CardObservedQuote | None
         lines.append('Price: Unavailable · المصدر غير مسجل')
     if quote is not None:
         aden = (quote.observed_at.astimezone(timezone.utc) + timedelta(hours=3)).strftime('%Y-%m-%d %H:%M:%S Aden')
-        lines.append(f'لقطة سعر عند التحرير: {_channel_price(quote.price)} · '
+        lines.append(f'{observed_quote_label}: {_channel_price(quote.price)} · '
                      f'المصدر: {price_source_label_ar(quote.source, quote.market)} · '
                      f'<code>{aden}</code>')
         if status == 'ACTIVE' and not _has_plan_terms(rec):

@@ -678,6 +678,68 @@ def build_single_result_card(
         _assumed_market = _value(candidate, "market")
     if _assumed_market and str(_assumed_market).upper() not in {"SPOT", "FUTURES"}:
         _assumed_market = None
+    # Shares carried on every displayed target and a zone result computed
+    # from the stated split retire the reading-time SHARES_NOT_CARRIED
+    # warning: the card must not warn that shares could not be linked
+    # while showing those shares and their result (2026-12-31 report).
+    # Retirement is gated on the source-vs-reading evidence, never on the
+    # reading's own shares alone: a reading of 50/50 against source
+    # evidence of 40/60 is a real conflict (share_source CONFLICTING in
+    # the review's data contract) and the warning must stand. Without
+    # that evidence in provenance there is nothing to check against, so
+    # the warning stands too.
+    _zones0 = _replay0.get("zones") if isinstance(_replay0.get("zones"), Mapping) else {}
+    if (_zones0.get("mode") == "EDGE_ORDER" and _zones0.get("status") == "OK"
+            and _zones0.get("split_stated") is not False
+            and _zones0.get("shares_money_blocked") is not True and provenance):
+        _tgts0 = _value(candidate, "targets") or []
+        _shares0 = []
+        for _t0 in _tgts0 if isinstance(_tgts0, Sequence) else []:
+            _s0 = (_t0.get("close_percent", _t0.get("percentage", _t0.get("allocation")))
+                   if isinstance(_t0, Mapping) else None)
+            try:
+                _shares0.append(float(_s0))
+            except (TypeError, ValueError):
+                _shares0.append(0.0)
+        _review0 = provenance.get("structured_review") or {}
+        _contract0 = ((_review0.get("data_contract") or {}).get("shares")
+                      if isinstance(_review0, Mapping) else None)
+        _source_ok = False
+        if isinstance(_contract0, Mapping) and not _review0.get("share_evidence_unread") \
+                and _review0.get("invalid_target_share_total") is None \
+                and not {str(f).split("[")[0] for f in provenance.get("conflicting_fields") or []} \
+                & {"target", "targets"}:
+            _rows0 = _contract0.get("targets") or []
+            try:
+                _contract_shares = [float(r.get("share_pct")) for r in _rows0
+                                    if isinstance(r, Mapping)]
+            except (TypeError, ValueError):
+                _contract_shares = []
+            _source_ok = (
+                str(_contract0.get("status") or "").upper()
+                in {"COMPLETE", "PARTIAL_DECLARED", "SINGLE_TARGET"}
+                and _contract0.get("money_blocked") is False
+                and len(_contract_shares) == len(_shares0)
+                and all(abs(a - b) < 1e-9
+                        for a, b in zip(_contract_shares, _shares0))
+                and all(str(r.get("share_source") or "").upper()
+                        in {"STATED", "USER_CORRECTED"}
+                        for r in _rows0 if isinstance(r, Mapping)))
+        _zone_shares = _zones0.get("target_shares_pct")
+        if _source_ok and isinstance(_zone_shares, Sequence) and _zone_shares:
+            try:
+                _source_ok = len(_zone_shares) == len(_shares0) and all(
+                    abs(float(a) - b) < 1e-9 for a, b in zip(_zone_shares, _shares0))
+            except (TypeError, ValueError):
+                _source_ok = False
+        if _source_ok and _shares0 and all(0 < s <= 100 for s in _shares0) \
+                and sum(_shares0) <= 100.01:
+            _prov = dict(provenance)
+            _review = dict(_prov.get("structured_review") or {})
+            _review["issues"] = [(c, f) for c, f in (_review.get("issues") or [])
+                                 if c != "SHARES_NOT_CARRIED"]
+            _prov["structured_review"] = _review
+            provenance = _prov
     base = build_card(
         candidate,
         temporal_route=temporal_route,

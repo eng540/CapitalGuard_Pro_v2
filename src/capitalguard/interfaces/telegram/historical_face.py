@@ -117,8 +117,39 @@ def qualified_title(candidate: Mapping[str, Any] | Any, replay: Mapping[str, Any
     replay_status = str(replay.get("replay_status") or "").upper()
     partial_coverage = coverage in {"PARTIAL_WINDOW", "GAPPED", "UNAVAILABLE"} or \
         replay_status in {"PARTIAL", "PARTIAL_WINDOW", "REPLAY_PARTIAL"}
+    # A zone edge-order result is the result section's own outcome: the
+    # entry-price measurement below it is suppressed on the card, so the
+    # title must name the zone outcome, never the measurement's pending
+    # state (2026-12-31 BTC zone report: title «بانتظار الدخول» over a
+    # filled, target-closed zone result).
+    zones = replay.get("zones") if isinstance(replay.get("zones"), Mapping) else {}
+    zone_result = None
+    if zones.get("mode") == "EDGE_ORDER" and zones.get("status") == "OK":
+        zone_state = str(zones.get("state") or "").upper()
+        try:
+            r_value = float(zones["r_multiple"]) if zones.get("r_multiple") is not None else None
+        except (TypeError, ValueError):
+            r_value = None
+        r_text = f"{r_value:+.2f}R" if r_value is not None else None
+        if zone_state == "CLOSED_TARGETS":
+            zone_result = ("مغلقة كلياً بتحقيق الأهداف · النتيجة " + r_text) if r_text else \
+                "مغلقة بتحقيق الأهداف · النتيجة بوحدة R غير متاحة"
+        elif zone_state == "CLOSED_STOP":
+            zone_result = ("مغلقة كلياً عند وقف الخسارة · النتيجة " + r_text) if r_text else \
+                "مغلقة عند وقف الخسارة · النتيجة بوحدة R غير متاحة"
+        elif zone_state == "ACTIVE":
+            zone_result = "نشطة · دخل عند حافة المنطقة" + (
+                f" · المحقّق {r_text}" if r_text else "")
+        elif zone_state == "MISSED":
+            zone_result = "فاتت · بلغ السعر هدفاً قبل لمس حافة المنطقة"
+        elif zone_state == "ALL_TARGETS_PASSED_AT_PUBLICATION":
+            zone_result = "كل الأهداف كانت متجاوزة عند النشر · لا نتيجة"
+        elif zone_state == "NOT_ENTERED":
+            zone_result = "بانتظار الدخول · لا نتيجة بعد"
     if reuse == "PRE_EXISTING_MATERIALIZATION_PLAN_MISMATCH":
         result = "لا نتيجة للقراءة الحالية · القياس أدناه لخطة سابقة مختلفة"
+    elif zone_result is not None:
+        result = zone_result
     elif status in {"NOT_ENTERED", "STOP_BEFORE_ENTRY"} or availability == "NOT_ENTERED":
         result = "لم يصل السعر إلى الدخول · لا نتيجة"
     elif status == "CLOSED_UNVERIFIABLE" or replay_status == "COMPLETED_UNVERIFIABLE":
