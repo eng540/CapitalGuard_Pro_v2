@@ -204,10 +204,12 @@ def test_resource_lanes_priorities_and_live_degradation():
     assert governor.priority(Lane.LIVE) < governor.priority(Lane.RECOVERY)
     assert governor.priority(Lane.RECOVERY) < governor.priority(Lane.SIMULATION)
     assert governor.priority(Lane.SIMULATION) < governor.priority(Lane.AUDIT)
-    # Live is never refused; recovery is capped at one concurrent lane.
+    # Live is never refused; recovery is capped at two concurrent lanes.
     assert governor.admit(Lane.LIVE)
     assert governor.admit(Lane.RECOVERY)
+    assert governor.admit(Lane.RECOVERY)
     assert not governor.admit(Lane.RECOVERY)
+    governor.release(Lane.RECOVERY)
     governor.release(Lane.RECOVERY)
     assert governor.admit(Lane.SIMULATION)
     governor.release(Lane.SIMULATION)
@@ -232,3 +234,231 @@ async def test_lane_context_releases_on_crash():
         async with governor.lane(Lane.SIMULATION):
             raise RuntimeError("crash")
     assert governor.admit(Lane.SIMULATION)
+
+
+@pytest.mark.asyncio
+async def test_queued_lane_cap_binds_fifo_and_cancellation():
+    governor = ResourceGovernor()
+    entered = []
+    release = asyncio.Event()
+
+    async def holder(name):
+        async with governor.queued_lane(Lane.AUDIT):
+            entered.append(name)
+            await release.wait()
+
+    tasks = [asyncio.create_task(holder(i)) for i in range(5)]
+    await asyncio.sleep(0.15)
+    # Cap 3 binds: exactly three inside, two queued FIFO.
+    assert entered == [0, 1, 2]
+    assert governor.snapshot()["lanes"]["audit"]["queued"] == 2
+    # Immediate admission cannot jump the queue.
+    assert not governor.admit(Lane.AUDIT)
+    tasks[3].cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await tasks[3]
+    release.set()
+    await asyncio.gather(tasks[0], tasks[1], tasks[2], tasks[4])
+    assert entered == [0, 1, 2, 4]
+    assert governor.snapshot()["lanes"]["audit"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_queued_lane_waits_out_live_degradation_and_times_out_named():
+    governor = ResourceGovernor()
+    governor.set_live_degraded(True, reason="alert_spot_degraded_symbols")
+    with pytest.raises(Exception) as refused:
+        async with governor.queued_lane(Lane.AUDIT, timeout=0.05):
+            pass
+    assert refused.value.reason == "live_degraded"
+
+    async def later_clear():
+        await asyncio.sleep(0.1)
+        governor.set_live_degraded(False)
+
+    task = asyncio.create_task(later_clear())
+    async with governor.queued_lane(Lane.AUDIT, timeout=2.0):
+        assert governor.snapshot()["lanes"]["audit"]["active"] == 1
+    await task
+
+
+@pytest.mark.asyncio
+async def test_recovery_lane_actually_serializes_backfill_fetches(monkeypatch):
+    """Venue clients fetching recovery pages: cap two, third queues."""
+    from capitalguard.infrastructure.market.aggtrades_budget import (
+        configure_aggtrades_budget)
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    from capitalguard.infrastructure.resource_priority import governor
+
+    configure_aggtrades_budget("FUTURES", calls_per_minute=600_000,
+                               burst_calls=10_000)
+    governor.set_live_degraded(False)
+    assert governor.snapshot()["lanes"]["recovery"]["active"] == 0
+    concurrent = {"now": 0, "max": 0}
+    gate = asyncio.Event()
+
+    async def rest(symbol, from_id, limit):
+        concurrent["now"] += 1
+        concurrent["max"] = max(concurrent["max"], concurrent["now"])
+        await gate.wait()
+        concurrent["now"] -= 1
+        return []
+
+    clients = [BinanceWSClient(rest_get=rest) for _ in range(3)]
+    tasks = [asyncio.create_task(
+        c.fetch_agg_trades_from("BTCUSDT", 1, 1000)) for c in clients]
+    await asyncio.sleep(0.15)
+    assert concurrent["max"] == 2
+    assert governor.snapshot()["lanes"]["recovery"]["queued"] == 1
+    # A bounded caller refuses instead of parking behind the lane.
+    from capitalguard.infrastructure.market.aggtrades_budget import (
+        AggTradesBudgetWaitRefused)
+    with pytest.raises(AggTradesBudgetWaitRefused):
+        await clients[0].fetch_agg_trades_from(
+            "ETHUSDT", 1, 1000, max_wait=0.03)
+    gate.set()
+    assert await asyncio.gather(*tasks) == [[], [], []]
+
+
+def _audit_sessions(tmp_path):
+    from contextlib import contextmanager as _cm
+
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.infrastructure.db.models import Base, User
+    engine = create_engine(f"sqlite:///{tmp_path / 'audit-lane.sqlite'}")
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine)
+
+    @_cm
+    def sessions():
+        with factory.begin() as session:
+            yield session
+
+    with sessions() as session:
+        session.add(User(id=1, telegram_user_id=111))
+    return sessions
+
+
+@pytest.mark.asyncio
+async def test_audit_lane_binds_reader_concurrency_across_workers(
+        tmp_path, monkeypatch):
+    """Governor cap 2 with 3 audit workers: never 3 readers at once."""
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot, PublicPostSnapshot)
+    from capitalguard.application.services.channel_audit_scope import (
+        PublicChannelSource)
+
+    sessions = _audit_sessions(tmp_path)
+    lane_governor = ResourceGovernor(caps={Lane.AUDIT: 2})
+    monkeypatch.setattr(audit, "_resource_governor", lane_governor)
+    source = PublicChannelSource.from_input("https://t.me/arabic_test")
+    raw = "شراء BTCUSDT SPOT\nدخول: 100\nوقف: 90\nهدف: 110"
+    with sessions() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=source).id
+
+    def snapshot(src, *, on_progress, limits=None):
+        return PublicChannelSnapshot(src, datetime.now(timezone.utc), tuple(
+            PublicPostSnapshot(20 - i, datetime(2024, 4, 3, 12, tzinfo=timezone.utc),
+                               raw.replace("100", str(100 + i)), False, False)
+            for i in range(4)), 1, True)
+
+    concurrent = {"now": 0, "max": 0}
+
+    async def extractor(_text, _actor):
+        concurrent["now"] += 1
+        concurrent["max"] = max(concurrent["now"], concurrent["max"])
+        await asyncio.sleep(0.05)
+        concurrent["now"] -= 1
+        return None, None
+
+    await audit.execute_public_audit(
+        key, sessions=sessions, read_source=snapshot, extractor=extractor)
+    assert concurrent["max"] == 2
+    assert lane_governor.snapshot()["lanes"]["audit"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_audit_does_not_start_while_live_degraded(tmp_path, monkeypatch):
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot)
+    from capitalguard.application.services.channel_audit_scope import (
+        PublicChannelSource)
+
+    sessions = _audit_sessions(tmp_path)
+    lane_governor = ResourceGovernor()
+    lane_governor.set_live_degraded(True, reason="alert_degraded_symbols")
+    monkeypatch.setattr(audit, "_resource_governor", lane_governor)
+    source = PublicChannelSource.from_input("https://t.me/arabic_test")
+    with sessions() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=source).id
+    read_calls = []
+
+    def snapshot(src, *, on_progress, limits=None):
+        read_calls.append(1)
+        return PublicChannelSnapshot(
+            src, datetime.now(timezone.utc), (), 0, False, None)
+
+    task = asyncio.create_task(audit.execute_public_audit(
+        key, sessions=sessions, read_source=snapshot,
+        extractor=AsyncMock(return_value=(None, None))))
+    await asyncio.sleep(0.25)
+    assert read_calls == []  # paused before any source read or attempt
+    lane_governor.set_live_degraded(False)
+    await asyncio.wait_for(task, timeout=5)
+    assert read_calls == [1]
+
+
+def test_ready_publishes_spot_degradation_and_blindness_to_governor(monkeypatch):
+    """Spot-only degradation/blindness pause deferrable lanes too."""
+    from capitalguard.infrastructure.resource_priority import governor
+    from capitalguard.interfaces.api import main as api_main
+    from capitalguard.interfaces.api.main import app
+
+    alert = MagicMock()
+    alert.is_running.return_value = True
+    alert.last_tick_age_seconds.return_value = 1.0
+    alert.symbol_tick_ages.return_value = {
+        "BTCUSDT:Futures": 1.0, "ETHUSDT:Spot": 1.0}
+    alert.degraded_symbols.return_value = ["ETHUSDT:Spot"]
+    alert.scalar_spot_trigger_count.return_value = 1
+    alert.other_spot_trigger_count.return_value = 0
+    alert.scalar_spot_reconciliation_held_count.return_value = 0
+    alert.other_spot_cutover_held_count.return_value = 0
+    alert.active_triggers = {}
+    for attr, value in {
+            "ready": True, "ptb_app": MagicMock(),
+            "services": {"alert_service": alert},
+            "runtime_status": "ready", "degraded_tasks": set()}.items():
+        monkeypatch.setattr(app.state, attr, value, raising=False)
+    monkeypatch.setenv("ALERT_SPOT_FEED_ENABLED", "1")
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN", [None])
+    monkeypatch.setattr(api_main, "_BLIND_FIRST_SEEN_SPOT", [None])
+    governor.set_live_degraded(False)
+    try:
+        _ready, detail = api_main._readiness_detail()
+        # Futures view stays clean (Spot split out) yet the governor
+        # must see the live path as degraded.
+        assert detail["checks"]["alert_degraded_symbols"] == 0
+        assert detail["checks"]["alert_spot_degraded_symbols"] == 1
+        assert governor.live_degraded is True
+        assert governor.snapshot()["degraded_reason"] == (
+            "alert_spot_degraded_symbols")
+        # Spot blindness alone, no degraded symbol.
+        alert.degraded_symbols.return_value = []
+        alert.symbol_tick_ages.return_value = {"BTCUSDT:Futures": 1.0}
+        alert.active_trigger_count.return_value = 1
+        monkeypatch.setattr(
+            api_main, "_BOOT_MONO", api_main.time.monotonic() - 1000)
+        api_main._BLIND_FIRST_SEEN_SPOT[0] = (
+            api_main.time.monotonic() - 120)
+        _ready, detail = api_main._readiness_detail()
+        assert detail["checks"]["alert_spot_feed_blind"] is True
+        assert governor.live_degraded is True
+        assert governor.snapshot()["degraded_reason"] == (
+            "alert_spot_feed_blind")
+    finally:
+        governor.set_live_degraded(False)

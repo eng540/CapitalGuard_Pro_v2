@@ -45,6 +45,7 @@ from .historical_signal_materialization_service import HistoricalSignalMateriali
 from .historical_signal_service import HistoricalSignalService
 from .historical_single_truth import make_reader_call, route_text_single_truth, single_truth_live
 from .historical_web_intake_service import HistoricalWebIntakeService
+from .resource_priority import Lane, LaneRefused, governor as _resource_governor
 
 _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=SIMULATION_WINDOW_HOURS)
@@ -102,7 +103,6 @@ async def _guard_attempt():
     (route walk / retries), which Core does not observe, so this counter
     must never be published as provider calls.
     """
-    from .resource_priority import governor as _resource_governor
     if _resource_governor.live_degraded:
         # Blueprint 3.5: audit is deferrable and pauses while the live
         # path is degraded; it resumes from its durable state after.
@@ -145,16 +145,6 @@ async def _guard_attempt():
         # with the reading (see _measured_provider_calls); absent that
         # measurement they stay unknown, never equal to this counter.
         attempts["core_requests"] = attempts["sends"]
-_AUDIT_GATES: dict = {}
-
-
-def _audit_gate():
-    loop = asyncio.get_running_loop()
-    gate = _AUDIT_GATES.get(loop)
-    if gate is None:
-        _AUDIT_GATES.clear()
-        gate = _AUDIT_GATES[loop] = asyncio.Semaphore(_AUDIT_READER_WORKERS)
-    return gate
 
 
 class _SettlementQueue:
@@ -1919,6 +1909,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             if not resume:
                 _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
         return actor_id, source, limits, classified, scope_complete
+    # Deferrable lane: while the live path is degraded the audit does
+    # not start (no source read, no reader attempt, budget untouched);
+    # it waits in its background task and resumes when live recovers.
+    while _resource_governor.live_degraded:
+        await asyncio.sleep(1.0)
     try:
         entered = await asyncio.to_thread(_enter)
         if entered is None:
@@ -1967,7 +1962,6 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         # The declared budget buys processing, not queueing (initial run
         # and resume alike; Retry-After waiting is scheduling, not budget).
         deadline = _now() + _JOB_TIME_BUDGET
-        reader_gate = _audit_gate()
         global _AUDIT_PROBE_LOCK, _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_LOOP
         loop = asyncio.get_running_loop()
         if _AUDIT_PROBE_LOCK is None or _AUDIT_PROBE_LOOP is not loop:
@@ -2199,7 +2193,16 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             # parallelism resumes, no serial tail.
                             probe_lock.release()
                     try:
-                      async with reader_gate:
+                      # The governor's queued audit lane is the binding
+                      # reader cap (3) across every audit job in this
+                      # process; workers beyond it queue FIFO, and the
+                      # lane waits out live degradation instead of
+                      # burning a reader attempt.  The wait is bounded
+                      # by the job budget: expiry requeues the row and
+                      # the deadline gate above settles it by budget.
+                      async with _resource_governor.queued_lane(
+                              Lane.AUDIT,
+                              timeout=max(0.0, (deadline - _now()).total_seconds())):
                         # Last gate: pause/deadline rechecked after waiting,
                         # immediately before the provider request.
                         if _now() >= deadline or (_AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL):
@@ -2246,6 +2249,9 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             _AUDIT_DEADLINE.reset(token)
                             _AUDIT_OWNER_PAUSED.reset(pause_token)
                             _AUDIT_ATTEMPT_PERSIST.reset(persist_token)
+                    except LaneRefused:
+                        queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
+                        continue
                     finally:
                         if probe_held:
                             probe_lock.release()
@@ -2494,6 +2500,8 @@ def claim_due_audit_retry(sessions, *, batch_id, now=None):
 def _resume_deferred(session, job, now):
     """Owner pause / provider pause / 3.3 active limits, before any send."""
     if channel_audit_globally_paused(session):
+        return True
+    if _resource_governor.live_degraded:
         return True
     if _AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL and now <= _now():
         return True
