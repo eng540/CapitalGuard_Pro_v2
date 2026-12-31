@@ -3,13 +3,19 @@
 Beside the live path only: offer() never blocks the router and never
 raises into it; overflow and write failure degrade to the owner face and
 stop nothing live. No decision reads the log in this phase. The kill
-switch (set_enabled / settings flag) stops the writer immediately
-without a deploy.
+switch (set_enabled, or the live enabled_provider the streamer wires
+to the environment) stops intake and writing immediately without a
+deploy; the writer is OFF by default.  A failed flush never loses
+its batch silently: events stay pending for the next flush and the
+failure is owner-visible.  Queue bytes and total retained bytes are
+hard-capped; hitting the retention cap stops the shadow and degrades
+the owner face instead of deleting raw events (no automatic deletion).
 """
 from __future__ import annotations
 
 import asyncio
 import logging
+import hashlib
 import threading
 import time
 from collections import deque
@@ -20,13 +26,34 @@ from capitalguard.domain.market_event import (
 
 log = logging.getLogger(__name__)
 
+# Same-process writers on non-PostgreSQL dialects serialize per scope
+# here; PostgreSQL writers (the production dialect, possibly several
+# processes) serialize on a transaction advisory lock instead.
+_SCOPE_LOCKS: dict = {}
+_SCOPE_LOCKS_GUARD = threading.Lock()
+
+
+def _scope_lock(scope: tuple) -> threading.Lock:
+    with _SCOPE_LOCKS_GUARD:
+        return _SCOPE_LOCKS.setdefault(scope, threading.Lock())
+
 
 class EventLogShadowWriter:
-    def __init__(self, session_factory: Callable, *, enabled: bool = True,
+    def __init__(self, session_factory: Callable, *, enabled: bool = False,
+                 enabled_provider: Optional[Callable[[], bool]] = None,
                  max_queue: int = 20000, batch_size: int = 500,
-                 flush_seconds: float = 1.0):
+                 flush_seconds: float = 1.0,
+                 max_queue_bytes: int = 16 * 1024 * 1024,
+                 max_total_bytes: int = 256 * 1024 * 1024):
         self._session_factory = session_factory
         self._enabled = bool(enabled)
+        self._enabled_provider = enabled_provider
+        self._max_queue_bytes = max(1024, int(max_queue_bytes))
+        self._max_total_bytes = max(1024, int(max_total_bytes))
+        self._queued_bytes = 0
+        self._pending: list = []
+        self._retention_blocked = 0
+        self._dropped_disabled = 0
         self._batch_size = max(1, int(batch_size))
         self._flush_seconds = max(0.05, float(flush_seconds))
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, int(max_queue)))
@@ -49,11 +76,16 @@ class EventLogShadowWriter:
 
     @property
     def enabled(self) -> bool:
+        if self._enabled_provider is not None:
+            try:
+                return bool(self._enabled_provider())
+            except Exception:
+                return False
         return self._enabled
 
     # -- intake: never blocks, never raises --------------------------
     def offer(self, payload: dict, *, market: str) -> bool:
-        if not self._enabled:
+        if not self.enabled:
             return False
         try:
             event = event_from_payload(
@@ -61,7 +93,18 @@ class EventLogShadowWriter:
                 receive_time_ms=int(time.time() * 1000))
             if event is None:
                 return False
-            self._queue.put_nowait(event)
+            size = len(event.canonical()) + 64
+            with self._lock:
+                if self._queued_bytes + size > self._max_queue_bytes:
+                    self._overflow_dropped += 1
+                    return False
+                self._queued_bytes += size
+            try:
+                self._queue.put_nowait(event)
+            except BaseException:
+                with self._lock:
+                    self._queued_bytes -= size
+                raise
         except asyncio.QueueFull:
             with self._lock:
                 self._overflow_dropped += 1
@@ -89,16 +132,35 @@ class EventLogShadowWriter:
             except asyncio.CancelledError:
                 pass
             self._task = None
-        await self.flush_once()
+        if self.enabled:
+            await self.flush_once()
+        else:
+            # Disabled means disabled: stop() must not write.  Queued
+            # events are dropped declared, never flushed behind the
+            # kill switch.
+            dropped = len(self._pending)
+            self._pending = []
+            while True:
+                try:
+                    self._queue.get_nowait()
+                    dropped += 1
+                except asyncio.QueueEmpty:
+                    break
+            with self._lock:
+                self._dropped_disabled += dropped
+                self._queued_bytes = 0
 
     async def _run(self) -> None:
         while True:
             await asyncio.sleep(self._flush_seconds)
-            if self._enabled:
+            if self.enabled:
                 await self.flush_once()
 
     async def flush_once(self) -> int:
-        events = []
+        if not self.enabled:
+            return 0
+        events = self._pending
+        self._pending = []
         while len(events) < self._batch_size * 4:
             try:
                 events.append(self._queue.get_nowait())
@@ -109,14 +171,24 @@ class EventLogShadowWriter:
         started = time.monotonic()
         try:
             written = await asyncio.to_thread(self.write_events, events)
-        except Exception as exc:
+        except BaseException as exc:
+            # No silent loss: the whole batch stays pending for the
+            # next flush (re-write is idempotent per agg_id, including
+            # scopes that committed before a later scope failed).
+            self._pending = events + self._pending
             with self._lock:
                 self._write_failures += 1
-            log.warning("event_log_shadow write failed: %s",
+                self._degraded_scopes.update(
+                    ":".join(e.scope) for e in events)
+            log.warning("event_log_shadow write failed, batch retained: %s",
                         type(exc).__name__)
+            if isinstance(exc, asyncio.CancelledError):
+                raise
             return 0
         with self._lock:
             self._latencies.append(time.monotonic() - started)
+            self._queued_bytes = max(0, self._queued_bytes - sum(
+                len(e.canonical()) + 64 for e in events))
         return written
 
     # -- durable write (sync, one transaction per scope) -------------
@@ -143,8 +215,11 @@ class EventLogShadowWriter:
                 else:
                     with self._lock:
                         self._duplicates_merged += 1
+            local_lock = _scope_lock(scope)
+            local_lock.acquire()
             session = self._session_factory()
             try:
+                self._acquire_db_scope_lock(session, scope)
                 existing = {
                     row.agg_id: row for row in session.query(MarketEventLog)
                     .filter_by(venue=scope[0], market=scope[1],
@@ -178,6 +253,14 @@ class EventLogShadowWriter:
                         row.sources = "+".join(sorted(sources))
                     with self._lock:
                         self._duplicates_merged += 1
+                if fresh and self._retention_exceeded(session, fresh):
+                    with self._lock:
+                        self._retention_blocked += len(fresh)
+                        self._degraded_scopes.add(":".join(scope))
+                    log.warning(
+                        "event_log_shadow retention cap reached in %s; "
+                        "shadow writes stopped, nothing deleted", scope)
+                    fresh = []
                 if fresh:
                     last_head = (session.query(MarketEventBatchHead)
                                  .filter_by(venue=scope[0], market=scope[1],
@@ -224,9 +307,37 @@ class EventLogShadowWriter:
                 raise
             finally:
                 session.close()
+                local_lock.release()
         with self._lock:
             self._written += total_written
         return total_written
+
+    @staticmethod
+    def _acquire_db_scope_lock(session, scope: tuple) -> None:
+        bind = session.get_bind()
+        if bind is not None and bind.dialect.name == "postgresql":
+            from sqlalchemy import text
+            digest = hashlib.sha256(
+                "event_log_shadow|".encode()
+                + "|".join(scope).encode()).digest()
+            key1 = int.from_bytes(digest[:4], "big", signed=True)
+            key2 = int.from_bytes(digest[4:8], "big", signed=True)
+            session.execute(
+                text("SELECT pg_advisory_xact_lock(:k1, :k2)"),
+                {"k1": key1, "k2": key2})
+
+    def _retention_exceeded(self, session, fresh: list) -> bool:
+        from sqlalchemy import func
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventLog)
+        row = session.query(
+            func.count(MarketEventLog.id),
+            func.coalesce(func.sum(func.length(
+                func.coalesce(MarketEventLog.legs_json, ""))), 0),
+        ).one()
+        retained = int(row[0]) * 192 + int(row[1])
+        incoming = sum(len(e.canonical()) + 64 for e in fresh)
+        return retained + incoming > self._max_total_bytes
 
     def _note_conflict(self, scope: tuple) -> None:
         with self._lock:
@@ -288,7 +399,14 @@ class EventLogShadowWriter:
                     problems.append(f"batch_tampered:{head.batch_seq}")
                 prev_fp = head.fingerprint
             return {"scope": ":".join(scope), "batches": len(heads),
-                    "ok": not problems, "problems": problems}
+                    "ok": not problems, "problems": problems,
+                    # Recorded limit: deleting the TAIL batch (head and
+                    # its events) leaves a shorter valid chain, so
+                    # verify_chain cannot detect it without an external
+                    # anchor (owner-held head fingerprint / count).
+                    "limitations": [
+                        "tail_batch_deletion_not_detected_"
+                        "without_external_anchor"]}
         finally:
             session.close()
 
@@ -301,13 +419,19 @@ class EventLogShadowWriter:
                    if latencies else None)
             elapsed = max(1.0, time.monotonic() - self._started_mono)
             return {
-                "enabled": self._enabled,
+                "enabled": self.enabled,
                 "offered": self._offered,
                 "written": self._written,
                 "queued": self._queue.qsize(),
                 "duplicates_merged": self._duplicates_merged,
                 "conflicts": self._conflicts,
                 "overflow_dropped": self._overflow_dropped,
+                "pending_retained": len(self._pending),
+                "queued_bytes": self._queued_bytes,
+                "max_queue_bytes": self._max_queue_bytes,
+                "max_total_bytes": self._max_total_bytes,
+                "retention_blocked": self._retention_blocked,
+                "dropped_disabled": self._dropped_disabled,
                 "write_failures": self._write_failures,
                 "degraded_scopes": sorted(self._degraded_scopes),
                 "write_p95_seconds": (round(p95, 4) if p95 is not None

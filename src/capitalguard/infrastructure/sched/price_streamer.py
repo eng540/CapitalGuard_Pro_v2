@@ -115,16 +115,24 @@ class PriceStreamer:
         self.event_log_shadow = None
         try:
             from capitalguard.config import settings as _settings
-            if _settings.EVENT_LOG_SHADOW_ENABLED:
-                from capitalguard.application.services.event_log_shadow import (
-                    EventLogShadowWriter)
-                from capitalguard.infrastructure.db.uow import (
-                    _session_factory)
-                self.event_log_shadow = EventLogShadowWriter(
-                    _session_factory,
-                    max_queue=_settings.EVENT_LOG_SHADOW_MAX_QUEUE,
-                    batch_size=_settings.EVENT_LOG_SHADOW_BATCH_SIZE,
-                    flush_seconds=_settings.EVENT_LOG_SHADOW_FLUSH_SECONDS)
+            from capitalguard.application.services.event_log_shadow import (
+                EventLogShadowWriter)
+            from capitalguard.infrastructure.db.uow import _session_factory
+
+            def _shadow_enabled() -> bool:
+                raw = os.environ.get("EVENT_LOG_SHADOW_ENABLED")
+                if raw is None:
+                    return bool(_settings.EVENT_LOG_SHADOW_ENABLED)
+                return raw.strip().lower() in ("1", "true", "yes", "on")
+
+            self.event_log_shadow = EventLogShadowWriter(
+                _session_factory,
+                enabled_provider=_shadow_enabled,
+                max_queue=_settings.EVENT_LOG_SHADOW_MAX_QUEUE,
+                batch_size=_settings.EVENT_LOG_SHADOW_BATCH_SIZE,
+                flush_seconds=_settings.EVENT_LOG_SHADOW_FLUSH_SECONDS,
+                max_queue_bytes=_settings.EVENT_LOG_SHADOW_MAX_QUEUE_BYTES,
+                max_total_bytes=_settings.EVENT_LOG_SHADOW_MAX_TOTAL_BYTES)
         except Exception as _exc:
             log.warning("event_log_shadow unavailable: %s",
                         type(_exc).__name__)

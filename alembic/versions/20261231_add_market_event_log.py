@@ -1,5 +1,9 @@
 """Durable market event log (architecture phase 1 shadow writer).
 
+Single head in this tree.  Parallel architecture phases must chain
+their migrations after this revision at integration time, never as a
+second head off 20261228_resource_db_indexes.
+
 Revision ID: 20261231_market_event_log
 Revises: 20261228_resource_db_indexes
 """

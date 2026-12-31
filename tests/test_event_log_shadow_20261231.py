@@ -23,7 +23,7 @@ def writer(tmp_path):
         engine, tables=[MarketEventLog.__table__,
                         MarketEventBatchHead.__table__])
     factory = sessionmaker(bind=engine, expire_on_commit=False)
-    return EventLogShadowWriter(factory, max_queue=10, batch_size=5)
+    return EventLogShadowWriter(factory, enabled=True, max_queue=10, batch_size=5)
 
 
 def tick(agg_id, price=49735.0, replay=False, ts=1798670000000):
@@ -61,7 +61,7 @@ def test_conflicting_source_named_not_chosen(writer):
 def test_duplicate_inside_batch_and_restart_no_duplicate_effect(writer):
     writer.write_events(events([tick(1), tick(1), tick(2)]))
     # Repeated restart: a fresh writer over the same DB rewrites nothing.
-    again = EventLogShadowWriter(writer._session_factory)
+    again = EventLogShadowWriter(writer._session_factory, enabled=True)
     assert again.write_events(events([tick(1), tick(2)])) == 0
     session = writer._session_factory()
     assert session.query(MarketEventLog).count() == 2
@@ -126,3 +126,184 @@ def test_flush_writes_queued_events(writer):
     assert asyncio.run(run()) == 2
     assert writer.report()["written"] == 2
     assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_conflict_covers_fingerprinted_window_fields(writer):
+    base = {"symbol": "BTCUSDT", "market": "Futures", "price": 110.0,
+            "low": 90.0, "high": 120.0, "close": 110.0,
+            "venue_ts": 1000, "venue_ts_end": 2000, "agg_id": 100,
+            "replay": True, "window": 50,
+            "legs": [(90.0, 120.0, 110.0, 1000, 2000, 100, 50)]}
+    writer.write_events(events([base]))
+    for change in ({"low": 91.0}, {"high": 121.0},
+                   {"venue_ts_end": 2001},
+                   {"legs": [(91.0, 120.0, 110.0, 1000, 2000, 100, 50)]}):
+        writer.write_events(events([{**base, **change}]))
+    assert writer.report()["conflicts"] == 4
+
+
+def test_flush_failure_retains_batch_until_write_succeeds(writer):
+    calls = {"n": 0}
+    real = writer.write_events
+
+    def flaky(batch):
+        calls["n"] += 1
+        if calls["n"] == 1:
+            raise RuntimeError("db down")
+        return real(batch)
+
+    writer.write_events = flaky
+
+    async def run():
+        writer.offer(tick(1), market="Futures")
+        writer.offer(tick(2), market="Futures")
+        assert await writer.flush_once() == 0
+        assert writer.report()["pending_retained"] == 2
+        assert writer.report()["degraded_scopes"]
+        return await writer.flush_once()
+
+    assert asyncio.run(run()) == 2
+    assert writer.report()["written"] == 2
+    assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_stop_while_disabled_writes_nothing(writer):
+    async def run():
+        writer.offer(tick(1), market="Futures")
+        writer.set_enabled(False)
+        await writer.stop()
+
+    asyncio.run(run())
+    session = writer._session_factory()
+    assert session.query(MarketEventLog).count() == 0
+    assert writer.report()["dropped_disabled"] == 1
+
+
+def test_default_disabled_and_byte_caps(writer):
+    fresh = EventLogShadowWriter(writer._session_factory)
+    assert fresh.enabled is False
+    assert fresh.offer(tick(1), market="Futures") is False
+    capped = EventLogShadowWriter(
+        writer._session_factory, enabled=True, max_queue=1000,
+        max_queue_bytes=1024)
+    accepted = sum(capped.offer(tick(i), market="Futures")
+                   for i in range(1, 100))
+    assert 0 < accepted < 99
+    assert capped.report()["overflow_dropped"] > 0
+    assert capped.report()["queued_bytes"] <= 1024
+
+
+def test_retention_cap_stops_shadow_without_deleting(writer):
+    small = EventLogShadowWriter(
+        writer._session_factory, enabled=True, max_total_bytes=1024)
+    small.write_events(events([tick(i) for i in range(1, 4)]))
+    session = writer._session_factory()
+    count = session.query(MarketEventLog).count()
+    assert count == 3
+    small.write_events(events([tick(i) for i in range(100, 130)]))
+    assert small.report()["retention_blocked"] > 0
+    assert session.query(MarketEventLog).count() == count
+    assert small.report()["degraded_scopes"]
+
+
+def test_tail_batch_deletion_limit_recorded(writer):
+    writer.write_events(events([tick(1)]))
+    writer.write_events(events([tick(2)]))
+    session = writer._session_factory()
+    session.query(MarketEventLog).filter_by(batch_seq=2).delete()
+    session.query(MarketEventBatchHead).filter_by(batch_seq=2).delete()
+    session.commit()
+    result = writer.verify_chain(SCOPE)
+    # Known, recorded limit: a shorter valid chain remains.
+    assert result["ok"] is True
+    assert any("tail_batch_deletion_not_detected" in item
+               for item in result["limitations"])
+
+
+def test_two_writers_same_scope_no_race_loss(writer):
+    import threading
+    other = EventLogShadowWriter(writer._session_factory, enabled=True)
+    errors = []
+
+    def run(w, ids):
+        try:
+            w.write_events(events([tick(i) for i in ids]))
+        except Exception as exc:  # noqa: BLE001
+            errors.append(exc)
+
+    threads = [threading.Thread(target=run, args=(writer, range(1, 51))),
+               threading.Thread(target=run, args=(other, range(25, 76)))]
+    for t in threads:
+        t.start()
+    for t in threads:
+        t.join()
+    assert errors == []
+    session = writer._session_factory()
+    assert session.query(MarketEventLog).count() == 75
+    assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_two_writers_postgresql_advisory_lock():
+    pgserver = pytest.importorskip("pgserver")
+    import tempfile
+    import threading
+    root = tempfile.mkdtemp(prefix="cg-eventlog-pg-", dir="/tmp")
+    server = pgserver.get_server(root, cleanup_mode="stop")
+    try:
+        engine = create_engine(server.get_uri())
+        Base.metadata.create_all(
+            engine, tables=[MarketEventLog.__table__,
+                            MarketEventBatchHead.__table__])
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        writers = [EventLogShadowWriter(factory, enabled=True),
+                   EventLogShadowWriter(factory, enabled=True)]
+        errors = []
+
+        def run(w, ids):
+            try:
+                w.write_events(events([tick(i) for i in ids]))
+            except Exception as exc:  # noqa: BLE001
+                errors.append(exc)
+
+        threads = [threading.Thread(
+                       target=run, args=(writers[0], range(1, 101))),
+                   threading.Thread(
+                       target=run, args=(writers[1], range(50, 151)))]
+        for t in threads:
+            t.start()
+        for t in threads:
+            t.join()
+        assert errors == []
+        session = factory()
+        assert session.query(MarketEventLog).count() == 150
+        assert writers[0].verify_chain(SCOPE)["ok"]
+        session.close()
+        engine.dispose()
+    finally:
+        server.cleanup()
+
+
+def test_single_alembic_head_in_tree():
+    import ast
+    import glob
+    revisions, downs = {}, set()
+    for path in glob.glob("alembic/versions/*.py"):
+        tree = ast.parse(open(path).read())
+        values = {}
+        for node in tree.body:
+            if isinstance(node, ast.Assign) and len(node.targets) == 1 \
+                    and isinstance(node.targets[0], ast.Name) \
+                    and node.targets[0].id in ("revision", "down_revision"):
+                try:
+                    values[node.targets[0].id] = ast.literal_eval(node.value)
+                except Exception:
+                    pass
+        if "revision" in values:
+            revisions[values["revision"]] = path
+            down = values.get("down_revision")
+            if isinstance(down, (list, tuple)):
+                downs.update(down)
+            elif down:
+                downs.add(down)
+    heads = [r for r in revisions if r not in downs]
+    assert heads == ["20261231_market_event_log"]

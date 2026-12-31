@@ -72,13 +72,12 @@ class MarketEvent:
         return hashlib.sha256(self.canonical().encode()).hexdigest()
 
     def conflicts_with(self, other: "MarketEvent") -> bool:
-        return (
-            self.price != other.price
-            or self.qty != other.qty
-            or self.event_time_ms != other.event_time_ms
-            or self.sequence_state != other.sequence_state
-            or self.window_n != other.window_n
-        )
+        # Every field inside the fingerprint counts: price, qty, event
+        # time, window shape, low/high, window end and legs.  Comparing
+        # the canonical form keeps this in lockstep with fingerprint()
+        # so a field can never be fingerprinted yet ignored here.
+        # Source and receive time stay outside both, by design.
+        return self.canonical() != other.canonical()
 
 
 def batch_fingerprint(*, scope: tuple, batch_seq: int, id_min: int,
