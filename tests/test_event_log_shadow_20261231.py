@@ -384,15 +384,18 @@ def test_late_refill_clears_gap_marker(writer):
 
 def test_out_of_order_overlapping_batch_rejected(writer):
     writer.write_events(events([tick(i) for i in range(1, 6)]))
-    # A window covering 4..6 overlaps covered 4..5: rejected whole,
-    # nothing of it lands, and the rejection is named owner-visible.
+    # A window covering 4..6 overlaps covered 4..5: the window alone
+    # is rejected and named owner-visible; nothing of it lands.
+    # Rejection must not raise: flush_once retains a raised batch
+    # whole, so one overlapping replay window poisoned every later
+    # flush with the same ValueError and stopped the log writing
+    # at all (live, 2026-12-31).
     window = event_from_payload(
         {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
          "venue_ts": 1798670000006, "agg_id": 6, "window": 3,
          "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000006},
         market="Futures", receive_time_ms=1)
-    with pytest.raises(ValueError, match="out-of-order"):
-        writer.write_events([window])
+    assert writer.write_events([window]) == 0
     session = writer._session_factory()
     assert session.query(MarketEventLog).count() == 5
     assert session.query(MarketEventBatchHead).count() == 1
@@ -400,3 +403,79 @@ def test_out_of_order_overlapping_batch_rejected(writer):
     assert report["out_of_order_rejected"] == 1
     assert report["degraded_scopes"]
     assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_overlapping_window_does_not_poison_later_writes(writer):
+    # Live shape: covered live ticks, then one flush carrying a
+    # replay window overlapping them plus newer live ticks.  The
+    # window is rejected alone, the newer ticks land in the same
+    # flush, and the next flush writes normally (no retained
+    # poison batch retrying forever).
+    writer.write_events(events([tick(i) for i in range(1, 6)]))
+    window = event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000006, "agg_id": 6, "window": 3,
+         "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000006},
+        market="Futures", receive_time_ms=1)
+    assert writer.write_events([window] + events([tick(7), tick(8)])) == 2
+    assert writer.write_events(events([tick(9)])) == 1
+    session = writer._session_factory()
+    assert [r.agg_id for r in session.query(MarketEventLog)
+            .order_by(MarketEventLog.agg_id).all()] == [1, 2, 3, 4, 5, 7, 8, 9]
+    report = writer.report()
+    assert report["out_of_order_rejected"] == 1
+    # Id 6 was only inside the rejected window: a named open gap,
+    # never silently covered.
+    assert report["open_gaps"] == {"binance:Futures:BTCUSDT": [[6, 6]]}
+    assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_window_and_tick_same_batch_exact_tick_wins(writer):
+    # A folded window and an exact tick it covers in one flush:
+    # the tick lands, the window is rejected alone, no overlapping
+    # intervals are written.
+    window = event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000003, "agg_id": 3, "window": 3,
+         "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000003},
+        market="Futures", receive_time_ms=1)
+    assert writer.write_events([window] + events([tick(2)])) == 1
+    session = writer._session_factory()
+    assert [r.agg_id for r in session.query(MarketEventLog).all()] == [2]
+    assert writer.report()["out_of_order_rejected"] == 1
+    assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_rejected_counter_exact_after_commit_failure_retry(writer):
+    # Reviewer blocker: a commit failure rolls the transaction back
+    # and flush_once retries the retained batch; counters bumped
+    # before commit counted the same rejected window twice.
+    writer.write_events(events([tick(i) for i in range(1, 6)]))
+    window = event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000006, "agg_id": 6, "window": 3,
+         "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000006},
+        market="Futures", receive_time_ms=1)
+    batch = [window] + events([tick(7)])
+    real_factory = writer._session_factory
+    state = {"fail": True}
+
+    class FlakySession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def commit(self):
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("commit failed")
+            return self._inner.commit()
+
+    writer._session_factory = lambda: FlakySession(real_factory())
+    with pytest.raises(RuntimeError):
+        writer.write_events(batch)
+    assert writer.report()["out_of_order_rejected"] == 0
+    assert writer.write_events(batch) == 1
+    assert writer.report()["out_of_order_rejected"] == 1

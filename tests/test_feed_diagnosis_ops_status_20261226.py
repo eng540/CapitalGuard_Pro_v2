@@ -793,3 +793,86 @@ def test_blind_face_names_both_markets_when_both_dead(monkeypatch):
     text = _lines(feed)
     assert "عمى مؤكد في Futures وSpot" in text
     assert "Futures لا تيك" in text and "Spot لا تيك" in text
+
+
+def test_ops_status_renders_event_log_writer_error_bounded(db_session):
+    # Reviewer HOLD 19633: report() collected last_write_error but
+    # feed_diagnosis_lines never read streamer.event_log_shadow, so
+    # /ops_status could not show the writer failure it claimed.
+    client, _ = _client()
+    feed = _feed(client.diagnostics())
+    feed["streamer"]["event_log_shadow"] = {
+        "enabled": True, "written": 123456, "queued": 7,
+        "write_failures": 42, "last_write_error": "ValueError",
+        "out_of_order_rejected": 3, "conflicts": 1,
+        "overflow_dropped": 2, "retention_blocked": True,
+        "degraded_scopes": [f"binance:Futures:SYM{i}USDT"
+                             for i in range(30)],
+        "chain_problems": {f"scope{i}": ["x"] for i in range(30)},
+        "open_gaps": {f"scope{i}": [[1, 2]] for i in range(30)},
+    }
+    text = ops.owner_operations_text(
+        db_session, now=datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc),
+        feed_diagnosis=feed)
+    assert "كاتب سجل الأحداث" in text
+    assert "ValueError" in text
+    assert "إخفاقات كتابة 42" in text
+    assert "مرفوض خارج الترتيب 3" in text
+    assert len(text) < 4096
+    # A raw/secret-bearing error value never renders verbatim.
+    feed["streamer"]["event_log_shadow"]["last_write_error"] = SECRET
+    text = "\n".join(ops.feed_diagnosis_lines(feed))
+    assert SECRET not in text and "DO-NOT-LEAK" not in text
+    assert len(text) < 4096
+
+
+def test_ops_status_cmd_itself_renders_writer_pending_retained(
+        db_session, monkeypatch):
+    # Reviewer: cover ops_status_cmd itself, and pending_retained
+    # beside queued so "منتظر 0" never hides a retained failed batch.
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram import admin_commands, helpers
+
+    # No clients: feed_diagnosis_lines returns early after the writer
+    # line; the writer face must survive that early return.
+    feed = _feed({})
+    feed["streamer"]["clients"] = []
+    feed["streamer"]["event_log_shadow"] = {
+        "enabled": True, "written": 10, "queued": 0,
+        "pending_retained": 5, "write_failures": 3,
+        "last_write_error": SECRET, "out_of_order_rejected": 1,
+        "conflicts": 0, "overflow_dropped": 0,
+        "retention_blocked": False, "degraded_scopes": [],
+        "chain_problems": {}, "open_gaps": {},
+    }
+    alert = SimpleNamespace(
+        latest_stream_quote=lambda: None,
+        feed_diagnostics=lambda: feed)
+    monkeypatch.setattr(admin_commands, "_is_admin", lambda _: True)
+    monkeypatch.setattr(
+        helpers, "get_service",
+        lambda context, name, kind: SimpleNamespace(alert_service=alert))
+
+    @contextmanager
+    def _scope():
+        yield db_session
+
+    monkeypatch.setattr(uow, "session_scope", _scope)
+    reply = AsyncMock()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1, type="private"),
+        message=SimpleNamespace(reply_html=reply))
+    asyncio.run(admin_commands.ops_status_cmd(
+        update, SimpleNamespace(args=[])))
+    reply.assert_awaited_once()
+    text = reply.await_args.args[0]
+    assert "كاتب سجل الأحداث" in text
+    assert "منتظر 0" in text
+    assert "محتجزة بعد فشل 5" in text
+    assert "لا مصدر بث مربوط" in text
+    assert SECRET not in text and "DO-NOT-LEAK" not in text
+    assert "example.invalid" not in text
+    assert len(text) < 4096

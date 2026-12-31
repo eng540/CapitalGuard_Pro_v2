@@ -77,6 +77,7 @@ class EventLogShadowWriter:
         self._conflicts = 0
         self._overflow_dropped = 0
         self._write_failures = 0
+        self._last_write_error = None
         self._degraded_scopes: set = set()
         self._latencies: deque = deque(maxlen=200)
         self._started_mono = time.monotonic()
@@ -209,6 +210,7 @@ class EventLogShadowWriter:
             self._pending = events + self._pending
             with self._lock:
                 self._write_failures += 1
+                self._last_write_error = type(exc).__name__
                 self._degraded_scopes.update(
                     ":".join(e.scope) for e in events)
             log.warning("event_log_shadow write failed, batch retained: %s",
@@ -232,6 +234,14 @@ class EventLogShadowWriter:
             by_scope.setdefault(event.scope, []).append(event)
         total_written = 0
         for scope, scoped in by_scope.items():
+            # Counters are applied only after this scope's commit:
+            # a commit failure rolls back and flush_once retries the
+            # retained batch, so bumping before commit counted the
+            # same rejected window twice (reviewer, 2026-12-31).
+            pending = {"duplicates_merged": 0, "conflicts": 0,
+                       "retention_blocked": 0, "out_of_order_rejected": 0,
+                       "late_refills": 0, "approx_bytes": 0,
+                       "degraded": False, "known": False}
             # Dedupe inside the batch, preserving delivery order; a
             # conflicting copy of the same id is named, never chosen.
             unique: dict = {}
@@ -242,10 +252,12 @@ class EventLogShadowWriter:
                     unique[event.agg_id] = event
                     order.append(event)
                 elif prior.conflicts_with(event):
-                    self._note_conflict(scope)
+                    pending["conflicts"] += 1
+                    pending["degraded"] = True
+                    log.warning(
+                        "event_log_shadow source conflict in %s", scope)
                 else:
-                    with self._lock:
-                        self._duplicates_merged += 1
+                    pending["duplicates_merged"] += 1
             local_lock = _scope_lock(scope)
             local_lock.acquire()
             session = self._session_factory()
@@ -276,24 +288,25 @@ class EventLogShadowWriter:
                         event_time_end_ms=row.event_time_end_ms,
                         legs_json=row.legs_json)
                     if stored.conflicts_with(event):
-                        self._note_conflict(scope)
+                        pending["conflicts"] += 1
+                        pending["degraded"] = True
+                        log.warning(
+                            "event_log_shadow source conflict in %s",
+                            scope)
                         continue
                     sources = set(row.sources.split("+"))
                     if event.source not in sources:
                         sources.add(event.source)
                         row.sources = "+".join(sorted(sources))
-                    with self._lock:
-                        self._duplicates_merged += 1
+                    pending["duplicates_merged"] += 1
                 if fresh and self._retention_exceeded(session, fresh):
-                    with self._lock:
-                        self._retention_blocked += len(fresh)
-                        self._degraded_scopes.add(":".join(scope))
+                    pending["retention_blocked"] += len(fresh)
+                    pending["degraded"] = True
                     log.warning(
                         "event_log_shadow retention cap reached in %s; "
                         "shadow writes stopped, nothing deleted", scope)
                     fresh = []
                 if fresh:
-                    fresh.sort(key=lambda e: (e.first_agg_id, e.agg_id))
                     last_head = (session.query(MarketEventBatchHead)
                                  .filter_by(venue=scope[0], market=scope[1],
                                             symbol=scope[2])
@@ -302,36 +315,58 @@ class EventLogShadowWriter:
                     # Order between batches is enforced, not assumed:
                     # a fresh interval overlapping already-covered ids
                     # (other than an exact duplicate, merged above) is
-                    # rejected whole; a fresh interval landing in an
-                    # open gap or below the covered minimum is a late
-                    # refill, accepted and named.  Open gaps are
+                    # rejected and named, and so is a fresh interval
+                    # overlapping another fresh interval in this batch
+                    # (exact ticks win over a folded window covering
+                    # them).  Rejection is per event, never whole
+                    # batch: raising here retained the whole batch in
+                    # flush_once, so one overlapping replay window
+                    # poisoned every later flush with the same
+                    # ValueError and stopped the log writing at all
+                    # (live, 2026-12-31).  A fresh interval landing in
+                    # an open gap or below the covered minimum is a
+                    # late refill, accepted and named.  Open gaps are
                     # recomputed from covered intervals after the
                     # write, so a refill that closes the last gap
                     # clears the gap degradation instead of leaving a
-                    # stale marker behind.
+                    # stale marker behind; ids a rejected window
+                    # would have covered stay a named open gap.
                     covered = self._covered_intervals(session, scope)
-                    for event in fresh:
-                        for cov_start, cov_end in covered:
-                            if event.first_agg_id <= cov_end and \
-                                    event.agg_id >= cov_start:
-                                with self._lock:
-                                    self._out_of_order_rejected += 1
-                                    self._degraded_scopes.add(
-                                        ":".join(scope))
-                                raise ValueError(
-                                    "event_log_shadow out-of-order "
-                                    f"interval {event.first_agg_id}.."
-                                    f"{event.agg_id} overlaps covered "
-                                    f"{cov_start}..{cov_end} in {scope}")
+                    accepted_intervals = list(covered)
+                    accepted = []
+                    rejected = 0
+                    for event in sorted(
+                            fresh,
+                            key=lambda e: ((e.window_n or 1) > 1,
+                                           e.first_agg_id, e.agg_id)):
+                        if any(event.first_agg_id <= cov_end and
+                               event.agg_id >= cov_start
+                               for cov_start, cov_end
+                               in accepted_intervals):
+                            rejected += 1
+                            continue
+                        accepted.append(event)
+                        accepted_intervals.append(
+                            (event.first_agg_id, event.agg_id))
+                    if rejected:
+                        pending["out_of_order_rejected"] += rejected
+                        pending["degraded"] = True
+                        log.warning(
+                            "event_log_shadow out-of-order intervals "
+                            "rejected in %s: %s event(s) overlap "
+                            "covered ids, rest of batch written",
+                            scope, rejected)
+                    fresh = sorted(
+                        accepted,
+                        key=lambda e: (e.first_agg_id, e.agg_id))
+                if fresh:
                     if covered and fresh[0].first_agg_id <= covered[-1][1]:
-                        with self._lock:
-                            self._late_refills += 1
+                        pending["late_refills"] += 1
                         log.warning(
                             "event_log_shadow late refill in %s: "
                             "ids %s..%s", scope,
                             fresh[0].first_agg_id, fresh[-1].agg_id)
-                    with self._lock:
-                        self._known_scopes.add(scope)
+                    pending["known"] = True
                     batch_seq = (last_head.batch_seq + 1) if last_head else 1
                     prev_fp = last_head.fingerprint if last_head else ""
                     fingerprints = [e.fingerprint() for e in fresh]
@@ -363,10 +398,21 @@ class EventLogShadowWriter:
                             prev_fingerprint=prev_fp),
                         prev_fingerprint=prev_fp))
                     total_written += len(fresh)
-                    with self._lock:
-                        self._approx_bytes += sum(
-                            len(e.canonical()) + 64 for e in fresh)
+                    pending["approx_bytes"] += sum(
+                        len(e.canonical()) + 64 for e in fresh)
                 session.commit()
+                with self._lock:
+                    self._duplicates_merged += pending["duplicates_merged"]
+                    self._conflicts += pending["conflicts"]
+                    self._retention_blocked += pending["retention_blocked"]
+                    self._out_of_order_rejected += pending[
+                        "out_of_order_rejected"]
+                    self._late_refills += pending["late_refills"]
+                    self._approx_bytes += pending["approx_bytes"]
+                    if pending["degraded"]:
+                        self._degraded_scopes.add(":".join(scope))
+                    if pending["known"]:
+                        self._known_scopes.add(scope)
                 self._refresh_open_gaps(scope, session)
             except Exception:
                 session.rollback()
@@ -443,12 +489,6 @@ class EventLogShadowWriter:
         retained = int(row[0]) * 192 + int(row[1])
         incoming = sum(len(e.canonical()) + 64 for e in fresh)
         return retained + incoming > self._max_total_bytes
-
-    def _note_conflict(self, scope: tuple) -> None:
-        with self._lock:
-            self._conflicts += 1
-            self._degraded_scopes.add(":".join(scope))
-        log.warning("event_log_shadow source conflict in %s", scope)
 
     # -- chain verification ------------------------------------------
     def verify_chain(self, scope: tuple) -> dict:
@@ -570,6 +610,7 @@ class EventLogShadowWriter:
                 "enabled_provider_failures":
                     self._enabled_provider_failures,
                 "write_failures": self._write_failures,
+                "last_write_error": self._last_write_error,
                 "sequence_gaps": self._sequence_gaps,
                 "open_gaps": {":".join(k): [list(g) for g in v]
                               for k, v in self._open_gaps.items()},
