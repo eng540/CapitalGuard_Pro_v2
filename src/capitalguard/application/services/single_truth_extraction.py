@@ -391,6 +391,13 @@ def _order_evidence_names(text_n: str, claimed: str, evidence: str) -> bool:
     return False
 
 
+def order_type_evidence_valid(text: str, claimed: str, evidence: str) -> bool:
+    """Shared gate for every reader path: the reading's quoted evidence must
+    occur verbatim in the original text and name exactly the claimed type
+    (reviewer HOLD 19722). It validates only; it never writes a value."""
+    return _order_evidence_names(_norm(text), claimed, evidence or "")
+
+
 def _text_number_roles(text_n: str) -> tuple:
     """(plain, multiples): every number in the message, split by role. A number carries the gain sign
     when it is written '2x', 'x2' or '2\u00d7' (folded to x by _norm); percentages and labels are not numbers."""
@@ -467,6 +474,23 @@ def _price_failures(text_n: str, label: str, prices: list, evidence: str, out: l
         out.append(Failure("EVIDENCE_NOT_BOUND", label, "your evidence holds other numbers than this value; quote only the words stating it"))
 
 
+_LABELLED_ORDER_SELECTOR = re.compile(
+    r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*"
+    r"(?:stop[ _-]?market|limit|market|breakout)(?!\w)", re.I)
+
+
+def labelled_order_selector(text: str) -> Optional[str]:
+    """The author's exact labelled order-type selector words, or None.
+
+    One shared detector for every reader path's re-ask gate: a reading
+    that drops a stated selector is incomplete and the AI is re-asked
+    with these exact words quoted back. It never writes the order_type
+    value into any reading — the AI alone carries it (owner principle
+    2026-12-31)."""
+    found = _LABELLED_ORDER_SELECTOR.search(text or "")
+    return found.group(0) if found else None
+
+
 def verify(text: str, r: Reading) -> list:
     """Format, evidence, arithmetic and geometry only. Nothing here proposes or corrects a value."""
     out: list = []
@@ -530,9 +554,7 @@ def verify(text: str, r: Reading) -> list:
                 out.append(Failure("SIDE_EVIDENCE_MISMATCH", "side", "your side does not match the direction word in your evidence"))
     if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm_lines(r.market_evidence)) or not _MARKET.search(_norm_lines(text))):
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
-    _selector = None if r.order_type else re.search(
-            r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*"
-            r"(?:stop[ _-]?market|limit|market|breakout)(?!\w)", text, re.I)
+    _selector = None if r.order_type else labelled_order_selector(text)
     if _selector:
         # A labelled selector states the order type in the author's own
         # words; a reading that drops it is incomplete, so the AI is
@@ -541,9 +563,9 @@ def verify(text: str, r: Reading) -> list:
         # dropped through every re-ask) and name the JSON shape; the
         # checker still writes no value itself — the AI carries it.
         out.append(Failure("ORDER_TYPE_DROPPED", "order_type",
-                           f"the message states the labelled selector '{_selector.group(0)}'; "
+                           f"the message states the labelled selector '{_selector}'; "
                            "return order_type as {\"value\": <that stated type>, "
-                           f"\"evidence\": \"{_selector.group(0)}\"}} — never null, never drop it"))
+                           f"\"evidence\": \"{_selector}\"}} — never null, never drop it"))
     if r.order_type:
         # Evidence-bound like market: the quoted words must be in the message
         # and name this order type itself — not a longer named type that

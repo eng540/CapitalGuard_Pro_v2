@@ -237,47 +237,201 @@ def test_order_evidence_naming_the_claimed_type_passes(phrase, claimed, evidence
     assert _verify_order(phrase, claimed, evidence) == []
 
 
-@pytest.mark.parametrize('text', [
-    'BTCUSDT Futures LONG order_type=MARKET | Entry: 49500 @60% | Entry: 49200 @40% | Average: 49380 | Stop: 48800 | TP1: 50500 @50% | TP2: 51500 @50%',
-    'BTCUSDT Futures LONG order_type=STOP_MARKET | Entry: 51200 | Stop: 50500 | TP1: 52200 @50% | TP2: 53200 @50%',
-])
-def test_labelled_order_type_dropped_by_reading_is_reasked(text):
-    from capitalguard.application.services import single_truth_extraction as S
-    reply = {
+# The two literal live samples (reviewer 19599/19617, re-checked live
+# 2026-12-31 16:53 Aden on 03ddfcc6): committed test texts match them
+# exactly (reviewer note 19666 — no Average segment, no altered values).
+LITERAL_MARKET = 'BTCUSDT Futures LONG order_type=MARKET | Entry: 49500 @60% | Entry: 49200 @40% | Stop: 48800 | TP1: 50500 @50% | TP2: 51500 @50%'
+LITERAL_STOP_MARKET = 'BTCUSDT Futures LONG order_type=STOP_MARKET | Entry: 49500 | Stop: 48800 | TP1: 50500 @50% | TP2: 51500 @50%'
+
+
+def _literal_reply(text, order_type=None):
+    ladder = '49200' in text
+    return {
         'message_kind': 'SIGNAL',
         'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
         'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
-        'entry_kind': 'SINGLE',
-        'entries': [{'price': '49500', 'evidence': 'Entry: 49500'}] if '49500' in text else [{'price': '51200', 'evidence': 'Entry: 51200'}],
-        'stop_loss': {'value': '48800', 'evidence': 'Stop: 48800'} if '48800' in text else {'value': '50500', 'evidence': 'Stop: 50500'},
-        'targets': [{'price': '50500', 'pct': 50, 'evidence': 'TP1: 50500 @50%'}, {'price': '51500', 'pct': 50, 'evidence': 'TP2: 51500 @50%'}] if '49500' in text else [{'price': '52200', 'pct': 50, 'evidence': 'TP1: 52200 @50%'}, {'price': '53200', 'pct': 50, 'evidence': 'TP2: 53200 @50%'}],
+        'entry_kind': 'LADDER' if ladder else 'SINGLE',
+        'entries': ([{'price': '49500', 'pct': 60, 'evidence': 'Entry: 49500 @60%'},
+                     {'price': '49200', 'pct': 40, 'evidence': 'Entry: 49200 @40%'}]
+                    if ladder else [{'price': '49500', 'evidence': 'Entry: 49500'}]),
+        'stop_loss': {'value': '48800', 'evidence': 'Stop: 48800'},
+        'targets': [{'price': '50500', 'pct': 50, 'evidence': 'TP1: 50500 @50%'},
+                    {'price': '51500', 'pct': 50, 'evidence': 'TP2: 51500 @50%'}],
         'market': {'value': 'FUTURES', 'evidence': 'Futures'},
-        'order_type': {'value': None, 'evidence': ''},
+        'order_type': ({'value': order_type, 'evidence': f'order_type={order_type}'}
+                       if order_type else {'value': None, 'evidence': ''}),
     }
-    codes = [f.code for f in S.verify(text, S.parse_reading(reply))]
-    assert 'ORDER_TYPE_DROPPED' in codes
+
+
+@pytest.mark.parametrize('text', [LITERAL_MARKET, LITERAL_STOP_MARKET])
+def test_labelled_order_type_dropped_by_reading_is_reasked(text):
+    from capitalguard.application.services import single_truth_extraction as S
+    codes = [f.code for f in S.verify(text, S.parse_reading(_literal_reply(text)))]
+    assert codes == ['ORDER_TYPE_DROPPED']
 
 
 @pytest.mark.parametrize('text,selector', [
-    ('BTCUSDT Futures LONG order_type=MARKET | Entry: 49500 @60% | Entry: 49200 @40% | Average: 49380 | Stop: 48800 | TP1: 50500 @50% | TP2: 51500 @50%', 'order_type=MARKET'),
-    ('BTCUSDT Futures LONG order_type=STOP_MARKET | Entry: 51200 | Stop: 50500 | TP1: 52200 @50% | TP2: 53200 @50%', 'order_type=STOP_MARKET'),
+    (LITERAL_MARKET, 'order_type=MARKET'),
+    (LITERAL_STOP_MARKET, 'order_type=STOP_MARKET'),
 ])
 def test_dropped_feedback_quotes_exact_selector_and_shape(text, selector):
     # Live 2026-12-31 on 03ddfcc6 both literal samples stayed unstated
     # through every re-ask: the generic note never quoted the selector.
     from capitalguard.application.services import single_truth_extraction as S
-    reply = {
-        'message_kind': 'SIGNAL',
-        'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
-        'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
-        'entry_kind': 'SINGLE',
-        'entries': [{'price': '49500', 'evidence': 'Entry: 49500'}] if '49500' in text else [{'price': '51200', 'evidence': 'Entry: 51200'}],
-        'stop_loss': {'value': '48800', 'evidence': 'Stop: 48800'} if '48800' in text else {'value': '50500', 'evidence': 'Stop: 50500'},
-        'targets': [{'price': '50500', 'pct': 50, 'evidence': 'TP1: 50500 @50%'}, {'price': '51500', 'pct': 50, 'evidence': 'TP2: 51500 @50%'}] if '49500' in text else [{'price': '52200', 'pct': 50, 'evidence': 'TP1: 52200 @50%'}, {'price': '53200', 'pct': 50, 'evidence': 'TP2: 53200 @50%'}],
-        'market': {'value': 'FUTURES', 'evidence': 'Futures'},
-        'order_type': {'value': None, 'evidence': ''},
-    }
-    failures = [f for f in S.verify(text, S.parse_reading(reply)) if f.code == 'ORDER_TYPE_DROPPED']
+    failures = [f for f in S.verify(text, S.parse_reading(_literal_reply(text)))
+                if f.code == 'ORDER_TYPE_DROPPED']
     assert len(failures) == 1
     assert selector in failures[0].question()
     assert '"evidence": "' + selector + '"' in failures[0].question()
+
+
+@pytest.mark.parametrize('text,order_type', [
+    (LITERAL_MARKET, 'MARKET'),
+    (LITERAL_STOP_MARKET, 'STOP_MARKET'),
+])
+@pytest.mark.asyncio
+async def test_single_truth_loop_carries_type_on_reask(text, order_type):
+    """First reply drops the labelled type; the re-ask feedback quotes the
+    exact selector and the AI carries it on the second call."""
+    from capitalguard.application.services import single_truth_extraction as S
+    seen_feedback = []
+
+    async def call(_text, feedback):
+        seen_feedback.append(feedback)
+        if feedback is None:
+            return _literal_reply(text)
+        assert f'order_type={order_type}' in feedback
+        return _literal_reply(text, order_type)
+
+    out = await S.read_single_truth(text, call)
+    assert out.status == S.READ and out.attempts == 2
+    assert out.reading.order_type == order_type
+    assert len(seen_feedback) == 2
+
+
+@pytest.mark.parametrize('text', [LITERAL_MARKET, LITERAL_STOP_MARKET])
+@pytest.mark.asyncio
+async def test_single_truth_loop_persistent_drop_stays_held(text):
+    """AI drops the type on every call: bounded re-asks, then NEEDS_REVIEW
+    with order_type still null — the checker never writes the value."""
+    from capitalguard.application.services import single_truth_extraction as S
+    calls = 0
+
+    async def call(_text, _feedback):
+        nonlocal calls
+        calls += 1
+        return _literal_reply(text)
+
+    out = await S.read_single_truth(text, call)
+    assert out.status == S.NEEDS_REVIEW and calls == 3
+    assert out.reading.order_type is None
+    assert [f.code for f in out.failures] == ['ORDER_TYPE_DROPPED']
+
+
+def _ai_first_reply(text, order_type=None):
+    ladder = '49200' in text
+    data = {'asset': 'BTCUSDT', 'side': 'LONG', 'market': 'FUTURES',
+            'entry': '49500', 'stop_loss': '48800',
+            'entry_kind': 'LADDER' if ladder else 'LIMIT',
+            'targets': [{'price': '50500', 'close_percent': 50},
+                        {'price': '51500', 'close_percent': 50}]}
+    if ladder:
+        data['entry_levels'] = [{'price': '49500', 'weight_pct': 60},
+                                {'price': '49200', 'weight_pct': 40}]
+    if order_type:
+        data['order_type'] = order_type
+        data['order_type_evidence'] = f'order_type={order_type}'
+    return {'status': 'success', 'data': data}
+
+
+@pytest.mark.parametrize('text,order_type', [
+    (LITERAL_MARKET, 'MARKET'),
+    (LITERAL_STOP_MARKET, 'STOP_MARKET'),
+])
+@pytest.mark.asyncio
+async def test_ai_first_path_reasks_dropped_labelled_type(text, order_type):
+    """The AI-first reader path (bot creation when SINGLE_TRUTH is off)
+    re-asks a dropped labelled selector instead of settling unstated:
+    its prompt schema carried no order_type field and its re-ask never
+    checked the drop (live 2026-12-31)."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        if len(asks) == 1:
+            return _ai_first_reply(text)
+        assert f"order_type={order_type}" in ask_text
+        return _ai_first_reply(text, order_type)
+
+    decision, unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    # The re-ask is the second call and quotes the exact selector; a
+    # further pre-existing shares re-ask may follow on the STOP sample.
+    assert len(asks) >= 2 and f'order_type={order_type}' in asks[1]
+    assert decision.data.get('order_type') == order_type
+    assert unread == []
+
+
+@pytest.mark.parametrize('text', [LITERAL_MARKET, LITERAL_STOP_MARKET])
+@pytest.mark.asyncio
+async def test_ai_first_path_persistent_drop_stays_unstated(text):
+    """Persistent drop on the AI-first path: bounded attempts, type stays
+    absent (preview hold), never written by the system."""
+    from capitalguard.application.services import historical_ai_routing as r
+    calls = 0
+
+    async def call(_ask_text):
+        nonlocal calls
+        calls += 1
+        return _ai_first_reply(text)
+
+    decision, _unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    assert calls == r.READ_ATTEMPTS
+    assert not decision.data.get('order_type')
+
+
+@pytest.mark.parametrize('text,wrong', [
+    (LITERAL_MARKET, 'STOP_MARKET'),       # source MARKET, model STOP_MARKET
+    (LITERAL_STOP_MARKET, 'MARKET'),       # source STOP_MARKET, model MARKET
+])
+@pytest.mark.asyncio
+async def test_ai_first_conflicting_order_type_never_enters_reading(text, wrong):
+    """Reviewer HOLD 19722: a well-formed but conflicting order_type whose
+    quoted evidence is absent from / names a different type than the source
+    is re-asked within the bound and, on persistence, withheld held — it
+    never enters a valid reading (hence no historical stage), and the
+    system never writes the source value in its place."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        return _ai_first_reply(text, wrong)
+
+    decision, _unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    assert len(asks) == r.READ_ATTEMPTS  # bounded re-asks happened
+    assert 'order_type_evidence' in asks[1]
+    assert not decision.data.get('order_type')
+    assert 'ORDER_TYPE_NOT_STATED' in (decision.data.get('review_flags') or [])
+
+
+@pytest.mark.parametrize('text,right,wrong', [
+    (LITERAL_MARKET, 'MARKET', 'STOP_MARKET'),
+    (LITERAL_STOP_MARKET, 'STOP_MARKET', 'MARKET'),
+])
+@pytest.mark.asyncio
+async def test_ai_first_conflicting_order_type_corrected_only_by_reread(text, right, wrong):
+    """First reply names the other type; only the AI's own evidence-bound
+    re-read on re-ask carries the stated type into the reading."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        return _ai_first_reply(text, wrong if len(asks) == 1 else right)
+
+    decision, unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    assert len(asks) >= 2 and 'order_type_evidence' in asks[1]
+    assert decision.data.get('order_type') == right
+    assert decision.data.get('order_type_evidence') == f'order_type={right}'
+    assert unread == []

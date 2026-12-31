@@ -216,9 +216,18 @@ def _hydrate(raw: Any, *, retain_missing_stop: bool = False) -> Optional[dict[st
     # The reading's own order_type travels with it (form normalised only):
     # dropping it left a deterministic text selector as the only source of
     # STOP_MARKET/BREAKOUT, which the owner correction abolishes.
-    _order = re.sub(r"[ _-]+", "_", str(raw.get("order_type") or "").strip().upper())
+    _order_raw = raw.get("order_type")
+    _order_evidence = raw.get("order_type_evidence")
+    if isinstance(_order_raw, dict):
+        _order_evidence = _order_raw.get("evidence", _order_evidence)
+        _order_raw = _order_raw.get("value")
+    _order = re.sub(r"[ _-]+", "_", str(_order_raw or "").strip().upper())
     if _order in {"LIMIT", "MARKET", "STOP_MARKET", "BREAKOUT"}:
         out["order_type"] = _order
+        # The reading's quoted evidence travels with the value so the routing
+        # gate can bind it to the original text (reviewer HOLD 19722).
+        if isinstance(_order_evidence, str) and _order_evidence.strip():
+            out["order_type_evidence"] = _order_evidence.strip()
     high = _dec(raw.get("entry_high")) if raw.get("entry_high") not in (None, "") else None
     if high is not None and high > 0 and high != entry:
         out["entry_high"] = high  # second entry of the same post = entry range (owner 50771990, option 1)
@@ -495,6 +504,7 @@ async def route_text_ai_first(
     consistency: FinancialConsistencyService | None = None,
     deadline_seconds: float = AI_TOTAL_DEADLINE_SECONDS,
     *, historical_study: bool = False, retain_missing_stop: bool = False,
+    evidence_text: str | None = None,
 ) -> RoutingDecision:
     """AI-primary routing for historical-intake TEXT, the only reading path (owner direction 2026-11-30: AI first
     for understanding, deterministic engines validate; owner orders 2026-12-02 / 50594998 and 2026-12-05: the local
@@ -596,6 +606,23 @@ async def route_text_ai_first(
             hydrated = dict(hydrated)
             del hydrated["leverage"]
             hydrated.setdefault("review_flags", []).append("LEVERAGE_NOT_IN_TEXT")
+    if hydrated is not None and hydrated.get("order_type"):
+        # Evidence-bound order type (reviewer HOLD 19722): the reading's
+        # quoted evidence must occur in the ORIGINAL text and name exactly
+        # the claimed type, via the same validator the single-truth path
+        # uses. A well-formed but conflicting value (source MARKET, model
+        # STOP_MARKET) is withheld and named — never corrected locally,
+        # never carried into a valid reading or the historical stage; the
+        # verified loop re-asks within its bound, else it stays held.
+        from capitalguard.application.services.single_truth_extraction import (
+            order_type_evidence_valid)
+        if not order_type_evidence_valid(
+                evidence_text if evidence_text is not None else text,
+                hydrated["order_type"], hydrated.get("order_type_evidence") or ""):
+            hydrated = dict(hydrated)
+            del hydrated["order_type"]
+            hydrated.pop("order_type_evidence", None)
+            hydrated.setdefault("review_flags", []).append("ORDER_TYPE_NOT_STATED")
     if hydrated is not None and not retain_missing_stop:
         hydrated = _apply_unit_fix(text, hydrated)
     if hydrated is None:
@@ -849,6 +876,7 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         if attempt_no and remaining < MIN_REREAD_SECONDS:
             break  # one shared overall deadline: no new attempt without time to finish it
         decision = await route_text_ai_first(local, ask_text, ai_call, consistency=consistency, deadline_seconds=max(remaining, 1.0),
+                                             evidence_text=text,
                                              **({"historical_study": True} if historical_study else {}),
                                              **({"retain_missing_stop": True} if retain_missing_stop else {}))
         if decision.outcome != AI_PARSED:
@@ -869,6 +897,22 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         _carry_issues = [code for code, _f in _sr({"final_reading": decision.data}, text)["issues"]
                          if code in {"SHARES_NOT_CARRIED", "MULTI_ENTRY",
                                      "ENTRY_WEIGHTS_UNRESOLVED", "ENTRY_WEIGHTS_INVALID"}]
+        # A labelled order_type selector the reading dropped is the same
+        # carry failure (live 2026-12-31: both literal samples stayed
+        # «غير مذكور في النص» — this path's prompt schema carried no
+        # order_type field and its re-ask never checked the drop, so the
+        # single-truth ORDER_TYPE_DROPPED gate never ran here). The gate
+        # only re-asks the AI quoting the author's exact selector words;
+        # it never writes the value into the reading.
+        from capitalguard.application.services.single_truth_extraction import (
+            labelled_order_selector as _selector_of)
+        _selector = None if decision.data.get("order_type") else _selector_of(text)
+        if _selector:
+            _carry_issues.append("ORDER_TYPE_DROPPED")
+        elif "ORDER_TYPE_NOT_STATED" in (decision.data.get("review_flags") or []):
+            # Claimed type failed evidence binding and no labelled selector
+            # names one: re-ask for exact quoted words or null, bounded.
+            _carry_issues.append("ORDER_TYPE_NOT_STATED")
         # Carry issues drive the re-ask and the choice of best reading, but
         # they are not unread numbers and never enter that stored list.
         if (best is None or best.outcome != AI_PARSED
@@ -885,7 +929,20 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
             # note names the missing fields only (no values, no percents):
             # the AI still reads and interprets; nothing is filled locally.
             ask_text = text + (
-                "\n\nReader note: this post states a close share for its "
+                (f"\n\nReader note: this post states the labelled selector "
+                 f"'{_selector}'; return \"order_type\" as that stated type "
+                 f"(the type word written after the selector sign, exactly "
+                 f"as in '{_selector}') with \"order_type_evidence\" quoting "
+                 f"'{_selector}' verbatim — never null, never drop it, and "
+                 f"never return a different type than the quoted words name."
+                 if _selector else
+                 "\n\nReader note: your \"order_type\" was not bound to the "
+                 "post: return it only with \"order_type_evidence\" quoting "
+                 "the exact words in the post naming that same type, "
+                 "otherwise return \"order_type\" null."
+                 if "ORDER_TYPE_NOT_STATED" in _carry_issues else "")
+                + ("" if set(_carry_issues) <= {"ORDER_TYPE_DROPPED", "ORDER_TYPE_NOT_STATED"} else
+                   "\n\nReader note: this post states a close share for its "
                 "targets and/or a weight for its entry levels. Return "
                 "close_percent for every target and weight_pct for every "
                 "entry level exactly as written, returning targets as "
@@ -899,5 +956,5 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                 "signed or not, even if such percents sum to 100) is not "
                 "a close share: never return it as close_percent, and "
                 "leave a share the post does not state as a close/exit "
-                "portion unknown (null) instead of filling it.")
+                "portion unknown (null) instead of filling it."))
     return best, list(best_unread or [])
