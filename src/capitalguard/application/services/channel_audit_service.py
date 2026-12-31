@@ -88,16 +88,20 @@ class _AuditClaimLost(Exception):
     """A newer worker owns this resume; the old one must not send/write."""
 
 
+class _AuditSourceStartDeferred(Exception):
+    """Degradation flipped before the source-reading worker started."""
+
+
 class _AuditProcessingBudget:
     """The declared job budget buys processing, not lane queueing.
 
-    While this job's workers wait for the audit lane (live degradation
-    or another job holding the reader cap) and no reader or settlement
-    of this job is active, the deadline stands still: waiting neither
-    settles a row as AUDIT_TIME_BUDGET nor consumes a resume round.
-    Overlapping waits are counted once (their union), never summed.
-    Provider Retry-After waiting and settlement/replay still consume
-    the budget, exactly as before.
+    Every lane wait of this job (live degradation or another job
+    holding the reader cap) stands outside the budget, whether or
+    not another reader or a settlement of this job is active in
+    parallel: waiting neither settles a row as AUDIT_TIME_BUDGET nor
+    consumes a resume round.  Overlapping waits are counted once
+    (their union), never summed.  Provider Retry-After waiting and
+    settlement/replay still consume the budget, exactly as before.
     """
 
     def __init__(self, total, *, now_fn=None):
@@ -128,7 +132,7 @@ class _AuditProcessingBudget:
     def wait_begin(self):
         with self._lock:
             self._waiters += 1
-            if self._active == 0 and self._pause_since is None:
+            if self._pause_since is None:
                 self._pause_since = self._now()
 
     def wait_end(self):
@@ -138,16 +142,14 @@ class _AuditProcessingBudget:
                 self._close_pause_locked(self._now())
 
     def active_begin(self):
+        # Parallel activity never cancels a lane wait's exclusion:
+        # the union of waits moves the deadline regardless.
         with self._lock:
             self._active += 1
-            self._close_pause_locked(self._now())
 
     def active_end(self):
         with self._lock:
             self._active = max(0, self._active - 1)
-            if (self._active == 0 and self._waiters > 0
-                    and self._pause_since is None):
-                self._pause_since = self._now()
 
 
 # Set by execute_public_audit: () -> bool owner-paused (DB-read, cached),
@@ -1972,22 +1974,22 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             if not resume:
                 _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
         return actor_id, source, limits, classified, scope_complete
-    # Deferrable-lane acceptance, race-safe: the grant is one atomic
-    # decision under the governor lock (granted only while the live
-    # path is not degraded at that instant) and the slot is held
-    # through entry and source reading, so "does not start" covers
-    # read_source itself and no degradation flip can split the check
-    # from the start it admits.  While degraded the audit waits in
-    # its background task: no entry write, no source read, no reader
-    # attempt, budget untouched.
-    await _resource_governor.acquire_queued(Lane.AUDIT)
-    _start_lane_held = True
+    # Deferrable-lane start, linearized: the grant is one atomic
+    # decision under the governor lock, and the slot is held through
+    # entry -- but a grant is not a start.  The source-reading worker
+    # itself claims begin_start immediately before invoking
+    # read_source, so a degradation flip anywhere between grant,
+    # entry, the last check, and the worker's actual start defers
+    # the read instead of letting it begin degraded.  While degraded
+    # the audit waits in its background task: no entry write, no
+    # source read, no reader attempt, budget untouched.
+    _start_token = await _resource_governor.acquire_queued_start(Lane.AUDIT)
 
     def _release_start_lane():
-        nonlocal _start_lane_held
-        if _start_lane_held:
-            _start_lane_held = False
-            _resource_governor.release(Lane.AUDIT)
+        nonlocal _start_token
+        if _start_token is not None:
+            _resource_governor.release_start(_start_token)
+            _start_token = None
 
     try:
         entered = await asyncio.to_thread(_enter)
@@ -1996,17 +1998,27 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             return
         actor_id, source, limits, classified, scope_complete = entered
         if not resume:
-            # Revalidate acceptance immediately before source reading:
-            # degradation that began during entry, after the first
-            # grant, must not let the source read start.  Release and
-            # re-accept; the new grant is again atomic, and the loop
-            # rechecks it before read_source is invoked.
-            while _resource_governor.live_degraded:
-                _release_start_lane()
-                await _resource_governor.acquire_queued(Lane.AUDIT)
-                _start_lane_held = True
-            snapshot = await asyncio.to_thread(
-                read_source, source, on_progress=progress, limits=limits)
+            while True:
+                token = _start_token
+
+                def _read_source_started():
+                    # The worker claims the start instant itself,
+                    # immediately before read_source: a flip between
+                    # the grant/entry/last check and this thread's
+                    # start defers the read, never begins it degraded.
+                    if not _resource_governor.begin_start(token):
+                        raise _AuditSourceStartDeferred
+                    return read_source(
+                        source, on_progress=progress, limits=limits)
+
+                try:
+                    snapshot = await asyncio.to_thread(_read_source_started)
+                    break
+                except _AuditSourceStartDeferred:
+                    _release_start_lane()
+                    _start_token = (
+                        await _resource_governor.acquire_queued_start(
+                            Lane.AUDIT))
         if not resume:
             def stage():
                 # Staging 200 receipts is synchronous DB work; keep it off the
@@ -2294,15 +2306,23 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                       # queued or paused row is never settled as
                       # AUDIT_TIME_BUDGET and consumes no resume round
                       # for waiting; it reads when the lane grants.
-                      await _resource_governor.acquire_queued(
+                      lane_token = (
+                          await _resource_governor.acquire_queued_start(
                               Lane.AUDIT,
                               on_wait_begin=budget.wait_begin,
-                              on_wait_end=budget.wait_end)
+                              on_wait_end=budget.wait_end))
                       budget.active_begin()
                       try:
                         # Last gate: pause/deadline rechecked after waiting,
                         # immediately before the provider request.
                         if budget.expired() or (_AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL):
+                            queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
+                            continue
+                        if not _resource_governor.begin_start(lane_token):
+                            # Degradation flipped between grant and
+                            # this worker's start: requeue unread,
+                            # no attempt burned, wait stands outside
+                            # the budget on the next grant.
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
                             continue
                         token = _AUDIT_DEADLINE.set(budget.deadline())
@@ -2348,7 +2368,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             _AUDIT_ATTEMPT_PERSIST.reset(persist_token)
                       finally:
                           budget.active_end()
-                          _resource_governor.release(Lane.AUDIT)
+                          _resource_governor.release_start(lane_token)
                     finally:
                         if probe_held:
                             probe_lock.release()

@@ -7,8 +7,10 @@ this layer and re-exported here unchanged for application callers.
 from capitalguard.infrastructure.resource_priority import (  # noqa: F401
     Lane,
     LaneRefused,
+    LaneStartToken,
     ResourceGovernor,
     governor,
 )
 
-__all__ = ["Lane", "LaneRefused", "ResourceGovernor", "governor"]
+__all__ = ["Lane", "LaneRefused", "LaneStartToken", "ResourceGovernor",
+           "governor"]

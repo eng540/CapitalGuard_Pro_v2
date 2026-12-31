@@ -43,17 +43,38 @@ def _run_cycle() -> list[dict]:
 async def simulation_completion_sweep_callback(context) -> None:
     from capitalguard.application.services.resource_priority import (
         Lane, LaneRefused, governor)
-    try:
-        async with governor.lane(Lane.SIMULATION):
-            results = await asyncio.to_thread(_run_cycle)
-    except LaneRefused as exc:
+    token = governor.try_acquire_start(Lane.SIMULATION)
+    if token is None:
         # Deferrable lane: live degradation or a running simulation
         # defers this cycle; durable state resumes it next hour.
-        log.info("q9 simulation completion deferred: %s", exc.reason)
+        # Counts only, on the visible cycle logger: a deferred cycle
+        # is never silent and never claims a finished summary.
+        reason = "live_degraded" if governor.live_degraded else "lane_cap"
+        cycle_log.info(
+            "q9 cycle deferred: reason=%s attempted=0 closed=0 "
+            "new_events=0 failed=0", reason)
+        return
+
+    def _run_cycle_started():
+        # The worker claims the start instant itself: a degradation
+        # flip between the grant and this thread's start defers the
+        # cycle instead of beginning it degraded.
+        if not governor.begin_start(token):
+            raise LaneRefused(Lane.SIMULATION, "live_degraded")
+        return _run_cycle()
+
+    try:
+        results = await asyncio.to_thread(_run_cycle_started)
+    except LaneRefused as exc:
+        cycle_log.info(
+            "q9 cycle deferred: reason=%s attempted=0 closed=0 "
+            "new_events=0 failed=0", exc.reason)
         return
     except Exception as exc:
         log.warning("q9 simulation completion sweep failed: %s", type(exc).__name__)
         return
+    finally:
+        governor.release_start(token)
     from capitalguard.application.services.simulation_completion_service import MARKET_UNPROVEN
 
     held = sum(r.get("status") == MARKET_UNPROVEN for r in results)

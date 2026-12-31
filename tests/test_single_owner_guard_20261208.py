@@ -81,7 +81,10 @@ STATUS_WRITES = {
     "application/services/web_command_service.py": 1,  # One WebCommandAudit terminal write; no trade or recommendation status write.
     "application/services/historical_web_intake_service.py": 4,  # +1: WebCommandAudit completion; no trade write
     "application/services/historical_evidence_ingestion_service.py": 1,
-    "application/services/outbox_reconciliation.py": 3,  # arch-outbox: uncertain-send reconciliation writes only its own PublicationDelivery row (SENT on proven found, PENDING on proven absent/manual resend); no trade or recommendation status write.
+    # outbox_reconciliation.py is NOT in this file/count baseline: its
+    # status writes are guarded by model below (PublicationDelivery
+    # only, SENT/PENDING only), so a future write is judged by the
+    # model it touches, never by a bumped count in this map.
     "application/services/publication_outbox_service.py": 13,  # outputs-C: delivery-row state machine only (supersede/recovery/alarm); all 13 write PublicationDelivery.status, no trade or recommendation status write. 13th (review11): a channel notice saved after a later event already stands yields as FAILED/SUPERSEDED on its own delivery row.
     "interfaces/telegram/commands.py": 2,  # outputs-D: analyst-upgrade request decision (approved/rejected) on its own row; no trade or recommendation status write.
     "application/services/channel_audit_service.py": 3,  # PARTIAL resume job state machine (SCHEDULED/DONE/EXHAUSTED); no trade or recommendation status write.
@@ -102,8 +105,69 @@ def test_every_owner_has_exactly_the_approved_callers():
         assert _scan(SRC, name) == callers, name
 
 
+MODEL_GUARDED_STATUS_WRITES = "application/services/outbox_reconciliation.py"
+
+
 def test_status_writes_are_the_baseline_and_lifecycle_service_is_the_writer_for_recommendations_and_trades():
-    assert _status_writes(SRC) == STATUS_WRITES
+    found = _status_writes(SRC)
+    # The model-guarded file is asserted by model below, not by count.
+    assert found.pop(MODEL_GUARDED_STATUS_WRITES, 0) > 0
+    assert found == STATUS_WRITES
+
+
+def _status_write_models(path: Path) -> list:
+    """(receiver model annotation, assigned status) per .status write.
+
+    The model comes from the receiver parameter's annotation in the
+    enclosing function and the status from the assigned enum member,
+    so the guard names what a write touches -- a file/count baseline
+    cannot tell a PublicationDelivery write from a UserTrade one.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    writes = []
+
+    def visit(node, annotations):
+        if isinstance(node, (ast.FunctionDef, ast.AsyncFunctionDef)):
+            annotations = {
+                arg.arg: ast.unparse(arg.annotation)
+                for arg in (*node.args.posonlyargs, *node.args.args,
+                            *node.args.kwonlyargs)
+                if arg.annotation is not None}
+        if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+            targets = node.targets if isinstance(node, ast.Assign) else [node.target]
+            for target in targets:
+                if (isinstance(target, ast.Attribute)
+                        and target.attr == "status"
+                        and isinstance(target.value, ast.Name)):
+                    writes.append((
+                        annotations.get(target.value.id),
+                        ast.unparse(node.value) if node.value else None))
+        for child in ast.iter_child_nodes(node):
+            visit(child, annotations)
+
+    visit(tree, {})
+    return writes
+
+
+def test_outbox_reconciliation_status_writes_are_publication_delivery_only():
+    writes = _status_write_models(SRC / MODEL_GUARDED_STATUS_WRITES)
+    assert writes, "model guard found no status writes to judge"
+    for model, assigned in writes:
+        assert model == "PublicationDelivery", (model, assigned)
+        assert assigned in (
+            "PublicationDeliveryStatus.SENT.value",
+            "PublicationDeliveryStatus.PENDING.value"), assigned
+
+
+def test_the_model_scanner_names_a_trade_status_write(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "def settle(row: UserTrade):\n"
+        "    row.status = UserTradeStatusEnum.CLOSED\n"
+        "def record(row: PublicationDelivery):\n"
+        "    row.status = PublicationDeliveryStatus.SENT.value\n")
+    assert _status_write_models(tmp_path / "a.py") == [
+        ("UserTrade", "UserTradeStatusEnum.CLOSED"),
+        ("PublicationDelivery", "PublicationDeliveryStatus.SENT.value")]
 
 
 def test_the_definition_scanner_sees_a_second_definition(tmp_path):

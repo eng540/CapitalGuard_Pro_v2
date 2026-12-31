@@ -481,17 +481,30 @@ def test_processing_budget_excludes_lane_waiting_union_not_sum():
     # Ten seconds waited by two workers: deadline moved ten, not twenty.
     assert budget.deadline() == start + timedelta(seconds=20)
     assert not budget.expired()
+    budget.wait_end()
     budget.active_begin()
     clock[0] += timedelta(seconds=10)
     assert budget.expired()
-    # While a reader is active, another worker's wait does not pause.
+    # Every lane wait stands outside the budget even while a reader
+    # and a settlement of the same job are active in parallel: the
+    # union of waits moves the deadline regardless of activity.
     clock[0] = start
     busy = _AuditProcessingBudget(
         timedelta(seconds=10), now_fn=lambda: clock[0])
-    busy.active_begin()
+    busy.active_begin()   # a reader in flight
+    busy.active_begin()   # a settlement in flight
+    busy.wait_begin()
     busy.wait_begin()
     clock[0] += timedelta(seconds=30)
-    assert busy.deadline() == start + timedelta(seconds=10)
+    assert busy.deadline() == start + timedelta(seconds=40)
+    assert not busy.expired()
+    busy.wait_end()
+    clock[0] += timedelta(seconds=5)
+    assert busy.deadline() == start + timedelta(seconds=45)
+    busy.wait_end()
+    busy.active_end()
+    busy.active_end()
+    clock[0] += timedelta(seconds=10)
     assert busy.expired()
 
 
@@ -616,3 +629,101 @@ async def test_audit_start_race_degradation_during_entry_blocks_source_read(
     await asyncio.wait_for(task, timeout=5)
     assert read_calls == [1]
     assert lane_governor.snapshot()["lanes"]["audit"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_start_token_flip_between_grant_and_worker_start_defers():
+    """The start claim, not the grant, decides a healthy start."""
+    governor = ResourceGovernor()
+    token = await governor.acquire_queued_start(Lane.AUDIT)
+    assert token.grant_generation == governor.degradation_generation
+    # Flip lands after the grant / last check, before the worker
+    # claims its start: the start is deferred, never begun degraded.
+    governor.set_live_degraded(True, reason="alert_degraded_symbols")
+    assert governor.begin_start(token) is False
+    assert token.begun is False
+    governor.release_start(token)
+    governor.release_start(token)  # exactly once
+    assert governor.snapshot()["lanes"]["audit"]["active"] == 0
+    governor.set_live_degraded(False)
+    token = governor.try_acquire_start(Lane.SIMULATION)
+    assert token is not None
+    assert governor.begin_start(token) is True
+    assert token.begun_generation == governor.degradation_generation
+    assert governor.begin_start(token) is False  # begins at most once
+    governor.release_start(token)
+    assert governor.snapshot()["lanes"]["simulation"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_audit_source_flip_at_worker_start_never_reads_degraded(
+        tmp_path, monkeypatch):
+    """Flip between the last check and the reading thread's start."""
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot)
+    from capitalguard.application.services.channel_audit_scope import (
+        PublicChannelSource)
+
+    sessions = _audit_sessions(tmp_path)
+    lane_governor = ResourceGovernor()
+    monkeypatch.setattr(audit, "_resource_governor", lane_governor)
+    source = PublicChannelSource.from_input("https://t.me/arabic_test")
+    with sessions() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=source).id
+    real_begin = lane_governor.begin_start
+    flipped = {"done": False}
+
+    def begin_start(token):
+        if not flipped["done"]:
+            # The flip lands in the gap the old check-then-read path
+            # could not see: after entry and every check, at the
+            # reading worker's own start claim.
+            flipped["done"] = True
+            lane_governor.set_live_degraded(
+                True, reason="alert_degraded_symbols")
+        return real_begin(token)
+
+    monkeypatch.setattr(lane_governor, "begin_start", begin_start)
+    read_calls = []
+
+    def snapshot(src, *, on_progress, limits=None):
+        read_calls.append(lane_governor.live_degraded)
+        return PublicChannelSnapshot(
+            src, datetime.now(timezone.utc), (), 0, False, None)
+
+    task = asyncio.create_task(audit.execute_public_audit(
+        key, sessions=sessions, read_source=snapshot,
+        extractor=AsyncMock(return_value=(None, None))))
+    await asyncio.sleep(0.4)
+    assert flipped["done"] is True
+    assert read_calls == []  # never started while degraded
+    assert not task.done()
+    lane_governor.set_live_degraded(False)
+    await asyncio.wait_for(task, timeout=5)
+    assert read_calls == [False]  # read once, started healthy
+    assert lane_governor.snapshot()["lanes"]["audit"]["active"] == 0
+
+
+def test_q9_deferred_cycle_is_visible_and_never_claims_finished(
+        monkeypatch, caplog):
+    """Q9 while live is degraded: deferred counts, no silent cycle."""
+    import logging
+
+    from capitalguard.infrastructure.resource_priority import governor
+    from capitalguard.interfaces.telegram import (
+        simulation_completion_sweeper as sweep)
+
+    calls = []
+    monkeypatch.setattr(sweep, "_run_cycle", lambda: calls.append(1) or [])
+    governor.set_live_degraded(True, reason="alert_degraded_symbols")
+    try:
+        with caplog.at_level(logging.INFO, logger=sweep.cycle_log.name):
+            asyncio.run(sweep.simulation_completion_sweep_callback(None))
+    finally:
+        governor.set_live_degraded(False)
+    assert calls == []
+    assert caplog.messages == [
+        "q9 cycle deferred: reason=live_degraded attempted=0 closed=0 "
+        "new_events=0 failed=0"]
+    assert governor.snapshot()["lanes"]["simulation"]["active"] == 0

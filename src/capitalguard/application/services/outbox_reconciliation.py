@@ -55,7 +55,7 @@ class ReconciliationEvidence:
     searched_until: datetime | None = None
 
 
-def is_uncertain(row) -> bool:
+def is_uncertain(row: PublicationDelivery) -> bool:
     return (row.status == PublicationDeliveryStatus.FAILED.value
             and row.last_error in UNCONFIRMED_CODES)
 
@@ -71,7 +71,7 @@ def _utc(value):
     return value if value.tzinfo else value.replace(tzinfo=timezone.utc)
 
 
-def _record(row, entry: dict) -> None:
+def _record(row: PublicationDelivery, entry: dict) -> None:
     payload = dict(row.payload_json or {})
     history = list(payload.get("reconciliation_history") or [])
     history.append(entry)
@@ -79,7 +79,7 @@ def _record(row, entry: dict) -> None:
     row.payload_json = payload
 
 
-def _record_sent(session, row, message_id: int, now: datetime) -> None:
+def _record_sent(session, row: PublicationDelivery, message_id: int, now: datetime) -> None:
     row.status = PublicationDeliveryStatus.SENT.value
     row.telegram_message_id = message_id
     row.sent_at = row.sent_at or now
@@ -97,7 +97,7 @@ def _record_sent(session, row, message_id: int, now: datetime) -> None:
             published.telegram_message_id = message_id
 
 
-def reconcile_delivery(session, row, evidence: ReconciliationEvidence,
+def reconcile_delivery(session, row: PublicationDelivery, evidence: ReconciliationEvidence,
                        *, now: datetime | None = None) -> str:
     """Settle one sealed uncertain delivery from channel evidence.
 
@@ -146,7 +146,7 @@ def reconcile_delivery(session, row, evidence: ReconciliationEvidence,
     return "inconclusive"
 
 
-def manual_settle(session, row, *, decision: str, actor: str,
+def manual_settle(session, row: PublicationDelivery, *, decision: str, actor: str,
                   message_id: int | None = None,
                   now: datetime | None = None) -> str:
     """Owner settlement when channel reconciliation is impossible.
