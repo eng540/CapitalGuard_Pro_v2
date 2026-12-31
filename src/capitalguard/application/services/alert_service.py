@@ -80,6 +80,7 @@ if False:
 
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.domain.scalar_crossing import ScalarCrossing
+from capitalguard.domain.crossed_level_index import CrossedLevelIndex, IndexedLevel
 
 log = logging.getLogger(__name__)
 
@@ -448,6 +449,17 @@ class AlertService:
         self._evaluation_result_buffer: Dict[str, list] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
+        # Architecture phase 4 live wiring: the crossed-level index
+        # selects which triggers a live tick range touches; the
+        # existing evaluation loop below remains the one decision
+        # writer.  State is (re)built only at the existing trigger
+        # index mutation points (rebuild swap, add, remove, committed
+        # stop patch) -- no second registry of record.
+        self._crossed_lock = threading.Lock()
+        self._crossed_index = CrossedLevelIndex()
+        self._crossed_always: Dict[str, set] = {}
+        self._crossed_known: set = set()
+        self._crossed_last: Dict[str, Any] = {}
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -3269,6 +3281,7 @@ class AlertService:
             # Per-symbol stream health detail lives here (authenticated route
             # only). /ready exposes aggregate counts, never symbol names.
             "degraded_symbols": sorted(self._degraded_symbols),
+            "crossed_level_index": self._crossed_diagnostics(),
             "evidence_gap_held": self.evidence_gap_held(),
             "symbol_tick_age_seconds": self.symbol_tick_ages(),
         }
@@ -6453,7 +6466,19 @@ class AlertService:
                     ]
 
                 core_actions: List[BaseAction] = []
-                for trig in triggers_for_key:
+                # Phase-4 live wiring: on a live tick the crossed-level
+                # index selects only triggers whose entry/target/stop
+                # (incl. ratcheted trailing/BE stop) this range touches,
+                # plus triggers carrying a non-price duty.  Replay,
+                # trailing-tape and handoff ticks keep evaluating the
+                # full horizon exactly as before -- recovery semantics
+                # are not this batch's to change.  Strategy actions
+                # above still see every trigger (trailing/BE/time
+                # duties are per-tick, not level touches).
+                _crossed_bypass = bool(is_replay or replaying or handoff)
+                core_triggers = triggers_for_key if _crossed_bypass else \
+                    self._crossed_candidates(key, triggers_for_key, low_price, high_price)
+                for trig in core_triggers:
                     try:
                         # Evaluation itself is a pure price decision and
                         # stays on this loop; _evaluate_core_triggers
@@ -6494,6 +6519,8 @@ class AlertService:
                                 is not None):
                             self._note_core_eval_failure(key, payload)
                         log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
+                if not _crossed_bypass:
+                    self._crossed_note_evaluated(key, core_triggers)
 
                 all_actions = strategy_actions + core_actions
 
@@ -6741,6 +6768,262 @@ class AlertService:
                 if trailing_fence is not None:
                     raise
                 log.error("Action %s failed rec=%s (%s)", type(act), getattr(act, "rec_id", None), type(_e).__name__)
+
+    # ── Phase-4 crossed-level index: live candidate selection ─────────
+    # The index only SELECTS; _evaluate_core_triggers remains the one
+    # decision writer with every existing rule (reference approach,
+    # wrong-side LIMIT, stop-before-entry, processed events, paper
+    # fill).  A trigger is evaluated on a live tick iff a level of it
+    # is touched by the tick range or it carries a non-price duty
+    # (native evidence, stuck-final settlement, first evaluation /
+    # reference establishment, or a level set that cannot be indexed
+    # exactly -- corrupt values keep today's failure semantics).
+    # Selection is a superset of effect-capable triggers: including an
+    # extra trigger is harmless, missing one would change a result.
+    _crossed_state_init_lock = threading.Lock()
+
+    def _crossed_state(self):
+        lock = self.__dict__.get("_crossed_lock")
+        if lock is None:
+            with AlertService._crossed_state_init_lock:
+                lock = self.__dict__.setdefault("_crossed_lock", threading.Lock())
+                self.__dict__.setdefault("_crossed_index", CrossedLevelIndex())
+                self.__dict__.setdefault("_crossed_always", {})
+                self.__dict__.setdefault("_crossed_known", set())
+                self.__dict__.setdefault("_crossed_last", {})
+        return lock
+
+    @staticmethod
+    def _crossed_identity(trigger):
+        return (trigger.get("item_type", "recommendation"), trigger.get("id"))
+
+    def _crossed_reference_peek(self, identity):
+        with self._eval_lock():
+            return self.__dict__.setdefault("_entry_references", {}).get(identity)
+
+    def _crossed_levels_for_trigger(self, key, trigger, *, stop_kind_hint=None):
+        """(levels, always) for one trigger dict, exactly as written.
+
+        ``always`` means evaluate every live tick: a non-price duty or
+        a level set that cannot be represented exactly.  Never raises.
+        """
+        identity = self._crossed_identity(trigger)
+        rec_id = f"{identity[0]}:{identity[1]}"
+        symbol, _, market = key.partition(":")
+        market = market or "Futures"
+        side = str(getattr(trigger.get("side"), "value", trigger.get("side")) or "").upper()
+        status = str(getattr(trigger.get("status"), "value", trigger.get("status")) or "").upper()
+        pending = status in ("PENDING", "WATCHLIST", "PENDING_ACTIVATION")
+        active = status in ("ACTIVE", "ACTIVATED")
+        if (trigger.get("native_order_kind") is not None or not (pending or active)
+                or side not in ("LONG", "SHORT") or market not in ("Spot", "Futures")
+                or not symbol):
+            return (), True
+        if active and self._stuck_final_target(trigger) is not None:
+            return (), True
+        done = trigger.get("processed_events") or set()
+        levels = []
+        try:
+            if pending and "ACTIVATED" not in done:
+                entry = _decimal_or_none(trigger.get("entry"))
+                if entry is None:
+                    return (), True
+                reference = trigger.get("reference_price")
+                if reference is None:
+                    reference = self._crossed_reference_peek(identity)
+                levels.append(IndexedLevel(
+                    rec_id, market, symbol, side, "ENTRY", entry, "PENDING",
+                    leg=0,
+                    order_type=str(getattr(trigger.get("order_type"), "value",
+                                           trigger.get("order_type")) or "LIMIT"),
+                    reference_price=_decimal_or_none(reference)))
+            if "SL_HIT" not in done and "FINAL_CLOSE" not in done:
+                stop = _decimal_or_none(trigger.get("stop_loss"))
+                if stop is None:
+                    return (), True
+                mode = str(stop_kind_hint or trigger.get("profit_stop_mode") or "").upper()
+                kind = mode if (mode in ("TRAILING_STOP", "BREAK_EVEN")
+                                or (mode in ("TRAILING", "BREAK_EVEN")
+                                    and trigger.get("profit_stop_active"))) else "STOP"
+                kind = {"TRAILING": "TRAILING_STOP"}.get(kind, kind)
+                levels.append(IndexedLevel(
+                    rec_id, market, symbol, side, kind, stop,
+                    "PENDING" if pending else "ACTIVE"))
+            for number, target in enumerate(trigger.get("targets") or (), 1):
+                if f"TP{number}_HIT" in done:
+                    continue
+                if not isinstance(target, dict):
+                    return (), True
+                price = _decimal_or_none(target.get("price"))
+                if price is None:
+                    return (), True
+                share = _decimal_or_none(target.get("close_percent"))
+                levels.append(IndexedLevel(
+                    rec_id, market, symbol, side, "TARGET", price,
+                    "PENDING" if pending else "ACTIVE",
+                    share=share, target=number))
+            # Fixed profit-stop touch is a strategy close; index its
+            # written level so the trigger is selected on that tick
+            # too (strategy evaluation itself still sees every trigger).
+            if active and trigger.get("profit_stop_active") \
+                    and str(trigger.get("profit_stop_mode") or "").upper() == "FIXED":
+                profit = _decimal_or_none(trigger.get("profit_stop_price"))
+                if profit is not None:
+                    levels.append(IndexedLevel(
+                        rec_id, market, symbol, side, "TARGET", profit,
+                        "ACTIVE", target=len(trigger.get("targets") or ()) + 1))
+        except Exception as _e:
+            _log_swallowed(log, "alert_service:crossed_levels", _e, level=logging.DEBUG)
+            return (), True
+        return tuple(levels), False
+
+    def _crossed_sync_trigger_locked(self, key, trigger, *, stop_kind_hint=None,
+                                     collect=None):
+        identity = self._crossed_identity(trigger)
+        rec_id = f"{identity[0]}:{identity[1]}"
+        if collect is None:
+            self._crossed_index.remove_recommendation(rec_id)
+        levels, always = self._crossed_levels_for_trigger(
+            key, trigger, stop_kind_hint=stop_kind_hint)
+        # First evaluation carries duties beyond price (late flag,
+        # approach-reference establishment): evaluate it whatever the
+        # range, then _crossed_note_evaluated re-indexes exactly.
+        with self._eval_lock():
+            first_pending = identity not in self.__dict__.setdefault("_first_eval_done", set())
+        if first_pending:
+            always = True
+        if levels:
+            if collect is None:
+                for level in levels:
+                    self._crossed_index.add(level)
+            else:
+                collect.extend(levels)
+        bucket = self._crossed_always.setdefault(key, set())
+        if always:
+            bucket.add(identity)
+        else:
+            bucket.discard(identity)
+        self._crossed_known.add(identity)
+
+    def _crossed_sync_trigger(self, key, trigger, *, stop_kind_hint=None):
+        try:
+            with self._crossed_state():
+                self._crossed_sync_trigger_locked(
+                    key, trigger, stop_kind_hint=stop_kind_hint)
+        except Exception as _e:
+            # Fail open: an unindexable trigger is evaluated every tick,
+            # exactly as before this wiring.
+            log.error("crossed index sync failed (%s)", type(_e).__name__)
+            try:
+                with self._crossed_state():
+                    self._crossed_always.setdefault(key, set()).add(
+                        self._crossed_identity(trigger))
+                    self._crossed_known.add(self._crossed_identity(trigger))
+            except Exception:
+                pass
+
+    def _crossed_sync_remove(self, item_type, item_id):
+        try:
+            identity = (item_type, item_id)
+            with self._crossed_state():
+                self._crossed_index.remove_recommendation(f"{item_type}:{item_id}")
+                for bucket in self._crossed_always.values():
+                    bucket.discard(identity)
+                self._crossed_known.discard(identity)
+        except Exception as _e:
+            log.error("crossed index remove failed (%s)", type(_e).__name__)
+
+    def _crossed_sync_all(self, new_index):
+        try:
+            with self._crossed_state():
+                self._crossed_index = CrossedLevelIndex()
+                self._crossed_always = {}
+                self._crossed_known = set()
+                collected = []
+                for key, triggers in (new_index or {}).items():
+                    for trigger in triggers or ():
+                        self._crossed_sync_trigger_locked(
+                            key, trigger, collect=collected)
+                if collected:
+                    self._crossed_index.bulk_add(collected)
+        except Exception as _e:
+            # Fail open wholesale: with no known set, candidate
+            # selection evaluates every trigger as before.
+            log.error("crossed index rebuild failed (%s)", type(_e).__name__)
+            try:
+                with self._crossed_state():
+                    self._crossed_index = CrossedLevelIndex()
+                    self._crossed_always = {}
+                    self._crossed_known = set()
+            except Exception:
+                pass
+
+    def _crossed_candidates(self, key, triggers, low_price, high_price):
+        """Triggers a live tick must evaluate, in index order.
+
+        Fail-open on any selector error: the full list, as before.
+        """
+        try:
+            symbol, _, market = key.partition(":")
+            with self._crossed_state():
+                if triggers and not self._crossed_known:
+                    # Manual/test index or a failed sync: self-heal from
+                    # the snapshot the worker is about to judge.
+                    for trigger in triggers:
+                        self._crossed_sync_trigger_locked(key, trigger)
+                touched = {
+                    tuple(c.level.recommendation_id.split(":", 1))
+                    for c in self._crossed_index.touched(
+                        market=market or "Futures", symbol=symbol,
+                        low_price=low_price, high_price=high_price)
+                }
+                # recommendation_id is "item_type:id"; ids are ints in
+                # the trigger dicts, so compare in that form too.
+                touched_ids = set()
+                for item_type, raw_id in touched:
+                    try:
+                        touched_ids.add((item_type, int(raw_id)))
+                    except (TypeError, ValueError):
+                        touched_ids.add((item_type, raw_id))
+                always = set(self._crossed_always.get(key, ()))
+                known = set(self._crossed_known)
+                selected = []
+                for trigger in triggers:
+                    identity = self._crossed_identity(trigger)
+                    if identity in touched_ids or identity in always \
+                            or identity not in known:
+                        selected.append(trigger)
+                self._crossed_last = {
+                    "key": key, "total": len(triggers),
+                    "candidates": len(selected),
+                    "touched": len(touched_ids), "always": len(always),
+                    "levels": len(self._crossed_index),
+                }
+                return selected
+        except Exception as _e:
+            log.error("crossed candidate selection failed (%s)", type(_e).__name__)
+            return list(triggers)
+
+    def _crossed_note_evaluated(self, key, candidates):
+        """Re-index evaluated candidates: first-evaluation duty is now
+        discharged and the approach reference is known, so the next
+        tick selects by exact levels alone."""
+        for trigger in candidates or ():
+            self._crossed_sync_trigger(key, trigger)
+
+    def _crossed_diagnostics(self):
+        try:
+            with self._crossed_state():
+                return {
+                    "levels": len(self._crossed_index),
+                    "known_triggers": len(self._crossed_known),
+                    "always_triggers": sum(
+                        len(v) for v in self._crossed_always.values()),
+                    "last_selection": dict(self._crossed_last),
+                }
+        except Exception:
+            return {"levels": None, "known_triggers": None,
+                    "always_triggers": None, "last_selection": {}}
 
     async def _evaluate_strategy_actions(self, key: str, triggers_for_key: List[Dict[str, Any]], tick: Dict[str, Any]) -> List[BaseAction]:
         """Strategy-engine actions. Engine state/locks are keyed by bare id, and its
@@ -7122,6 +7405,7 @@ class AlertService:
         with self._diag_lock:
             self.active_triggers.setdefault(key, []).append(item_data)
             self._trigger_loaded[(item_type, item_id)] = (self._index_generation, "add", time.monotonic())
+        self._crossed_sync_trigger(key, item_data)
 
     async def remove_single_trigger(self, item_type: str, item_id: int) -> None:
         # Lifecycle writers now run in worker threads (and always could run
@@ -7197,6 +7481,7 @@ class AlertService:
                     if not lst:
                         del self.active_triggers[key]
                     break
+        self._crossed_sync_remove(item_type, item_id)
 
     def _schedule_on_background_loop(self, coroutine_factory, operation: str) -> bool:
         """Submit work to AlertService's loop without crossing event-loop ownership."""
@@ -7335,6 +7620,14 @@ class AlertService:
                             # _trigger_loaded keeps its ORIGINAL stamp: an edit must
                             # not empty replay horizons computed for an open gap.
                             patched = True
+            if patched:
+                # The ratcheted/edited stop is the level the live
+                # index must touch on; re-index this trigger now, in
+                # the same commit patch, never at the next rebuild.
+                for k, lst in list(self.active_triggers.items()):
+                    for t in list(lst):
+                        if t.get("id") == item_id and t.get("item_type") == item_type:
+                            self._crossed_sync_trigger(k, t, stop_kind_hint=mode)
             return patched
         except Exception as _e:
             log.error("apply_committed_stop failed (%s)", type(_e).__name__)
@@ -7532,6 +7825,11 @@ class AlertService:
                 )
                 for v in new_index.values() for t in v
             }
+            # Same swap, same lock: the crossed-level index mirrors
+            # exactly this snapshot (recent stop patches already
+            # re-applied above), so no tick can select from a stale
+            # level set after a rebuild.
+            self._crossed_sync_all(new_index)
         if preserve_engine_state:
             # Inline per-tick refresh: keep the running engine state (highest/lowest, profit zone, trailing stop) of items
             # that are still indexed; initialise only new items; drop only items that left the index.
