@@ -256,6 +256,16 @@ async def test_gap_unrecovered_clears_degradation_and_resumes_evaluation(monkeyp
     monkeypatch.setattr(
         "capitalguard.infrastructure.price_cache.core_cache", _FakeCache())
     svc = _svc()
+    # Self-contained durable-hold store: without it the gap declaration
+    # persists through the global database, so this test only passed
+    # when an earlier test had created the feed-evidence table there
+    # (CI 2026-12-31: BTCUSDT stayed degraded on the persist debt).
+    held_records = []
+
+    async def _hold_store(records):
+        held_records.extend(records)
+
+    svc._evidence_hold_store = _hold_store
     svc.active_triggers = {"BTCUSDT:Futures": [_trig()]}
     svc.streamer = SimpleNamespace(replay_snapshot={})
     tick = {"symbol": "BTCUSDT", "market": "Futures",

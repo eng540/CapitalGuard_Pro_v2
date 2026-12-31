@@ -54,11 +54,19 @@ class EventLogShadowWriter:
         self._pending: list = []
         self._retention_blocked = 0
         self._dropped_disabled = 0
+        self._enabled_provider_failures = 0
+        self._sequence_gaps = 0
+        self._chain_problems: dict = {}
+        self._chain_verified_mono = 0.0
+        self._known_scopes: set = set()
+        self._enabled_provider_failed = False
         self._batch_size = max(1, int(batch_size))
         self._flush_seconds = max(0.05, float(flush_seconds))
         self._queue: asyncio.Queue = asyncio.Queue(maxsize=max(1, int(max_queue)))
         self._task: Optional[asyncio.Task] = None
-        self._lock = threading.Lock()
+        # RLock: report() holds it while reading self.enabled, whose
+        # provider-failure accounting takes the same lock.
+        self._lock = threading.RLock()
         self._offered = 0
         self._written = 0
         self._duplicates_merged = 0
@@ -78,9 +86,23 @@ class EventLogShadowWriter:
     def enabled(self) -> bool:
         if self._enabled_provider is not None:
             try:
-                return bool(self._enabled_provider())
-            except Exception:
+                enabled = bool(self._enabled_provider())
+            except Exception as exc:
+                # Fail closed, but never silently: count every failure
+                # for the owner report and log the first of a streak
+                # (this property is read on every offer/flush).
+                with self._lock:
+                    self._enabled_provider_failures += 1
+                    first = not self._enabled_provider_failed
+                    self._enabled_provider_failed = True
+                if first:
+                    log.warning(
+                        "event_log_shadow enabled_provider failed, "
+                        "shadow off: %s", type(exc).__name__)
                 return False
+            with self._lock:
+                self._enabled_provider_failed = False
+            return enabled
         return self._enabled
 
     # -- intake: never blocks, never raises --------------------------
@@ -126,12 +148,17 @@ class EventLogShadowWriter:
 
     async def stop(self) -> None:
         if self._task is not None:
-            self._task.cancel()
-            try:
-                await self._task
-            except asyncio.CancelledError:
-                pass
+            task = self._task
             self._task = None
+            task.cancel()
+            # Gather instead of except/pass: the writer task's own
+            # cancellation is expected, any other failure is named.
+            results = await asyncio.gather(task, return_exceptions=True)
+            for result in results:
+                if isinstance(result, BaseException) and not isinstance(
+                        result, asyncio.CancelledError):
+                    log.warning("event_log_shadow writer task failed: %s",
+                                type(result).__name__)
         if self.enabled:
             await self.flush_once()
         else:
@@ -182,7 +209,7 @@ class EventLogShadowWriter:
                     ":".join(e.scope) for e in events)
             log.warning("event_log_shadow write failed, batch retained: %s",
                         type(exc).__name__)
-            if isinstance(exc, asyncio.CancelledError):
+            if not isinstance(exc, Exception):
                 raise
             return 0
         with self._lock:
@@ -262,11 +289,30 @@ class EventLogShadowWriter:
                         "shadow writes stopped, nothing deleted", scope)
                     fresh = []
                 if fresh:
+                    fresh.sort(key=lambda e: (e.first_agg_id, e.agg_id))
                     last_head = (session.query(MarketEventBatchHead)
                                  .filter_by(venue=scope[0], market=scope[1],
                                             symbol=scope[2])
                                  .order_by(MarketEventBatchHead.batch_seq.desc())
                                  .first())
+                    # Sequence gaps are named owner-visible, never
+                    # silently bridged: between the previous batch and
+                    # this one, and inside this batch (window-aware).
+                    cursor = None
+                    if last_head is not None and fresh[0].first_agg_id > last_head.id_max + 1:
+                        cursor = last_head.id_max + 1
+                    for event in fresh:
+                        if cursor is not None and event.first_agg_id > cursor:
+                            with self._lock:
+                                self._sequence_gaps += 1
+                                self._degraded_scopes.add(":".join(scope))
+                            log.warning(
+                                "event_log_shadow sequence gap in %s: "
+                                "ids %s..%s not in log", scope, cursor,
+                                event.first_agg_id - 1)
+                        cursor = max(cursor or 0, event.agg_id + 1)
+                    with self._lock:
+                        self._known_scopes.add(scope)
                     batch_seq = (last_head.batch_seq + 1) if last_head else 1
                     prev_fp = last_head.fingerprint if last_head else ""
                     fingerprints = [e.fingerprint() for e in fresh]
@@ -412,6 +458,24 @@ class EventLogShadowWriter:
 
     # -- owner report --------------------------------------------------
     def report(self) -> dict:
+        # Chain verification is wired, not dead code: owner report
+        # verifies known scopes at most once a minute and names any
+        # problem (tail deletion remains the recorded limitation).
+        now_mono = time.monotonic()
+        if now_mono - self._chain_verified_mono >= 60.0 and self._known_scopes:
+            self._chain_verified_mono = now_mono
+            for scope in sorted(self._known_scopes):
+                try:
+                    result = self.verify_chain(scope)
+                except Exception as exc:
+                    result = {"ok": False,
+                              "problems": [f"verify_failed:{type(exc).__name__}"]}
+                with self._lock:
+                    if result.get("problems"):
+                        self._chain_problems[":".join(scope)] = result["problems"]
+                        self._degraded_scopes.add(":".join(scope))
+                    else:
+                        self._chain_problems.pop(":".join(scope), None)
         with self._lock:
             latencies = sorted(self._latencies)
             p95 = (latencies[min(len(latencies) - 1,
@@ -432,7 +496,11 @@ class EventLogShadowWriter:
                 "max_total_bytes": self._max_total_bytes,
                 "retention_blocked": self._retention_blocked,
                 "dropped_disabled": self._dropped_disabled,
+                "enabled_provider_failures":
+                    self._enabled_provider_failures,
                 "write_failures": self._write_failures,
+                "sequence_gaps": self._sequence_gaps,
+                "chain_problems": dict(self._chain_problems),
                 "degraded_scopes": sorted(self._degraded_scopes),
                 "write_p95_seconds": (round(p95, 4) if p95 is not None
                                       else None),

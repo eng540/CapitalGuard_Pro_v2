@@ -283,6 +283,38 @@ def test_two_writers_postgresql_advisory_lock():
         server.cleanup()
 
 
+def test_model_server_defaults_match_migration():
+    # CI fresh-postgres-migration compares ORM metadata with the
+    # migrated schema: the migration's three server defaults must be
+    # declared on the model too, or the diff gate fails on exactly
+    # these columns (proven 2026-12-31 on real PostgreSQL).
+    def server_default(table, column):
+        default = table.c[column].server_default
+        return None if default is None else str(default.arg)
+
+    assert server_default(MarketEventLog.__table__,
+                          "sequence_state") == "point"
+    assert server_default(MarketEventLog.__table__, "window_n") == "1"
+    assert server_default(MarketEventBatchHead.__table__,
+                          "prev_fingerprint") == ""
+
+
+def test_enabled_provider_failure_is_named_not_silent(writer, caplog):
+    def broken_provider():
+        raise RuntimeError("env unreadable")
+
+    failing = EventLogShadowWriter(
+        writer._session_factory, enabled_provider=broken_provider)
+    with caplog.at_level("WARNING"):
+        assert failing.enabled is False
+        assert failing.enabled is False
+    # report() itself reads enabled once more: third counted failure.
+    assert failing.report()["enabled_provider_failures"] == 3
+    warnings = [r for r in caplog.records
+                if "enabled_provider failed" in r.getMessage()]
+    assert len(warnings) == 1  # first of the streak only, no spam
+
+
 def test_single_alembic_head_in_tree():
     import ast
     import glob
@@ -307,3 +339,25 @@ def test_single_alembic_head_in_tree():
                 downs.add(down)
     heads = [r for r in revisions if r not in downs]
     assert heads == ["20261231_market_event_log"]
+
+
+def test_events_ordered_by_agg_id_and_gap_named(writer):
+    # Arrival order is not evidence order: positions follow agg_id,
+    # and a missing id between batches is a named owner-visible gap.
+    writer.write_events(events([tick(3), tick(1), tick(2)]))
+    session = writer._session_factory()
+    rows = session.query(MarketEventLog).order_by(
+        MarketEventLog.position).all()
+    assert [r.agg_id for r in rows] == [1, 2, 3]
+    writer.write_events(events([tick(5)]))  # 4 missing
+    report = writer.report()
+    assert report["sequence_gaps"] == 1
+    assert report["degraded_scopes"]
+    # report() wires verify_chain: tampering surfaces without a
+    # direct verify_chain call (cache reset to force re-verify).
+    row = session.query(MarketEventLog).filter_by(agg_id=5).one()
+    row.price = "999"
+    session.commit()
+    writer._chain_verified_mono = 0.0
+    report = writer.report()
+    assert report["chain_problems"]

@@ -24,8 +24,10 @@ class MarketEventLog(Base):
     event_time_ms = Column(BigInteger, nullable=False)
     receive_time_ms = Column(BigInteger, nullable=False)
     sources = Column(String(32), nullable=False)  # live / backfill / live+backfill
-    sequence_state = Column(String(16), nullable=False, default="point")
-    window_n = Column(Integer, nullable=False, default=1)
+    sequence_state = Column(String(16), nullable=False, default="point",
+                            server_default="point")
+    window_n = Column(Integer, nullable=False, default=1,
+                      server_default="1")
     low = Column(String(64), nullable=True)
     high = Column(String(64), nullable=True)
     event_time_end_ms = Column(BigInteger, nullable=True)
@@ -51,6 +53,7 @@ class MarketEventBatchHead(Base):
     id_max = Column(BigInteger, nullable=False)
     event_count = Column(Integer, nullable=False)
     fingerprint = Column(String(64), nullable=False)
-    prev_fingerprint = Column(String(64), nullable=False, default="")
+    prev_fingerprint = Column(String(64), nullable=False, default="",
+                              server_default="")
     created_at = Column(DateTime(timezone=True), nullable=False,
                         default=lambda: datetime.now(timezone.utc))
