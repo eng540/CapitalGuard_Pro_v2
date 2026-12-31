@@ -491,3 +491,55 @@ def test_stated_market_indexed_entry_lines_block_when_collapsed():
     assert any("MARKET مع أكثر من مستوى" in b
                for b in tsh.preview_blockers(preview))
     assert not _approve_shown(preview)
+
+
+# --- live recurrence 2026-12-31 on 934be3db: the literal one-line form
+# "BTCUSDT Futures LONG order_type=MARKET | Entry: ... | Entry: ..."
+# slipped both gates (headline order symbol/market/side, and repeated
+# unnumbered Entry fields one level per segment) and showed silent
+# LIMIT with an approve button ---
+
+LITERAL_PIPE_TEXT = (
+    "BTCUSDT Futures LONG order_type=MARKET | Entry: 49500 @60% | "
+    "Entry: 49200 @40% | Average: 49380 | Stop: 48800 | "
+    "TP1: 50500 @50% | TP2: 51500 @50%"
+)
+
+
+@pytest.mark.parametrize("reading_order", ["LIMIT", None, "MARKET"])
+def test_literal_market_first_headline_repeated_entry_blocked(reading_order):
+    from capitalguard.application.services.signal_text_facts import (
+        explicit_market_and_order_type, stated_multiple_entry_levels)
+    assert explicit_market_and_order_type(LITERAL_PIPE_TEXT) == (
+        "Futures", "MARKET")
+    assert stated_multiple_entry_levels(LITERAL_PIPE_TEXT) is True
+    preview = _preview(raw_text=LITERAL_PIPE_TEXT, order_type=reading_order,
+                       entry_terms=[{"price": 49500, "weight": 100}])
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    assert not _approve_shown(preview)
+    assert preview["order_type"] == reading_order  # gate never rewrites
+
+
+def test_literal_stop_market_headline_captured_and_conflict_named():
+    from capitalguard.application.services.signal_text_facts import (
+        explicit_market_and_order_type)
+    text = LITERAL_PIPE_TEXT.replace("order_type=MARKET",
+                                     "order_type=STOP_MARKET")
+    assert explicit_market_and_order_type(text) == ("Futures", "STOP_MARKET")
+    preview = _preview(raw_text=text, order_type="LIMIT",
+                       entry_terms=[{"price": 49500, "weight": 100}])
+    blockers = tsh.preview_blockers(preview)
+    assert any("STOP_MARKET" in b and "يخالف" in b for b in blockers)
+    assert not _approve_shown(preview)
+
+
+def test_repeated_unnumbered_entry_lines_count_levels():
+    from capitalguard.application.services.signal_text_facts import (
+        stated_multiple_entry_levels)
+    multiline = ("BTCUSDT Futures LONG\norder_type=MARKET\n"
+                 "Entry: 49500 @60%\nEntry: 49200 @40%\nStop: 48800\n"
+                 "TP1: 50500 @50%\nTP2: 51500 @50%")
+    assert stated_multiple_entry_levels(multiline) is True
+    single = LITERAL_PIPE_TEXT.replace(" | Entry: 49200 @40%", "")
+    assert stated_multiple_entry_levels(single) is False
