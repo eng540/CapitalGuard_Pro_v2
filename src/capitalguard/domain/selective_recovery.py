@@ -499,14 +499,45 @@ class PeriodVerdict:
     proven_price: Optional[Decimal] = None  # e.g. open beyond level
 
 
-def _touched(candle: Candle, level: Decimal) -> bool:
+_UP_KINDS_LONG = frozenset({
+    InfluencerKind.ENTRY_STOP_MARKET, InfluencerKind.TARGET,
+    InfluencerKind.TARGET_BEFORE_ENTRY, InfluencerKind.BREAKEVEN})
+_DOWN_KINDS_LONG = frozenset({
+    InfluencerKind.ENTRY_LIMIT, InfluencerKind.STOP,
+    InfluencerKind.INVALIDATION, InfluencerKind.FIXED_EXIT})
+
+
+def _crossing(inf: Influencer) -> Optional[str]:
+    """Direction price must move to trigger, or None for containment
+    (exact-print legs/edges, close conditions)."""
+    if inf.kind in _UP_KINDS_LONG:
+        return "up" if inf.direction == "LONG" else "down"
+    if inf.kind in _DOWN_KINDS_LONG:
+        return "down" if inf.direction == "LONG" else "up"
+    return None
+
+
+def _touched(candle: Candle, inf: Influencer) -> bool:
+    level = inf.level
+    crossing = _crossing(inf)
+    if crossing == "up":
+        # Includes a candle that opened already beyond the level: the
+        # crossing existed at its first print.
+        return candle.high >= level
+    if crossing == "down":
+        return candle.low <= level
     return candle.low <= level <= candle.high
 
 
-def _opened_beyond(candle: Candle, level: Decimal, direction: str) -> bool:
-    # Open already past the level: the crossing existed at first print
-    # and the open is its proven price for historical/scalar paths.
-    return candle.open >= level if direction == "LONG" else candle.open <= level
+def _opened_beyond(candle: Candle, inf: Influencer) -> bool:
+    # Open already past the level in the crossing direction: the open
+    # is the proven first price for historical/scalar paths.
+    crossing = _crossing(inf)
+    if crossing == "up":
+        return candle.open >= inf.level
+    if crossing == "down":
+        return candle.open <= inf.level
+    return False
 
 
 def classify_candle(candle: Candle, gap_scope: tuple,
@@ -597,7 +628,7 @@ def classify_candle(candle: Candle, gap_scope: tuple,
                 if inf.level is not None and _close_met(candle, inf):
                     touched.append(inf)
                 continue
-            if inf.level is not None and _touched(candle, inf.level):
+            if inf.level is not None and _touched(candle, inf):
                 touched.append(inf)
 
     if folds and touched:
@@ -635,7 +666,7 @@ def classify_candle(candle: Candle, gap_scope: tuple,
         return ambiguous("native_limit_exact_print_unproven_by_candle",
                          touched=[inf.kind.value])
     if inf.price_outcome_matters:
-        if _opened_beyond(candle, inf.level, inf.direction):
+        if _opened_beyond(candle, inf):
             return PeriodVerdict(
                 classification=PeriodClass.CANDLE_PROVEN,
                 reasons=("opened_beyond_level_open_is_proven_price",),
