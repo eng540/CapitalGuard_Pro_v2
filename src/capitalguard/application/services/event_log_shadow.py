@@ -1164,6 +1164,17 @@ class EventLogShadowWriter:
                         state["partial"]["fingerprints"]),
                     "problems": list(state["partial"]["problems"]),
                     "out_of_order": state["partial"]["out_of_order"],
+                    # Identity of the head the partial belongs to;
+                    # absent on a partial saved before this field
+                    # existed, which then simply restarts the head.
+                    "head_fingerprint": state["partial"].get(
+                        "head_fingerprint"),
+                    "prev_fingerprint": state["partial"].get(
+                        "prev_fingerprint"),
+                    "id_min": state["partial"].get("id_min"),
+                    "id_max": state["partial"].get("id_max"),
+                    "event_count": state["partial"].get(
+                        "event_count"),
                 }
         session = self._session_factory()
         try:
@@ -1174,13 +1185,54 @@ class EventLogShadowWriter:
                              >= next_seq)
                      .order_by(MarketEventBatchHead.batch_seq)
                      .limit(_CHAIN_VERIFY_CHUNK_HEADS).all())
+            if partial is not None and (
+                    not heads
+                    or heads[0].batch_seq > partial["seq"]):
+                # The head being verified across chunks vanished
+                # (deleted after its partial was saved).  Keeping
+                # the stale partial would return False here forever
+                # -- the for loop never runs to clear it when no
+                # later head exists -- so the cycle never reaches
+                # the tail-anchor check and a deleted tail stays
+                # unnamed behind eternal pending (reviewer
+                # 19963/19964).  Clear it and fall through: a later
+                # head names the gap as missing_batch_seq in the
+                # loop below, and with no later head the anchor
+                # check at cycle end runs (tail_batch_deleted when
+                # the anchor covered it), while the observed
+                # deletion itself is recorded as missing so an
+                # unanchored tail deletion is not silently clean.
+                vanished_seq = partial["seq"]
+                partial = None
+                with self._chain_verify_state_lock:
+                    state = self._chain_state_locked(scope)
+                    state["partial"] = None
+                    if not heads and vanished_seq >= next_seq:
+                        state["problems_by_seq"][vanished_seq] = [
+                            f"missing_batch_seq:{vanished_seq}"]
+                        state["out_of_order_seqs"].discard(
+                            vanished_seq)
             events_done = 0
             for head in heads:
                 if events_done >= _CHAIN_VERIFY_CHUNK_EVENTS:
                     break
                 remaining = _CHAIN_VERIFY_CHUNK_EVENTS - events_done
                 if partial is not None \
-                        and partial["seq"] == head.batch_seq:
+                        and partial["seq"] == head.batch_seq \
+                        and partial.get("head_fingerprint") \
+                        == head.fingerprint \
+                        and partial.get("prev_fingerprint") \
+                        == head.prev_fingerprint \
+                        and partial.get("id_min") == head.id_min \
+                        and partial.get("id_max") == head.id_max \
+                        and partial.get("event_count") \
+                        == head.event_count:
+                    # Resume only the exact head the partial was
+                    # saved for.  A replaced head (same seq, new
+                    # identity) falls into the fresh branch below,
+                    # so its prev-link/overlap checks run and its
+                    # rows are re-hashed from position 0 instead of
+                    # trusting the old head's prefix fingerprints.
                     problems = partial["problems"]
                     fingerprints = partial["fingerprints"]
                     offset = partial["offset"]
@@ -1251,6 +1303,11 @@ class EventLogShadowWriter:
                         "fingerprints": fingerprints,
                         "problems": problems,
                         "out_of_order": out_of_order,
+                        "head_fingerprint": head.fingerprint,
+                        "prev_fingerprint": head.prev_fingerprint,
+                        "id_min": head.id_min,
+                        "id_max": head.id_max,
+                        "event_count": head.event_count,
                     }
                     with self._chain_verify_state_lock:
                         self._chain_state_locked(scope)["partial"] = {

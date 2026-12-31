@@ -346,3 +346,96 @@ def test_report_snapshot_coherent_during_concurrent_verification(
     assert final["chain_problems"] == {}
     assert final["chain_verification"][
         "cycle_complete_age_seconds"][KEY] is not None
+
+
+def _delete_head(writer, batch_seq):
+    session = writer._session_factory()
+    session.query(MarketEventBatchHead).filter_by(
+        batch_seq=batch_seq).delete()
+    session.commit()
+    session.close()
+
+
+def test_partial_head_deleted_no_later_heads_cycle_ends_named(
+        writer, monkeypatch):
+    # Reviewer 19963/19964: the last head is deleted after a first
+    # chunk saved its partial and no later head exists.  The stale
+    # partial must not spin the worker forever with pending and an
+    # unverified chain: the cycle ends and the deletion is named
+    # (missing + the tail anchor that covered it), not hidden.
+    from capitalguard.application.services import event_log_shadow
+    monkeypatch.setattr(
+        event_log_shadow, "_CHAIN_VERIFY_CHUNK_EVENTS", 5)
+    writer.write_events(events([tick(i) for i in range(1, 13)]))
+    assert writer._verify_chain_chunk(SCOPE) is False
+    assert writer._chain_state[SCOPE]["partial"]["offset"] == 5
+    _delete_head(writer, 1)
+    # Bounded calls: a regression returns False forever here
+    # instead of hanging run_chain_verification_once.
+    assert writer._verify_chain_chunk(SCOPE) is True
+    state = writer._chain_state[SCOPE]
+    assert state["partial"] is None
+    assert state["cycle_complete_mono"] is not None
+    problems = writer.report()["chain_problems"][KEY]
+    assert "missing_batch_seq:1" in problems
+    assert "tail_batch_deleted:1" in problems
+    # The next full cycle also terminates and keeps naming the
+    # deleted batch instead of completing silently clean.
+    writer.run_chain_verification_once()
+    problems = writer.report()["chain_problems"][KEY]
+    assert "missing_batch_seq:1" in problems
+    assert "tail_batch_deleted:1" in problems
+
+
+def test_partial_head_deleted_with_later_head_names_missing(
+        writer, monkeypatch):
+    # Same deletion with a later head present: the gap is named
+    # missing_batch_seq and the cycle terminates.
+    from capitalguard.application.services import event_log_shadow
+    monkeypatch.setattr(
+        event_log_shadow, "_CHAIN_VERIFY_CHUNK_EVENTS", 5)
+    writer.write_events(events([tick(1), tick(2)]))
+    writer.write_events(events([tick(i) for i in range(3, 15)]))
+    writer.write_events(events([tick(15), tick(16)]))
+    assert writer._verify_chain_chunk(SCOPE) is False
+    assert writer._chain_state[SCOPE]["partial"]["seq"] == 2
+    _delete_head(writer, 2)
+    assert writer._verify_chain_chunk(SCOPE) is True
+    assert writer._chain_state[SCOPE]["partial"] is None
+    problems = writer.report()["chain_problems"][KEY]
+    assert "missing_batch_seq:2" in problems
+
+
+def test_partial_head_replaced_restarts_with_full_checks(
+        writer, monkeypatch):
+    # A head replaced mid-verification (same seq, re-signed with a
+    # broken prev link) must not resume from the old head's saved
+    # prefix, which skipped the prev-link check: it restarts from
+    # position 0 and the broken link is named.
+    from capitalguard.application.services import event_log_shadow
+    from capitalguard.domain.market_event import batch_fingerprint
+    monkeypatch.setattr(
+        event_log_shadow, "_CHAIN_VERIFY_CHUNK_EVENTS", 5)
+    writer.write_events(events([tick(i) for i in range(1, 13)]))
+    assert writer._verify_chain_chunk(SCOPE) is False
+    assert writer._chain_state[SCOPE]["partial"]["offset"] == 5
+    session = writer._session_factory()
+    head = session.query(MarketEventBatchHead).one()
+    rows = (session.query(MarketEventLog)
+            .filter_by(batch_seq=1)
+            .order_by(MarketEventLog.position).all())
+    head.prev_fingerprint = "replaced-prev"
+    head.fingerprint = batch_fingerprint(
+        scope=SCOPE, batch_seq=1, id_min=head.id_min,
+        id_max=head.id_max,
+        event_fingerprints=[r.fingerprint for r in rows],
+        prev_fingerprint="replaced-prev")
+    session.commit()
+    session.close()
+    # Restarted head re-verifies across chunks and terminates.
+    outcomes = [writer._verify_chain_chunk(SCOPE)
+                for _ in range(3)]
+    assert outcomes[-1] is True
+    assert writer._chain_state[SCOPE]["partial"] is None
+    problems = writer.report()["chain_problems"][KEY]
+    assert "prev_link_broken:1" in problems
