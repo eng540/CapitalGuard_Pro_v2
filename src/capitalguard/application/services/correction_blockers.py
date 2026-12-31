@@ -69,12 +69,12 @@ def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Dec
             # written share beside it "unread" (2026-12-31).
             hit = None
             for token in re.finditer(r"(?<![0-9.])[0-9][0-9,]*(?:\.[0-9]+)?(?![0-9.])", line):
-                try:
-                    if Decimal(token.group(0).replace(",", "")) == price:
-                        hit = token
-                        break
-                except ArithmeticError:
-                    continue
+                # The token shape is regex-guaranteed digits/commas/one
+                # decimal point, so Decimal() cannot fail here; no silent
+                # handler (CI b2, reviewer 19957).
+                if Decimal(token.group(0).replace(",", "")) == price:
+                    hit = token
+                    break
             if not hit:
                 continue
             rest = line[hit.end():]

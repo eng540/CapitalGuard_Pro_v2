@@ -206,3 +206,94 @@ def test_market_publish_refuses_when_picker_moved_after_signed_card(monkeypatch)
     # Neither the signed set nor the moved picker is published to; a fresh
     # signed card naming the new audience must be approved explicitly.
     assert captured == {} and shown
+
+
+# ---- reviewer 19920/19926: unbound real card never passes; digest covers all ----
+
+def test_restart_persisted_card_without_version_map_is_refused(monkeypatch):
+    # Restart shape: conversations cleared, user/chat/bot/callback state
+    # persisted — the old card's txtrec:ok handler starts again with a real
+    # card_message_id but no recorded _card_versions. It must not approve.
+    p = _preview(card_message_id=111)
+    assert "_card_versions" not in p
+    assert tsh.displayed_version_matches(p, 111) is False
+    ctx = _ctx(p)
+    result, q, shown = _approve(ctx, p, message_id=111, monkeypatch=monkeypatch)
+    assert result == ConversationHandler.END and not shown
+    assert ch.DRAFT_KEY not in ctx.user_data
+    assert q.edit_message_text.await_count >= 1  # pressed card shown expired
+
+
+def test_callback_without_message_id_refused_when_card_exists(monkeypatch):
+    p = _preview()
+    tsh.record_displayed_version(p, 111)
+    assert tsh.displayed_version_matches(p, None) is False
+    ctx = _ctx(p)
+    result, q, shown = _approve(ctx, p, message_id=None, monkeypatch=monkeypatch)
+    assert result == ConversationHandler.END and not shown
+    assert ch.DRAFT_KEY not in ctx.user_data
+
+
+def test_legacy_preview_never_sent_as_card_keeps_existing_gates(monkeypatch):
+    # The fallback survives ONLY here: no card was ever sent for this
+    # preview, so pid/freshness/blockers remain its gates and it approves.
+    p = _preview()
+    assert not p.get("card_message_id") and "_card_versions" not in p
+    assert tsh.displayed_version_matches(p, None) is True
+    ctx = _ctx(p)
+    result, q, shown = _approve(ctx, p, message_id=None, monkeypatch=monkeypatch)
+    assert result == ch.AWAITING_REVIEW and shown
+    assert ctx.user_data[ch.DRAFT_KEY]["asset"] == "SOLUSDT"
+
+
+# Every field added to the digest: changing it alone after display refuses
+# approval from that card. (field, base overrides, mutated value)
+_DIGEST_MUTATIONS = [
+    ("stop_direction", {"stop_close": "1h", "stop_direction": "BELOW"}, "ABOVE"),
+    ("entry_unread", {}, True),
+    ("unread_numbers", {}, ["61.5"]),
+    ("stop_condition_unread", {}, True),
+    ("entry_market_conflict", {}, "مستوى لا يتفق"),
+    ("order_type_chosen", {}, True),
+    ("order_type_inferred", {}, True),
+    ("raw_text", {}, "SOLUSDT LONG LIMIT 59.32 58.92 59.72@60 60.12@40"),
+    ("entry_note", {}, "ملاحظة دخول"),
+    ("reading_source", {}, "local_fallback"),
+    ("reader_failure", {}, "provider_down"),
+    ("entry_market_source", {}, {"price": "59.00", "asset": "SOLUSDT"}),
+    ("entry_resolved_from_market", {}, True),
+    ("inferred", {}, {"side": True}),
+    ("inference_notes", {}, ["استنتاج"]),
+    ("inference_conflicts", {}, ["تعارض"]),
+    ("values_edited", {}, True),
+    ("channel_info", {}, {"id": -1001, "title": "C"}),
+    ("message_id", {}, 999),
+    ("message_date", {}, "2026-12-31T00:00:00+00:00"),
+    ("source_message_id", {}, 555),
+    ("original_source", {}, {"receipt_id": 7}),
+    ("review_structure", {}, {"issues": [["MULTI_ENTRY", "entry"]]}),
+    ("review_missing", {}, ["market"]),
+    ("review_conflicts", {}, ["side"]),
+    ("review_field_evidence", {}, {"entry": "text"}),
+    ("review_market_resolution", {}, "Futures"),
+    ("review_actor", {}, _UID),
+    ("review_chat", {}, _UID),
+    ("form_actor", {}, _UID),
+    ("edit_batch_id", {}, 12),
+    ("prior_values", {}, {"entry": "59.00"}),
+]
+
+
+@pytest.mark.parametrize("field,base,mutated", _DIGEST_MUTATIONS,
+                         ids=[m[0] for m in _DIGEST_MUTATIONS])
+def test_digest_field_change_after_display_refuses_approval(
+        field, base, mutated, monkeypatch):
+    p = _preview(**base)
+    tsh.record_displayed_version(p, 111)
+    assert tsh.displayed_version_matches(p, 111) is True
+    p[field] = mutated
+    assert tsh.displayed_version_matches(p, 111) is False
+    ctx = _ctx(p)
+    result, q, shown = _approve(ctx, p, message_id=111, monkeypatch=monkeypatch)
+    assert result == ConversationHandler.END and not shown
+    assert ch.DRAFT_KEY not in ctx.user_data

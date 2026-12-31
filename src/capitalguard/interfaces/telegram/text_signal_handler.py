@@ -318,9 +318,35 @@ def _digest_value(value):
         return format(number.normalize(), "f") if number else "0"
     if isinstance(value, (list, tuple)):
         return [_digest_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_digest_value(v) for v in value), key=repr)
     if isinstance(value, dict):
-        return {str(k): _digest_value(v) for k, v in sorted(value.items())}
+        return {str(k): _digest_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
     return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+# Every preview field the card displays, a blocker/gate reads, the entry
+# plan or seeded draft carries, or the correction handoff proves. A change
+# to any of them after display must refuse approval from that card
+# (reviewer 19920/19926). Excluded by design, each with its own gate:
+# pid/issued_at (identity + freshness), card_message_id/_card_versions
+# (the binding itself), awaiting_field (transient edit routing, set after
+# render by the edit buttons; never displayed, never acceptance).
+_DIGEST_FIELDS = (
+    "asset", "side", "market", "order_type", "order_type_chosen",
+    "order_type_inferred", "entry", "entry_high", "entry_kind",
+    "entry_terms", "entry_note", "entry_unread", "unread_numbers",
+    "entry_market_conflict", "entry_market_source",
+    "entry_resolved_from_market", "stop_loss", "stop_close",
+    "stop_direction", "stop_condition_unread", "leverage", "notes",
+    "shares_choice", "valid_until", "market_slippage_pct", "source",
+    "review_only", "edit_reason", "raw_text", "reading_source",
+    "reader_failure", "inferred", "inference_notes", "inference_conflicts",
+    "values_edited", "channel_info", "message_id", "message_date",
+    "source_message_id", "original_source", "review_structure",
+    "review_missing", "review_conflicts", "review_field_evidence",
+    "review_market_resolution", "review_actor", "review_chat",
+    "form_actor", "edit_batch_id", "prior_values")
 
 
 def preview_content_digest(preview: Dict[str, Any]) -> str:
@@ -328,13 +354,9 @@ def preview_content_digest(preview: Dict[str, Any]) -> str:
     import hashlib
     import json
 
-    content = {key: _digest_value(preview.get(key)) for key in (
-        "asset", "side", "market", "order_type", "entry", "entry_high",
-        "entry_kind", "entry_terms", "stop_loss", "stop_close", "leverage",
-        "notes", "shares_choice", "valid_until", "market_slippage_pct",
-        "source", "review_only", "edit_reason")}
+    content = {key: _digest_value(preview.get(key)) for key in _DIGEST_FIELDS}
     content["targets"] = [
-        {"price": _digest_value(t.get("price")),
+        {**{str(k): _digest_value(v) for k, v in t.items()},
          "close_percent": _digest_value(_canonical_share(t.get("close_percent")))}
         if isinstance(t, dict) else _digest_value(t)
         for t in preview.get("targets") or []]
@@ -355,16 +377,18 @@ def record_displayed_version(preview: Dict[str, Any], message_id, *, main: bool 
 
 def displayed_version_matches(preview: Optional[Dict[str, Any]], message_id) -> bool:
     """True only when the pressed card is a recorded rendering of the current
-    content. A preview with no recorded card (direct/legacy state, never sent
-    as a card) keeps its existing pid/freshness gates; every real card is
-    recorded at send, so an unrecorded or stale card never approves."""
+    content. The legacy fallback covers ONLY a preview that was never sent
+    as a card (no card_message_id and no recorded version): it keeps its
+    existing pid/freshness gates. A real card without a recorded version —
+    e.g. persisted state surviving a restart that cleared conversations
+    while user/chat/bot/callback state stayed, so the old card's handler
+    starts again — is refused, never passed; likewise a callback carrying
+    no pressed-card identity while a card exists (reviewer 19920/19926)."""
     if not preview:
         return False
     versions = preview.get("_card_versions")
-    if not versions or message_id is None:
-        # No recorded card, or the transport supplied no pressed-card
-        # identity (chat callbacks always do): pid/freshness gates apply.
-        return True
+    if not isinstance(versions, dict) or not versions:
+        return not preview.get("card_message_id")
     if type(message_id) is not int:
         return False
     return versions.get(str(message_id)) == preview_content_digest(preview)

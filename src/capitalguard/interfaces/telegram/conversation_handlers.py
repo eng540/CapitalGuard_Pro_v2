@@ -593,14 +593,16 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
         await tsh.expire_pressed_card(query)
         return ConversationHandler.END
+    if tsh.preview_edit_in_progress(pid):
+        # A save is mid-flight: refuse with "wait" (never approve, never
+        # expire the card being re-rendered) before the version check.
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
     if not tsh.displayed_version_matches(preview, getattr(getattr(query, "message", None), "message_id", None)):
         # Approval binds the exact version this card displayed; a superseded,
         # duplicate, or silently mutated card never approves newer values.
         await query.answer("⚠️ تغيّرت قيم هذه المعاينة بعد عرض هذه البطاقة، فلا تُعتمد منها. استخدم أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
         await tsh.expire_pressed_card(query)
-        return ConversationHandler.END
-    if tsh.preview_edit_in_progress(pid):
-        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
         return ConversationHandler.END
     if preview.get("source") == "forward":
         # A forwarded draft can only be followed (watch only), never published: a hand-made txtrec:ok callback must not reach the review card.
