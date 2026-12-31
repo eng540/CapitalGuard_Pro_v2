@@ -895,6 +895,87 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 + _feed_names(prev.get("degraded_symbols"),
                               cap=name_cap, char_budget=name_budget)
                 + f" · آخر لقطة {_feed_time(durable.get('previous_snapshot_at'))}.")
+    # Hold-write settlement debt + stop-drain errors (reviewer HOLD
+    # 19535 on 5b0cde21): feed_diagnostics exposing the keys is not
+    # the owner face -- /ops_status renders these lines, so the debt
+    # must render here, before the no-streamer early return below.
+    # Owner-only, like every gap detail on this face.
+    if "hold_write_debt" in feed:
+        debt = feed.get("hold_write_debt")
+        entries = [e for e in debt if isinstance(e, Mapping)] \
+            if isinstance(debt, (list, tuple)) else []
+        if not entries:
+            lines.append("دين كتابة الحجز: لا شيء.")
+        else:
+            reason_ar = {
+                "hold_write_failed_at_shutdown":
+                    "فشل كتابة حجز عند الإيقاف",
+                "hold_write_stuck_at_shutdown":
+                    "تعلّق كتابة حجز عند الإيقاف",
+            }
+            lines.append(
+                f"دين كتابة الحجز: {len(entries)} تسوية لم تهبط "
+                "كتابتها؛ نطاقاتها محجوبة ومتدهورة حتى يهبط الحجز.")
+            for entry in entries[:name_cap]:
+                keys = [str(i[0]) for i in entry.get("identities") or ()
+                        if isinstance(i, (list, tuple)) and i]
+                records = entry.get("records")
+                records_face = (f" · سجلات {records}"
+                                if type(records) is int else "")
+                if entry.get("durable") is True:
+                    durable_face = ("دين دائم محفوظ، يسترد عند بدء "
+                                    "التشغيل التالي")
+                elif entry.get("persist_state") in (
+                        "pending", "unknown"):
+                    # A debt-write worker was still active at the
+                    # declared deadline: outcome unconfirmed, not
+                    # a hard storage outage. It may still land
+                    # late; until then restart recovery is neither
+                    # claimed nor denied.
+                    durable_face = (
+                        "حالة كتابة الدين غير مؤكدة: عامل الكتابة "
+                        "كان ما زال نشطاً عند الموعد المعلن، فلا "
+                        "يُصنّف انقطاع تخزين صلباً ولا يُدّعى "
+                        "هبوطه أو عدمه؛ إن هبط متأخراً صار ديناً "
+                        "دائماً يسترد عند بدء التشغيل التالي")
+                else:
+                    # Explicit hard-storage-outage exception: the
+                    # debt write itself failed, so no durable record
+                    # exists and restart survival is never claimed.
+                    durable_face = (
+                        "دين غير دائم: كتابة الدين نفسها فشلت "
+                        "(استثناء انقطاع التخزين الصلب)؛ لا ينجو من "
+                        "إعادة التشغيل ولا يُدّعى استرداده، ويبقى "
+                        "مسمّى هنا وفي السجل ما دامت العملية حية")
+                error = str(entry.get("error") or "")
+                error_face = (f" · الخطأ {escape(error)}"
+                              if _FEED_NAME_RE.match(error) else "")
+                lines.append(
+                    "تسوية دين: "
+                    + reason_ar.get(str(entry.get("reason") or ""),
+                                    "سبب غير مسمّى")
+                    + f" · {_feed_names(keys, cap=name_cap, char_budget=name_budget)}"
+                    + records_face + error_face
+                    + f" · {_feed_time(entry.get('settled_at'))}"
+                    + f" · {durable_face}.")
+            if len(entries) > name_cap:
+                lines.append(
+                    f"تسويات دين أخرى: {len(entries) - name_cap} "
+                    "(عددها معلن، تفاصيلها في تشخيص المالك الخام).")
+    if "stop_drain_errors" in feed:
+        drain = feed.get("stop_drain_errors")
+        names = [str(n) for n in drain
+                 if isinstance(n, str) and 0 < len(n) <= 120
+                 and all(c.isalnum() or c in "_:.-" for c in n)] \
+            if isinstance(drain, (list, tuple)) else []
+        if not names:
+            lines.append("أخطاء تصريف الإيقاف: لا شيء.")
+        else:
+            shown = ", ".join(escape(n) for n in names[:name_cap])
+            rest = (f" و{len(names) - name_cap} أخرى"
+                    if len(names) > name_cap else "")
+            lines.append(
+                f"أخطاء تصريف الإيقاف: {len(names)} ({shown}{rest}).")
     streamer = feed.get("streamer")
     clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
     if not clients:

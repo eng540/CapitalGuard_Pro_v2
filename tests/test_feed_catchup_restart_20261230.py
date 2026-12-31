@@ -64,6 +64,46 @@ async def _await_named(awaitable, timeout, label):
             "task stacks printed above")
 
 
+def _service_background_tasks(svc):
+    """Every svc-owned background task a test can leave pending:
+    held replay, hold-persist retry, stale-write cleanup, late
+    hold writes and legacy migration. Cancelling only the
+    router/worker leaked these (CI 52906139850: the held-replay
+    task was destroyed pending in
+    test_trailing_db_pause_catchup_over_bound_completes)."""
+    tasks = [svc.__dict__.get("_evidence_hold_retry_task"),
+             svc.__dict__.get("_legacy_migration_task")]
+    tasks += list(svc.__dict__.get("_held_replay_tasks", {}).values())
+    tasks += list(svc.__dict__.get("_hold_cleanup_tasks", {}).values())
+    tasks += list(svc.__dict__.get("_hold_late_write_tasks", ()))
+    tasks += list(svc.__dict__.get("_hold_store_write_tasks", ()))
+    tasks += list(svc.__dict__.get("_resync_retry_tasks", {}).values())
+    tasks.append(svc.__dict__.get("_rebuild_task"))
+    return [t for t in tasks
+            if isinstance(t, asyncio.Task) and not t.done()]
+
+
+async def _cancel_service_background(svc):
+    tasks = _service_background_tasks(svc)
+    for task in tasks:
+        task.cancel()
+    if not tasks:
+        return
+    try:
+        await asyncio.wait_for(
+            asyncio.gather(*tasks, return_exceptions=True),
+            timeout=10)
+    except asyncio.TimeoutError:
+        stuck = [t for t in tasks if not t.done()]
+        for task in stuck:
+            print(f"TEARDOWN STUCK {task.get_name()} "
+                  f"{task.get_coro()}")
+            task.print_stack()
+        raise AssertionError(
+            f"service background tasks swallowed cancellation: "
+            f"{stuck}")
+
+
 async def test_backfill_never_runs_far_ahead_of_evaluated_frontier():
     frontier = {"value": 0}
     emitted = []
@@ -374,6 +414,7 @@ async def test_slow_worker_repeated_failure_parked_stays_under_bound():
             worker.cancel()
         await asyncio.gather(router, *workers,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 # ── HOLD 19147: trailing DB pause must not deadlock catch-up.
@@ -428,6 +469,21 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
         return db_up["value"]
 
     svc.build_triggers_index_preserving_state = build_index
+    # Deterministic durable-hold store (as in the sibling helper
+    # below): without it the resume write hits the real DB, and
+    # whichever way it lands a svc-owned task stays pending past
+    # teardown -- the held-replay task when the write succeeds
+    # (CI 52906139850), the persist-retry task when it fails.
+    durable_holds = []
+
+    async def hold_store(records):
+        durable_holds.extend(dict(r) for r in records)
+
+    async def hold_remove(identities):
+        pass
+
+    svc._evidence_hold_store = hold_store
+    svc._evidence_hold_remove_store = hold_remove
 
     # Active trailing DB pause on a real _SymbolQueue, with an
     # evaluated frontier already established at 0 (the bound
@@ -485,6 +541,10 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
         # Bound re-engages against the true frontier on resume.
         assert svc._backpressure_frontier(
             "BTCUSDT", "Futures") == svc._evaluated_frontier(key)
+        # The paused replay interval was durably held, not spent.
+        assert await _wait_for(lambda: any(
+            r.get("observed_head_agg_id") == head
+            for r in durable_holds)), durable_holds
     finally:
         for handle in list(client._retry_timers.values()):
             handle.cancel()
@@ -494,6 +554,8 @@ async def test_trailing_db_pause_catchup_over_bound_completes():
                 t.cancel()
         await asyncio.gather(task, router, worker, *extra,
                              return_exceptions=True)
+        svc.stop()
+        await _cancel_service_background(svc)
 
 
 # ── HOLD 19152: breaking the pause deadlock must not spend the
@@ -664,9 +726,7 @@ async def _run_trailing_pause_replay_interval(live_after_fetch):
     finally:
         for handle in list(client._retry_timers.values()):
             handle.cancel()
-        held_tasks = [t for t in svc.__dict__.get(
-            "_held_replay_tasks", {}).values()
-            if isinstance(t, asyncio.Task)]
+        held_tasks = _service_background_tasks(svc)
         extra = [t for t in client._backfill_tasks if t is not task]
         for t in (task, router, worker, *extra, *held_tasks):
             if not t.done():
@@ -767,6 +827,7 @@ async def test_held_replay_page_eval_failure_aborts_promptly():
         worker.cancel()
         await asyncio.gather(router, worker,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 async def test_held_replay_cancel_at_page_boundary_not_lost():
@@ -1054,6 +1115,7 @@ async def test_proven_tape_keeps_symbol_degraded_until_evaluated():
             raise AssertionError(
                 "proven-tape teardown timed out after 10s; "
                 "task stacks printed above")
+        await _cancel_service_background(svc)
 
 
 def _overlap_service():
@@ -1190,6 +1252,7 @@ async def test_newer_episode_survives_proven_tape_clear():
         router.cancel()
         await asyncio.gather(worker, router,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
 
 
 async def test_newer_episode_survives_hold_persist_clear():
@@ -1291,3 +1354,573 @@ async def test_newer_episode_survives_hold_persist_clear():
         router.cancel()
         await asyncio.gather(worker, router,
                              return_exceptions=True)
+        await _cancel_service_background(svc)
+
+
+async def test_stop_ends_hold_background_tasks_without_cancellation():
+    # CI 52906139850: a svc-owned held-replay task outlived its
+    # test and was destroyed pending. stop() must end the
+    # service's own background loops (held replay waiting on the
+    # trigger index, hold-persist retry sleeping between writes)
+    # by itself, not leave them for the loop to destroy.
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(), replay_snapshot={})
+    svc._hold_persist_retry_seconds = 0.05
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    async def failing_store(records):
+        raise RuntimeError("durable store down")
+
+    svc._evidence_hold_store = failing_store
+    svc._hold_evidence_gap([record])
+    svc._schedule_hold_persist_retry([record])
+    svc._schedule_held_replay([record])
+    background = _service_background_tasks(svc)
+    assert len(background) == 2, background
+    await asyncio.sleep(0.1)
+    assert all(not t.done() for t in background)
+    svc.stop()
+    await asyncio.wait_for(
+        asyncio.gather(*background, return_exceptions=True),
+        timeout=2)
+    assert all(t.done() and not t.cancelled() for t in background)
+
+
+def _stop_test_service():
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(), replay_snapshot={})
+    return svc
+
+
+async def test_shielded_hold_write_registered_until_it_lands():
+    # Reviewer HOLD on 11a5beae: _await_hold_store_write shields
+    # the write task, so a cancelled/timed-out caller leaves it
+    # running -- but nothing registered it, so stop() could not
+    # drain it and the loop destroyed it pending. The write must
+    # sit in the service ownership registry from start until it
+    # lands, surviving its caller's cancellation.
+    svc = _stop_test_service()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_store(records):
+        started.set()
+        await gate.wait()
+
+    svc._evidence_hold_store = gated_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    write = svc._start_hold_store_write([record])
+    generations = svc._hold_generations([record])
+
+    async def caller():
+        await svc._await_hold_store_write(
+            write, [record], generations)
+
+    waiting = asyncio.ensure_future(caller())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert write in svc.__dict__.get("_hold_store_write_tasks", ())
+    assert write in _service_background_tasks(svc)
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    # Shielded: caller cancellation does not kill the write, and
+    # the registry still owns it while it is in flight.
+    assert not write.done()
+    assert write in svc.__dict__["_hold_store_write_tasks"]
+    gate.set()
+    await asyncio.wait_for(write, timeout=2)
+    await asyncio.sleep(0)
+    assert write not in svc.__dict__.get(
+        "_hold_store_write_tasks", ())
+    await _cancel_service_background(svc)
+
+
+async def test_stop_waits_for_blocked_db_write_to_land_on_real_bg_thread():
+    # Reviewer HOLD on fa515e07: cancelling the asyncio wrapper
+    # does not wait for the to_thread worker, so stop() could
+    # drain the write registry and stop the loop before the DB
+    # write landed. With the sync store blocked in its thread,
+    # stop() must not return until the write actually lands.
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    write_started = threading.Event()
+    release_write = threading.Event()
+    order = []
+
+    class _OkStreamer:
+        def start(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+
+    def blocked_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+        order.append("landed")
+
+    svc._persist_holds_sync = blocked_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = None
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running()), "bg thread did not start"
+
+        async def launch():
+            return svc._start_hold_store_write([record])
+
+        write = await asyncio.wait_for(
+            asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                launch(), svc._bg_loop)),
+            timeout=5)
+        assert await _wait_for(write_started.is_set), \
+            "hold write never started on the bg loop"
+        assert write in svc.__dict__.get(
+            "_hold_store_write_tasks", ())
+
+        def run_stop():
+            svc.stop()
+            order.append("stop_returned")
+
+        stop_thread = threading.Thread(target=run_stop)
+        stop_thread.start()
+        await asyncio.sleep(1.0)
+        assert stop_thread.is_alive(), \
+            "stop() returned before the blocked DB write landed"
+        assert order == []
+    finally:
+        release_write.set()
+        if stop_thread is not None:
+            stop_thread.join(timeout=10)
+        elif svc.is_running():
+            svc.stop()
+    assert order == ["landed", "stop_returned"], order
+    assert not svc.is_running(), "bg thread did not exit on stop()"
+    assert write.done() and not write.cancelled()
+    assert write not in svc.__dict__.get(
+        "_hold_store_write_tasks", ())
+    pending = [t for t in asyncio.all_tasks(svc._bg_loop)
+               if not t.done()]
+    assert pending == [], pending
+
+
+async def test_stop_drains_rebuild_tasks_on_real_bg_thread():
+    # Reviewer HOLD on fa515e07: the rebuild task sat outside
+    # the background-task helper and had no isolated drain test
+    # on a real loop. Both the startup rebuild task and a
+    # scheduled rebuild must be tracked and drained by stop().
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    rebuild_started = threading.Event()
+
+    class _OkStreamer:
+        def start(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+
+    async def gated_rebuild():
+        rebuild_started.set()
+        await asyncio.sleep(3600)
+        return True
+
+    svc._rebuild_with_retry = gated_rebuild
+    svc._rebuild_missed = True
+    svc.start()
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running()), "bg thread did not start"
+        assert await _wait_for(rebuild_started.is_set), \
+            "startup rebuild never started"
+        rebuild = svc.__dict__.get("_rebuild_task")
+        assert rebuild is not None and not rebuild.done()
+        assert rebuild in _service_background_tasks(svc)
+        assert svc.schedule_rebuild_index() is True
+        scheduled = list(svc.__dict__.get("_background_futures", ()))
+        assert scheduled and not scheduled[0].done()
+    finally:
+        svc.stop()
+    assert await _wait_for(lambda: not svc.is_running()), \
+        "bg thread did not exit on stop()"
+    assert rebuild.done(), "rebuild task not drained by stop()"
+    assert all(f.done() for f in scheduled), \
+        "scheduled rebuild not drained by stop()"
+    pending = [t for t in asyncio.all_tasks(svc._bg_loop)
+               if not t.done()]
+    assert pending == [], pending
+
+
+def _shutdown_write_service():
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    class _OkStreamer:
+        def start(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+    svc._stop_drain_timeout_seconds = 0.3
+    # Settlement debt is durable in production; capture it here so
+    # these shutdown tests never write debt into the shared test
+    # database for a later service to recover.
+    svc._debt_entries = []
+
+    async def capture_debt(entry):
+        svc._debt_entries.append(entry)
+    svc._evidence_hold_debt_store = capture_debt
+    return svc, threading
+
+
+async def _launch_shutdown_write(svc, record):
+    async def launch():
+        return svc._start_hold_store_write([record])
+
+    return await asyncio.wait_for(
+        asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+            launch(), svc._bg_loop)),
+        timeout=5)
+
+
+async def test_stop_bounded_and_settles_stuck_hold_write():
+    # Reviewer HOLD on 51826ce3: stop() awaited write landing
+    # with no bound, so a permanently stuck writer meant stop()
+    # never returned. The drain must be bounded, name the stuck
+    # write, and settle it explicitly as outstanding debt --
+    # never count it drained.
+    svc, threading = _shutdown_write_service()
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=5)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a stuck hold writer"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_stuck_at_shutdown"], settlements
+        assert settlements[0]["identities"] == [
+            ("BTCUSDT:Futures", "recommendation", 1)]
+        assert any(
+            "hold_write_stuck_at_shutdown" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        pending = svc.__dict__.get("_hold_persist_pending", [])
+        assert [svc._hold_identity(r) for r in pending] == [
+            ("BTCUSDT:Futures", "recommendation", 1)], pending
+        assert "BTCUSDT" in svc.__dict__.get(
+            "_hold_persist_blocked_symbols", set())
+        assert settlements[0]["durable"] is True
+        assert [e["reason"] for e in svc._debt_entries] == [
+            "hold_write_stuck_at_shutdown"], svc._debt_entries
+        assert svc.feed_diagnostics()["hold_write_debt"][0][
+            "durable"] is True
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
+async def test_stop_real_thread_debt_write_lands_late():
+    # Timing gap on a real bg thread: the hold write is stuck,
+    # the drain expires, and the settlement debt write itself is
+    # a real thread that lands only after each per-attempt
+    # timeout. The timeout must not cancel the wrapper and lose
+    # the landing, and stop()'s join must reserve the full
+    # debt-write limit so it returns only once the debt is
+    # durable -- never declaring a hard outage for a write that
+    # lands late inside the reserved budget.
+    import time as _time
+
+    svc, threading = _shutdown_write_service()
+    svc._stop_drain_timeout_seconds = 0.2
+    svc._hold_debt_persist_timeout_seconds = 0.15
+    svc._hold_debt_persist_attempts = 3
+    # Real sync debt path (to_thread), not the async capture.
+    svc._evidence_hold_debt_store = None
+    debt_landed = threading.Event()
+    debt_entries = []
+
+    def slow_debt_store(entry):
+        _time.sleep(0.6)
+        debt_entries.append(entry)
+        debt_landed.set()
+
+    svc._persist_hold_debt_sync = slow_debt_store
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 3,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=10)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a late-landing debt write"
+        assert debt_landed.is_set(), \
+            "stop() returned before the debt write landed"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_stuck_at_shutdown"], settlements
+        assert settlements[0]["durable"] is True, settlements
+        assert not any(
+            "hold_write_debt_persist_failed" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        assert "stop_bg_thread_join_timeout" not in \
+            svc.__dict__.get("_stop_drain_errors", [])
+        assert debt_entries and debt_entries[0]["reason"] == \
+            "hold_write_stuck_at_shutdown", debt_entries
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
+async def test_stop_debt_worker_slower_than_budget_is_unknown():
+    # Reviewer HOLD on 11246df1, reproduced with a slow sync debt
+    # worker: per-attempt timeouts named TimeoutError a hard
+    # storage outage and stop() returned before the write landed,
+    # then the workers completed their writes after the return.
+    # A worker still active at the declared deadline is
+    # pending/unknown -- never a confirmed hard outage -- no
+    # duplicate workers are spawned beside it, and its late
+    # landing updates the owner state even after loop.stop().
+    import time as _time
+
+    svc, threading = _shutdown_write_service()
+    svc._stop_drain_timeout_seconds = 0.2
+    svc._hold_debt_persist_timeout_seconds = 0.1
+    svc._hold_debt_persist_attempts = 3
+    # Declared debt budget: 3x0.1 + 0.25+0.5 sleeps + 0.1 final
+    # window = 1.15s. The worker below is slower than all of it.
+    svc._evidence_hold_debt_store = None
+    debt_calls = []
+    debt_landed = threading.Event()
+
+    def slow_debt_store(entry):
+        debt_calls.append(entry)
+        _time.sleep(1.8)
+        debt_landed.set()
+
+    svc._persist_hold_debt_sync = slow_debt_store
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 4,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=10)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with an over-budget debt worker"
+        assert not debt_landed.is_set(), \
+            "test premise broken: worker landed inside the budget"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert len(settlements) == 1, settlements
+        entry = settlements[0]
+        assert entry["durable"] is False, entry
+        assert entry.get("persist_state") == "unknown", entry
+        errors = svc.__dict__.get("_stop_drain_errors", [])
+        assert any("hold_write_debt_persist_unknown" in e
+                   for e in errors), errors
+        assert not any("hold_write_debt_persist_failed" in e
+                       for e in errors), errors
+        assert len(debt_calls) == 1, \
+            "duplicate debt workers spawned beside a pending one"
+        face = svc.feed_diagnostics()["hold_write_debt"][0]
+        assert face["persist_state"] == "unknown", face
+        assert face["durable"] is False, face
+        # The worker lands late, after loop.stop(): the owner
+        # state must become durable and the unknown name retract.
+        assert await _wait_for(debt_landed.is_set, timeout=5)
+        assert await _wait_for(
+            lambda: entry.get("persist_state") == "durable",
+            timeout=5), entry
+        assert entry["durable"] is True, entry
+        assert not any("hold_write_debt_persist_unknown" in e
+                       for e in svc.__dict__.get(
+                           "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        assert len(debt_calls) == 1, debt_calls
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
+async def test_stop_retries_then_settles_failed_hold_write():
+    # Reviewer HOLD on 51826ce3: a write failing during
+    # shutdown was gathered with return_exceptions=True and
+    # counted drained with no durable hold. It must get one
+    # bounded retry inside the drain budget, then be settled
+    # explicitly as outstanding debt with a named error.
+    svc, threading = _shutdown_write_service()
+    attempts = []
+    gate = threading.Event()
+
+    def failing_store(records):
+        attempts.append(list(records))
+        gate.wait(timeout=30)
+        raise RuntimeError("durable store down")
+
+    svc._persist_holds_sync = failing_store
+    record = {"key": "ETHUSDT:Futures",
+              "item_type": "recommendation", "id": 2,
+              "symbol": "ETHUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(lambda: len(attempts) == 1)
+        stop_thread.start()
+        await asyncio.sleep(0.05)
+        gate.set()
+        stop_thread.join(timeout=5)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a failing hold store"
+        assert len(attempts) == 2, \
+            "failed shutdown write got no bounded retry"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_failed_at_shutdown"], settlements
+        assert settlements[0]["error"] == "RuntimeError"
+        assert settlements[0]["identities"] == [
+            ("ETHUSDT:Futures", "recommendation", 2)]
+        assert any(
+            "hold_write_failed_at_shutdown" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        pending = svc.__dict__.get("_hold_persist_pending", [])
+        assert [svc._hold_identity(r) for r in pending] == [
+            ("ETHUSDT:Futures", "recommendation", 2)], pending
+        assert "ETHUSDT" in svc.__dict__.get(
+            "_hold_persist_blocked_symbols", set())
+        assert settlements[0]["durable"] is True
+        assert [e["reason"] for e in svc._debt_entries] == [
+            "hold_write_failed_at_shutdown"], svc._debt_entries
+    finally:
+        gate.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
