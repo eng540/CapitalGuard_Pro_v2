@@ -310,3 +310,150 @@ def test_query_touches_only_crossed_levels_at_scale():
                                previous_price=D('30000'), new_price=D('30010'))
     assert [str(c.execution_price) for c in result.crossings] == [
         str(30001 + i) for i in range(10)]
+
+
+# -- Reviewer blockers: held-event fencing --------------------------------
+def _held_weighted_index():
+    plan = weighted_plan()
+    index = CrossedLevelIndex()
+    index.bulk_add(levels_for_plan(
+        recommendation_id='w', market='Futures', symbol='BTCUSDT', side='LONG',
+        plan=plan, targets=[(D('49400'), D('100'))], stop_price=D('47800')))
+    index.apply_event(market='Futures', symbol='BTCUSDT', event_id=1,
+                      previous_price=D('49000'), new_price=D('48500'))
+    gap = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                            previous_price=D('48500'), new_price=D('47700'),
+                            proven_continuous=False)
+    assert gap.held and gap.crossings == ()
+    return index
+
+
+def test_held_recommendation_is_fenced_from_next_event():
+    # Event N+1 must not affect a recommendation held by event N: its
+    # target crossing is deferred behind the held event, not returned,
+    # and releases only after N is proven, in event order.
+    index = _held_weighted_index()
+    nxt = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=3,
+                            previous_price=D('47700'), new_price=D('49500'))
+    assert nxt.crossings == ()
+    assert nxt.held == (('w', 'HELD_PENDING_EARLIER_EVENT'),)
+    released = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                                 previous_price=D('48500'), new_price=D('47700'),
+                                 proven_continuous=True)
+    assert [(c.level.kind, str(c.execution_price)) for c in released.crossings] == [
+        ('ENTRY', '48200'), ('STOP', '47800'), ('TARGET', '49400')]
+
+
+def test_second_held_event_never_overwrites_first():
+    index = _held_weighted_index()
+    # Another recommendation is held by a later unproven event in the
+    # same scope; the first held event must survive intact.
+    plan = weighted_plan()
+    index.bulk_add(levels_for_plan(
+        recommendation_id='x', market='Futures', symbol='BTCUSDT', side='LONG',
+        plan=plan, targets=[(D('49400'), D('100'))], stop_price=D('47800'),
+        filled_legs={0}))
+    gap2 = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=3,
+                             previous_price=D('48500'), new_price=D('47700'),
+                             proven_continuous=False)
+    assert ('x', 'UNPROVEN_ORDER_STOP_VS_ENTRY_OR_TARGET') in gap2.held
+    first = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                              previous_price=D('48500'), new_price=D('47700'),
+                              proven_continuous=True)
+    assert [c.level.recommendation_id for c in first.crossings] == ['w', 'w']
+    second = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=3,
+                               previous_price=D('48500'), new_price=D('47700'),
+                               proven_continuous=True)
+    assert [c.level.recommendation_id for c in second.crossings] == ['x', 'x']
+
+
+def test_replay_held_after_next_event_releases_in_order_only():
+    index = _held_weighted_index()
+    # N+1 crosses only another recommendation and proceeds; replaying
+    # the held N afterwards releases exactly N, once, and a second
+    # replay is a duplicate with no effect.
+    index.add(level('other', 'TARGET', '49400', share=D(100), target=1))
+    nxt = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=3,
+                            previous_price=D('49000'), new_price=D('49500'))
+    assert [c.level.recommendation_id for c in nxt.crossings] == ['other']
+    released = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                                 previous_price=D('48500'), new_price=D('47700'),
+                                 proven_continuous=True)
+    # The deferred target from event 3 follows the held event in order.
+    assert [(c.level.kind, str(c.execution_price)) for c in released.crossings] == [
+        ('ENTRY', '48200'), ('STOP', '47800'), ('TARGET', '49400')]
+    again = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                              previous_price=D('48500'), new_price=D('47700'),
+                              proven_continuous=True)
+    assert again.duplicate and again.crossings == ()
+
+
+def test_remove_recommendation_cleans_held_and_deferred():
+    index = _held_weighted_index()
+    index.apply_event(market='Futures', symbol='BTCUSDT', event_id=3,
+                      previous_price=D('47700'), new_price=D('49500'))
+    removed = index.remove_recommendation('w')
+    assert removed >= 1
+    assert len(index) == 0
+    replay = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                               previous_price=D('48500'), new_price=D('47700'),
+                               proven_continuous=True)
+    assert replay.crossings == () and replay.held == ()
+
+
+def test_range_query_is_binary_search_over_parallel_keys():
+    class CountingList(list):
+        def __init__(self, rows=()):
+            super().__init__(rows)
+            self.accesses = 0
+
+        def __getitem__(self, item):
+            self.accesses += 1
+            return super().__getitem__(item)
+
+    index = CrossedLevelIndex()
+    index.bulk_add(
+        level(f'r{i}', 'TARGET', str(10000 + i), share=D(100), target=1)
+        for i in range(50000))
+    bucket = index._buckets[('Futures', 'BTCUSDT', 'ACTIVE')]
+    assert len(bucket.keys) == len(bucket.levels) == 50000
+    assert bucket.keys == sorted(bucket.keys)
+    assert all(key[0] == lvl.price for key, lvl in zip(bucket.keys, bucket.levels))
+    bucket.keys = CountingList(bucket.keys)
+    result = index.crossed(market='Futures', symbol='BTCUSDT',
+                           previous_price=D('30000'), new_price=D('30010'),
+                           state='ACTIVE')
+    assert [str(c.execution_price) for c in result] == [
+        str(30001 + i) for i in range(10)]
+    # Two binary searches over 50k keys touch O(log n) entries, never a
+    # linear scan or a rebuilt price list.
+    assert bucket.keys.accesses < 100
+
+
+
+def test_deferred_unproven_ambiguous_becomes_held_not_released():
+    index = CrossedLevelIndex()
+    index.add(level('w', 'ENTRY', '48200', state='PENDING', share=D(40), leg=1))
+    index.add(level('w', 'STOP', '47800'))
+    index.add(level('w', 'BREAK_EVEN', '47200'))
+    index.add(level('w', 'ENTRY', '47000', state='PENDING', share=D(10), leg=2))
+    gap = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=1,
+                            previous_price=D('48500'), new_price=D('47700'),
+                            proven_continuous=False)
+    assert gap.held and gap.crossings == ()
+    with pytest.raises(ValueError):
+        index.move_stop('w', market='Futures', symbol='BTCUSDT',
+                        new_price=D('49000'), kind='TRAILING_STOP')
+    index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                      previous_price=D('47700'), new_price=D('46900'),
+                      proven_continuous=False)
+    released = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=1,
+                                 previous_price=D('48500'), new_price=D('47700'),
+                                 proven_continuous=True)
+    assert [c.level.kind for c in released.crossings] == ['ENTRY', 'STOP']
+    assert released.held == (('w', 'UNPROVEN_ORDER_STOP_VS_ENTRY_OR_TARGET'),)
+    second = index.apply_event(market='Futures', symbol='BTCUSDT', event_id=2,
+                               previous_price=D('47700'), new_price=D('46900'),
+                               proven_continuous=True)
+    assert [(c.level.kind, str(c.execution_price)) for c in second.crossings] == [
+        ('BREAK_EVEN', '47200'), ('ENTRY', '47000')]
