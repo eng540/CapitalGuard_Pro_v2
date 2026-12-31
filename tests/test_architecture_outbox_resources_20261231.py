@@ -462,3 +462,157 @@ def test_ready_publishes_spot_degradation_and_blindness_to_governor(monkeypatch)
             "alert_spot_feed_blind")
     finally:
         governor.set_live_degraded(False)
+
+
+def test_processing_budget_excludes_lane_waiting_union_not_sum():
+    """Overlapping lane waits pause the deadline once, never summed."""
+    from capitalguard.application.services.channel_audit_service import (
+        _AuditProcessingBudget)
+
+    start = datetime(2026, 12, 31, tzinfo=timezone.utc)
+    clock = [start]
+    budget = _AuditProcessingBudget(
+        timedelta(seconds=10), now_fn=lambda: clock[0])
+    budget.wait_begin()
+    budget.wait_begin()
+    clock[0] += timedelta(seconds=5)
+    budget.wait_end()
+    clock[0] += timedelta(seconds=5)
+    # Ten seconds waited by two workers: deadline moved ten, not twenty.
+    assert budget.deadline() == start + timedelta(seconds=20)
+    assert not budget.expired()
+    budget.active_begin()
+    clock[0] += timedelta(seconds=10)
+    assert budget.expired()
+    # While a reader is active, another worker's wait does not pause.
+    clock[0] = start
+    busy = _AuditProcessingBudget(
+        timedelta(seconds=10), now_fn=lambda: clock[0])
+    busy.active_begin()
+    busy.wait_begin()
+    clock[0] += timedelta(seconds=30)
+    assert busy.deadline() == start + timedelta(seconds=10)
+    assert busy.expired()
+
+
+@pytest.mark.asyncio
+async def test_acquire_queued_callbacks_and_cancellation_grants_nothing():
+    governor = ResourceGovernor()
+    governor.set_live_degraded(True, reason="alert_degraded_symbols")
+    events = []
+    task = asyncio.create_task(governor.acquire_queued(
+        Lane.AUDIT,
+        on_wait_begin=lambda: events.append("begin"),
+        on_wait_end=lambda: events.append("end")))
+    await asyncio.sleep(0.1)
+    assert events == ["begin"]
+    assert governor.snapshot()["lanes"]["audit"]["queued"] == 1
+    task.cancel()
+    with pytest.raises(asyncio.CancelledError):
+        await task
+    assert events == ["begin", "end"]
+    snapshot = governor.snapshot()["lanes"]["audit"]
+    assert snapshot["active"] == 0 and snapshot["queued"] == 0
+    governor.set_live_degraded(False)
+    waited = await governor.acquire_queued(Lane.AUDIT)
+    assert waited < 0.1
+    assert governor.snapshot()["lanes"]["audit"]["active"] == 1
+    governor.release(Lane.AUDIT)
+
+
+@pytest.mark.asyncio
+async def test_audit_lane_waiting_stands_outside_processing_budget(
+        tmp_path, monkeypatch):
+    """Degradation during reader queueing settles nothing by budget."""
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot, PublicPostSnapshot)
+    from capitalguard.application.services.channel_audit_scope import (
+        PublicChannelSource)
+    from capitalguard.infrastructure.db.models import HistoricalForwardReceipt
+
+    sessions = _audit_sessions(tmp_path)
+    lane_governor = ResourceGovernor()
+    monkeypatch.setattr(audit, "_resource_governor", lane_governor)
+    monkeypatch.setattr(audit, "_JOB_TIME_BUDGET", timedelta(seconds=0.3))
+    source = PublicChannelSource.from_input("https://t.me/arabic_test")
+    raw = "شراء BTCUSDT SPOT\nدخول: 100\nوقف: 90\nهدف: 110"
+    with sessions() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=source).id
+
+    def snapshot(src, *, on_progress, limits=None):
+        # Live degradation begins after acceptance, during source
+        # reading: reader workers must queue outside the budget.
+        lane_governor.set_live_degraded(
+            True, reason="alert_degraded_symbols")
+        return PublicChannelSnapshot(src, datetime.now(timezone.utc), (
+            PublicPostSnapshot(
+                20, datetime(2024, 4, 3, 12, tzinfo=timezone.utc),
+                raw, False, False),), 1, True)
+
+    extractor = AsyncMock(return_value=(None, None))
+    task = asyncio.create_task(audit.execute_public_audit(
+        key, sessions=sessions, read_source=snapshot, extractor=extractor))
+    # Wait well past the whole processing budget while degraded.
+    await asyncio.sleep(0.8)
+    assert not task.done()
+    extractor.assert_not_called()
+    lane_governor.set_live_degraded(False)
+    await asyncio.wait_for(task, timeout=5)
+    extractor.assert_called_once()
+    with sessions() as session:
+        receipt = session.query(HistoricalForwardReceipt).one()
+        item = receipt.metadata_json["channel_audit_item"]
+    assert item["reason"] != "AUDIT_TIME_BUDGET"
+    assert lane_governor.snapshot()["lanes"]["audit"]["active"] == 0
+
+
+@pytest.mark.asyncio
+async def test_audit_start_race_degradation_during_entry_blocks_source_read(
+        tmp_path, monkeypatch):
+    """A degradation flip during entry must not let read_source start."""
+    from contextlib import contextmanager as _cm
+
+    from capitalguard.application.services import channel_audit_service as audit
+    from capitalguard.application.services.channel_audit_public_reader import (
+        PublicChannelSnapshot)
+    from capitalguard.application.services.channel_audit_scope import (
+        PublicChannelSource)
+
+    base_sessions = _audit_sessions(tmp_path)
+    lane_governor = ResourceGovernor()
+    monkeypatch.setattr(audit, "_resource_governor", lane_governor)
+    source = PublicChannelSource.from_input("https://t.me/arabic_test")
+    with base_sessions() as session:
+        key = audit.reserve_public_audit(session, actor_id=1, source=source).id
+    armed = {"on": True, "flipped": False}
+
+    @_cm
+    def sessions():
+        if armed["on"] and not armed["flipped"]:
+            # The flip lands inside _enter, after the first grant:
+            # acceptance is revalidated before the source read.
+            armed["flipped"] = True
+            lane_governor.set_live_degraded(
+                True, reason="alert_degraded_symbols")
+        with base_sessions() as session:
+            yield session
+
+    read_calls = []
+
+    def snapshot(src, *, on_progress, limits=None):
+        read_calls.append(1)
+        return PublicChannelSnapshot(
+            src, datetime.now(timezone.utc), (), 0, False, None)
+
+    task = asyncio.create_task(audit.execute_public_audit(
+        key, sessions=sessions, read_source=snapshot,
+        extractor=AsyncMock(return_value=(None, None))))
+    await asyncio.sleep(0.4)
+    assert armed["flipped"] is True
+    assert read_calls == []  # source reading never started degraded
+    assert not task.done()
+    lane_governor.set_live_degraded(False)
+    await asyncio.wait_for(task, timeout=5)
+    assert read_calls == [1]
+    assert lane_governor.snapshot()["lanes"]["audit"]["active"] == 0

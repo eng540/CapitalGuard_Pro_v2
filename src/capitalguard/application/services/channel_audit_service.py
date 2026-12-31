@@ -10,6 +10,7 @@ import logging
 import math
 import os
 import re
+import threading
 import uuid
 
 from sqlalchemy import String, literal_column, or_, select, text, update
@@ -45,7 +46,7 @@ from .historical_signal_materialization_service import HistoricalSignalMateriali
 from .historical_signal_service import HistoricalSignalService
 from .historical_single_truth import make_reader_call, route_text_single_truth, single_truth_live
 from .historical_web_intake_service import HistoricalWebIntakeService
-from .resource_priority import Lane, LaneRefused, governor as _resource_governor
+from .resource_priority import Lane, governor as _resource_governor
 
 _LOG = logging.getLogger(__name__)
 _WINDOW = timedelta(hours=SIMULATION_WINDOW_HOURS)
@@ -85,6 +86,68 @@ class _AuditOwnerPause(Exception):
 
 class _AuditClaimLost(Exception):
     """A newer worker owns this resume; the old one must not send/write."""
+
+
+class _AuditProcessingBudget:
+    """The declared job budget buys processing, not lane queueing.
+
+    While this job's workers wait for the audit lane (live degradation
+    or another job holding the reader cap) and no reader or settlement
+    of this job is active, the deadline stands still: waiting neither
+    settles a row as AUDIT_TIME_BUDGET nor consumes a resume round.
+    Overlapping waits are counted once (their union), never summed.
+    Provider Retry-After waiting and settlement/replay still consume
+    the budget, exactly as before.
+    """
+
+    def __init__(self, total, *, now_fn=None):
+        self._now = now_fn or _now
+        self._lock = threading.Lock()
+        self._base_deadline = self._now() + total
+        self._paused_total = timedelta(0)
+        self._pause_since = None
+        self._waiters = 0
+        self._active = 0
+
+    def _close_pause_locked(self, now):
+        if self._pause_since is not None:
+            self._paused_total += max(timedelta(0), now - self._pause_since)
+            self._pause_since = None
+
+    def deadline(self):
+        with self._lock:
+            now = self._now()
+            paused = self._paused_total
+            if self._pause_since is not None:
+                paused += max(timedelta(0), now - self._pause_since)
+            return self._base_deadline + paused
+
+    def expired(self):
+        return self._now() >= self.deadline()
+
+    def wait_begin(self):
+        with self._lock:
+            self._waiters += 1
+            if self._active == 0 and self._pause_since is None:
+                self._pause_since = self._now()
+
+    def wait_end(self):
+        with self._lock:
+            self._waiters = max(0, self._waiters - 1)
+            if self._waiters == 0:
+                self._close_pause_locked(self._now())
+
+    def active_begin(self):
+        with self._lock:
+            self._active += 1
+            self._close_pause_locked(self._now())
+
+    def active_end(self):
+        with self._lock:
+            self._active = max(0, self._active - 1)
+            if (self._active == 0 and self._waiters > 0
+                    and self._pause_since is None):
+                self._pause_since = self._now()
 
 
 # Set by execute_public_audit: () -> bool owner-paused (DB-read, cached),
@@ -1909,17 +1972,39 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
             if not resume:
                 _set_meta(batch, phase="READING", **limits, scope_limits_source=limits_source)
         return actor_id, source, limits, classified, scope_complete
-    # Deferrable lane: while the live path is degraded the audit does
-    # not start (no source read, no reader attempt, budget untouched);
-    # it waits in its background task and resumes when live recovers.
-    while _resource_governor.live_degraded:
-        await asyncio.sleep(1.0)
+    # Deferrable-lane acceptance, race-safe: the grant is one atomic
+    # decision under the governor lock (granted only while the live
+    # path is not degraded at that instant) and the slot is held
+    # through entry and source reading, so "does not start" covers
+    # read_source itself and no degradation flip can split the check
+    # from the start it admits.  While degraded the audit waits in
+    # its background task: no entry write, no source read, no reader
+    # attempt, budget untouched.
+    await _resource_governor.acquire_queued(Lane.AUDIT)
+    _start_lane_held = True
+
+    def _release_start_lane():
+        nonlocal _start_lane_held
+        if _start_lane_held:
+            _start_lane_held = False
+            _resource_governor.release(Lane.AUDIT)
+
     try:
         entered = await asyncio.to_thread(_enter)
         if entered is None:
+            _release_start_lane()
             return
         actor_id, source, limits, classified, scope_complete = entered
         if not resume:
+            # Revalidate acceptance immediately before source reading:
+            # degradation that began during entry, after the first
+            # grant, must not let the source read start.  Release and
+            # re-accept; the new grant is again atomic, and the loop
+            # rechecks it before read_source is invoked.
+            while _resource_governor.live_degraded:
+                _release_start_lane()
+                await _resource_governor.acquire_queued(Lane.AUDIT)
+                _start_lane_held = True
             snapshot = await asyncio.to_thread(
                 read_source, source, on_progress=progress, limits=limits)
         if not resume:
@@ -1942,6 +2027,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     HistoricalWebIntakeService().stage_public_audit_snapshot(session, batch=batch, snapshot=snapshot)
                     return True
             if not await asyncio.to_thread(stage):
+                _release_start_lane()
                 return
             # The declared budget buys processing, not queueing: it starts when
             # the sample is staged, after source reading, never at reservation.
@@ -1959,9 +2045,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
 
             classified = await asyncio.to_thread(classify_all)
             scope_complete = bool(snapshot.scope_complete)
+        _release_start_lane()
         # The declared budget buys processing, not queueing (initial run
-        # and resume alike; Retry-After waiting is scheduling, not budget).
-        deadline = _now() + _JOB_TIME_BUDGET
+        # and resume alike): lane waiting stands outside it, while
+        # Retry-After waiting is scheduling inside it, as before.
+        budget = _AuditProcessingBudget(_JOB_TIME_BUDGET)
         global _AUDIT_PROBE_LOCK, _AUDIT_PROBE_NEEDED, _AUDIT_PROBE_LOOP
         loop = asyncio.get_running_loop()
         if _AUDIT_PROBE_LOCK is None or _AUDIT_PROBE_LOOP is not loop:
@@ -2026,7 +2114,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
         async def _settle_one(job):
             receipt_id, row, record, detail, ai_read_sends, enqueued_at, provider_calls = job
             def write():
-                _AUDIT_DEADLINE.set(deadline)
+                _AUDIT_DEADLINE.set(budget.deadline())
                 with sessions() as session:
                     batch = _audit_batch(session, batch_id)
                     if _meta(batch).get("phase") in _TERMINAL:
@@ -2044,7 +2132,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                                             classification=classification.get("kind"),
                                             risk=classification.get("risk"),
                                             claimed_target_index=classification.get("claimed_target_index"))
-                    elif enqueued_at >= deadline:
+                    elif enqueued_at >= budget.deadline():
                         # Read finished after the budget: no late simulation.
                         # A reading queued before the deadline replays even
                         # if the writer reaches it after (price wait is
@@ -2053,12 +2141,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     else:
                         try:
                             with session.begin_nested():
-                                item = _replay_existing_engines(session, batch=batch, receipt=receipt, record=record, provider=provider, deadline=deadline)
+                                item = _replay_existing_engines(session, batch=batch, receipt=receipt, record=record, provider=provider, deadline=budget.deadline())
                         except Exception as exc:
                             _LOG.warning("Channel audit replay failed: batch=%s exception=%s", batch_id, type(exc).__name__)
-                            reason = "AUDIT_TIME_BUDGET" if enqueued_at >= deadline else "CORE_REPLAY_UNAVAILABLE"
+                            reason = "AUDIT_TIME_BUDGET" if enqueued_at >= budget.deadline() else "CORE_REPLAY_UNAVAILABLE"
                             item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, reason)
-                    if enqueued_at >= deadline and item.get("reason") == "REPLAY_NOT_FULLY_RESOLVED":
+                    if enqueued_at >= budget.deadline() and item.get("reason") == "REPLAY_NOT_FULLY_RESOLVED":
                         item = _report_item(receipt.source_message_id, AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET")
                     if item["reason"] == "TEXT_OR_TIMESTAMP_UNAVAILABLE":
                         item["audit_detail"] = _missing_public_source(receipt)
@@ -2112,15 +2200,19 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     receipt.metadata_json = _meta_out
             # Shield + wait through cancellation: the settlement thread is
             # resolved before the writer (and the seal) can proceed.
-            task = asyncio.ensure_future(asyncio.to_thread(write))
-            cancelled = False
-            while not task.done():
-                try:
-                    await asyncio.shield(task)
-                except asyncio.CancelledError:
-                    cancelled = True
-            if cancelled:
-                raise asyncio.CancelledError
+            budget.active_begin()
+            try:
+                task = asyncio.ensure_future(asyncio.to_thread(write))
+                cancelled = False
+                while not task.done():
+                    try:
+                        await asyncio.shield(task)
+                    except asyncio.CancelledError:
+                        cancelled = True
+                if cancelled:
+                    raise asyncio.CancelledError
+            finally:
+                budget.active_end()
 
         settlement_queue = _SettlementQueue(_settle_one, maxsize=_AUDIT_READER_WORKERS * 2).start()
 
@@ -2151,7 +2243,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     if already:
                         await settle(receipt_id, already, None, None, ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                         continue
-                    if _now() >= deadline:
+                    if budget.expired():
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
                                      ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                         continue
@@ -2161,12 +2253,12 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                         # it outlasts this job's budget (then budget row).
                         # Loop: a later 429 may extend the pause mid-sleep.
                         wait = min((_AUDIT_PAUSE_UNTIL - _now()).total_seconds(),
-                                   max(0.0, (deadline - _now()).total_seconds()))
+                                   max(0.0, (budget.deadline() - _now()).total_seconds()))
                         if wait > 0:
                             await asyncio.sleep(wait)
-                        if _now() >= deadline:
+                        if budget.expired():
                             break
-                    if _now() >= deadline:
+                    if budget.expired():
                         await settle(receipt_id, (AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"), None, None,
                                      ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
                         continue
@@ -2197,18 +2289,23 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                       # reader cap (3) across every audit job in this
                       # process; workers beyond it queue FIFO, and the
                       # lane waits out live degradation instead of
-                      # burning a reader attempt.  The wait is bounded
-                      # by the job budget: expiry requeues the row and
-                      # the deadline gate above settles it by budget.
-                      async with _resource_governor.queued_lane(
+                      # burning a reader attempt.  The wait stands
+                      # outside the processing budget (no timeout): a
+                      # queued or paused row is never settled as
+                      # AUDIT_TIME_BUDGET and consumes no resume round
+                      # for waiting; it reads when the lane grants.
+                      await _resource_governor.acquire_queued(
                               Lane.AUDIT,
-                              timeout=max(0.0, (deadline - _now()).total_seconds())):
+                              on_wait_begin=budget.wait_begin,
+                              on_wait_end=budget.wait_end)
+                      budget.active_begin()
+                      try:
                         # Last gate: pause/deadline rechecked after waiting,
                         # immediately before the provider request.
-                        if _now() >= deadline or (_AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL):
+                        if budget.expired() or (_AUDIT_PAUSE_UNTIL is not None and _now() < _AUDIT_PAUSE_UNTIL):
                             queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
                             continue
-                        token = _AUDIT_DEADLINE.set(deadline)
+                        token = _AUDIT_DEADLINE.set(budget.deadline())
                         attempt_token = _AUDIT_ATTEMPTS.set(attempt_budget)
                         probe_token = _AUDIT_PROBE_HOLDER.set(_AUDIT_PROBE_GENERATION if probe_held else False)
                         pause_token = _AUDIT_OWNER_PAUSED.set(_owner_paused)
@@ -2249,9 +2346,9 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             _AUDIT_DEADLINE.reset(token)
                             _AUDIT_OWNER_PAUSED.reset(pause_token)
                             _AUDIT_ATTEMPT_PERSIST.reset(persist_token)
-                    except LaneRefused:
-                        queue.put_nowait((receipt_id, raw_text, already, attempts, attempt_budget))
-                        continue
+                      finally:
+                          budget.active_end()
+                          _resource_governor.release(Lane.AUDIT)
                     finally:
                         if probe_held:
                             probe_lock.release()
@@ -2330,9 +2427,10 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                             row = AuditItemState.NON_AUDITABLE, "STANDALONE_LEVELS_NOT_PROVEN"
                             detail = ("READER_NO_STANDALONE_PLAN" if outcome == NON_SIGNAL and code == "AI_NO_SIGNAL"
                                       else "READER_TERMS_NOT_VERIFIED")
-                    if row is None and _now() >= deadline:
-                        # Budget covers gate wait + reading + retry: a late
-                        # reader return never starts a late simulation.
+                    if row is None and budget.expired():
+                        # Budget covers reading + retry (lane waiting
+                        # stands outside it): a late reader return
+                        # never starts a late simulation.
                         row = AuditItemState.NON_AUDITABLE, "AUDIT_TIME_BUDGET"
                         record = None
                     await settle(receipt_id, row, record, detail, ai_read_sends=attempt_budget.get("sends", 0), budget=attempt_budget)
@@ -2423,6 +2521,7 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                           provider_unread=len(unread))
         await asyncio.to_thread(finish)
     except Exception as exc:
+        _release_start_lane()
         _LOG.warning("Channel audit interrupted: batch=%s exception=%s", batch_id, type(exc).__name__)
 
         def _mark_interrupted():
@@ -2440,6 +2539,11 @@ async def execute_public_audit(batch_id, *, sessions=independent_write_session, 
                     _set_meta(batch, phase="INTERRUPTED", failure="CORE_AUDIT_INTERRUPTED")
 
         await asyncio.to_thread(_mark_interrupted)
+    except BaseException:
+        # Cancellation before the processing section: the start slot
+        # must not leak; the batch state is the caller's to settle.
+        _release_start_lane()
+        raise
 
 
 _RETRY_LEASE = _JOB_TIME_BUDGET

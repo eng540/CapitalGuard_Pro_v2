@@ -108,27 +108,33 @@ class ResourceGovernor:
         finally:
             self.release(lane)
 
-    @asynccontextmanager
-    async def queued_lane(self, lane: Lane, *, timeout: float | None = None):
-        """Waiting FIFO lane: the cap binds, work queues instead of dropping.
+    async def acquire_queued(self, lane: Lane, *,
+                             timeout: float | None = None,
+                             on_wait_begin=None, on_wait_end=None) -> float:
+        """Wait FIFO for a lane grant; return the seconds waited.
 
-        Recovery page fetches and audit reader requests take this lane.
-        A deferrable lane also waits out live degradation instead of
-        refusing, so an audit already running pauses without burning a
-        reader attempt and resumes when the live path recovers.
-        ``timeout`` bounds the whole wait (the audit job budget); expiry
-        raises LaneRefused with the state that held the grant.  A grant
-        available immediately is taken even with ``timeout=0``.
-        Cancellation removes the ticket and grants nothing.
+        The grant decision is atomic under the governor lock: a
+        deferrable lane is granted only while the live path is not
+        degraded at that instant, and the caller holds the slot from
+        that instant, so acceptance and the work it admits cannot be
+        split by a degradation flip between check and start.  The
+        caller must ``release`` the lane.  ``on_wait_begin`` /
+        ``on_wait_end`` bracket the waiting period (both fire even on
+        an immediate grant, refusal, or cancellation) so a caller's
+        processing budget can exclude lane waiting.  Cancellation
+        removes the ticket and grants nothing.
         """
         lane = Lane(lane)
+        started = time.monotonic()
         with self._lock:
             self._next_ticket += 1
             ticket = self._next_ticket
             self._queues[lane].append(ticket)
-        deadline = None if timeout is None else time.monotonic() + max(0.0, timeout)
+        deadline = None if timeout is None else started + max(0.0, timeout)
         granted = False
         try:
+            if on_wait_begin is not None:
+                on_wait_begin()
             while True:
                 with self._lock:
                     queue = self._queues[lane]
@@ -144,19 +150,38 @@ class ResourceGovernor:
                             granted = True
                     reason = "live_degraded" if paused else "lane_cap"
                 if granted:
-                    break
+                    return time.monotonic() - started
                 if deadline is not None and time.monotonic() >= deadline:
                     with self._lock:
                         self._refused[lane] += 1
                     raise LaneRefused(lane, reason)
                 await asyncio.sleep(_POLL_SECONDS)
+        finally:
+            if not granted:
+                with self._lock:
+                    if ticket in self._queues[lane]:
+                        self._queues[lane].remove(ticket)
+            if on_wait_end is not None:
+                on_wait_end()
+
+    @asynccontextmanager
+    async def queued_lane(self, lane: Lane, *, timeout: float | None = None):
+        """Waiting FIFO lane: the cap binds, work queues instead of dropping.
+
+        Recovery page fetches and audit reader requests take this lane.
+        A deferrable lane also waits out live degradation instead of
+        refusing, so an audit already running pauses without burning a
+        reader attempt and resumes when the live path recovers.
+        ``timeout`` bounds the whole wait; expiry raises LaneRefused
+        with the state that held the grant.  A grant available
+        immediately is taken even with ``timeout=0``.
+        """
+        lane = Lane(lane)
+        await self.acquire_queued(lane, timeout=timeout)
+        try:
             yield
         finally:
-            with self._lock:
-                if ticket in self._queues[lane]:
-                    self._queues[lane].remove(ticket)
-            if granted:
-                self.release(lane)
+            self.release(lane)
 
     def snapshot(self) -> dict:
         with self._lock:
