@@ -340,6 +340,7 @@ _DIGEST_FIELDS = (
     "entry_resolved_from_market", "stop_loss", "stop_close",
     "stop_direction", "stop_condition_unread", "leverage", "notes",
     "shares_choice", "valid_until", "market_slippage_pct", "source",
+    "market_observed_quote", "market_quote_unavailable", "core_review_refusal",
     "review_only", "edit_reason", "raw_text", "reading_source",
     "reader_failure", "inferred", "inference_notes", "inference_conflicts",
     "values_edited", "channel_info", "message_id", "message_date",
@@ -470,6 +471,155 @@ def shares_choice_satisfied(preview: Dict[str, Any]) -> bool:
     return False
 
 
+# ---------- MARKET slippage-band early display (2027-01-01) ----------
+# The band protection itself lives in Core preview and both confirmation
+# boundaries (market_review_terms). The first editable Telegram preview
+# used to show no band verdict at all, so the refusal first appeared at
+# approve-press and the editable preview was already gone. The preview now
+# carries a documented venue quote fetched from the same source Core
+# preview uses (resolve_web_venue_quote over the creation service's own
+# price/alert services), and preview_blockers runs the governing
+# market_review_terms on it. This is early display only: Core preview and
+# confirm still re-check on their own fresh/signed prices, unchanged.
+
+MARKET_QUOTE_KEY = "market_observed_quote"
+MARKET_QUOTE_UNAVAILABLE_KEY = "market_quote_unavailable"
+_MARKET_BAND_MESSAGE = "نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار."
+
+
+def _market_preview_market(preview: Dict[str, Any]) -> Optional[str]:
+    return {"futures": "Futures", "spot": "Spot"}.get(
+        str(preview.get("market") or "").strip().lower())
+
+
+def _is_market_creation_preview(preview: Dict[str, Any]) -> bool:
+    return (not _is_forward(preview) and preview.get("review_only") is not True
+            and str(preview.get("order_type") or "").upper() == "MARKET")
+
+
+def _quote_aden_stamp(raw_at) -> str:
+    from datetime import timedelta
+
+    try:
+        moment = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return ""
+    if moment.tzinfo is None:
+        return ""
+    # Asia/Aden is UTC+3 year-round; a fixed offset avoids a tzdata dependency.
+    return moment.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _market_band_blockers(preview: Dict[str, Any]) -> List[str]:
+    """Named slippage-band blocker for the first editable preview.
+
+    Pure recompute from the stored documented quote, so every values save
+    re-evaluates slippage/stop/targets edits immediately. A quote that was
+    sought and not found (or that belongs to another asset/market) is a
+    named blocker, never a silent approvable preview; a preview that never
+    went through a fetch (no marker, no quote) keeps its other blockers
+    only, and the approve entry fetches before it re-validates.
+    """
+    if not _is_market_creation_preview(preview):
+        return []
+    side = str(preview.get("side") or "").upper()
+    stop = _positive_decimal(preview.get("stop_loss"))
+    targets = [price for price in (
+        _positive_decimal(t.get("price")) if isinstance(t, dict) else None
+        for t in preview.get("targets") or []) if price is not None]
+    if side not in ("LONG", "SHORT") or stop is None or not targets \
+            or len(targets) != len(preview.get("targets") or []):
+        return []  # missing/invalid levels are already named by their own blockers
+    from capitalguard.domain.preview_binding import (
+        MARKET_SLIPPAGE_INPUT_ERROR, PreviewBindingError, market_review_terms,
+        market_slippage_pct)
+    try:
+        pct = market_slippage_pct(preview.get("market_slippage_pct"))
+    except PreviewBindingError:
+        return [MARKET_SLIPPAGE_INPUT_ERROR]
+    quote = preview.get(MARKET_QUOTE_KEY)
+    observed = _positive_decimal(quote.get("price")) if isinstance(quote, dict) else None
+    if observed is not None and isinstance(quote, dict):
+        from capitalguard.application.services.price_service import PriceService
+        symbol = PriceService()._normalize_symbol(str(preview.get("asset") or ""))
+        if str(quote.get("asset") or "").upper() != symbol \
+                or quote.get("market") != _market_preview_market(preview):
+            observed = None  # a quote for another asset/market proves nothing here
+    if observed is None:
+        if preview.get(MARKET_QUOTE_UNAVAILABLE_KEY) or isinstance(quote, dict):
+            return ["لا يوجد سعر سوق موثّق وحديث الآن لفحص نطاق الانزلاق قبل الاعتماد، "
+                    "فلم يُعتمد شيء. اضغط «اعتماد واختيار القنوات» لتحديث السعر، "
+                    "أو عدّل القيم من «تعديل القيم»."]
+        return []
+    try:
+        market_review_terms(preview.get("market_slippage_pct"), observed, side, stop, targets)
+    except PreviewBindingError as exc:
+        if str(exc) != _MARKET_BAND_MESSAGE:
+            return [str(exc)]
+        span = observed * Decimal(pct) / 100
+        nearest = min(targets) if side == "LONG" else max(targets)
+        from capitalguard.interfaces.telegram.ui_texts import price_source_label_ar
+        source = price_source_label_ar(quote.get("source"), quote.get("market"))
+        stamp = _quote_aden_stamp(quote.get("observed_at"))
+        when = f" · وقت القراءة: {stamp} بتوقيت عدن" if stamp else ""
+        return [f"{_MARKET_BAND_MESSAGE} السعر المرصود {format(observed, 'f')} "
+                f"(المصدر: {source}{when})، الانزلاق المسموح {pct}%، "
+                f"النطاق {format(observed - span, 'f')}–{format(observed + span, 'f')}، "
+                f"الوقف {format(stop, 'f')}، أقرب هدف {format(nearest, 'f')}. "
+                "عدّل الانزلاق أو الوقف أو الأهداف من «تعديل القيم» في هذه المعاينة."]
+    return []
+
+
+async def refresh_market_quote(context, preview: Dict[str, Any], creation_service=None) -> None:
+    """Fetch the documented venue quote Core preview itself would use.
+
+    Same source, no new one: resolve_web_venue_quote over the creation
+    service's price/alert services, exact asset (normalized as Core does)
+    and exact market, cached_only=False. Failure is recorded as the named
+    unavailable marker instead of silence. Without registered services
+    (unit harnesses) nothing is marked; the live bot always registers
+    them, and the approve entry refreshes before re-validating blockers.
+    """
+    if not _is_market_creation_preview(preview):
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+        return
+    market = _market_preview_market(preview)
+    asset = str(preview.get("asset") or "").strip()
+    if not market or not asset:
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+        return  # asset/market choice blockers already name what is missing
+    creation = creation_service
+    if creation is None:
+        services = getattr(context, "bot_data", None)
+        services = services.get("services") if isinstance(services, dict) else None
+        creation = services.get("creation_service") if isinstance(services, dict) else None
+    if creation is None:
+        return
+    from capitalguard.application.services.price_service import PriceService
+    from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+    symbol = PriceService()._normalize_symbol(asset)
+    try:
+        quote, remaining = await resolve_web_venue_quote(
+            getattr(creation, "price_service", None),
+            getattr(creation, "alert_service", None),
+            symbol, market, cached_only=False)
+    except Exception as exc:
+        log.warning("market preview quote fetch failed: error_type=%s", type(exc).__name__)
+        quote, remaining = None, 0
+    if quote is not None and remaining:
+        preview[MARKET_QUOTE_KEY] = {
+            "price": format(quote.price, "f"), "source": quote.source,
+            "asset": quote.symbol, "market": quote.market,
+            "observed_at": quote.observed_at.isoformat(),
+        }
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+    else:
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview[MARKET_QUOTE_UNAVAILABLE_KEY] = True
+
+
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
     """Arabic, user-visible reasons the preview cannot be approved yet. Empty list = approvable."""
     blockers: List[str] = []
@@ -580,6 +730,7 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
                         f"{preview['entry_market_conflict']} — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
+    blockers.extend(_market_band_blockers(preview))
     if preview.get("shares_choice") == "manual" and not manual_shares_complete(preview) \
             and not _is_forward(preview) and preview.get("review_only") is not True:
         blockers.append("اخترت إكمال الحصص يدوياً ولم تُدخلها بعد: اكتب حصة موجبة لكل هدف "
@@ -1153,8 +1304,26 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
                     f"متوسط الدخول الموزون: <code>{_fmt(_average)}</code> "
                     f"(على المخطط {_fmt(_planned)}%).")
     if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
-        from capitalguard.domain.preview_binding import market_slippage_pct
-        lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
+        from capitalguard.domain.preview_binding import (
+            MARKET_SLIPPAGE_INPUT_ERROR, PreviewBindingError, market_slippage_pct)
+        try:
+            _slippage_label = f"{market_slippage_pct(preview.get('market_slippage_pct'))}%"
+        except PreviewBindingError:
+            _slippage_label = MARKET_SLIPPAGE_INPUT_ERROR
+        lines.append(f"الانزلاق المسموح: <b>{_h(_slippage_label)}</b> (قابل للتعديل).")
+        _quote = preview.get(MARKET_QUOTE_KEY)
+        if isinstance(_quote, dict) and _positive_decimal(_quote.get("price")) is not None:
+            from capitalguard.interfaces.telegram.ui_texts import price_source_label_ar
+            _stamp = _quote_aden_stamp(_quote.get("observed_at"))
+            lines.append(
+                f"السعر المرصود لفحص النطاق: <code>{_fmt(_positive_decimal(_quote.get('price')))}</code> · "
+                f"المصدر: {_h(price_source_label_ar(_quote.get('source'), _quote.get('market')))}"
+                + (f" · وقت القراءة: {_stamp} بتوقيت عدن" if _stamp else "")
+                + " (ليس سعر دخول مسجلاً؛ الدخول سعر السوق الموثّق عند التأكيد داخل النطاق).")
+    if not fwd and preview.get("core_review_refusal"):
+        lines.append("⚠️ رفضت معاينة المراجعة النهائية الاعتماد، فعادت هذه المعاينة بقيمها "
+                     "قابلة للتعديل (الانزلاق والوقف والأهداف) في الجلسة نفسها؛ "
+                     "عدّل ما يلزم ثم اعتمد من جديد، دون /newrec.")
     if preview.get("entry_market_conflict"):
         lines.append("⚠️ لم يُسجَّل دخول: المستويات لا تتفق مع السعر الحالي. صحّح المستويات أو أدخل سعر دخول صريحاً.")
     lines.append(f"{stop_label} الشرطي: سعر للتحرير فقط <code>{stop}</code>" if conditional_stop else stop_line)
@@ -1270,6 +1439,9 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
             except Exception as strip_exc:
                 log.debug("superseded preview card strip failed: error_type=%s",
                           type(strip_exc).__name__)
+    # MARKET band verdict on the FIRST card: fetch the documented quote
+    # before rendering so a band crossing is named here, not at approve.
+    await refresh_market_quote(context, preview)
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     try:
@@ -1776,6 +1948,7 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 if not _preview_form_url(fresh):
                     fresh.pop("form_actor")
             _unregister_pid(pid)
+            await refresh_market_quote(context, fresh)
             clear_preview(context)
             context.user_data[PREVIEW_KEY] = fresh
             try:
@@ -2542,6 +2715,20 @@ def apply_preview_value_fields(preview, parts):
         raise ValueError("Spot يدعم LONG فقط وبدون رافعة.")
     if blockers := _level_blockers(result):
         raise ValueError(blockers[0])
+    # The documented quote belongs to one asset/market/order type: a change
+    # to any of them voids it (the correction save and the approve entry
+    # fetch a fresh one; until then the named unavailable blocker stands
+    # instead of a silent approvable card). Slippage/stop/target edits keep
+    # the quote and preview_blockers recomputes the band on it at once.
+    result.pop("core_review_refusal", None)
+    if not _is_market_creation_preview(result):
+        result.pop(MARKET_QUOTE_KEY, None)
+        result.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+    elif (str(result.get("asset") or "").upper() != str(preview.get("asset") or "").upper()
+            or _market_preview_market(result) != _market_preview_market(preview)
+            or str(preview.get("order_type") or "").upper() != "MARKET"):
+        result.pop(MARKET_QUOTE_KEY, None)
+        result[MARKET_QUOTE_UNAVAILABLE_KEY] = True
     return result
 
 
@@ -2659,6 +2846,9 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             reason = str(exc) if isinstance(exc, ValueError) else "القيم الرقمية غير صالحة."
             await message.reply_text(f"❌ {reason} ردّ مرة أخرى على رسالة التعديل.")
             return
+        # Fresh documented quote on every values save, so the re-rendered
+        # card's band verdict is current, not the build-time price.
+        await refresh_market_quote(context, changed)
         try:
             if not await save_preview_values(context.user_data, context.bot, message.chat_id, preview, changed,
                                              replacement=message.reply_html):

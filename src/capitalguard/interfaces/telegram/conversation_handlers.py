@@ -94,10 +94,13 @@ _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
 _MARKET_LIMIT_ALTERNATIVE = 'السوق: يسجّل السعر الموثّق عند التأكيد داخل الانزلاق المسموح. حدّد LIMIT إذا أردت كتابة سعر دخول؛ تبقى التوصية معلّقة حتى يبلغه السعر.'
 _MARKET_QUOTE_UNAVAILABLE = 'سعر المكان غير متاح أو متقادم. ' + _MARKET_LIMIT_ALTERNATIVE
-_MARKET_INPUT_REQUIRED = 'أدخل وقف الخسارة ثم هدفاً واحداً على الأقل، مثال 95 110@100. الانزلاق 0.10% افتراضياً، ويُعدّل من النموذج.'
+_MARKET_INPUT_REQUIRED = ('أدخل وقف الخسارة ثم هدفاً واحداً على الأقل في سطر واحد، مثال 95 110@100. '
+                          'الانزلاق 0.10% افتراضياً؛ لتعديله أضف slippage=0.05 في السطر نفسه.')
 _SAFE_PRICES_ERRORS = frozenset({
     _MARKET_LIMIT_ALTERNATIVE,
     _MARKET_INPUT_REQUIRED,
+    MARKET_SLIPPAGE_INPUT_ERROR,
+    'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
     "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
     "لم يتم تحليل أي أهداف صالحة.",
     "Entry and SL must be positive finite Decimals.",
@@ -618,6 +621,15 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
         return ConversationHandler.END
+    # Fresh documented quote before re-validating: a price that moved into
+    # the stop/nearest target since the card rendered is named on this
+    # same editable preview, never first discovered inside Core review.
+    # The creation service is the same one show_review_card will use.
+    try:
+        creation_service = get_service(context, "creation_service", CreationService)
+    except Exception:
+        creation_service = None
+    await tsh.refresh_market_quote(context, preview, creation_service=creation_service)
     blockers = tsh.preview_blockers(preview)
     if blockers:
         await query.answer("⚠️ " + blockers[0], show_alert=True)
@@ -629,15 +641,47 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
             if "not modified" not in str(exc).lower():
                 raise
         return ConversationHandler.END
-    clean_creation_state(context)
+    if not tsh.claim_preview_handoff(preview["pid"]):
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
+    # The editable preview is cleared ONLY after the final review card is
+    # shown. If Core review refuses (band crossing on its fresh price, no
+    # documented quote, any validation), the same preview returns with its
+    # values editable — slippage, stop and targets — in this session,
+    # instead of stranding the analyst in the bare prices state.
+    for key in (DRAFT_KEY, CHANNEL_PICKER_KEY, CREATION_MENU_CHAT_ID_KEY,
+                CREATION_MENU_MESSAGE_ID_KEY):
+        context.user_data.pop(key, None)
     clean_management_state(context)
     update_creation_activity(context)
-    context.user_data[DRAFT_KEY] = tsh.seed_draft_from_preview(preview)
-    tsh.clear_preview(context)
-    tsh._unregister_pid(preview["pid"])
+    try:
+        context.user_data[DRAFT_KEY] = tsh.seed_draft_from_preview(preview)
+    except Exception:
+        tsh.release_preview_handoff(preview["pid"])
+        raise
     await query.answer()
-    next_state = await show_review_card(update, context)
-    return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
+    try:
+        next_state = await show_review_card(update, context)
+    except Exception:
+        tsh.release_preview_handoff(preview["pid"])
+        context.user_data.pop(DRAFT_KEY, None)
+        raise
+    if next_state != AWAITING_PRICES:
+        tsh.clear_preview(context)
+        tsh._unregister_pid(preview["pid"])
+        return AWAITING_REVIEW
+    tsh.release_preview_handoff(preview["pid"])
+    context.user_data.pop(DRAFT_KEY, None)
+    preview["core_review_refusal"] = True
+    await tsh.refresh_market_quote(context, preview, creation_service=creation_service)
+    try:
+        await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML",
+                                      reply_markup=tsh.preview_keyboard(preview))
+        tsh.record_displayed_version(preview, getattr(getattr(query, "message", None), "message_id", None))
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.warning('refused preview re-render failed (%s)', type(exc).__name__)
+    return ConversationHandler.END
 
 
 async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -901,7 +945,7 @@ async def _renew_market_review(update, context, exc):
     draft.pop('entry', None)
     detail = str(exc) if isinstance(exc, WebMarketReviewChanged) and str(exc).startswith('لم تُنشأ توصية: سعر المعاينة ') else (
         'لم تُحفظ توصية. انتهت المعاينة أو لا يوجد سعر سوق موثّق وحديث. اطلب معاينة جديدة.')
-    await safe_edit_message(update.callback_query, text=detail)
+    await safe_edit_message(update.callback_query, text=f"{detail}\n{_MARKET_INPUT_REQUIRED}")
     return AWAITING_PRICES
 
 
@@ -930,11 +974,21 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.pop('entry', None)
             if tokens and tokens[0].casefold() in {'يدوي', 'manual'}:
                 raise RecommendationValidationError(_MARKET_LIMIT_ALTERNATIVE)
+            # Explicit slippage correction in this state itself (the refusal
+            # names it as a remedy): one slippage=<pct> token in the line.
+            slippage_tokens = [t for t in tokens
+                               if t.casefold().startswith(('slippage=', 'الانزلاق='))]
+            if len(slippage_tokens) > 1:
+                raise RecommendationValidationError(MARKET_SLIPPAGE_INPUT_ERROR)
+            if slippage_tokens:
+                tokens.remove(slippage_tokens[0])
             if len(tokens) < 2:
                 raise RecommendationValidationError(_MARKET_INPUT_REQUIRED)
             stop_loss = parse_number(tokens[0])
             draft.update(stop_loss=stop_loss, targets=parse_targets_list(tokens[1:], strict=True),
-                         market_slippage_pct=market_slippage_pct(draft.get('market_slippage_pct')))
+                         market_slippage_pct=market_slippage_pct(
+                             slippage_tokens[0].split('=', 1)[1] if slippage_tokens
+                             else draft.get('market_slippage_pct')))
         else:
             if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: الدخول (سعر، أو منطقة 1495..1480، أو موزون 1495@40+1480@35+1460@10)، وقف الخسارة، ثم الأهداف...")
             from capitalguard.interfaces.telegram.parsers import parse_entry_plan_token
@@ -957,12 +1011,16 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
     except ValueError as e:
-        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}\nيرجى المحاولة مرة أخرى.")
+        # A MARKET refusal in this state must carry the input format with
+        # its example (incl. the slippage remedy), never a bare retry.
+        hint = f"\n{_MARKET_INPUT_REQUIRED}" if draft.get("order_type") == 'MARKET' else ""
+        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}{hint}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
     except (InvalidOperation, TypeError) as e:
         # Builtin/Decimal messages are not constructor-bounded: fixed text only.
         log.warning("prices_handler rejected input (%s)", type(e).__name__)
-        await update.message.reply_text("⚠️ مدخلات الأسعار غير صالحة.\nيرجى المحاولة مرة أخرى.")
+        hint = f"\n{_MARKET_INPUT_REQUIRED}" if draft.get("order_type") == 'MARKET' else ""
+        await update.message.reply_text(f"⚠️ مدخلات الأسعار غير صالحة.{hint}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
 
 async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -995,7 +1053,12 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
                     'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
                     MARKET_SLIPPAGE_INPUT_ERROR)
-            await message.reply_text(message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.')
+            refusal = message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.'
+            if not context.user_data.get("txtsig_preview"):
+                # No editable preview to return to: this bare prices state
+                # must carry its input format and the slippage remedy.
+                refusal = f"{refusal}\n{_MARKET_INPUT_REQUIRED}"
+            await message.reply_text(refusal)
             return AWAITING_PRICES
         except (PreviewBindingError, KeyError, ValueError):
             await message.reply_text('تعذّر توقيع المعاينة. لم تُحفظ توصية. ' + _MARKET_LIMIT_ALTERNATIVE)
