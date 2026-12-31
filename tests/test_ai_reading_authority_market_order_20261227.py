@@ -340,6 +340,7 @@ def _ai_first_reply(text, order_type=None):
                                 {'price': '49200', 'weight_pct': 40}]
     if order_type:
         data['order_type'] = order_type
+        data['order_type_evidence'] = f'order_type={order_type}'
     return {'status': 'success', 'data': data}
 
 
@@ -387,3 +388,50 @@ async def test_ai_first_path_persistent_drop_stays_unstated(text):
     decision, _unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
     assert calls == r.READ_ATTEMPTS
     assert not decision.data.get('order_type')
+
+
+@pytest.mark.parametrize('text,wrong', [
+    (LITERAL_MARKET, 'STOP_MARKET'),       # source MARKET, model STOP_MARKET
+    (LITERAL_STOP_MARKET, 'MARKET'),       # source STOP_MARKET, model MARKET
+])
+@pytest.mark.asyncio
+async def test_ai_first_conflicting_order_type_never_enters_reading(text, wrong):
+    """Reviewer HOLD 19722: a well-formed but conflicting order_type whose
+    quoted evidence is absent from / names a different type than the source
+    is re-asked within the bound and, on persistence, withheld held — it
+    never enters a valid reading (hence no historical stage), and the
+    system never writes the source value in its place."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        return _ai_first_reply(text, wrong)
+
+    decision, _unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    assert len(asks) == r.READ_ATTEMPTS  # bounded re-asks happened
+    assert 'order_type_evidence' in asks[1]
+    assert not decision.data.get('order_type')
+    assert 'ORDER_TYPE_NOT_STATED' in (decision.data.get('review_flags') or [])
+
+
+@pytest.mark.parametrize('text,right,wrong', [
+    (LITERAL_MARKET, 'MARKET', 'STOP_MARKET'),
+    (LITERAL_STOP_MARKET, 'STOP_MARKET', 'MARKET'),
+])
+@pytest.mark.asyncio
+async def test_ai_first_conflicting_order_type_corrected_only_by_reread(text, right, wrong):
+    """First reply names the other type; only the AI's own evidence-bound
+    re-read on re-ask carries the stated type into the reading."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        return _ai_first_reply(text, wrong if len(asks) == 1 else right)
+
+    decision, unread = await r.route_text_ai_first_verified(r.NO_LOCAL, text, call)
+    assert len(asks) >= 2 and 'order_type_evidence' in asks[1]
+    assert decision.data.get('order_type') == right
+    assert decision.data.get('order_type_evidence') == f'order_type={right}'
+    assert unread == []

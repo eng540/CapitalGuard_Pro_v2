@@ -82,11 +82,14 @@ Mapping Rules:
   showcase, return {"message_kind":"ANALYSIS","asset":<asset as written or null>,"condition":<exact conditional phrase as written, or null>,"summary":<one line: what the analysis says>} — never invent a level for the condition. Never manufacture price terms for commentary.
 - Leverage raw: "leverage" is the exact leverage text as written ("20x", "3/5x", "رافعة 10") or null when
   absent. Never compute, choose an end of a range, or infer it.
-- Order type: "order_type" is LIMIT, MARKET, STOP_MARKET or BREAKOUT only when the post names it, else null.
-  A labelled selector names it: "order_type=MARKET" returns "MARKET" and "order_type=STOP_MARKET" returns
-  "STOP_MARKET" (underscore or hyphen, any case) — never drop a labelled selector, never read STOP_MARKET as
-  plain MARKET or as the stop loss, and never infer an order type from a priced entry, the market, or the
-  number of entry levels.
+- Order type: "order_type" is LIMIT, MARKET, STOP_MARKET or BREAKOUT only when the post names it, else null,
+  and "order_type_evidence" is the exact words from the post naming that type, quoted verbatim (null when
+  order_type is null). A labelled selector names it: "order_type=MARKET" returns "MARKET" with evidence
+  "order_type=MARKET", and "order_type=STOP_MARKET" returns "STOP_MARKET" with evidence
+  "order_type=STOP_MARKET" (underscore or hyphen, any case) — never drop a labelled selector, never read
+  STOP_MARKET as plain MARKET or as the stop loss, and never infer an order type from a priced entry, the
+  market, or the number of entry levels. The evidence must name the same type you return: a type whose
+  quoted words are absent from the post or name a different type is rejected and re-asked.
 - claim_kind: what the post CLAIMS, separate from message_kind/event_kind: NONE, TARGET_HIT, PROFIT_CLAIM,
   CLOSED_RESULT or PARTIAL_PROFIT. A claim is never proof it happened; never turn a condition, question or
   plan into a claim.
@@ -120,6 +123,7 @@ Output Format (Strict JSON):
   "signal_count": 1,        // number of separate trade plans in the post (2 or more when it holds several; never reduce several plans to the first silently)
   "leverage": null,         // exact leverage text as written ("20x", "3/5x") or null
   "order_type": null,       // "LIMIT" | "MARKET" | "STOP_MARKET" | "BREAKOUT" only when named (incl. order_type=... selector); else null
+  "order_type_evidence": null, // exact words from the post naming order_type, verbatim; null when order_type is null
   "claim_kind": "NONE"      // NONE | TARGET_HIT | PROFIT_CLAIM | CLOSED_RESULT | PARTIAL_PROFIT
 }
 

@@ -391,6 +391,13 @@ def _order_evidence_names(text_n: str, claimed: str, evidence: str) -> bool:
     return False
 
 
+def order_type_evidence_valid(text: str, claimed: str, evidence: str) -> bool:
+    """Shared gate for every reader path: the reading's quoted evidence must
+    occur verbatim in the original text and name exactly the claimed type
+    (reviewer HOLD 19722). It validates only; it never writes a value."""
+    return _order_evidence_names(_norm(text), claimed, evidence or "")
+
+
 def _text_number_roles(text_n: str) -> tuple:
     """(plain, multiples): every number in the message, split by role. A number carries the gain sign
     when it is written '2x', 'x2' or '2\u00d7' (folded to x by _norm); percentages and labels are not numbers."""

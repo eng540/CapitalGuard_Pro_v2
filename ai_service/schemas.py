@@ -61,6 +61,7 @@ class ParsedDataResponse(BaseModel):
     leverage: Optional[str] = None
     market: Optional[str] = None
     order_type: Optional[str] = None
+    order_type_evidence: Optional[str] = None  # exact source words naming order_type; consumer validates
     notes: Optional[str] = None
     hold_target: Optional[dict] = None
     stop_close: Optional[str] = None
