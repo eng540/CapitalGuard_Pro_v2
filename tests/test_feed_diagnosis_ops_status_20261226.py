@@ -876,3 +876,52 @@ def test_ops_status_cmd_itself_renders_writer_pending_retained(
     assert SECRET not in text and "DO-NOT-LEAK" not in text
     assert "example.invalid" not in text
     assert len(text) < 4096
+
+
+def test_ops_status_renders_chain_verification_pending_and_progress():
+    # Reviewer 19940/2: report() named pending/progress/last
+    # completion, but the owner face printed only the problem
+    # count, so an unfinished first cycle read as healthy.
+    feed = _feed({})
+    feed["streamer"]["clients"] = []
+    feed["streamer"]["event_log_shadow"] = {
+        "enabled": True, "written": 10, "queued": 0,
+        "pending_retained": 0, "write_failures": 0,
+        "last_write_error": None, "out_of_order_rejected": 0,
+        "conflicts": 0, "overflow_dropped": 0,
+        "retention_blocked": False, "degraded_scopes": [],
+        "chain_problems": {}, "open_gaps": {},
+        "chain_verification": {
+            "pending": True,
+            "through_batch_seq": {"binance:Futures:BTCUSDT": 7},
+            "cycle_complete_age_seconds": {
+                "binance:Futures:BTCUSDT": None},
+            "out_of_order_batches": {"binance:Futures:BTCUSDT": [3]},
+        },
+    }
+    text = _lines(feed)
+    assert "تحقق سلسلة سجل الأحداث: جارٍ الآن" in text
+    assert "binance:Futures:BTCUSDT حتى دفعة 7" in text
+    assert "لم يكتمل تحقق كامل بعد" in text
+    assert "دفعات إعادة ملء متأخرة 1" in text
+    # Completed cycle: pending clears and the completion age shows.
+    verification = feed["streamer"]["event_log_shadow"][
+        "chain_verification"]
+    verification["pending"] = False
+    verification["cycle_complete_age_seconds"] = {
+        "binance:Futures:BTCUSDT": 42.0}
+    text = _lines(feed)
+    assert "لا تحقق جارٍ الآن" in text
+    assert "آخر اكتمال قبل 42 ثانية" in text
+    # Many scopes stay bounded with a declared remainder.
+    verification["through_batch_seq"] = {
+        f"binance:Futures:SYM{i}USDT": i for i in range(30)}
+    verification["cycle_complete_age_seconds"] = {
+        f"binance:Futures:SYM{i}USDT": 5.0 for i in range(30)}
+    text = _lines(feed)
+    assert "نطاقاً آخر" in text
+    assert len(text) < 4096
+    # A report without verification data never reads as healthy.
+    del feed["streamer"]["event_log_shadow"]["chain_verification"]
+    text = _lines(feed)
+    assert "لا يُستنتج منه أن السلسلة سليمة" in text
