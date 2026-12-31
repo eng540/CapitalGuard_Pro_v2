@@ -869,6 +869,18 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
         _carry_issues = [code for code, _f in _sr({"final_reading": decision.data}, text)["issues"]
                          if code in {"SHARES_NOT_CARRIED", "MULTI_ENTRY",
                                      "ENTRY_WEIGHTS_UNRESOLVED", "ENTRY_WEIGHTS_INVALID"}]
+        # A labelled order_type selector the reading dropped is the same
+        # carry failure (live 2026-12-31: both literal samples stayed
+        # «غير مذكور في النص» — this path's prompt schema carried no
+        # order_type field and its re-ask never checked the drop, so the
+        # single-truth ORDER_TYPE_DROPPED gate never ran here). The gate
+        # only re-asks the AI quoting the author's exact selector words;
+        # it never writes the value into the reading.
+        from capitalguard.application.services.single_truth_extraction import (
+            labelled_order_selector as _selector_of)
+        _selector = None if decision.data.get("order_type") else _selector_of(text)
+        if _selector:
+            _carry_issues.append("ORDER_TYPE_DROPPED")
         # Carry issues drive the re-ask and the choice of best reading, but
         # they are not unread numbers and never enter that stored list.
         if (best is None or best.outcome != AI_PARSED
@@ -885,7 +897,13 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
             # note names the missing fields only (no values, no percents):
             # the AI still reads and interprets; nothing is filled locally.
             ask_text = text + (
-                "\n\nReader note: this post states a close share for its "
+                (f"\n\nReader note: this post states the labelled selector "
+                 f"'{_selector}'; return \"order_type\" as that stated type "
+                 f"(the type word written after the selector sign, exactly "
+                 f"as in '{_selector}') — never null, never drop it."
+                 if _selector else "")
+                + ("" if _carry_issues == ["ORDER_TYPE_DROPPED"] else
+                   "\n\nReader note: this post states a close share for its "
                 "targets and/or a weight for its entry levels. Return "
                 "close_percent for every target and weight_pct for every "
                 "entry level exactly as written, returning targets as "
@@ -899,5 +917,5 @@ async def route_text_ai_first_verified(local, text, ai_call, consistency=None, d
                 "signed or not, even if such percents sum to 100) is not "
                 "a close share: never return it as close_percent, and "
                 "leave a share the post does not state as a close/exit "
-                "portion unknown (null) instead of filling it.")
+                "portion unknown (null) instead of filling it."))
     return best, list(best_unread or [])
