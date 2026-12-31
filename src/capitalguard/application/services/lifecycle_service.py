@@ -73,6 +73,10 @@ if False:
 
 logger = logging.getLogger(__name__)
 
+# Captured at import: staging checks event identity against the real
+# model classes even if a caller/test rebinds the module names above.
+_TICK_EVENT_TYPES = (RecommendationEvent, UserTradeEvent)
+
 # --- Helper Functions ---
 
 def _scoped_scalar_crossing(rec, crossing: ScalarCrossing | None) -> ScalarCrossing | None:
@@ -254,7 +258,7 @@ def _capture_tick_events(session, flush_context, instances) -> None:
     captured = info.setdefault("cg_tick_events", [])
     seen = {id(o) for o in captured}
     for obj in list(getattr(session, "new", ())):
-        if isinstance(obj, (RecommendationEvent, UserTradeEvent)) \
+        if isinstance(obj, _TICK_EVENT_TYPES) \
                 and getattr(obj, "event_type", None) \
                 != 'PRIVATE_NOTICE_INTENT' and id(obj) not in seen:
             captured.append(obj)
@@ -521,7 +525,22 @@ class LifecycleService:
         or when checkpointing is not wired (alert service decides);
         a staging failure raises into the transaction so the tick
         stays unevaluated and resync replays it."""
-        if self.alert_service is None:
+        verify = getattr(self.alert_service, "verify_tick_generation",
+                         None)
+        stage = getattr(self.alert_service, "stage_tick_results", None)
+        if not callable(verify) or not callable(stage):
+            return  # checkpointing not wired into this alert service
+        # Fencing first (blueprint 3.3): verify this worker's
+        # generation under the checkpoint row lock in THIS
+        # transaction, before flushing the financial events, so a
+        # stale worker's transaction is rejected whole and the lock
+        # serializes any ownership transfer against this commit.
+        # None means not wired / not this tick: stage nothing and
+        # leave the commit exactly as it was before phase 2.
+        if verify(session, obj) is None:
+            info = getattr(session, "info", None)
+            if isinstance(info, dict):
+                info.pop("cg_tick_events", None)
             return
         info = getattr(session, "info", None)
         captured = []
@@ -530,23 +549,17 @@ class LifecycleService:
         seen = {id(o) for o in captured}
         new_events = captured + [
             o for o in list(getattr(session, "new", ()))
-            if isinstance(o, (RecommendationEvent, UserTradeEvent))
+            if isinstance(o, _TICK_EVENT_TYPES)
             and getattr(o, "event_type", None) != 'PRIVATE_NOTICE_INTENT'
             and id(o) not in seen]
         if not new_events:
             return
-        # Fencing first (blueprint 3.3): verify this worker's
-        # generation under the checkpoint row lock in THIS
-        # transaction, before flushing the financial events, so a
-        # stale worker's transaction is rejected whole and the lock
-        # serializes any ownership transfer against this commit.
-        self.alert_service.verify_tick_generation(session, obj)
         session.flush()  # assign event ids inside this transaction
         status = getattr(obj, "status", None)
         status = getattr(status, "value", status)
         transitions = []
         for event in new_events:
-            if isinstance(event, RecommendationEvent):
+            if isinstance(event, _TICK_EVENT_TYPES[0]):
                 subject_type, subject_id = (
                     "recommendation", event.recommendation_id)
             else:
@@ -565,7 +578,7 @@ class LifecycleService:
                                   else None),
                 "payload": getattr(event, "event_data", None) or {},
             })
-        self.alert_service.stage_tick_results(session, obj, transitions)
+        stage(session, obj, transitions)
 
     async def _commit_and_dispatch(self, session: Session, obj: Any, rebuild_alerts: bool = True,
                                    post_commit_notify_nonfatal: bool = False,

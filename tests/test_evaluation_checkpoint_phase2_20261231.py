@@ -37,6 +37,17 @@ TABLES = [EvaluationCheckpoint.__table__,
           MarketEventBatchHead.__table__]
 
 
+@pytest.fixture(autouse=True)
+def _reset_tick_context():
+    """Tick context is process state: never leak it between tests
+    (a leaked staged interval suppresses another test's buffered
+    evaluated row for the same bounds)."""
+    from capitalguard.application.services import alert_service as mod
+    mod._TICK_CONTEXT.set(None)
+    yield
+    mod._TICK_CONTEXT.set(None)
+
+
 @pytest.fixture()
 def db_path(tmp_path):
     path = tmp_path / "checkpoints.db"
@@ -1005,3 +1016,39 @@ async def test_stale_worker_real_tick_transition_rejected_whole(
         check.close()
     finally:
         await _stop_tick_env(env)
+
+
+def test_shadow_disabled_writer_is_not_wired(db_path):
+    """The phase-1 writer exists beside the live path even with its
+    kill switch off (enabled is a bool property): checkpointing must
+    stay unwired then, or result rows stage while the shadow is off
+    (the DML-count regression). Enabled, it wires."""
+    from types import SimpleNamespace
+    service, _factory, fengine = _real_service(db_path)
+    service.__dict__["_evaluation_checkpoint_enabled"] = True
+    service.__dict__["_evaluation_checkpoint_session_factory"] = None
+    service.__dict__["streamer"] = SimpleNamespace(
+        event_log_shadow=SimpleNamespace(enabled=False))
+    assert service._evaluation_checkpoint_wired() is False
+    service.__dict__["streamer"] = SimpleNamespace(
+        event_log_shadow=SimpleNamespace(enabled=True))
+    assert service._evaluation_checkpoint_wired() is True
+    fengine.dispose()
+
+
+def test_stale_tick_context_from_other_service_keeps_buffer(db_path):
+    """A tick context staged by another service instance (or leaked
+    from an earlier tick) must not suppress this service's buffered
+    evaluated row for the same bounds."""
+    from capitalguard.application.services import alert_service as mod
+    service, _factory, fengine = _real_service(db_path)
+    mod._TICK_CONTEXT.set({
+        "key": "BTCUSDT:Futures", "agg_start": 100, "agg_end": 199,
+        "transitions": ["recommendation_event:11"],
+        "checkpoint_service_id": id(object())})
+    service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    buffered = service.__dict__["_evaluation_result_buffer"][
+        "BTCUSDT:Futures"]
+    assert [(r["agg_start"], r["agg_end"]) for r in buffered] == [
+        (100, 199)]
+    fengine.dispose()

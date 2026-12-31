@@ -3718,7 +3718,8 @@ class AlertService:
                     ctx is not None and ctx.get("key") == key
                     and ctx.get("agg_start") == start
                     and ctx.get("agg_end") == end
-                    and ctx.get("transitions"))
+                    and ctx.get("transitions")
+                    and ctx.get("checkpoint_service_id") == id(self))
                 if staged:
                     # Consume the tick context: a later note of the
                     # same bounds (replay) must buffer its own
@@ -3806,10 +3807,7 @@ class AlertService:
         # verified batch to advance over, and its kill switch stops
         # checkpoints too.  An injected session factory (tests) counts
         # as the explicit wiring.
-        streamer = self.__dict__.get("streamer") or self.__dict__.get(
-            "_streamer_arg")
-        if self.__dict__.get("_evaluation_checkpoint_session_factory") is None \
-                and getattr(streamer, "event_log_shadow", None) is None:
+        if not self._evaluation_checkpoint_wired():
             return
         wake = self.__dict__.setdefault(
             "_evaluation_checkpoint_wake", threading.Event())
@@ -3852,9 +3850,13 @@ class AlertService:
         shadow = getattr(streamer, "event_log_shadow", None)
         if shadow is None:
             return False
-        enabled = getattr(shadow, "enabled", None)
+        # EventLogShadowWriter.enabled is a bool property (the kill
+        # switch), not a method: a disabled writer exists beside the
+        # live path and must not count as wired, or result rows are
+        # staged while the shadow is off.
+        enabled = getattr(shadow, "enabled", False)
         try:
-            return bool(enabled()) if callable(enabled) else bool(shadow)
+            return bool(enabled() if callable(enabled) else enabled)
         except Exception as _exc:
             _log_swallowed(log, "alert_service:checkpoint_wired", _exc,
                            level=logging.WARNING)
@@ -4034,6 +4036,7 @@ class AlertService:
             session, ck,
             agg_start=ctx["agg_start"], agg_end=ctx["agg_end"],
             transitions=transitions, generation=generation)
+        ctx["checkpoint_service_id"] = id(self)
         ctx.setdefault("transitions", []).extend(
             t["transition_key"] for t in transitions)
         return len(rows)
