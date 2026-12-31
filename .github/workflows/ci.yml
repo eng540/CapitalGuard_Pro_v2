@@ -257,7 +257,7 @@ jobs:
       - name: Run PostgreSQL tests (locks and concurrency)
         timeout-minutes: 10
         run: |
-          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --durations=20 --junitxml=pg_step1a.xml tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_owned_trade_command_receipt.py tests/test_publication_outbox_pg_concurrency.py tests/test_outputs_c_review2_fixes_20261223.py::test_pg_claim_respects_due_committed_by_other_session tests/test_outputs_c_review2_fixes_20261223.py::test_pg_stale_read_never_drops_earlier_notice_claimed_by_other_session tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_pg_notify_poison_20261207.py
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=540 --durations=20 --junitxml=pg_step1a.xml tests/test_pg_locking.py tests/test_pg_lifecycle_webcommand_locks.py tests/test_pg_owned_trade_command_receipt.py tests/test_publication_outbox_pg_concurrency.py tests/test_outputs_c_review2_fixes_20261223.py::test_pg_claim_respects_due_committed_by_other_session tests/test_outputs_c_review2_fixes_20261223.py::test_pg_stale_read_never_drops_earlier_notice_claimed_by_other_session tests/test_historical_awaiting_claim_pg_concurrency.py tests/test_shadow_lock_wait_pg_20261203.py tests/test_pg_notify_poison_20261207.py tests/test_event_log_shadow_20261231.py::test_two_writers_postgresql_advisory_lock
           python - <<'PY'
           import sys, xml.etree.ElementTree as ET
           root = ET.parse("pg_step1a.xml").getroot()
