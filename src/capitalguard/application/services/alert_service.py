@@ -378,6 +378,12 @@ class AlertService:
         # drains every task registered here (reviewer HOLD on
         # 11a5beae -- unregistered, the loop destroyed it pending).
         self._hold_store_write_tasks: set = set()
+        # Startup rebuild task and every future submitted through
+        # _schedule_on_background_loop: tracked so stop() drains
+        # them instead of leaving them pending on the loop
+        # (reviewer HOLD on fa515e07).
+        self._rebuild_task = None
+        self._background_futures: set = set()
         # Fail-closed gate: start() clears this until durable holds are
         # read; no live evaluation may precede that read.
         self._holds_ready: bool = True
@@ -6213,6 +6219,9 @@ class AlertService:
             log.warning("Cannot schedule %s: AlertService background loop is not running.", operation)
             return False
         future = asyncio.run_coroutine_threadsafe(coroutine_factory(), loop)
+        registry = self.__dict__.setdefault("_background_futures", set())
+        registry.add(future)
+        future.add_done_callback(registry.discard)
 
         def _report_failure(done_future):
             try:
@@ -7164,13 +7173,49 @@ class AlertService:
                 loop = self._bg_loop
                 def _schedule_shutdown():
                     async def _shutdown():
-                        for task in owned:
-                            task.cancel()
-                        await asyncio.gather(
-                            *[t if isinstance(t, asyncio.Task)
-                              else asyncio.wrap_future(t, loop=loop)
-                              for t in owned],
-                            return_exceptions=True)
+                        # Durable hold writes are never cancelled
+                        # here: cancelling the asyncio wrapper does
+                        # not wait for its to_thread worker, so the
+                        # loop could stop before the DB write lands
+                        # (reviewer HOLD on fa515e07). Await every
+                        # registered write to actual landing, and
+                        # repeat until late/cleanup work spawned by
+                        # a landing write is drained too.
+                        while True:
+                            writes = [t for t in self.__dict__.get(
+                                "_hold_store_write_tasks", ())
+                                if not t.done()]
+                            others = []
+                            seen = set()
+                            candidates = list(owned)
+                            candidates += list(self.__dict__.get(
+                                "_held_replay_tasks", {}).values())
+                            candidates += list(self.__dict__.get(
+                                "_hold_cleanup_tasks", {}).values())
+                            candidates += list(self.__dict__.get(
+                                "_hold_late_write_tasks", ()))
+                            candidates += list(self.__dict__.get(
+                                "_resync_retry_tasks", {}).values())
+                            candidates += list(self.__dict__.get(
+                                "_background_futures", ()))
+                            candidates.append(self.__dict__.get(
+                                "_rebuild_task"))
+                            for task in candidates:
+                                if task is None or task.done() \
+                                        or id(task) in seen \
+                                        or task in writes:
+                                    continue
+                                seen.add(id(task))
+                                others.append(task)
+                            if not writes and not others:
+                                break
+                            for task in others:
+                                task.cancel()
+                            await asyncio.gather(
+                                *[t if isinstance(t, asyncio.Task)
+                                  else asyncio.wrap_future(t, loop=loop)
+                                  for t in others + writes],
+                                return_exceptions=True)
                         loop.stop()
                     loop.create_task(_shutdown())
                 loop.call_soon_threadsafe(_schedule_shutdown)
@@ -7186,7 +7231,10 @@ class AlertService:
                     except Exception as exc:
                         log.warning("AlertService heartbeat drain failed (%s)", type(exc).__name__)
             if self._bg_thread:
-                self._bg_thread.join(timeout=5.0)
+                # No timeout: stop() returns only after the loop
+                # thread exits, which is only after every durable
+                # hold write has actually landed (fa515e07 HOLD).
+                self._bg_thread.join()
             self._heartbeat_task = None
             self._loop_heartbeat_mono = None
         except Exception as _e:

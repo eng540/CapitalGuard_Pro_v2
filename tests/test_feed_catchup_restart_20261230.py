@@ -78,6 +78,7 @@ def _service_background_tasks(svc):
     tasks += list(svc.__dict__.get("_hold_late_write_tasks", ()))
     tasks += list(svc.__dict__.get("_hold_store_write_tasks", ()))
     tasks += list(svc.__dict__.get("_resync_retry_tasks", {}).values())
+    tasks.append(svc.__dict__.get("_rebuild_task"))
     return [t for t in tasks
             if isinstance(t, asyncio.Task) and not t.done()]
 
@@ -1456,26 +1457,24 @@ async def test_shielded_hold_write_registered_until_it_lands():
     await _cancel_service_background(svc)
 
 
-async def test_stop_drains_shielded_hold_write_on_real_bg_thread():
-    # Reviewer HOLD on 11a5beae: the stop regression above runs
-    # on the test loop, where _stopping alone ends the loops.
-    # Exercise the real background thread: start() the service,
-    # park a shielded hold write in flight on its loop, then
-    # stop() must drain that registered write and the thread
-    # must exit with no pending task left on its loop.
+async def test_stop_waits_for_blocked_db_write_to_land_on_real_bg_thread():
+    # Reviewer HOLD on fa515e07: cancelling the asyncio wrapper
+    # does not wait for the to_thread worker, so stop() could
+    # drain the write registry and stop the loop before the DB
+    # write landed. With the sync store blocked in its thread,
+    # stop() must not return until the write actually lands.
     import threading
     from unittest.mock import MagicMock
 
     from capitalguard.application.services.alert_service import AlertService
 
     write_started = threading.Event()
+    release_write = threading.Event()
+    order = []
 
     class _OkStreamer:
-        def __init__(self):
-            self.started = False
-
         def start(self, *args, **kwargs):
-            self.started = True
+            pass
 
         def stop(self):
             pass
@@ -1488,15 +1487,17 @@ async def test_stop_drains_shielded_hold_write_on_real_bg_thread():
         streamer=_OkStreamer(),
     )
 
-    async def gated_store(records):
+    def blocked_store(records):
         write_started.set()
-        await asyncio.sleep(3600)
+        release_write.wait(timeout=30)
+        order.append("landed")
 
-    svc._evidence_hold_store = gated_store
+    svc._persist_holds_sync = blocked_store
     record = {"key": "BTCUSDT:Futures",
               "item_type": "recommendation", "id": 1,
               "symbol": "BTCUSDT", "market": "Futures"}
     svc.start()
+    stop_thread = None
     try:
         assert await _wait_for(
             lambda: svc.is_running()
@@ -1514,14 +1515,88 @@ async def test_stop_drains_shielded_hold_write_on_real_bg_thread():
             "hold write never started on the bg loop"
         assert write in svc.__dict__.get(
             "_hold_store_write_tasks", ())
-        assert not write.done()
+
+        def run_stop():
+            svc.stop()
+            order.append("stop_returned")
+
+        stop_thread = threading.Thread(target=run_stop)
+        stop_thread.start()
+        await asyncio.sleep(1.0)
+        assert stop_thread.is_alive(), \
+            "stop() returned before the blocked DB write landed"
+        assert order == []
+    finally:
+        release_write.set()
+        if stop_thread is not None:
+            stop_thread.join(timeout=10)
+        elif svc.is_running():
+            svc.stop()
+    assert order == ["landed", "stop_returned"], order
+    assert not svc.is_running(), "bg thread did not exit on stop()"
+    assert write.done() and not write.cancelled()
+    assert write not in svc.__dict__.get(
+        "_hold_store_write_tasks", ())
+    pending = [t for t in asyncio.all_tasks(svc._bg_loop)
+               if not t.done()]
+    assert pending == [], pending
+
+
+async def test_stop_drains_rebuild_tasks_on_real_bg_thread():
+    # Reviewer HOLD on fa515e07: the rebuild task sat outside
+    # the background-task helper and had no isolated drain test
+    # on a real loop. Both the startup rebuild task and a
+    # scheduled rebuild must be tracked and drained by stop().
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    rebuild_started = threading.Event()
+
+    class _OkStreamer:
+        def start(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+
+    async def gated_rebuild():
+        rebuild_started.set()
+        await asyncio.sleep(3600)
+        return True
+
+    svc._rebuild_with_retry = gated_rebuild
+    svc._rebuild_missed = True
+    svc.start()
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running()), "bg thread did not start"
+        assert await _wait_for(rebuild_started.is_set), \
+            "startup rebuild never started"
+        rebuild = svc.__dict__.get("_rebuild_task")
+        assert rebuild is not None and not rebuild.done()
+        assert rebuild in _service_background_tasks(svc)
+        assert svc.schedule_rebuild_index() is True
+        scheduled = list(svc.__dict__.get("_background_futures", ()))
+        assert scheduled and not scheduled[0].done()
     finally:
         svc.stop()
     assert await _wait_for(lambda: not svc.is_running()), \
         "bg thread did not exit on stop()"
-    assert write.done(), "shielded hold write not drained by stop()"
-    assert write not in svc.__dict__.get(
-        "_hold_store_write_tasks", ())
+    assert rebuild.done(), "rebuild task not drained by stop()"
+    assert all(f.done() for f in scheduled), \
+        "scheduled rebuild not drained by stop()"
     pending = [t for t in asyncio.all_tasks(svc._bg_loop)
                if not t.done()]
     assert pending == [], pending
