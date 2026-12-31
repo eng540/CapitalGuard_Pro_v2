@@ -974,6 +974,17 @@ def _readiness_detail() -> tuple[bool, dict]:
     if ai_service_status == "degraded":
         failed_checks.append("ai_service_status")
     ready = not failed_checks
+    # Blueprint 3.5: publish live degradation to the resource governor so
+    # deferrable simulation/audit lanes pause while live proof is held.
+    try:
+        from capitalguard.application.services.resource_priority import (
+            governor as _resource_governor)
+        _resource_governor.set_live_degraded(
+            bool(degraded_symbols or monitoring_blind),
+            reason="alert_degraded_symbols" if degraded_symbols else
+            ("alert_feed_blind" if monitoring_blind else None))
+    except Exception as _exc:
+        _log_swallowed(log, "main:resource_governor", _exc, level=logging.WARNING)
     detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
               **identity, "checks": checks, "failed_checks": failed_checks}
     return ready, detail

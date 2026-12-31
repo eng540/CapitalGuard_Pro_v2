@@ -102,6 +102,11 @@ async def _guard_attempt():
     (route walk / retries), which Core does not observe, so this counter
     must never be published as provider calls.
     """
+    from .resource_priority import governor as _resource_governor
+    if _resource_governor.live_degraded:
+        # Blueprint 3.5: audit is deferrable and pauses while the live
+        # path is degraded; it resumes from its durable state after.
+        raise _AuditQuotaPause
     deadline = _AUDIT_DEADLINE.get()
     if deadline is not None and _now() >= deadline:
         raise _AuditBudgetExceeded

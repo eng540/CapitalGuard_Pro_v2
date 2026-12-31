@@ -41,8 +41,16 @@ def _run_cycle() -> list[dict]:
 
 
 async def simulation_completion_sweep_callback(context) -> None:
+    from capitalguard.application.services.resource_priority import (
+        Lane, LaneRefused, governor)
     try:
-        results = await asyncio.to_thread(_run_cycle)
+        async with governor.lane(Lane.SIMULATION):
+            results = await asyncio.to_thread(_run_cycle)
+    except LaneRefused as exc:
+        # Deferrable lane: live degradation or a running simulation
+        # defers this cycle; durable state resumes it next hour.
+        log.info("q9 simulation completion deferred: %s", exc.reason)
+        return
     except Exception as exc:
         log.warning("q9 simulation completion sweep failed: %s", type(exc).__name__)
         return

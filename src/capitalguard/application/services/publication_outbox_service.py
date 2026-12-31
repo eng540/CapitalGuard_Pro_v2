@@ -2668,6 +2668,18 @@ class PublicationOutboxService:
                 return {"bucket": "skipped", "item": item}
             session.expire_all()
             delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
+            # Stamp the send attempt before any Telegram contact: channel
+            # reconciliation of an uncertain send must search a window
+            # covering this instant, and an unstamped attempt can never
+            # be proven absent (manual settlement only).
+            delivery.payload_json = {
+                **(delivery.payload_json or {}),
+                'send_attempt_started_at': claim_now.isoformat(),
+                'send_attempt_number': delivery.attempts,
+            }
+            session.commit()
+            session.expire_all()
+            delivery = session.query(PublicationDelivery).filter_by(id=delivery_id).one()
             recommendation_id = delivery.recommendation_id
             channel_id = delivery.telegram_channel_id
             operation = delivery.operation
