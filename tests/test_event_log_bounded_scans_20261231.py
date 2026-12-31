@@ -1,5 +1,6 @@
 """Bounded event-log scans: per-flush/report cost must not grow
 with total log size (2026-12-31 live slowness root cause)."""
+import threading
 import time
 
 import pytest
@@ -113,6 +114,61 @@ def test_report_never_verifies_synchronously(writer, monkeypatch):
     assert any(p.startswith("event_tampered:")
                for p in report["chain_problems"][KEY])
     assert report["chain_verification"]["through_batch_seq"][KEY] >= 1
+
+
+def test_report_returns_immediately_while_worker_parked_in_chunk(
+        writer, monkeypatch):
+    # Reviewer 19932: the worker held the same lock report() took
+    # to check/start it, across chunk IO and duty-cap sleeps, so a
+    # report mid-scan parked the API loop until the scan ended.
+    writer.write_events(events([tick(i) for i in range(1, 51)]))
+    entered = threading.Event()
+    release = threading.Event()
+    calls = []
+
+    def parked_chunk(scope):
+        calls.append(scope)
+        entered.set()
+        # Park inside the chunk, as IO/sleep would; bounded so a
+        # regression fails instead of hanging the suite.
+        release.wait(timeout=30)
+        return True
+
+    monkeypatch.setattr(writer, "_verify_chain_chunk", parked_chunk)
+    writer.report()  # starts the background worker
+    assert entered.wait(timeout=10)
+    worker = writer._chain_verify_thread
+    assert worker is not None and worker.is_alive()
+    started = time.perf_counter()
+    report = writer.report()
+    elapsed = time.perf_counter() - started
+    assert elapsed < 1.0, f"report() blocked {elapsed:.2f}s mid-scan"
+    assert report["chain_verification"]["pending"] is True
+    # Still exactly one worker: no second scan was started.
+    assert writer._chain_verify_thread is worker
+    assert len(calls) == 1
+    release.set()
+    worker.join(timeout=10)
+    assert not worker.is_alive()
+    assert writer._chain_verify_thread is None
+
+
+def test_retention_check_never_waits_for_inflight_aggregate(writer):
+    writer.write_events(events([tick(1)]))
+    session = writer._session_factory()
+    fresh = events([tick(2)])
+    # Another thread's aggregate is in flight: the check answers
+    # from the stale cache plus local bytes instead of waiting on
+    # a lock held across that IO.
+    writer._retention_refreshing = True
+    started = time.perf_counter()
+    assert writer._retention_exceeded(session, fresh) is False
+    assert time.perf_counter() - started < 1.0
+    # Before the first aggregate lands it fails closed, still
+    # without waiting.
+    writer._retention_cache = None
+    assert writer._retention_exceeded(session, fresh) is True
+    writer._retention_refreshing = False
 
 
 def test_chain_verification_cycles_and_clears_repaired_batch(writer):

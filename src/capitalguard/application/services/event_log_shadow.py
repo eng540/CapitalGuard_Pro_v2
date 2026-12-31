@@ -238,12 +238,20 @@ class EventLogShadowWriter:
         self._chain_verified_mono = 0.0
         self._chain_state: dict = {}
         self._chain_verify_thread: Optional[threading.Thread] = None
-        # Serializes background and explicit verification cycles so
-        # they never advance the same cursor concurrently.
-        self._chain_verify_lock = threading.RLock()
+        # Two locks, never one: the run lock serializes background
+        # and explicit verification cycles (held across chunk IO and
+        # duty-cap sleeps, so report() must never touch it), while
+        # the state lock only guards the thread reference and chain
+        # state table for the atomic check/start in report() and is
+        # never held across IO or sleep (reviewer 19932: one lock
+        # for both parked the API loop behind a full background
+        # scan whenever report() arrived mid-verification).
+        self._chain_verify_run_lock = threading.RLock()
+        self._chain_verify_state_lock = threading.Lock()
         self._gap_state: dict = {}
         self._retention_cache: Optional[tuple] = None
         self._retention_local_added = 0
+        self._retention_refreshing = False
         self._retention_lock = threading.Lock()
         self._known_scopes: set = set()
         self._enabled_provider_failed = False
@@ -849,25 +857,56 @@ class EventLogShadowWriter:
         enforcement stays monotonic within the process and exact at
         each refresh.  Another writer's bytes inside the cache
         minute are the declared staleness bound.
+
+        The aggregate query itself runs outside the retention lock
+        (one refresher at a time; concurrent callers use the stale
+        cache plus local bytes, or fail closed before the first
+        aggregate lands), so no writer ever waits on a lock held
+        across that IO (reviewer 19932, same defect class).
         """
         from sqlalchemy import func
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventLog)
+        refresh = False
+        captured_local = 0
         with self._retention_lock:
             now = time.monotonic()
-            if self._retention_cache is None or \
-                    now - self._retention_cache[0] \
-                    >= _RETENTION_CACHE_SECONDS:
+            stale = self._retention_cache is None or \
+                now - self._retention_cache[0] \
+                >= _RETENTION_CACHE_SECONDS
+            if stale and not self._retention_refreshing:
+                self._retention_refreshing = True
+                captured_local = self._retention_local_added
+                refresh = True
+            elif self._retention_cache is None:
+                # First aggregate still in flight elsewhere: fail
+                # closed for this batch rather than wait or guess.
+                return True
+            else:
+                retained = self._retention_cache[1] \
+                    + self._retention_local_added
+        if refresh:
+            try:
                 row = session.query(
                     func.count(MarketEventLog.id),
                     func.coalesce(func.sum(func.length(
                         func.coalesce(MarketEventLog.legs_json, ""))), 0),
                 ).one()
-                self._retention_cache = (
-                    now, int(row[0]) * 192 + int(row[1]))
-                self._retention_local_added = 0
-            retained = self._retention_cache[1] \
-                + self._retention_local_added
+            except BaseException:
+                with self._retention_lock:
+                    self._retention_refreshing = False
+                raise
+            total = int(row[0]) * 192 + int(row[1])
+            with self._retention_lock:
+                self._retention_cache = (time.monotonic(), total)
+                # Bytes counted locally before the query started are
+                # inside the aggregate; bytes added during it stay
+                # counted (conservative if the snapshot caught them,
+                # exact if it did not) until the next refresh.
+                self._retention_local_added = max(
+                    0, self._retention_local_added - captured_local)
+                self._retention_refreshing = False
+                retained = total + self._retention_local_added
         incoming = sum(len(e.canonical()) + 64 for e in fresh)
         return retained + incoming > self._max_total_bytes
 
@@ -973,11 +1012,16 @@ class EventLogShadowWriter:
 
     # -- background chain verification for the owner report -----------
     def _chain_state_for(self, scope: tuple) -> dict:
-        return self._chain_state.setdefault(scope, {
-            "next_seq": 1, "prev_fp": "", "prev_id_max": None,
-            "through_seq": 0, "problems_by_seq": {},
-            "anchor_problems": [], "cycle_complete_mono": None,
-        })
+        # Table insertion under the short state lock so report()'s
+        # snapshot can never race a new scope appearing; the state
+        # dict itself is then mutated only by the one verification
+        # cycle holding the run lock.
+        with self._chain_verify_state_lock:
+            return self._chain_state.setdefault(scope, {
+                "next_seq": 1, "prev_fp": "", "prev_id_max": None,
+                "through_seq": 0, "problems_by_seq": {},
+                "anchor_problems": [], "cycle_complete_mono": None,
+            })
 
     def _publish_chain_problems(self, scope: tuple) -> None:
         state = self._chain_state_for(scope)
@@ -1159,8 +1203,10 @@ class EventLogShadowWriter:
         For explicit callers and tests only; report() never calls
         this -- it starts the duty-capped background thread instead.
         """
-        with self._chain_verify_lock:
-            for scope in sorted(self._known_scopes):
+        with self._lock:
+            scopes = sorted(self._known_scopes)
+        with self._chain_verify_run_lock:
+            for scope in scopes:
                 try:
                     while not self._verify_chain_chunk(scope):
                         pass
@@ -1170,13 +1216,15 @@ class EventLogShadowWriter:
                             f"verify_failed:{type(exc).__name__}"]
                         self._degraded_scopes.add(":".join(scope))
 
-    def _chain_verification_worker(self) -> None:
-        with self._chain_verify_lock:
-            self._chain_verification_worker_locked()
+    def _chain_verification_worker(self, scopes: list) -> None:
+        # The run lock is held across chunk IO and duty-cap sleeps;
+        # only verification cycles ever wait on it, never report().
+        with self._chain_verify_run_lock:
+            self._chain_verification_worker_locked(scopes)
 
-    def _chain_verification_worker_locked(self) -> None:
+    def _chain_verification_worker_locked(self, scopes: list) -> None:
         try:
-            for scope in sorted(self._known_scopes):
+            for scope in scopes:
                 while True:
                     started = time.monotonic()
                     try:
@@ -1194,13 +1242,28 @@ class EventLogShadowWriter:
                     chunk_seconds = time.monotonic() - started
                     time.sleep(min(30.0, max(1.0, 4.0 * chunk_seconds)))
         finally:
-            with self._chain_verify_lock:
-                self._chain_verify_thread = None
+            # Short state lock only, and only clear our own
+            # reference: a successor thread must never be erased.
+            with self._chain_verify_state_lock:
+                if self._chain_verify_thread is \
+                        threading.current_thread():
+                    self._chain_verify_thread = None
 
     def _maybe_start_chain_verification(self) -> None:
-        if not self._known_scopes:
+        """Atomic non-blocking check/start for report().
+
+        Takes only the short state lock, which no verification
+        cycle holds across IO or sleep, so a report arriving
+        mid-scan returns at once instead of parking the API loop
+        behind the whole scan (reviewer 19932).  Exactly one
+        worker: the thread reference is assigned and started
+        inside the same critical section that checks it.
+        """
+        with self._lock:
+            scopes = sorted(self._known_scopes)
+        if not scopes:
             return
-        with self._chain_verify_lock:
+        with self._chain_verify_state_lock:
             if self._chain_verify_thread is not None and \
                     self._chain_verify_thread.is_alive():
                 return
@@ -1212,6 +1275,7 @@ class EventLogShadowWriter:
             self._chain_verified_mono = now
             thread = threading.Thread(
                 target=self._chain_verification_worker,
+                args=(scopes,),
                 name="event-log-chain-verify", daemon=True)
             self._chain_verify_thread = thread
             thread.start()
@@ -1227,6 +1291,19 @@ class EventLogShadowWriter:
         # problems plus verification progress (tail deletion remains
         # the recorded limitation).
         self._maybe_start_chain_verification()
+        # Snapshot verification progress under the short state lock
+        # (never the run lock a scan holds across IO/sleep), and
+        # read the enabled provider outside the counters lock so a
+        # slow provider cannot park offer()/report() behind it.
+        with self._chain_verify_state_lock:
+            verify_pending = bool(
+                self._chain_verify_thread is not None
+                and self._chain_verify_thread.is_alive())
+            chain_progress = [
+                (":".join(scope), state["through_seq"],
+                 state["cycle_complete_mono"])
+                for scope, state in self._chain_state.items()]
+        enabled = self.enabled
         with self._lock:
             latencies = sorted(self._latencies)
             p95 = (latencies[min(len(latencies) - 1,
@@ -1234,7 +1311,7 @@ class EventLogShadowWriter:
                    if latencies else None)
             elapsed = max(1.0, time.monotonic() - self._started_mono)
             return {
-                "enabled": self.enabled,
+                "enabled": enabled,
                 "offered": self._offered,
                 "written": self._written,
                 "queued": self._queue.qsize(),
@@ -1258,18 +1335,14 @@ class EventLogShadowWriter:
                 "out_of_order_rejected": self._out_of_order_rejected,
                 "chain_problems": dict(self._chain_problems),
                 "chain_verification": {
-                    "pending": bool(
-                        self._chain_verify_thread is not None
-                        and self._chain_verify_thread.is_alive()),
+                    "pending": verify_pending,
                     "through_batch_seq": {
-                        ":".join(scope): state["through_seq"]
-                        for scope, state in self._chain_state.items()},
+                        key: through
+                        for key, through, _ in chain_progress},
                     "cycle_complete_age_seconds": {
-                        ":".join(scope): (
-                            round(time.monotonic()
-                                  - state["cycle_complete_mono"], 1)
-                            if state["cycle_complete_mono"] else None)
-                        for scope, state in self._chain_state.items()},
+                        key: (round(time.monotonic() - complete_mono, 1)
+                              if complete_mono else None)
+                        for key, _, complete_mono in chain_progress},
                 },
                 "degraded_scopes": sorted(
                     self._degraded_scopes | self._gap_scopes),
