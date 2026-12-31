@@ -94,3 +94,13 @@ def test_worker_roles_one_process_or_many_hosts_same_contract():
         Settings(DEPLOYMENT_PROFILE="tiny-host")
     with pytest.raises(ValueError, match="EVENT_BUS_BACKEND"):
         Settings(EVENT_BUS_BACKEND="magic")
+
+
+def test_spot_profile_pace_is_actually_used(monkeypatch):
+    import capitalguard.config as config
+    import capitalguard.infrastructure.market.aggtrades_budget as budget
+    monkeypatch.setattr(config.settings, "AGGTRADES_SPOT_CALLS_PER_MINUTE", 77.0)
+    monkeypatch.setattr(config.settings, "AGGTRADES_SPOT_BURST_CALLS", 9)
+    spot = budget._default_budgets()["SPOT"]
+    assert spot.calls_per_minute == 77.0
+    assert spot.burst_calls == 9

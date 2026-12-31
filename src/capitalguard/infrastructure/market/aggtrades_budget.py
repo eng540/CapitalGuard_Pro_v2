@@ -365,8 +365,8 @@ def _default_budgets() -> dict:
             weight_limit_per_minute=FUTURES_WEIGHT_LIMIT_PER_MINUTE),
         "SPOT": AggTradesBudget(
             "SPOT",
-            calls_per_minute=SPOT_BUDGET_CALLS_PER_MINUTE,
-            burst_calls=SPOT_BUDGET_BURST_CALLS,
+            calls_per_minute=settings.AGGTRADES_SPOT_CALLS_PER_MINUTE,
+            burst_calls=settings.AGGTRADES_SPOT_BURST_CALLS,
             weight=SPOT_AGGTRADES_WEIGHT,
             weight_limit_per_minute=SPOT_WEIGHT_LIMIT_PER_MINUTE,
             reserved_calls_per_minute=(

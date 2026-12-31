@@ -754,9 +754,14 @@ def _cli(argv=None) -> int:
     if url == _settings.DATABASE_URL:
         _engine = _shared_engine
     else:
+        _pool_kwargs = {} if url.startswith("sqlite") else {
+            "pool_size": _settings.DB_POOL_SIZE,
+            "max_overflow": _settings.DB_MAX_OVERFLOW,
+        }
         _engine = create_engine(
             url, connect_args=connect_args_for(url), pool_pre_ping=True,
-            pool_recycle=1800, pool_timeout=POOL_TIMEOUT_SECONDS)
+            pool_recycle=1800, pool_timeout=POOL_TIMEOUT_SECONDS,
+            **_pool_kwargs)
         register_transaction_timeouts(_engine)
     session = sessionmaker(bind=_engine)()
     try:
