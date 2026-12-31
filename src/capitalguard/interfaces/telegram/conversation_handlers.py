@@ -265,6 +265,14 @@ def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
                 "txtsig_preview"]:
         context.user_data.pop(key, None)
 
+
+def _clean_creation_state_if_current(context, draft):
+    """Clean only when the slot still holds this draft: a concurrent newer
+    request installed during an awaited save/publish is never wiped by the
+    older approval finishing."""
+    if context.user_data.get(DRAFT_KEY) is draft:
+        clean_creation_state(context)
+
 LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
 
 
@@ -583,6 +591,13 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     preview = tsh.get_preview(context)
     if not tsh.pid_matches(preview, pid):
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+        await tsh.expire_pressed_card(query)
+        return ConversationHandler.END
+    if not tsh.displayed_version_matches(preview, getattr(getattr(query, "message", None), "message_id", None)):
+        # Approval binds the exact version this card displayed; a superseded,
+        # duplicate, or silently mutated card never approves newer values.
+        await query.answer("⚠️ تغيّرت قيم هذه المعاينة بعد عرض هذه البطاقة، فلا تُعتمد منها. استخدم أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
+        await tsh.expire_pressed_card(query)
         return ConversationHandler.END
     if tsh.preview_edit_in_progress(pid):
         await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
@@ -606,6 +621,7 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
         await query.answer("⚠️ " + blockers[0], show_alert=True)
         try:
             await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML", reply_markup=tsh.preview_keyboard(preview))
+            tsh.record_displayed_version(preview, getattr(getattr(query, "message", None), "message_id", None))
         except BadRequest as exc:
             # The card already shows these blockers, so the edit is often identical; that must not become a second, generic error.
             if "not modified" not in str(exc).lower():
@@ -1227,13 +1243,22 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             paper = _is_paper_breakout(draft, context, creation_service)
             if paper:
                 selected_ids = set()
-            elif str(draft.get('order_type', '')).upper() == 'MARKET':
-                # Don't regenerate default destinations after the signed card. An
-                # explicit picker change still goes through the existing guards.
-                selected_ids = set(context.user_data.get(CHANNEL_PICKER_KEY, draft.get('target_channel_ids', ())))
             else:
-                # Send only to the exact set displayed and signed on the new final card.
+                # One audience source for every order type: the exact set
+                # displayed and signed on the final review card. If the
+                # picker moved after that card was signed, neither set is
+                # published to: refuse and re-render a fresh signed card
+                # naming the new audience for explicit approval.
                 selected_ids = set(draft.get('target_channel_ids', ()))
+                picker_ids = context.user_data.get(CHANNEL_PICKER_KEY)
+                if picker_ids is not None and set(picker_ids) != selected_ids:
+                    await _mh.PortfolioController._deliver_outcome(
+                        update, context,
+                        pf.refusal("لم تُنشر التوصية",
+                                   "تغيّر اختيار القنوات بعد عرض بطاقة المراجعة الموقّعة.",
+                                   "راجع بطاقة المراجعة الجديدة بقنواتها المعروضة ثم اعتمدها؛ لم يُنشر شيء بعد."),
+                        parse_mode="HTML")
+                    return await show_review_card(update, context)
             draft['target_channel_ids'] = selected_ids
             if not selected_ids and not paper:
                 await _mh.PortfolioController._deliver_outcome(
@@ -1281,7 +1306,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             if not receipt.get('activation_scheduled'):
                 creation_service.schedule_activation_after_commit(db_session, created_rec_entity.id, db_user.id, selected_ids)
             
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             return ConversationHandler.END
 
         elif action == "choose_channels":
@@ -1317,11 +1342,11 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             await safe_edit_message(
                 query, text="💾 حُفظت مسودتك. استأنفها من الزر أسفل أو بإرسال /newrec؛ لم يُنشر شيء.",
                 reply_markup=_M([[_B("▶️ استئناف المسودة", callback_data="txtrec:resume:saved")]]))
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             return ConversationHandler.END
         elif action == "cancel":
             await safe_edit_message(query, text="❌ أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء من هذه المعاينة.")
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             clear_stray_input_state(context)
             return ConversationHandler.END
 
@@ -1334,7 +1359,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         await safe_edit_message(
             query, text="✅ استُخدمت هذه المعاينة من قبل واعتُمدت توصيتها؛ لم يُنشأ سجل جديد. "
                         "راجع إيصال النشر في هذه المحادثة أو توصياتك في /myportfolio.")
-        clean_creation_state(context)
+        _clean_creation_state_if_current(context, draft)
         return ConversationHandler.END
     except WebCommandError as exc:
         return await _renew_market_review(update, context, exc)
