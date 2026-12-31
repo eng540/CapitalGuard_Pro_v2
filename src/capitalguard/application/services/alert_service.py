@@ -6990,8 +6990,8 @@ class AlertService:
                 selected = []
                 for trigger in triggers:
                     identity = self._crossed_identity(trigger)
-                    if identity in touched_ids or identity in always \
-                            or identity not in known:
+                    if identity in touched_ids or identity in touched \
+                            or identity in always or identity not in known:
                         selected.append(trigger)
                 self._crossed_last = {
                     "key": key, "total": len(triggers),
