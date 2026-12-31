@@ -1137,9 +1137,13 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'تعذّر بناء وجه البطاقة كما سيُنشر، فلم تُعرض معاينة ولم يُتح النشر. '
             'لم تُحفظ توصية؛ مسودتك باقية، أعد المحاولة أو عدّل القيم.')
         return AWAITING_PRICES
-    fixed_review = draft.get(_FIXED_REVIEW_KEY)
-    if fixed_review:
-        reviewed = fixed_review['preview']
+    # The preview card promises default channels declared on this review
+    # face for every order type: a MARKET draft stages _MARKET_REVIEW_KEY
+    # instead of _FIXED_REVIEW_KEY, but its signed preview carries the same
+    # publication.channels, so declare them from whichever review staged.
+    staged_review = draft.get(_FIXED_REVIEW_KEY) or draft.get(_MARKET_REVIEW_KEY)
+    if staged_review:
+        reviewed = staged_review['preview']
         titles = '، '.join(_h(channel['title']) for channel in reviewed['publication']['channels'])
         if titles:
             card += (f"\n📢 قنوات النشر المختارة: {titles}"

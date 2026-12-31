@@ -14,6 +14,9 @@ swap, but two clarity/robustness defects stood:
    press wiped the live review face. It is now refused with an Arabic
    alert only — no edit, no state change, nothing created or published —
    while a truly stale card with nothing live still expires as before.
+3. Reviewer 20062: that promised declaration reached only the fixed
+   (LIMIT) review face; the MARKET review face now declares its default
+   channels (or their absence) from its own signed preview too.
 """
 import asyncio
 from decimal import Decimal
@@ -142,3 +145,76 @@ def test_truly_stale_card_with_nothing_live_still_expires_and_ends():
     assert "لم تعد صالحة" in query.answer.await_args.args[0]
     query.edit_message_text.assert_awaited_once()
     assert ctx.user_data == {}
+
+
+# --- 3: the MARKET review face itself declares the default channels --------
+# Reviewer 20062 on 01ffa4dc: the preview card promises default channels
+# declared on the review face, but show_review_card appended the channel
+# names/declaration only for a fixed (LIMIT) review; a MARKET draft stages
+# _MARKET_REVIEW_KEY, so its review face named no channels at all. These
+# drive the real MARKET show_review_card face, not LIMIT.
+
+def _market_review_face(monkeypatch, db_session, actor_id, with_channel):
+    from contextlib import nullcontext
+    from datetime import datetime, timezone
+
+    from capitalguard.config import settings
+    from capitalguard.domain.entities import UserType as UserTypeEntity
+    from capitalguard.infrastructure.db.repository import UserRepository
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    from tests.test_webapp_analyst_preview_confirm import (
+        _analyst_and_channel, _creation_service)
+
+    channel = None
+    if with_channel:
+        _, channel = _analyst_and_channel(db_session, actor_id)
+    else:
+        UserRepository(db_session).find_or_create(
+            telegram_id=actor_id, first_name="Preview Analyst",
+            user_type=UserTypeEntity.ANALYST, is_active=True)
+        db_session.flush()
+    monkeypatch.setattr(settings, "API_KEY", "fixture-preview-key")
+    service = _creation_service(with_outbox=True)
+    service.alert_service = NS(observed_card_quote=lambda asset, market:
+        CardObservedQuote(asset, market, "BINANCE_WS", Decimal("49250"),
+                          datetime.now(timezone.utc)))
+    monkeypatch.setattr(ch, "independent_read_session",
+                        lambda: nullcontext(db_session))
+    monkeypatch.setattr(ch, "get_service",
+                        lambda _, name, _type: service
+                        if name == "creation_service" else service.price_service)
+    draft = {"asset": "BTCUSDT", "market": "Futures", "side": "LONG",
+             "order_type": "MARKET", "stop_loss": Decimal("47750"),
+             "targets": list(_TARGETS), "notes": ""}
+    message = NS(reply_text=AsyncMock(), reply_html=AsyncMock())
+    update = NS(effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message,
+                callback_query=None)
+    context = NS(user_data={ch.DRAFT_KEY: draft})
+    state = asyncio.run(ch.show_review_card(update, context))
+    return state, draft, message, channel
+
+
+def test_market_review_face_declares_default_channels(monkeypatch, db_session):
+    state, draft, message, channel = _market_review_face(
+        monkeypatch, db_session, 9100780, with_channel=True)
+    assert state == ch.AWAITING_REVIEW
+    # The MARKET path staged its own signed review, not a fixed review.
+    assert ch._MARKET_REVIEW_KEY in draft
+    assert ch._FIXED_REVIEW_KEY not in draft
+    assert draft["target_channel_ids"] == {channel.telegram_channel_id}
+    message.reply_html.assert_awaited_once()
+    rendered = message.reply_html.await_args.args[0]
+    assert f"📢 قنوات النشر المختارة: {channel.title}" in rendered
+    assert "الافتراضي المعلن: كل قنواتك المفعّلة" in rendered
+
+
+def test_market_review_face_declares_no_channels(monkeypatch, db_session):
+    state, draft, message, _ = _market_review_face(
+        monkeypatch, db_session, 9100781, with_channel=False)
+    assert state == ch.AWAITING_REVIEW
+    assert ch._MARKET_REVIEW_KEY in draft
+    assert draft["target_channel_ids"] == set()
+    message.reply_html.assert_awaited_once()
+    rendered = message.reply_html.await_args.args[0]
+    assert "📢 لا قنوات مرتبطة مفعّلة بحسابك" in rendered
