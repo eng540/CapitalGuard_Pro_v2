@@ -13,6 +13,8 @@ from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog,
     MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+    EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
@@ -23,7 +25,10 @@ SCOPE = ("binance", "Futures", "BTCUSDT")
 def writer(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'eventlog.sqlite'}")
     Base.metadata.create_all(
-        engine, tables=[MarketEventLog.__table__,
+        engine, tables=[EvaluationCheckpoint.__table__,
+                        EvaluationIntervalDeposit.__table__,
+                        EvaluationResult.__table__,
+                        MarketEventLog.__table__,
                         MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__, PathProgressCheckpoint.__table__,
                         MarketEventReceipt.__table__,
@@ -263,7 +268,10 @@ def test_two_writers_postgresql_advisory_lock():
     try:
         engine = create_engine(server.get_uri())
         Base.metadata.create_all(
-            engine, tables=[MarketEventLog.__table__,
+            engine, tables=[EvaluationCheckpoint.__table__,
+                        EvaluationIntervalDeposit.__table__,
+                        EvaluationResult.__table__,
+                        MarketEventLog.__table__,
                             MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__, PathProgressCheckpoint.__table__,
                         MarketEventReceipt.__table__,
@@ -352,7 +360,7 @@ def test_single_alembic_head_in_tree():
             elif down:
                 downs.add(down)
     heads = [r for r in revisions if r not in downs]
-    assert heads == ["20261231_event_log_anchor"]
+    assert heads == ["20261231_progress_checkpoints"]
 
 
 def test_events_ordered_by_agg_id_and_gap_named(writer):

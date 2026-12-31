@@ -139,5 +139,8 @@ __all__ = [
     "EvaluationCheckpoint",
     "EvaluationIntervalDeposit",
     "EvaluationResult",
+    "PathProgressCheckpoint",
+    "MarketEventReceipt",
+    "EvidenceManifest",
 ]
 # --- END of models init ---

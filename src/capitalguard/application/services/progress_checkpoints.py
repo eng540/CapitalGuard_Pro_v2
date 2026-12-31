@@ -142,8 +142,13 @@ def contiguous_state(origin, coverage, *, hole_reason: str):
     clipped (a late refill under an established origin is recorded
     in its source table and named by the existing late-refill
     blocker, it does not move the origin)."""
-    if origin is None or not coverage:
+    if origin is None:
         return None, (), None
+    if not coverage:
+        # Known origin, no coverage (e.g. Evidence complete
+        # regressed after a missing-object incident): bound is
+        # origin-1 explicitly, not unknown.
+        return origin - 1, (), None
     clipped = [(max(start, origin), end) for start, end in coverage
                if end >= origin]
     if not clipped:
@@ -731,7 +736,10 @@ class ProgressCheckpointStore:
                                  readback_size: int):
         """COMMITTED only after read-back size+fingerprint verify.
         A mismatch quarantines the manifest named and advances
-        nothing.  Returns (state_or_None, problems)."""
+        nothing.  Returns (state_or_None, problems).  An ordering
+        refusal (evidence beyond Received) raises after the status
+        flush, so the caller rolls its transaction back whole --
+        the flush-only contract of this store."""
         key = key.normalized()
         manifest = session.execute(
             select(EvidenceManifest).where(
