@@ -678,6 +678,29 @@ def build_single_result_card(
         _assumed_market = _value(candidate, "market")
     if _assumed_market and str(_assumed_market).upper() not in {"SPOT", "FUTURES"}:
         _assumed_market = None
+    # Shares carried on every displayed target and a zone result computed
+    # from the stated split retire the reading-time SHARES_NOT_CARRIED
+    # warning: the card must not warn that shares could not be linked
+    # while showing those shares and their result (2026-12-31 report).
+    _zones0 = _replay0.get("zones") if isinstance(_replay0.get("zones"), Mapping) else {}
+    if (_zones0.get("mode") == "EDGE_ORDER" and _zones0.get("status") == "OK"
+            and _zones0.get("split_stated") is not False and provenance):
+        _tgts0 = _value(candidate, "targets") or []
+        _shares0 = []
+        for _t0 in _tgts0 if isinstance(_tgts0, Sequence) else []:
+            _s0 = (_t0.get("close_percent", _t0.get("percentage", _t0.get("allocation")))
+                   if isinstance(_t0, Mapping) else None)
+            try:
+                _shares0.append(float(_s0))
+            except (TypeError, ValueError):
+                _shares0.append(0.0)
+        if _shares0 and all(0 < s <= 100 for s in _shares0) and sum(_shares0) <= 100.01:
+            _prov = dict(provenance)
+            _review = dict(_prov.get("structured_review") or {})
+            _review["issues"] = [(c, f) for c, f in (_review.get("issues") or [])
+                                 if c != "SHARES_NOT_CARRIED"]
+            _prov["structured_review"] = _review
+            provenance = _prov
     base = build_card(
         candidate,
         temporal_route=temporal_route,

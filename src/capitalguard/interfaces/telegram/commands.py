@@ -354,6 +354,36 @@ def _stored_card_snapshot(session, recommendation_id, channel_id=None, message_i
         return None
 
 
+async def _analysis_observed_quote(context, rec, stored_quote):
+    """One price story across surfaces (2026-12-31 ETH report).
+
+    The stored edit-time snapshot stands when it exists. When the latest
+    confirmed edit stored none (degraded feed at edit time cleared the
+    stream quote), fall back to the same timed venue quote the private
+    card's price refresh uses, instead of declaring the price unavailable
+    while the private card shows a dated observed price. The quote is
+    validated fresh/proven exactly as the private card validates it; a
+    closed record reads no price."""
+    if stored_quote is not None:
+        return stored_quote
+    status = getattr(getattr(rec, 'status', None), 'value', getattr(rec, 'status', None))
+    if str(status or '').upper() == 'CLOSED':
+        return None
+    try:
+        from capitalguard.application.services.price_service import PriceService
+        price_svc = get_service(context, "price_service", PriceService)
+        asset = getattr(rec, 'asset', None)
+        symbol = str(getattr(asset, 'value', asset) or '')
+        market = str(getattr(rec, 'market', '') or '').lower()
+        quote = await (price_svc.get_timed_spot_quote(symbol) if 'spot' in market
+                       else price_svc.get_timed_futures_quote(symbol))
+    except Exception as exc:
+        _log_swallowed(log, "commands:analysis_quote", exc, level=logging.WARNING)
+        return None
+    from .ui_texts import _available_card_quote
+    return _available_card_quote(rec, symbol, quote)
+
+
 async def _open_channel_analysis(update, context, token):
     from .ui_texts import build_channel_analysis_text
     from capitalguard.infrastructure.notify.telegram import TelegramNotifier
@@ -404,11 +434,18 @@ async def _open_channel_analysis(update, context, token):
                 if allowed:
                     rec = repo._to_entity(row)
                     if rec is not None:
-                        # Snapshot only when this exact card is proven.
-                        quote = (_stored_card_snapshot(session, rec.id, -int(card_channel),
-                                                       int(card_message))
-                                 if card_channel and card_message else None)
-                        text = build_channel_analysis_text(rec, observed_quote=quote)
+                        # Snapshot only when this exact card is proven;
+                        # no stored snapshot falls back to the timed
+                        # venue quote, labelled as the dated snapshot
+                        # it is, never as an edit-time one.
+                        stored = (_stored_card_snapshot(session, rec.id, -int(card_channel),
+                                                        int(card_message))
+                                  if card_channel and card_message else None)
+                        quote = await _analysis_observed_quote(context, rec, stored)
+                        text = build_channel_analysis_text(
+                            rec, observed_quote=quote,
+                            observed_quote_label=('لقطة سعر عند التحرير' if stored is not None
+                                                  else 'لقطة سعر مرصودة'))
             elif account and account.is_active and account.telegram_user_id == actor.id:
                 grant = await authorize(session, context.bot, actor_telegram_id=actor.id, delivery_id=int(delivery))
                 if grant and grant.actor_telegram_id == actor.id and grant.source.delivery_id == int(delivery):
@@ -421,13 +458,19 @@ async def _open_channel_analysis(update, context, token):
                             and not is_native_spot_paper_revision(row.native_acceptance_revision)):
                         rec = repo._to_entity(row)
                         if rec is not None:
-                            # Record depth never reads a price at open: it
-                            # shows the dated snapshot stored at card edit
-                            # time, or declares Price: Unavailable.
-                            text = build_channel_analysis_text(
-                                rec, observed_quote=_stored_card_snapshot(
+                            # Record depth shows the dated snapshot stored
+                            # at card edit time; when that edit stored none
+                            # (degraded feed), the timed venue quote the
+                            # private card uses stands instead of a bare
+                            # Price: Unavailable (2026-12-31 ETH report).
+                            stored = _stored_card_snapshot(
                                 session, rec.id, grant.source.channel_id,
-                                grant.source.message_id))
+                                grant.source.message_id)
+                            quote = await _analysis_observed_quote(context, rec, stored)
+                            text = build_channel_analysis_text(
+                                rec, observed_quote=quote,
+                                observed_quote_label=('لقطة سعر عند التحرير' if stored is not None
+                                                      else 'لقطة سعر مرصودة'))
     except Exception as exc:
         log.warning("Channel recommendation analysis unavailable: %s", type(exc).__name__)
     if text is None:
