@@ -869,6 +869,8 @@ def _readiness_detail() -> tuple[bool, dict]:
     elif spot_held or other_spot_held:
         spot_degradation = "ORDERED_SPOT_RECONCILIATION_PENDING"
     spot_checks, spot_red = {}, False
+    spot_degraded: list = []
+    spot_blind = False
     if spot_enabled:
         # Per-market view, only when the Spot feed is on (flag off keeps the exact contract above).
         # A Futures tick must never make a dead Spot feed look healthy: ages, degraded and blind are split per market.
@@ -974,6 +976,25 @@ def _readiness_detail() -> tuple[bool, dict]:
     if ai_service_status == "degraded":
         failed_checks.append("ai_service_status")
     ready = not failed_checks
+    # Blueprint 3.5: publish live degradation to the resource governor so
+    # deferrable simulation/audit lanes pause while live proof is held.
+    try:
+        from capitalguard.application.services.resource_priority import (
+            governor as _resource_governor)
+        # Spot degradation/blindness are split out of the Futures
+        # variables above for the per-market view; they are still
+        # live-path degradation and must pause deferrable lanes too.
+        _live_degraded_reason = (
+            "alert_degraded_symbols" if degraded_symbols else
+            "alert_spot_degraded_symbols" if spot_degraded else
+            "alert_spot_feed_blind" if spot_blind else
+            "alert_scalar_spot_degradation" if spot_degradation is not None else
+            "alert_feed_blind" if monitoring_blind else None)
+        _resource_governor.set_live_degraded(
+            _live_degraded_reason is not None,
+            reason=_live_degraded_reason)
+    except Exception as _exc:
+        _log_swallowed(log, "main:resource_governor", _exc, level=logging.WARNING)
     detail = {"status": "ok" if ready else "not_ready", "runtime_status": runtime_status,
               **identity, "checks": checks, "failed_checks": failed_checks}
     return ready, detail

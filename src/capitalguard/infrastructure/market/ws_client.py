@@ -49,6 +49,8 @@ from capitalguard.infrastructure.market.aggtrades_budget import (
     SPOT_BUDGET_CALLS_PER_MINUTE, SPOT_WEIGHT_LIMIT_PER_MINUTE,
     AggTradesBudgetWaitRefused, aggtrades_budget)
 from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.infrastructure.resource_priority import (
+    Lane, LaneRefused, governor as _resource_governor)
 
 log = logging.getLogger(__name__)
 
@@ -1785,8 +1787,9 @@ class BinanceWSClient:
         next_id, previous_ts = anchor['a'], anchor['T']
         exact = []
         for _ in range(pages):
-            await self._acquire_rest_budget()
-            rows = await self._rest_get(symbol, next_id, self._BACKFILL_PAGE_LIMIT)
+            async with _resource_governor.queued_lane(Lane.RECOVERY):
+                await self._acquire_rest_budget()
+                rows = await self._rest_get(symbol, next_id, self._BACKFILL_PAGE_LIMIT)
             if not isinstance(rows, list) or len(rows) > self._BACKFILL_PAGE_LIMIT:
                 return None
             for row in rows:
@@ -1885,16 +1888,21 @@ class BinanceWSClient:
                     last = self._last_agg_id.get(symbol)
                     if last is None:
                         return  # state cleared while pacing
-                # Shared weight budget across symbols: admission may
-                # wait when another symbol is paging; waiting never
-                # abandons this symbol's recovery.
-                await self._acquire_rest_budget()
-                self._check_backfill_current(symbol, gen)
-                last = self._last_agg_id.get(symbol)
-                if last is None:
-                    return  # state cleared while waiting for budget
-                last_page_start = time.monotonic()
-                rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
+                # Recovery lane (blueprint 3.5): at most two backfill
+                # page fetches run at a time process-wide, across
+                # symbols and both venue clients; further symbols
+                # queue FIFO in their own tasks, so live routing and
+                # other symbols' evaluation never wait on this fetch.
+                # Inside the lane the shared weight budget still
+                # admits the call; waiting never abandons recovery.
+                async with _resource_governor.queued_lane(Lane.RECOVERY):
+                    await self._acquire_rest_budget()
+                    self._check_backfill_current(symbol, gen)
+                    last = self._last_agg_id.get(symbol)
+                    if last is None:
+                        return  # state cleared while waiting for budget
+                    last_page_start = time.monotonic()
+                    rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
                 # A late REST success after unsubscribe (or into a
                 # fresh re-added episode) ends here: no replay tick,
                 # no watermark move, no resync_done for a dead episode.
@@ -2228,9 +2236,21 @@ class BinanceWSClient:
                                     limit: int = 1000,
                                     max_wait: float | None = None
                                     ) -> List[dict]:
-        """Budget-admitted aggTrades page from an agg id (held replay)."""
-        await self._acquire_rest_budget(max_wait=max_wait)
-        return await self._rest_get(symbol, from_id, limit)
+        """Budget-admitted aggTrades page from an agg id (held replay).
+
+        Held replay is recovery work: it takes the same single
+        recovery lane as backfill paging, bounded by the caller's
+        wait bound so a busy lane refuses like a busy budget instead
+        of parking the caller behind another symbol's recovery.
+        """
+        try:
+            async with _resource_governor.queued_lane(
+                    Lane.RECOVERY, timeout=max_wait):
+                await self._acquire_rest_budget(max_wait=max_wait)
+                return await self._rest_get(symbol, from_id, limit)
+        except LaneRefused:
+            raise AggTradesBudgetWaitRefused(
+                "recovery lane wait exceeds the caller bound")
 
     async def fetch_timed_agg_trades(self, symbol: str, start_ms: int,
                                      end_ms: int,
@@ -2248,12 +2268,18 @@ class BinanceWSClient:
         if type(start_ms) is not int or type(end_ms) is not int \
                 or end_ms < start_ms or end_ms - start_ms >= 3_600_000:
             raise ValueError("timed aggTrades window must be < 1h")
-        await self._acquire_rest_budget(max_wait=max_wait)
-        getter = getattr(self, "_rest_get_timed", None)
-        if getter is not None:
-            return await getter(symbol, start_ms, end_ms, limit)
-        return await self._http_get_agg_trades_timed(
-            symbol, start_ms, end_ms, limit)
+        try:
+            async with _resource_governor.queued_lane(
+                    Lane.RECOVERY, timeout=max_wait):
+                await self._acquire_rest_budget(max_wait=max_wait)
+                getter = getattr(self, "_rest_get_timed", None)
+                if getter is not None:
+                    return await getter(symbol, start_ms, end_ms, limit)
+                return await self._http_get_agg_trades_timed(
+                    symbol, start_ms, end_ms, limit)
+        except LaneRefused:
+            raise AggTradesBudgetWaitRefused(
+                "recovery lane wait exceeds the caller bound")
 
     async def _http_get_agg_trades_timed(self, symbol: str, start_ms: int,
                                          end_ms: int,

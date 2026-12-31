@@ -38,6 +38,23 @@ def _audit_quota_pause_isolation():
 
 
 @pytest.fixture(autouse=True)
+def _resource_governor_isolation():
+    # The resource governor is process-global product state: /ready
+    # publishes live degradation into it and deferrable lanes
+    # (simulation/audit) pause on it.  In one pytest process under
+    # pytest-randomly a readiness test that observed degradation
+    # left the governor degraded, so later Q9 cycle tests were
+    # deferred before their cycle ran and their summary lines never
+    # appeared (CI on 18b75f14: three Q9 cases).  Each test starts
+    # and ends with a fresh governor, exactly as a new process; a
+    # test that exercises degradation sets it up inside itself.
+    from capitalguard.infrastructure.resource_priority import governor
+    governor._reset_for_test_isolation()
+    yield
+    governor._reset_for_test_isolation()
+
+
+@pytest.fixture(autouse=True)
 def _blind_clock_isolation():
     # The /ready feed-blind confirmation clocks are process-global
     # product state: a no-tick observation starts _BLIND_FIRST_SEEN
