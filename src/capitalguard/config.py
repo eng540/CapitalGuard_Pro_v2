@@ -10,7 +10,7 @@
 from datetime import datetime, timezone
 from typing import Annotated
 
-from pydantic import Field
+from pydantic import Field, model_validator
 from pydantic_settings import BaseSettings, SettingsConfigDict
 
 
@@ -154,7 +154,14 @@ class Settings(BaseSettings):
     # without redesigning or shrinking the system.  Bounded queues and
     # lanes remain backpressure/safety controls, and venue-official
     # limits remain binding regardless of profile.
-    DEPLOYMENT_PROFILE: str = "current"
+    DEPLOYMENT_PROFILE: str = "compact"
+    # Roles this process runs (one codebase: one process, several
+    # processes, or many hosts).  Default embeds every role.
+    WORKER_ROLES: str = "api,feed,evaluator,recovery,audit,outbox"
+    # Optional infrastructure behind ports; never forced on a profile.
+    EVENT_BUS_BACKEND: str = "none"
+    COORDINATION_BACKEND: str = "postgres"
+    OBJECT_STORE_BACKEND: str = "none"
     ROUTER_QUEUE_SIZE: int = Field(default=5000, ge=10)
     SYMBOL_QUEUE_SIZE: int = Field(default=1000, ge=10)
     DISPATCH_PARKED_MAX_PER_KEY: int = Field(default=20000, ge=10)
@@ -171,6 +178,38 @@ class Settings(BaseSettings):
     AGGTRADES_SPOT_BURST_CALLS: int = Field(default=3, ge=0)
     AGGTRADES_SPOT_RESERVED_CALLS_PER_MINUTE: float = Field(default=16.0, ge=0)
     AGGTRADES_SPOT_RESERVED_BURST_CALLS: int = Field(default=1, ge=0)
+
+    @model_validator(mode="after")
+    def _apply_deployment_profile(self):
+        """Size the operating layer from the profile preset.
+
+        Explicit settings (environment or constructor) always win over
+        preset values; upgrading profile changes no logic, only the
+        resources and optional backends of the environment.
+        """
+        from capitalguard.infrastructure.deployment_profile import (
+            COORDINATION_BACKENDS, EVENT_BUS_BACKENDS,
+            OBJECT_STORE_BACKENDS, parse_worker_roles, profile_preset)
+        for name, value in profile_preset(self.DEPLOYMENT_PROFILE).items():
+            if name not in self.model_fields_set:
+                object.__setattr__(self, name, value)
+        parse_worker_roles(self.WORKER_ROLES)
+        for field, allowed in (
+                ("EVENT_BUS_BACKEND", EVENT_BUS_BACKENDS),
+                ("COORDINATION_BACKEND", COORDINATION_BACKENDS),
+                ("OBJECT_STORE_BACKEND", OBJECT_STORE_BACKENDS)):
+            value = getattr(self, field).strip().lower()
+            if value not in allowed:
+                raise ValueError(
+                    f"{field} must be one of {sorted(allowed)}; got {value!r}")
+            object.__setattr__(self, field, value)
+        return self
+
+    @property
+    def worker_roles(self) -> frozenset:
+        from capitalguard.infrastructure.deployment_profile import (
+            parse_worker_roles)
+        return parse_worker_roles(self.WORKER_ROLES)
 
 
 settings = Settings()

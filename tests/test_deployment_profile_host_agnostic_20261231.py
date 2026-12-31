@@ -60,3 +60,37 @@ def test_profile_pace_may_rise_but_never_past_venue_weight_limit():
     with pytest.raises(ValueError, match="venue weight limit"):
         _validate_profile_pace(calls_per_minute=120.0, burst_calls=5,
                                weight=20, weight_limit_per_minute=2400)
+
+
+def test_profiles_upgrade_operating_layer_without_logic_change():
+    compact = Settings(DEPLOYMENT_PROFILE="compact")
+    standard = Settings(DEPLOYMENT_PROFILE="standard")
+    scale = Settings(DEPLOYMENT_PROFILE="scale")
+    distributed = Settings(DEPLOYMENT_PROFILE="distributed")
+    assert compact.ROUTER_QUEUE_SIZE < standard.ROUTER_QUEUE_SIZE
+    assert standard.ROUTER_QUEUE_SIZE < scale.ROUTER_QUEUE_SIZE
+    assert scale.ROUTER_QUEUE_SIZE < distributed.ROUTER_QUEUE_SIZE
+    assert compact.EVENT_BUS_BACKEND == "none"
+    assert scale.EVENT_BUS_BACKEND == "nats"
+    assert distributed.OBJECT_STORE_BACKEND == "s3"
+    # Legacy profile name keeps the current deployment working.
+    assert Settings(DEPLOYMENT_PROFILE="current").ROUTER_QUEUE_SIZE == 5000
+
+
+def test_explicit_setting_always_overrides_profile_preset():
+    s = Settings(DEPLOYMENT_PROFILE="distributed", ROUTER_QUEUE_SIZE=12345,
+                 EVENT_BUS_BACKEND="none")
+    assert s.ROUTER_QUEUE_SIZE == 12345
+    assert s.EVENT_BUS_BACKEND == "none"
+
+
+def test_worker_roles_one_process_or_many_hosts_same_contract():
+    assert Settings().worker_roles == frozenset(
+        {"api", "feed", "evaluator", "recovery", "audit", "outbox"})
+    assert Settings(WORKER_ROLES="evaluator").worker_roles == {"evaluator"}
+    with pytest.raises(ValueError, match="WORKER_ROLES"):
+        Settings(WORKER_ROLES="evaluator,unknown")
+    with pytest.raises(ValueError, match="DEPLOYMENT_PROFILE"):
+        Settings(DEPLOYMENT_PROFILE="tiny-host")
+    with pytest.raises(ValueError, match="EVENT_BUS_BACKEND"):
+        Settings(EVENT_BUS_BACKEND="magic")
