@@ -23,7 +23,7 @@ from capitalguard.application.services.evaluation_checkpoint import (
 from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationCheckpoint, EvaluationIntervalDeposit,
+    EvaluationCheckpoint, EvaluationEffect, EvaluationIntervalDeposit,
 )
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead,
@@ -32,7 +32,8 @@ from capitalguard.infrastructure.db.models.event_log import (
 
 KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
 TABLES = [EvaluationCheckpoint.__table__,
-          EvaluationIntervalDeposit.__table__, MarketEventLog.__table__,
+          EvaluationIntervalDeposit.__table__,
+          EvaluationEffect.__table__, MarketEventLog.__table__,
           MarketEventBatchHead.__table__]
 
 
@@ -487,3 +488,133 @@ def test_overlapping_batch_above_marker_named(db_path):
     assert [(d.interval_start_agg_id, d.interval_end_agg_id)
             for d in deposits] == [(1, 100), (101, 110)]
     check.close(); factory_engine.dispose()
+
+
+def _real_service(db_path):
+    """AlertService with NO injected effect writer: production default."""
+    from capitalguard.application.services.alert_service import AlertService
+    service = AlertService.__new__(AlertService)
+    service.__dict__.update({
+        "_evaluated_state": {},
+        "_evaluated_lock": threading.Lock(),
+        "_evaluation_checkpoint_enabled": False,
+        "_evaluation_checkpoint_session_factory": None,
+        "_evaluation_checkpoint_generations": {},
+        "_evaluation_checkpoint_outcomes": {},
+        "_evaluation_checkpoint_blocked": set(),
+        "_evaluation_checkpoint_effect_writers": {},
+        "_evaluation_effect_buffer": {},
+        "_stopping": False,
+    })
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    return service, factory, engine
+
+
+def test_production_effect_writer_moves_checkpoint_in_periodic_flush(db_path):
+    """No injection: actual evaluated disposition -> effect row +
+    deposit + marker in the periodic flush transaction."""
+    from capitalguard.application.services import alert_service as mod
+    engine, session = open_session(db_path)
+    ensure_batch(session, 100, 199, batch_seq=1)
+    session.commit(); session.close(); engine.dispose()
+    service, factory, fengine = _real_service(db_path)
+    # Actual AlertService effect path: lifecycle commit noted during
+    # the tick, then the evaluated interval completes.
+    mod._TICK_COMMITS.set(set())
+    service.note_committed_mutation("BTCUSDT", "Futures")
+    service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == "advanced"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 199
+    effects = check.query(EvaluationEffect).all()
+    assert [(e.agg_start, e.agg_end, e.kind) for e in effects] == [
+        (100, 199, "lifecycle_commit")]
+    deposit = check.query(EvaluationIntervalDeposit).one()
+    assert deposit.effect_count == 1
+    assert deposit.effect_fingerprint
+    # Buffer drained only after commit; second flush duplicates nothing.
+    assert service.__dict__["_evaluation_effect_buffer"][
+        "BTCUSDT:Futures"] == []
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == "already_recorded"
+    assert check.query(EvaluationEffect).count() == 1
+    check.close(); fengine.dispose()
+
+
+def test_real_effect_atomicity_failed_commit_retains_buffer(db_path):
+    """Commit failure: no effect, no deposit, no marker; buffer kept
+    and the retry deposits exactly once."""
+    engine, session = open_session(db_path)
+    ensure_batch(session, 100, 199, batch_seq=1)
+    session.commit(); session.close(); engine.dispose()
+    service, factory, fengine = _real_service(db_path)
+    service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    calls = {"n": 0}
+
+    def flaky_factory():
+        sess = factory()
+        real_commit = sess.commit
+
+        def commit():
+            calls["n"] += 1
+            if calls["n"] == 2:  # acquire commits, deposit commit fails
+                raise RuntimeError("commit failed")
+            return real_commit()
+        sess.commit = commit
+        return sess
+
+    outcomes = service._flush_evaluation_checkpoints(flaky_factory)
+    assert outcomes["BTCUSDT:Futures"].startswith("error:")
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) is None
+    assert check.query(EvaluationEffect).count() == 0
+    assert check.query(EvaluationIntervalDeposit).count() == 0
+    check.close()
+    assert service.__dict__["_evaluation_effect_buffer"][
+        "BTCUSDT:Futures"] == [(100, 199, "evaluated")]
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == "advanced"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 199
+    assert check.query(EvaluationEffect).count() == 1
+    check.close(); fengine.dispose()
+
+
+def test_multi_gap_partial_fill_confirms_only_contiguous(db_path):
+    """Three evaluated islands, two gaps: partial fills confirm only
+    the contiguous prefix; the checkpoint never jumps a gap."""
+    engine, session = open_session(db_path)
+    for seq, (s, e) in enumerate(
+            [(100, 199), (200, 299), (300, 399), (400, 499), (500, 599)], 1):
+        ensure_batch(session, s, e, batch_seq=seq)
+    session.commit(); session.close(); engine.dispose()
+    service, factory, fengine = _real_service(db_path)
+    key = "BTCUSDT:Futures"
+    for s, e in [(100, 199), (300, 399), (500, 599)]:
+        service._note_evaluated_interval(key, s, e)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes[key] == "advanced"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 199
+    check.close()
+    # Partial fill of the first gap confirms through the second island.
+    service._note_evaluated_interval(key, 200, 299)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes[key] == "advanced"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 399
+    assert check.query(EvaluationEffect).count() == 3
+    check.close()
+    # Second gap still open: no advance past it.
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes[key] == "already_recorded"
+    service._note_evaluated_interval(key, 400, 499)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes[key] == "advanced"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 599
+    assert check.query(EvaluationEffect).count() == 5
+    check.close(); fengine.dispose()

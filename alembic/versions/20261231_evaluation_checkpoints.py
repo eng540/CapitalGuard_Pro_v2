@@ -52,7 +52,24 @@ def upgrade():
                             name='uq_evaluation_deposit_path_end'),
     )
 
+    op.create_table(
+        'evaluation_effects',
+        sa.Column('id', sa.Integer(), primary_key=True),
+        sa.Column('venue', sa.String(32), nullable=False),
+        sa.Column('market', sa.String(16), nullable=False),
+        sa.Column('symbol', sa.String(32), nullable=False),
+        sa.Column('agg_start', sa.BigInteger(), nullable=False),
+        sa.Column('agg_end', sa.BigInteger(), nullable=False),
+        sa.Column('kind', sa.String(32), nullable=False),
+        sa.Column('fingerprint', sa.String(64), nullable=False),
+        sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
+        sa.UniqueConstraint('venue', 'market', 'symbol', 'agg_start',
+                            'agg_end', 'kind',
+                            name='uq_evaluation_effect_path_interval_kind'),
+    )
+
 
 def downgrade():
+    op.drop_table('evaluation_effects')
     op.drop_table('evaluation_interval_deposits')
     op.drop_table('evaluation_checkpoints')

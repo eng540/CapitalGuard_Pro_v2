@@ -90,3 +90,34 @@ class EvaluationIntervalDeposit(Base):
     created_at = Column(
         DateTime(timezone=True), nullable=False,
         default=lambda: datetime.now(timezone.utc))
+
+
+class EvaluationEffect(Base):
+    """One actual AlertService evaluation effect, deposited by the
+    production effect writer in the SAME transaction as the checkpoint
+    advance covering its agg interval.  ``kind`` is ``evaluated`` for a
+    completed disposition with no lifecycle write, or
+    ``lifecycle_commit`` when the tick's evaluation committed a
+    lifecycle mutation for this path (noted by the lifecycle service
+    right after its commit).  Unique per path+interval+kind so a
+    replayed deposit never duplicates an effect row."""
+
+    __tablename__ = "evaluation_effects"
+    __table_args__ = (
+        UniqueConstraint(
+            "venue", "market", "symbol", "agg_start", "agg_end", "kind",
+            name="uq_evaluation_effect_path_interval_kind",
+        ),
+    )
+
+    id = Column(Integer, primary_key=True)
+    venue = Column(String(32), nullable=False)
+    market = Column(String(16), nullable=False)
+    symbol = Column(String(32), nullable=False)
+    agg_start = Column(BigInteger, nullable=False)
+    agg_end = Column(BigInteger, nullable=False)
+    kind = Column(String(32), nullable=False)
+    fingerprint = Column(String(64), nullable=False)
+    created_at = Column(
+        DateTime(timezone=True), nullable=False,
+        default=lambda: datetime.now(timezone.utc))

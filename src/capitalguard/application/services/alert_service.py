@@ -400,11 +400,15 @@ class AlertService:
         self._evaluation_checkpoint_generations: Dict[str, int] = {}
         self._evaluation_checkpoint_outcomes: Dict[str, str] = {}
         self._evaluation_checkpoint_blocked: set = set()
-        # Per-key effect writers: callable(session, start, end) ->
-        # (count, fingerprint) writing the interval's actual effect
-        # rows in the checkpoint transaction.  No writer registered
-        # means no advance: metadata alone never moves the marker.
+        # Per-key effect writer overrides: callable(session, start,
+        # end) -> (count, fingerprint).  Production registers the
+        # real writer by default (_write_evaluation_effects): it
+        # deposits the actual evaluation effects buffered by
+        # _note_evaluated_interval in the checkpoint transaction, so
+        # the periodic flush moves the marker with no test injection
+        # and metadata alone never moves it.
         self._evaluation_checkpoint_effect_writers: Dict[str, Any] = {}
+        self._evaluation_effect_buffer: Dict[str, list] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
 
@@ -3689,6 +3693,22 @@ class AlertService:
                 if entry is None:
                     entry = state[key] = [start - 1, {}]
                 self._merge_evaluated_interval(entry, start, end)
+                # Buffer the actual effect for the production effect
+                # writer: a lifecycle mutation committed during this
+                # tick's evaluation (noted right after its commit)
+                # makes it a lifecycle_commit effect, else a plain
+                # evaluated disposition.  Drained only after the
+                # checkpoint transaction covering it commits.
+                bag = _TICK_COMMITS.get()
+                kind = ("lifecycle_commit"
+                        if bag is not None and key in bag
+                        else "evaluated")
+                buffer = self.__dict__.setdefault(
+                    "_evaluation_effect_buffer", {})
+                records = buffer.setdefault(key, [])
+                record = (start, end, kind)
+                if record not in records:
+                    records.append(record)
             self._schedule_evaluation_checkpoint_flush()
         except Exception as _exc:
             _log_swallowed(log, "alert_service:evaluated_interval", _exc,
@@ -3789,6 +3809,51 @@ class AlertService:
                 _log_swallowed(log, "alert_service:checkpoint_flush", _exc,
                                level=logging.WARNING)
 
+    def _write_evaluation_effects(self, session, key, start, end):
+        """Production effect writer, registered by default.
+
+        Deposits the actual evaluation effects buffered for ``key``
+        whose interval ends at or below ``end`` as EvaluationEffect
+        rows in the caller's checkpoint transaction and returns
+        (count, fingerprint).  Records stay buffered until the flush
+        commits, so a rollback or failed commit re-deposits them on
+        the next flush exactly once (unique path+interval+kind)."""
+        import hashlib
+        from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+            EvaluationEffect)
+        symbol, _, market = key.partition(":")
+        with self._evaluated_lock_get():
+            records = sorted(
+                r for r in self.__dict__.get(
+                    "_evaluation_effect_buffer", {}).get(key, [])
+                if r[1] <= end)
+        lines = []
+        for agg_start, agg_end, kind in records:
+            fingerprint = hashlib.sha256(
+                f"binance|{market or 'Futures'}|{symbol}|"
+                f"{agg_start}|{agg_end}|{kind}".encode()).hexdigest()
+            lines.append(fingerprint)
+            exists = (session.query(EvaluationEffect)
+                      .filter_by(venue="binance",
+                                 market=market or "Futures",
+                                 symbol=symbol, agg_start=agg_start,
+                                 agg_end=agg_end, kind=kind).first())
+            if exists is None:
+                session.add(EvaluationEffect(
+                    venue="binance", market=market or "Futures",
+                    symbol=symbol, agg_start=agg_start, agg_end=agg_end,
+                    kind=kind, fingerprint=fingerprint))
+        session.flush()
+        return len(records), hashlib.sha256(
+            "|".join(lines).encode()).hexdigest()
+
+    def _prune_evaluation_effects(self, key, through) -> None:
+        """Drop buffered effects only after their checkpoint commit."""
+        with self._evaluated_lock_get():
+            buffer = self.__dict__.get("_evaluation_effect_buffer", {})
+            if key in buffer:
+                buffer[key] = [r for r in buffer[key] if r[1] > through]
+
     def _flush_evaluation_checkpoints(self, session_factory=None) -> Dict[str, str]:
         """Advance durable checkpoints to the evaluated frontier.
 
@@ -3871,10 +3936,12 @@ class AlertService:
                         break
                     writers = self.__dict__.get(
                         "_evaluation_checkpoint_effect_writers") or {}
-                    effect_writer = writers.get(key)
-                    if effect_writer is None:
-                        outcome = AdvanceOutcome.EFFECT_WRITER_REQUIRED.value
-                        break
+                    # Production default: the real effect writer is
+                    # registered for every key; an injected writer
+                    # only overrides it.
+                    effect_writer = writers.get(key) or (
+                        lambda sess, s, e, _k=key:
+                        self._write_evaluation_effects(sess, _k, s, e))
                     # A batch straddling the marker is consumed only
                     # above it; the overlap is named, never silent.
                     overlap = None
@@ -3896,8 +3963,11 @@ class AlertService:
                         outcome = f"{outcome}:{overlap}"
                     if result.outcome in (AdvanceOutcome.ADVANCED,
                                           AdvanceOutcome.ALREADY_RECORDED):
-                        # Deposit + marker commit atomically per batch.
+                        # Effects + deposit + marker commit atomically
+                        # per batch; buffered effects drain only now.
                         session.commit()
+                        self._prune_evaluation_effects(
+                            key, result.last_evaluated_agg_id)
                         recorded_batch = head.batch_seq
                         last = result.last_evaluated_agg_id
                         continue
