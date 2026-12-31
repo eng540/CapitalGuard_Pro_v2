@@ -2,10 +2,15 @@
 
 Independent of the phase-1 implementation files: these tests pin the
 governing reference behaviour every migration phase must reproduce exactly
-(financial correctness), plus continuity/recovery (re-reading a serialized
-effect ledger after restart), isolation (market/symbol scope), and a
-measured re-simulation throughput bound (performance). They exercise the
-existing deterministic engine only; no lifecycle rule is changed here.
+(financial correctness), plus bounded in-memory checks only: re-reading a
+serialized effect ledger three times in this process, isolation
+(market/symbol scope), and the deterministic reducer alone over 2000
+rounds. Explicit limits: the three in-memory re-reads do not prove a
+process kill, a restart, or durable checkpoints, and the 2000-round timing
+measures the reducer only, not system throughput or capacity. Durable
+continuity and performance claims belong to the phase implementations and
+their live proofs. They exercise the existing deterministic engine only;
+no lifecycle rule is changed here.
 """
 import time
 from dataclasses import replace
@@ -147,7 +152,7 @@ def test_short_reference_result():
     assert state.planned_return_pct(plan, "SHORT") == D("10")
 
 
-# --- Continuity / recovery: re-read ledger after restart, idempotent ---
+# --- Bounded in-memory re-read only: not process kill or durable checkpoints ---
 
 REFERENCE_EFFECTS = (
     fill(1, 0, "48600"), fill(2, 1, "48200"),
@@ -155,10 +160,10 @@ REFERENCE_EFFECTS = (
 )
 
 
-def test_restart_reread_serialized_ledger_reproduces_state():
+def test_in_memory_serialized_ledger_reread_three_times_reproduces_state():
     before = ordered_entry_plan(WEIGHTED, REFERENCE_EFFECTS)
     records = [effect.as_record() for effect in REFERENCE_EFFECTS]
-    # Three consecutive restarts during one catch-up: no loss, no duplicate.
+    # Three in-memory re-reads only; no process is killed or restarted here.
     for _ in range(3):
         restored = tuple(Effect.from_record(r) for r in records)
         assert ordered_entry_plan(WEIGHTED, restored) == before
@@ -203,9 +208,9 @@ def test_degraded_scope_is_per_symbol():
     assert "ETHUSDT" not in service.degraded_symbols()
 
 
-# --- Performance: measured re-simulation throughput bound ---
+# --- Reducer-only timing: not system throughput or capacity ---
 
-def test_reference_resimulation_throughput_measured():
+def test_reducer_only_2000_rounds_timing_bound():
     rounds = 2000
     started = time.perf_counter()
     for _ in range(rounds):
@@ -213,5 +218,5 @@ def test_reference_resimulation_throughput_measured():
         assert state.planned_return_pct(WEIGHTED, "LONG").quantize(
             D("0.0001")) == D("2.4996")
     elapsed = time.perf_counter() - started
-    # Generous bound: this pins order-of-magnitude, not a capacity claim.
-    assert elapsed < 5.0, f"{rounds} re-simulations took {elapsed:.2f}s"
+    # Reducer alone, in-process: no I/O, feed, database, or capacity claim.
+    assert elapsed < 5.0, f"{rounds} reducer-only rounds took {elapsed:.2f}s"
