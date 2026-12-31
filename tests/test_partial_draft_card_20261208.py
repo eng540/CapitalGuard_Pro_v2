@@ -63,6 +63,12 @@ def test_image_draft_keyboard_has_edit_buttons_and_no_historical():
     assert not any(":ok:" in x for x in d)
     assert not any(":hist:" in x for x in d)
     preview["shares_choice"] = "as_written"
+    # ن2: the approve button stays hidden while the order type is unresolved,
+    # so expecting it requires a resolved type — LIMIT here, named explicitly
+    # rather than inferred from the single target.
+    assert preview["order_type"] is None
+    assert not any(":ok:" in x for x in _data(tsh.preview_keyboard(preview)))
+    preview["order_type"] = "LIMIT"
     d = _data(tsh.preview_keyboard(preview))
     assert any(":ok:" in x for x in d) and not any(":hist:" in x for x in d)
     typed = tsh.preview_keyboard(tsh.new_preview_state("t", {"asset": "BTCUSDT"}, 1, None))

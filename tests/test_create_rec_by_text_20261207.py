@@ -164,7 +164,12 @@ def test_card_shows_leverage_and_warnings():
 # ---- 4. keyboard: own namespace, no collisions ----
 
 def test_keyboard_uses_txtrec_namespace_without_collisions():
-    kb = tsh.preview_keyboard(_preview())
+    # Unresolved order type hides approve (ن2); namespace contract is
+    # checked on a resolved preview where approve legitimately stands.
+    unresolved = [b.callback_data for row in tsh.preview_keyboard(_preview()).inline_keyboard
+                  for b in row if b.callback_data]
+    assert not any(d.startswith("txtrec:ok:") for d in unresolved)
+    kb = tsh.preview_keyboard(_preview(order_type="LIMIT"))
     forbidden = ("pos", "rec", "exit", "nav", "pub", "fwd_parse", "save_template", "mgmt")
     datas = [b.callback_data for row in kb.inline_keyboard for b in row]
     assert datas and all(d.startswith("txtrec:") for d in datas)

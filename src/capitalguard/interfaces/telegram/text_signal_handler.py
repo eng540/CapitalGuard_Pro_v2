@@ -1204,13 +1204,15 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
         and not shares_choice_satisfied(preview)
     # Approve stands under ordinary missing-field blockers (pressing it
     # alerts the named blocker; older creation contracts keep the button
-    # beside «تعديل القيم»). It hides only under a stated-order conflict
-    # — stated vs reading, or MARKET with multiple levels — where an
-    # approve press could look like settling a structure the analyst
-    # has not chosen (48878624 hid it under every blocker and broke
-    # five older contracts; CI run 52865008875).
+    # beside «تعديل القيم»). It hides under a stated-order conflict
+    # — stated vs reading, or MARKET with multiple levels — and while
+    # the order type itself is unresolved, where an approve press could
+    # look like settling a structure the analyst has not chosen
+    # (48878624 hid it under every blocker and broke five older
+    # contracts; CI run 52865008875).
     _conflict_blocked = any(
         "يخالف قراءة المعاينة" in b or "يحتاج حسم بنية الدخول" in b
+        or "اختر نوع الطلب" in b
         for b in preview_blockers(preview))
     actions = [[InlineKeyboardButton(proceed, callback_data=f"txtrec:ok:{pid}")]] \
         if not shares_incomplete and not _conflict_blocked \

@@ -20,6 +20,11 @@ def test_no_historical_action_in_new_preview_and_final_creation_review(source):
     draft['source'] = source
     for markup in (tsh.preview_keyboard(draft), review_final_keyboard('fixture-create')):
         assert not any(':hist:' in action or ':rr:' in action or 'IMPORT_HISTORICAL' in action for action in buttons(markup))
+    # ن2: approve is hidden while the order type is unresolved; expecting it
+    # requires a resolved type — LIMIT here, named explicitly.
+    assert draft['order_type'] is None
+    assert not any(':ok:' in action for action in buttons(tsh.preview_keyboard(draft)))
+    draft['order_type'] = 'LIMIT'
     assert any(':ok:' in action for action in buttons(tsh.preview_keyboard(draft)))
 
 
