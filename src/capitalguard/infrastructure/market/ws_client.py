@@ -225,7 +225,7 @@ class BinanceWSClient:
     # attempts retry with cooldown cycles indefinitely while the symbol
     # stays degraded; other symbols keep evaluating. Only venue-proven
     # missing evidence declares a gap (see _EvidenceMissing).
-    _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer, stay degraded; chain re-detects
+    _MAX_RESYNC_BUFFER = 50_000          # overflow: drop buffer; the running attempt's next phase REST-fills the dropped span
     _REPLAY_SUBSCRIPTIONS_ON_CONNECT = True
     _WS_MAX_QUEUE = 10_000               # transport-level backpressure bound (synthetic sizing)
     _REQUEST_TIMEOUT = 8.0
@@ -1384,11 +1384,14 @@ class BinanceWSClient:
         buffer = self._resync_buffers.setdefault(symbol, [])
         if len(buffer) >= self._MAX_RESYNC_BUFFER:
             # Overflow: drop the buffer and stay degraded. This never loses
-            # data silently: the watermark is untouched, so the next live
-            # tick re-detects the gap through the id chain and re-backfills.
+            # data silently: the watermark is untouched, later ticks start
+            # a fresh buffer past the dropped span, and the running
+            # attempt's next phase pages REST up to that buffer start
+            # (2026-12-31: treating the span as a continuity failure made
+            # every long catch-up fail and cool down while the head ran).
             self._resync_buffers[symbol] = []
-            log.critical(
-                "BinanceWSClient: resync buffer overflow for %s; buffer dropped, symbol stays degraded.",
+            log.warning(
+                "BinanceWSClient: resync buffer overflow for %s; buffer dropped, dropped span REST-filled by the running attempt.",
                 symbol,
             )
             return
@@ -1849,208 +1852,267 @@ class BinanceWSClient:
             })
             self._check_backfill_current(symbol, gen)
 
-            # Fixed REST target for this attempt: the buffered live
-            # ticks already cover [first_buffered .. head], so REST
-            # only fills the fixed distance up to the buffer start --
-            # never the moving REST head. With no buffer yet, the
-            # observed head at attempt start is the fixed target;
-            # ticks arriving meanwhile buffer and flush below. The
-            # old loop paged until a short page (the live REST head),
-            # so at a busy symbol's agg rate the watermark advanced
+            # Phased REST target: the buffered live ticks cover
+            # [first_buffered .. head], so REST only fills up to the
+            # buffer start -- never the moving REST head. With no
+            # buffer yet, the observed head is the target; ticks
+            # arriving meanwhile buffer and flush below. The old
+            # loop paged until a short page (the live REST head), so
+            # at a busy symbol's agg rate the watermark advanced
             # page by page without ever catching up.
+            #
+            # One phase is not enough for a long catch-up (live
+            # 2026-12-31): paging a million-id distance takes far
+            # longer than the live stream needs to fill the
+            # 50,000-tick resync buffer, the buffer overflows and
+            # is dropped whole, and later ticks start a fresh
+            # buffer far past the phase target. Flushing it then
+            # had to jump the dropped span, so every long attempt
+            # manufactured a continuity failure, counted toward
+            # the failure budget, and after three the symbol sat
+            # in the exhausted cooldown while the head advanced --
+            # the recovery distance regressed net. The dropped
+            # span is ordinary REST-recoverable evidence, so the
+            # attempt now runs in phases inside the same episode:
+            # page to the buffer start, flush what is contiguous,
+            # and if a gap or a still-ahead observed head remains,
+            # page again to the new buffer start (or the observed
+            # head) until the watermark covers it. No phase jumps
+            # an id, and a gap is never a failure by itself.
             last = self._last_agg_id.get(symbol)
             if last is None:
                 return  # no watermark (never seeded) — abort quietly
-            buffer_now = self._resync_buffers.get(symbol) or []
-            if buffer_now:
-                target = int(buffer_now[0]["agg_id"]) - 1
-            else:
-                target = self._observed_head.get(symbol, last)
             pages = 0
             last_page_start = None
             while True:
                 self._check_backfill_current(symbol, gen)
                 last = self._last_agg_id.get(symbol)
                 if last is None:
-                    return  # no watermark (never seeded) — abort quietly
-                if pages and last >= target:
-                    break  # fixed target covered; buffer flush below
-                if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
-                    # Minimum interval between page starts: REST
-                    # latency counts toward the pace instead of being
-                    # added after a fixed sleep.
-                    wait = self._BACKFILL_COLLAPSED_PAGE_PACE
-                    if last_page_start is not None:
-                        wait -= time.monotonic() - last_page_start
-                    if wait > 0:
-                        await asyncio.sleep(wait)
+                    return  # state cleared between phases
+                phase_start = last
+                buffer_now = self._resync_buffers.get(symbol) or []
+                if buffer_now and int(buffer_now[0]["agg_id"]) > last:
+                    target = int(buffer_now[0]["agg_id"]) - 1
+                else:
+                    target = self._observed_head.get(symbol, last)
+                while True:
                     self._check_backfill_current(symbol, gen)
                     last = self._last_agg_id.get(symbol)
                     if last is None:
-                        return  # state cleared while pacing
-                # Recovery lane (blueprint 3.5): at most two backfill
-                # page fetches run at a time process-wide, across
-                # symbols and both venue clients; further symbols
-                # queue FIFO in their own tasks, so live routing and
-                # other symbols' evaluation never wait on this fetch.
-                # Inside the lane the shared weight budget still
-                # admits the call; waiting never abandons recovery.
-                async with _resource_governor.queued_lane(Lane.RECOVERY):
-                    await self._acquire_rest_budget()
+                        return  # no watermark (never seeded) — abort quietly
+                    if pages and last >= target:
+                        break  # phase target covered; buffer flush below
+                    if pages > self._BACKFILL_COLLAPSE_AFTER_PAGES and self._BACKFILL_COLLAPSED_PAGE_PACE > 0:
+                        # Minimum interval between page starts: REST
+                        # latency counts toward the pace instead of being
+                        # added after a fixed sleep.
+                        wait = self._BACKFILL_COLLAPSED_PAGE_PACE
+                        if last_page_start is not None:
+                            wait -= time.monotonic() - last_page_start
+                        if wait > 0:
+                            await asyncio.sleep(wait)
+                        self._check_backfill_current(symbol, gen)
+                        last = self._last_agg_id.get(symbol)
+                        if last is None:
+                            return  # state cleared while pacing
+                    # Shared weight budget across symbols: admission may
+                    # wait when another symbol is paging; waiting never
+                    # abandons this symbol's recovery.
+                    # Recovery lane (blueprint 3.5): at most two backfill
+                    # page fetches run at a time process-wide; waiting
+                    # never abandons this symbol's recovery.
+                    async with _resource_governor.queued_lane(Lane.RECOVERY):
+                        await self._acquire_rest_budget()
+                        self._check_backfill_current(symbol, gen)
+                        last = self._last_agg_id.get(symbol)
+                        if last is None:
+                            return  # state cleared while waiting for budget
+                        last_page_start = time.monotonic()
+                        rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
+                    # A late REST success after unsubscribe (or into a
+                    # fresh re-added episode) ends here: no replay tick,
+                    # no watermark move, no resync_done for a dead episode.
                     self._check_backfill_current(symbol, gen)
-                    last = self._last_agg_id.get(symbol)
-                    if last is None:
-                        return  # state cleared while waiting for budget
-                    last_page_start = time.monotonic()
-                    rows = await self._rest_get(symbol, last + 1, self._BACKFILL_PAGE_LIMIT)
-                # A late REST success after unsubscribe (or into a
-                # fresh re-added episode) ends here: no replay tick,
-                # no watermark move, no resync_done for a dead episode.
-                self._check_backfill_current(symbol, gen)
-                pages += 1
-                # Venue-proven absence: the page starts after the expected
-                # id, or ends (short/empty) before a target the live
-                # stream already observed. Transport errors are NOT this.
-                _expected = (self._last_agg_id.get(symbol) or 0) + 1
-                if rows:
-                    _first = rows[0].get("a") if isinstance(rows[0], dict) else None
-                    if type(_first) is int and _first > _expected:
+                    pages += 1
+                    # Venue-proven absence: the page starts after the expected
+                    # id, or ends (short/empty) before a target the live
+                    # stream already observed. Transport errors are NOT this.
+                    _expected = (self._last_agg_id.get(symbol) or 0) + 1
+                    if rows:
+                        _first = rows[0].get("a") if isinstance(rows[0], dict) else None
+                        if type(_first) is int and _first > _expected:
+                            raise _EvidenceMissing("evidence missing at venue")
+                    elif _expected <= target:
                         raise _EvidenceMissing("evidence missing at venue")
-                elif _expected <= target:
-                    raise _EvidenceMissing("evidence missing at venue")
-                collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
-                window = None
-                for row in rows:
-                    self._check_backfill_current(symbol, gen)
-                    last = self._last_agg_id.get(symbol)
-                    if last is None:
-                        return  # unsubscribed while waiting for the provider
-                    agg_id = row["a"]
-                    if type(agg_id) is not int or agg_id < 0:
-                        raise RuntimeError("invalid recovery sequence")
-                    previous = window["last_id"] if window is not None else last
-                    if agg_id <= previous:
-                        continue
-                    if agg_id != previous + 1:
-                        raise RuntimeError("continuity")  # do not jump over an absent ID
-                    ts = row["T"]
-                    if type(ts) is not int or ts <= 0:
-                        raise RuntimeError("invalid recovery timestamp")
-                    try:
-                        price = _positive_agg_trade_price(row.get("p"))
-                    except (TypeError, ValueError, OverflowError):
-                        # End the preceding priced window before consuming this
-                        # identified reject. Never bridge it with a price range.
-                        if window is not None:
-                            await self._flush_recovery_window(symbol, window, gen)
-                            window = None
-                        if self._last_agg_id.get(symbol) != agg_id - 1:
-                            raise RuntimeError("continuity")
-                        count = self._recovery_price_rejects.get(symbol, 0) + 1
-                        self._recovery_price_rejects[symbol] = count
-                        log.warning(
-                            "BinanceWSClient: rejected recovery price market=%s symbol=%s agg_id=%d venue_ts=%d total=%d",
-                            self.MARKET, symbol, agg_id, ts, count,
-                        )
-                        # Reviewer HOLD 2026-12-30: that print may be the
-                        # one that crossed the stop. Never advance the
-                        # watermark past it or claim resync_done; the
-                        # period stays unresolved until valid evidence
-                        # from the same source arrives, and repeated
-                        # venue proof declares the gap and holds the
-                        # affected recommendations instead.
-                        raise _EvidenceMissing("evidence missing at venue")
-                    if collapse:
-                        window = self._window_add(window, price, ts, agg_id)
-                        continue
-                    await self._deliver_recovery(symbol, last, {
-                        "symbol": symbol,
-                        "price": price,
-                        "venue_ts": ts,
-                        "agg_id": agg_id,
-                        "replay": True,
-                        **self._plan_replay_payload(symbol, row),
-                    }, gen)
-                if window is not None:
-                    await self._flush_recovery_window(symbol, window, gen)
-                self._check_backfill_current(symbol, gen)
-                if len(rows) < self._BACKFILL_PAGE_LIMIT:
-                    if (self._last_agg_id.get(symbol, -1) < target
-                            and not buffer_now):
-                        # Server has nothing more, yet the observed head
-                        # is beyond the watermark: ids are absent.
-                        raise _EvidenceMissing("evidence missing at venue")
-                    break  # server returned everything it has up to the head
-                if self._last_agg_id.get(symbol, -1) >= target:
-                    break  # fixed target covered, full page or not
-                # No page-count abandonment: the fixed target bounds the
-                # loop; a long outage simply pages longer (proof first).
-
-            # Flush live ticks buffered during the backfill. The drain loop
-            # follows list growth (ticks appended concurrently are consumed in
-            # the same pass), and every emitted id must extend the chain by
-            # exactly one: continuity is verified, never inferred from paging.
-            buffer = self._resync_buffers.get(symbol)
-            if buffer is not None:
-                i = 0
-                while i < len(buffer):
-                    self._check_backfill_current(symbol, gen)
-                    last = self._last_agg_id.get(symbol)
-                    if last is None:
-                        break  # state cleared mid-flush (unsubscribed)
-                    if len(buffer) - i > self._BACKFILL_BUFFER_COLLAPSE_OVER:
-                        # Large backlog: collapse up to one page of
-                        # buffered ticks into ONE window (extremes and
-                        # ordered legs kept -- the same representation
-                        # collapsed REST pages make), so the flush
-                        # emits ~1 payload per 1000 ticks and catches
-                        # the head instead of flooding the consumer
-                        # queues tick-by-tick. Chain is verified id by
-                        # id before the window emits.
-                        window = None
-                        chunk_end = min(len(buffer),
-                                        i + self._BACKFILL_PAGE_LIMIT)
-                        j = i
-                        while j < chunk_end:
-                            tick = buffer[j]
-                            agg_id = tick["agg_id"]
-                            if agg_id <= last:
-                                j += 1
-                                continue
-                            if agg_id != last + 1:
+                    collapse = pages > self._BACKFILL_COLLAPSE_AFTER_PAGES
+                    window = None
+                    for row in rows:
+                        self._check_backfill_current(symbol, gen)
+                        last = self._last_agg_id.get(symbol)
+                        if last is None:
+                            return  # unsubscribed while waiting for the provider
+                        agg_id = row["a"]
+                        if type(agg_id) is not int or agg_id < 0:
+                            raise RuntimeError("invalid recovery sequence")
+                        previous = window["last_id"] if window is not None else last
+                        if agg_id <= previous:
+                            continue
+                        if agg_id != previous + 1:
+                            raise RuntimeError("continuity")  # do not jump over an absent ID
+                        ts = row["T"]
+                        if type(ts) is not int or ts <= 0:
+                            raise RuntimeError("invalid recovery timestamp")
+                        try:
+                            price = _positive_agg_trade_price(row.get("p"))
+                        except (TypeError, ValueError, OverflowError):
+                            # End the preceding priced window before consuming this
+                            # identified reject. Never bridge it with a price range.
+                            if window is not None:
+                                await self._flush_recovery_window(symbol, window, gen)
+                                window = None
+                            if self._last_agg_id.get(symbol) != agg_id - 1:
                                 raise RuntimeError("continuity")
-                            window = self._window_add(
-                                window, tick["price"], tick["venue_ts"],
-                                agg_id)
-                            last = agg_id
-                            j += 1
-                        i = j
-                        if window is not None:
-                            await self._flush_recovery_window(
-                                symbol, window, gen)
-                        continue
-                    tick = buffer[i]
-                    i += 1
-                    agg_id = tick["agg_id"]
-                    if agg_id <= last:
-                        continue
-                    if agg_id != last + 1:
+                            count = self._recovery_price_rejects.get(symbol, 0) + 1
+                            self._recovery_price_rejects[symbol] = count
+                            log.warning(
+                                "BinanceWSClient: rejected recovery price market=%s symbol=%s agg_id=%d venue_ts=%d total=%d",
+                                self.MARKET, symbol, agg_id, ts, count,
+                            )
+                            # Reviewer HOLD 2026-12-30: that print may be the
+                            # one that crossed the stop. Never advance the
+                            # watermark past it or claim resync_done; the
+                            # period stays unresolved until valid evidence
+                            # from the same source arrives, and repeated
+                            # venue proof declares the gap and holds the
+                            # affected recommendations instead.
+                            raise _EvidenceMissing("evidence missing at venue")
+                        if collapse:
+                            window = self._window_add(window, price, ts, agg_id)
+                            continue
+                        await self._deliver_recovery(symbol, last, {
+                            "symbol": symbol,
+                            "price": price,
+                            "venue_ts": ts,
+                            "agg_id": agg_id,
+                            "replay": True,
+                            **self._plan_replay_payload(symbol, row),
+                        }, gen)
+                    if window is not None:
+                        await self._flush_recovery_window(symbol, window, gen)
+                    self._check_backfill_current(symbol, gen)
+                    if len(rows) < self._BACKFILL_PAGE_LIMIT:
+                        if (self._last_agg_id.get(symbol, -1) < target
+                                and not self._resync_buffers.get(symbol)):
+                            # Server has nothing more, yet the observed head
+                            # is beyond the watermark: ids are absent.
+                            raise _EvidenceMissing("evidence missing at venue")
+                        break  # server returned everything it has up to the head
+                    if self._last_agg_id.get(symbol, -1) >= target:
+                        break  # phase target covered, full page or not
+                    # No page-count abandonment: the phase target bounds
+                    # the loop; a long outage simply pages longer (proof
+                    # first), then the next phase re-aims at whatever
+                    # the live buffer holds by then.
+
+                # Flush live ticks buffered during the backfill. The drain loop
+                # follows list growth (ticks appended concurrently are consumed in
+                # the same pass), and every emitted id must extend the chain by
+                # exactly one: continuity is verified, never inferred from paging.
+                buffer = self._resync_buffers.get(symbol)
+                buffer_gap = False
+                if buffer is not None:
+                    i = 0
+                    while i < len(buffer):
+                        self._check_backfill_current(symbol, gen)
+                        last = self._last_agg_id.get(symbol)
+                        if last is None:
+                            break  # state cleared mid-flush (unsubscribed)
+                        if len(buffer) - i > self._BACKFILL_BUFFER_COLLAPSE_OVER:
+                            # Large backlog: collapse up to one page of
+                            # buffered ticks into ONE window (extremes and
+                            # ordered legs kept -- the same representation
+                            # collapsed REST pages make), so the flush
+                            # emits ~1 payload per 1000 ticks and catches
+                            # the head instead of flooding the consumer
+                            # queues tick-by-tick. Chain is verified id by
+                            # id before the window emits.
+                            window = None
+                            chunk_end = min(len(buffer),
+                                            i + self._BACKFILL_PAGE_LIMIT)
+                            j = i
+                            while j < chunk_end:
+                                tick = buffer[j]
+                                agg_id = tick["agg_id"]
+                                if agg_id <= last:
+                                    j += 1
+                                    continue
+                                if agg_id != last + 1:
+                                    # Dropped span (buffer overflow or a
+                                    # socket drop while buffering): keep
+                                    # this tick buffered; the next phase
+                                    # pages REST up to it. Never jump it.
+                                    buffer_gap = True
+                                    break
+                                window = self._window_add(
+                                    window, tick["price"], tick["venue_ts"],
+                                    agg_id)
+                                last = agg_id
+                                j += 1
+                            i = j
+                            if window is not None:
+                                await self._flush_recovery_window(
+                                    symbol, window, gen)
+                            if buffer_gap:
+                                break
+                            continue
+                        tick = buffer[i]
+                        agg_id = tick["agg_id"]
+                        if agg_id <= last:
+                            i += 1
+                            continue
+                        if agg_id != last + 1:
+                            # As above: REST fills the span next phase.
+                            buffer_gap = True
+                            break
+                        i += 1
+                        await self._deliver_recovery(symbol, last, {
+                            "symbol": symbol,
+                            "price": tick["price"],
+                            "venue_ts": tick["venue_ts"],
+                            "agg_id": agg_id,
+                            "replay": True,  # streamed while degraded: snapshot-bounded
+                            **self._plan_replay_payload(symbol, tick, from_wire=True),
+                        }, gen)
+                    self._check_backfill_current(symbol, gen)
+                    # No await between the drain ending and this deletion.
+                    del buffer[:i]
+                    if buffer and not buffer_gap:
+                        # Cannot happen (the loop follows growth), but never leave
+                        # an unverified remainder: treat as a continuity failure.
                         raise RuntimeError("continuity")
-                    await self._deliver_recovery(symbol, last, {
-                        "symbol": symbol,
-                        "price": tick["price"],
-                        "venue_ts": tick["venue_ts"],
-                        "agg_id": agg_id,
-                        "replay": True,  # streamed while degraded: snapshot-bounded
-                        **self._plan_replay_payload(symbol, tick, from_wire=True),
-                    }, gen)
+
                 self._check_backfill_current(symbol, gen)
-                # No await between the drain ending and this deletion.
-                del buffer[:i]
-                if buffer:
-                    # Cannot happen (the loop follows growth), but never leave
-                    # an unverified remainder: treat as a continuity failure.
-                    raise RuntimeError("continuity")
+                last = self._last_agg_id.get(symbol)
+                if last is None:
+                    break  # state cleared mid-flush; gate below judges
+                if not buffer_gap and \
+                        last >= self._observed_head.get(symbol, 0):
+                    break  # watermark covers every observed id
+                if last == phase_start:
+                    # A whole phase without progress (REST still
+                    # lagging the live head on a short page): pace
+                    # the next phase like a retry instead of
+                    # burning the shared budget re-asking at once.
+                    log.warning(
+                        "BinanceWSClient: %s backfill phase made no "
+                        "progress at agg_id %d (target %d, observed "
+                        "head %d); pacing the next phase, symbol "
+                        "stays degraded.",
+                        symbol, last, target,
+                        self._observed_head.get(symbol, 0),
+                    )
+                    await asyncio.sleep(self._BACKFILL_RETRY_SECONDS)
+                    self._check_backfill_current(symbol, gen)
 
             self._check_backfill_current(symbol, gen)
             # Strict success gate: the watermark must cover every agg id ever
