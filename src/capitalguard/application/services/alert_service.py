@@ -857,10 +857,12 @@ class AlertService:
         return timeout, attempts
 
     def _hold_debt_persist_budget_seconds(self) -> float:
-        """Full worst-case limit of one settlement-debt write:
-        every attempt timing out, the retry sleeps between them,
-        plus one final per-attempt window for a worker already
-        in flight to land late (its timeout never cancels it).
+        """Declared deadline of one settlement-debt write: the
+        per-attempt wait slices, the retry sleeps between
+        confirmed failures, plus one final per-attempt window.
+        A single pending worker is tracked to this deadline with
+        no duplicate spawned beside it; still active there, its
+        state is unknown, not a confirmed failure.
         Defaults: 3x2s + 0.25s + 0.5s + 2s = 8.75s."""
         timeout, attempts = self._hold_debt_persist_params()
         sleeps = sum(0.25 * attempt
@@ -1515,12 +1517,11 @@ class AlertService:
         logged at error level -- never counted drained and never
         swallowed. The settlement itself is persisted durably
         (bounded retry) so the next start recovers the debt instead
-        of forgetting it with this process. The sole exception is a
-        hard storage outage where the debt write itself fails on
-        every attempt: then no durable record exists, durable stays
-        False, the failure is named owner-side, and restart
-        recovery is explicitly not claimed. Records already covered
-        durably need none."""
+        of forgetting it with this process. A hard storage outage
+        is named only when every started debt-write attempt has
+        completed with an exception; a worker still active at the
+        declared deadline is pending/unknown, never that exception.
+        Records already covered durably need none."""
         uncovered = [dict(r) for r in records or ()
                      if not self._hold_covered_by_saved(r)]
         if not uncovered:
@@ -1540,6 +1541,7 @@ class AlertService:
                 "error": error,
                 "settled_at": datetime.now(timezone.utc).isoformat(),
                 "durable": False,
+                "persist_state": "pending",
             }
             settlements.append(entry)
         errors = self.__dict__.setdefault("_stop_drain_errors", [])
@@ -1560,79 +1562,151 @@ class AlertService:
         if not entry.get("durable"):
             # Bounded retry of the debt write itself (reviewer HOLD
             # 19535): a transient storage failure must not lose the
-            # settlement. If every attempt fails the storage is in
-            # hard outage and no durable record can exist in it --
-            # that is the one explicit exception to restart
-            # survival: durable stays False, the failure is named
-            # in _stop_drain_errors, the owner face and the log, the
-            # scopes stay blocked while this process lives, and
-            # recovery after a restart is never claimed for it.
+            # settlement. Retry only on a confirmed failure. A
+            # worker still active at the declared deadline is
+            # pending/unknown, never a confirmed hard outage
+            # (reviewer HOLD on 11246df1: per-attempt timeouts named
+            # TimeoutError a hard outage and stop() returned before
+            # the slow sync workers landed, then they completed
+            # their writes after the return). No duplicate worker
+            # is spawned beside a pending one; the single worker is
+            # tracked until the declared deadline, and its late
+            # landing updates the owner state even after loop.stop()
+            # because the sync wrapper itself marks the entry.
+            # The hard-outage exception is named only when every
+            # started attempt has completed with an exception: then
+            # no durable record exists, durable stays False, the
+            # failure is named owner-side, and restart recovery is
+            # explicitly not claimed.
             store = self.__dict__.get("_evidence_hold_debt_store")
             timeout, attempts = self._hold_debt_persist_params()
+            budget = self._hold_debt_persist_budget_seconds()
+            loop = asyncio.get_running_loop()
+            deadline = loop.time() + budget
             last_exc = None
-            # A per-attempt timeout must not cancel the wrapper:
-            # the to_thread worker keeps running and may land
-            # late, after a hard-outage declaration would already
-            # have been made. Shield every attempt, track the
-            # in-flight tasks, let a late landing mark the entry
-            # durable, and wait one final window for workers
-            # still in flight before naming the failure. The
-            # debt write is idempotent per reason+identities, so
-            # a retry beside a late worker never duplicates it.
+            attempts_started = 0
             in_flight = self.__dict__.setdefault(
                 "_hold_debt_write_tasks", set())
-            entry_tasks = []
+            entry_tasks = entry.setdefault("_persist_tasks", [])
+            entry["persist_state"] = "pending"
+
+            def _mark_durable(_entry=entry):
+                _entry["durable"] = True
+                _entry["persist_state"] = "durable"
+                for key in ("persist_failed_named",
+                            "persist_unknown_named"):
+                    named = _entry.pop(key, None)
+                    if named and named in errors:
+                        errors.remove(named)
+
+            def _name_unknown():
+                entry["persist_state"] = "unknown"
+                named = ("hold_write_debt_persist_unknown:%s:"
+                         "pending_worker" % reason)
+                entry["persist_unknown_named"] = named
+                if named not in errors:
+                    errors.append(named)
+                log.error(
+                    "AlertService: %s -- settlement debt write "
+                    "worker still active at the declared %.2fs "
+                    "deadline; state is pending/unknown, not a "
+                    "confirmed hard storage outage. The worker may "
+                    "still land late and will then mark the debt "
+                    "durable owner-side; until that confirmation "
+                    "restart recovery is neither claimed nor "
+                    "denied.", named, budget)
 
             def _landed(task, _entry=entry):
                 in_flight.discard(task)
                 if task.cancelled():
                     return
                 if task.exception() is None:
-                    _entry["durable"] = True
-                    # Landing after the failure was named (past
-                    # the late window, loop still alive) retracts
-                    # the hard-outage name: the debt is durable.
-                    named = _entry.pop("persist_failed_named", None)
-                    if named and named in errors:
-                        errors.remove(named)
+                    _mark_durable()
 
-            for attempt in range(1, attempts + 1):
-                if entry.get("durable"):
-                    break
-                entry["persist_attempts"] = attempt
-                if store is not None:
-                    coro = store(dict(entry))
-                else:
-                    coro = asyncio.to_thread(
-                        self._persist_hold_debt_sync, dict(entry))
-                task = asyncio.ensure_future(coro)
-                in_flight.add(task)
-                entry_tasks.append(task)
-                task.add_done_callback(_landed)
-                try:
-                    await asyncio.wait_for(
-                        asyncio.shield(task), timeout)
-                    entry["durable"] = True
-                    break
-                except Exception as _exc:
-                    last_exc = _exc
-                    if attempt < attempts:
-                        await asyncio.sleep(0.25 * attempt)
-            if not entry.get("durable"):
-                pending = [t for t in entry_tasks if not t.done()]
-                if pending:
-                    # Late-landing window, inside the reserved
-                    # budget: workers already in flight get one
-                    # more per-attempt window to land before the
-                    # hard-outage exception is named.
+            def _sync_run(snapshot):
+                # Runs on the to_thread worker: marking here, not
+                # only in the loop callback, keeps the owner state
+                # truthful when the landing happens after
+                # loop.stop() and no callback can run.
+                self._persist_hold_debt_sync(snapshot)
+                _mark_durable()
+
+            pending_task = next(
+                (t for t in entry_tasks if not t.done()), None)
+            while not entry.get("durable"):
+                if pending_task is None:
+                    if attempts_started >= attempts:
+                        break
+                    if loop.time() >= deadline:
+                        break
+                    attempts_started += 1
+                    entry["persist_attempts"] = attempts_started
+                    entry["persist_state"] = "pending"
+                    snapshot = {
+                        k: v for k, v in entry.items()
+                        if not k.startswith("_")}
+                    if store is not None:
+                        coro = store(snapshot)
+                    else:
+                        coro = asyncio.to_thread(_sync_run, snapshot)
+                    pending_task = asyncio.ensure_future(coro)
+                    in_flight.add(pending_task)
+                    entry_tasks.append(pending_task)
+                    pending_task.add_done_callback(_landed)
+                # Track this one worker until it completes or the
+                # declared deadline expires, in per-attempt wait
+                # slices. A slice timeout is not a failure and
+                # spawns no duplicate beside the pending worker.
+                while not pending_task.done():
+                    remaining = deadline - loop.time()
+                    if remaining <= 0:
+                        break
                     try:
                         await asyncio.wait_for(
-                            asyncio.shield(asyncio.gather(
-                                *pending, return_exceptions=True)),
-                            timeout)
+                            asyncio.shield(pending_task),
+                            min(timeout, remaining))
+                    except asyncio.TimeoutError:
+                        # Slice expired; the worker itself is
+                        # shielded and may still be active. Loop
+                        # re-checks completion and the deadline --
+                        # this timeout alone confirms nothing.
+                        entry["persist_state"] = "pending"
+                        continue
+                    except asyncio.CancelledError:
+                        if not pending_task.done():
+                            _name_unknown()
+                        raise
                     except Exception as _exc:
+                        # Confirmed failure of this attempt; handled
+                        # below from the completed task.
                         last_exc = _exc
-            if not entry.get("durable"):
+                        break
+                if not pending_task.done():
+                    _name_unknown()
+                    break
+                if pending_task.cancelled():
+                    # Cancelling the wrapper does not stop a
+                    # to_thread worker; its outcome is unconfirmed.
+                    _name_unknown()
+                    break
+                exc = pending_task.exception()
+                pending_task = None
+                if exc is None:
+                    _mark_durable()
+                    break
+                last_exc = exc
+                if attempts_started < attempts:
+                    remaining = deadline - loop.time()
+                    if remaining > 0:
+                        await asyncio.sleep(min(
+                            0.25 * attempts_started, remaining))
+            if entry.get("durable"):
+                entry["persist_state"] = "durable"
+            elif entry.get("persist_state") != "unknown":
+                # Every started attempt completed with an exception
+                # and no worker is pending: the one confirmed
+                # hard-outage exception.
+                entry["persist_state"] = "failed"
                 named = "hold_write_debt_persist_failed:%s:%s" % (
                     reason, type(last_exc).__name__)
                 entry["persist_failed_named"] = named
@@ -1640,11 +1714,12 @@ class AlertService:
                     errors.append(named)
                 log.error(
                     "AlertService: %s -- settlement debt could not "
-                    "be persisted after %s attempts (hard storage "
-                    "outage exception); it stays named in memory, "
-                    "owner diagnostics and the owner face, is not "
-                    "counted durable, and restart recovery is not "
-                    "claimed for it.", named, attempts)
+                    "be persisted after %s confirmed failed "
+                    "attempt(s) (hard storage outage exception); "
+                    "it stays named in memory, owner diagnostics "
+                    "and the owner face, is not counted durable, "
+                    "and restart recovery is not claimed for it.",
+                    named, attempts_started)
 
     def _kick_hold_persist_retry_if_pending(self) -> None:
         """Start the persist-retry owner when queued debt stands
@@ -1831,6 +1906,7 @@ class AlertService:
                             "error": entry.get("error"),
                             "settled_at": entry.get("settled_at"),
                             "durable": True,
+                            "persist_state": "durable",
                         })
                 self._hold_evidence_gap(debt_records)
                 self._block_hold_symbols(debt_records)
@@ -3060,6 +3136,9 @@ class AlertService:
                  "records": len(entry.get("records") or ()),
                  "settled_at": entry.get("settled_at"),
                  "durable": bool(entry.get("durable")),
+                 "persist_state": (
+                     "durable" if entry.get("durable")
+                     else entry.get("persist_state") or "unknown"),
                  "persist_attempts": entry.get("persist_attempts")}
                 for entry in self.__dict__.get(
                     "_stop_unsettled_hold_writes", ())],

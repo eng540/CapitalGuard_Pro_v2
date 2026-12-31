@@ -331,6 +331,29 @@ async def test_hold_write_debt_on_owner_face_text():
         "stop_drain_errors": []}))
     assert "دين كتابة الحجز: لا شيء." in empty, empty
     assert "أخطاء تصريف الإيقاف: لا شيء." in empty, empty
+    # Unknown (worker still active at the declared deadline) is
+    # never rendered as the hard-outage exception.
+    unknown = "\n".join(feed_diagnosis_lines({
+        "watched_keys": ["BTCUSDT:Futures"],
+        "active_trigger_count": 0,
+        "degraded_symbols": ["BTCUSDT:Futures"],
+        "hold_write_debt": [{
+            "reason": "hold_write_stuck_at_shutdown",
+            "error": "drain_timeout_30.0s",
+            "identities": [["BTCUSDT:Futures", "recommendation", 7]],
+            "records": 1,
+            "settled_at": "2026-12-31T07:33:30+00:00",
+            "durable": False,
+            "persist_state": "unknown",
+            "persist_attempts": 1,
+        }],
+        "stop_drain_errors": [
+            "hold_write_debt_persist_unknown:"
+            "hold_write_stuck_at_shutdown:pending_worker"],
+    }))
+    assert "حالة كتابة الدين غير مؤكدة" in unknown, unknown
+    assert "استثناء انقطاع التخزين الصلب" not in unknown, unknown
+    assert "hold_write_debt_persist_unknown" in unknown, unknown
 
 
 async def test_hold_write_debt_persist_retry_and_hard_outage():
@@ -362,6 +385,7 @@ async def test_hold_write_debt_persist_retry_and_hard_outage():
         error="RuntimeError")
     entry = svc.__dict__["_stop_unsettled_hold_writes"][0]
     assert entry["durable"] is True, entry
+    assert entry["persist_state"] == "durable", entry
     assert entry["persist_attempts"] == 3, entry
     assert calls["n"] == 3 and len(calls["entries"]) == 1
     assert not any("hold_write_debt_persist_failed" in e
@@ -379,12 +403,16 @@ async def test_hold_write_debt_persist_retry_and_hard_outage():
         error="RuntimeError")
     entry2 = svc2.__dict__["_stop_unsettled_hold_writes"][0]
     assert entry2["durable"] is False, entry2
+    # Confirmed failure on every attempt, no worker pending: only
+    # then is the hard-outage exception named.
+    assert entry2["persist_state"] == "failed", entry2
     assert entry2["persist_attempts"] == 3, entry2
     assert ("hold_write_debt_persist_failed:"
             "hold_write_failed_at_shutdown:OSError") in \
         svc2.__dict__["_stop_drain_errors"]
     face = svc2.feed_diagnostics()["hold_write_debt"][0]
     assert face["durable"] is False and face["persist_attempts"] == 3
+    assert face["persist_state"] == "failed", face
 
 
 async def test_stop_join_reserves_full_debt_write_budget():

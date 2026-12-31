@@ -1776,6 +1776,94 @@ async def test_stop_real_thread_debt_write_lands_late():
         await asyncio.sleep(0.1)
 
 
+async def test_stop_debt_worker_slower_than_budget_is_unknown():
+    # Reviewer HOLD on 11246df1, reproduced with a slow sync debt
+    # worker: per-attempt timeouts named TimeoutError a hard
+    # storage outage and stop() returned before the write landed,
+    # then the workers completed their writes after the return.
+    # A worker still active at the declared deadline is
+    # pending/unknown -- never a confirmed hard outage -- no
+    # duplicate workers are spawned beside it, and its late
+    # landing updates the owner state even after loop.stop().
+    import time as _time
+
+    svc, threading = _shutdown_write_service()
+    svc._stop_drain_timeout_seconds = 0.2
+    svc._hold_debt_persist_timeout_seconds = 0.1
+    svc._hold_debt_persist_attempts = 3
+    # Declared debt budget: 3x0.1 + 0.25+0.5 sleeps + 0.1 final
+    # window = 1.15s. The worker below is slower than all of it.
+    svc._evidence_hold_debt_store = None
+    debt_calls = []
+    debt_landed = threading.Event()
+
+    def slow_debt_store(entry):
+        debt_calls.append(entry)
+        _time.sleep(1.8)
+        debt_landed.set()
+
+    svc._persist_hold_debt_sync = slow_debt_store
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 4,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=10)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with an over-budget debt worker"
+        assert not debt_landed.is_set(), \
+            "test premise broken: worker landed inside the budget"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert len(settlements) == 1, settlements
+        entry = settlements[0]
+        assert entry["durable"] is False, entry
+        assert entry.get("persist_state") == "unknown", entry
+        errors = svc.__dict__.get("_stop_drain_errors", [])
+        assert any("hold_write_debt_persist_unknown" in e
+                   for e in errors), errors
+        assert not any("hold_write_debt_persist_failed" in e
+                       for e in errors), errors
+        assert len(debt_calls) == 1, \
+            "duplicate debt workers spawned beside a pending one"
+        face = svc.feed_diagnostics()["hold_write_debt"][0]
+        assert face["persist_state"] == "unknown", face
+        assert face["durable"] is False, face
+        # The worker lands late, after loop.stop(): the owner
+        # state must become durable and the unknown name retract.
+        assert await _wait_for(debt_landed.is_set, timeout=5)
+        assert await _wait_for(
+            lambda: entry.get("persist_state") == "durable",
+            timeout=5), entry
+        assert entry["durable"] is True, entry
+        assert not any("hold_write_debt_persist_unknown" in e
+                       for e in svc.__dict__.get(
+                           "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        assert len(debt_calls) == 1, debt_calls
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
 async def test_stop_retries_then_settles_failed_hold_write():
     # Reviewer HOLD on 51826ce3: a write failing during
     # shutdown was gathered with return_exceptions=True and

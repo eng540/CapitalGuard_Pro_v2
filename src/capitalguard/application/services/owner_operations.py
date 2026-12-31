@@ -925,6 +925,19 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 if entry.get("durable") is True:
                     durable_face = ("دين دائم محفوظ، يسترد عند بدء "
                                     "التشغيل التالي")
+                elif entry.get("persist_state") in (
+                        "pending", "unknown"):
+                    # A debt-write worker was still active at the
+                    # declared deadline: outcome unconfirmed, not
+                    # a hard storage outage. It may still land
+                    # late; until then restart recovery is neither
+                    # claimed nor denied.
+                    durable_face = (
+                        "حالة كتابة الدين غير مؤكدة: عامل الكتابة "
+                        "كان ما زال نشطاً عند الموعد المعلن، فلا "
+                        "يُصنّف انقطاع تخزين صلباً ولا يُدّعى "
+                        "هبوطه أو عدمه؛ إن هبط متأخراً صار ديناً "
+                        "دائماً يسترد عند بدء التشغيل التالي")
                 else:
                     # Explicit hard-storage-outage exception: the
                     # debt write itself failed, so no durable record
