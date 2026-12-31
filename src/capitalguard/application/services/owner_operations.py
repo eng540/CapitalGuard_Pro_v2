@@ -1003,6 +1003,7 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
             "كاتب سجل الأحداث: "
             + ("مفعّل" if shadow.get("enabled") else "غير مفعّل")
             + f" · مكتوب {_count('written')} · منتظر {_count('queued')}"
+            + f" · محتجزة بعد فشل {_count('pending_retained')}"
             + f" · إخفاقات كتابة {_count('write_failures')}"
             + f" · آخر خطأ كتابة {error_face}"
             + f" · مرفوض خارج الترتيب {_count('out_of_order_rejected')}"

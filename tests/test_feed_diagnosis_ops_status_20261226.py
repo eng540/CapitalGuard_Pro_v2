@@ -824,3 +824,55 @@ def test_ops_status_renders_event_log_writer_error_bounded(db_session):
     text = "\n".join(ops.feed_diagnosis_lines(feed))
     assert SECRET not in text and "DO-NOT-LEAK" not in text
     assert len(text) < 4096
+
+
+def test_ops_status_cmd_itself_renders_writer_pending_retained(
+        db_session, monkeypatch):
+    # Reviewer: cover ops_status_cmd itself, and pending_retained
+    # beside queued so "منتظر 0" never hides a retained failed batch.
+    from contextlib import contextmanager
+    from unittest.mock import AsyncMock
+
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.interfaces.telegram import admin_commands, helpers
+
+    # No clients: feed_diagnosis_lines returns early after the writer
+    # line; the writer face must survive that early return.
+    feed = _feed({})
+    feed["streamer"]["clients"] = []
+    feed["streamer"]["event_log_shadow"] = {
+        "enabled": True, "written": 10, "queued": 0,
+        "pending_retained": 5, "write_failures": 3,
+        "last_write_error": SECRET, "out_of_order_rejected": 1,
+        "conflicts": 0, "overflow_dropped": 0,
+        "retention_blocked": False, "degraded_scopes": [],
+        "chain_problems": {}, "open_gaps": {},
+    }
+    alert = SimpleNamespace(
+        latest_stream_quote=lambda: None,
+        feed_diagnostics=lambda: feed)
+    monkeypatch.setattr(admin_commands, "_is_admin", lambda _: True)
+    monkeypatch.setattr(
+        helpers, "get_service",
+        lambda context, name, kind: SimpleNamespace(alert_service=alert))
+
+    @contextmanager
+    def _scope():
+        yield db_session
+
+    monkeypatch.setattr(uow, "session_scope", _scope)
+    reply = AsyncMock()
+    update = SimpleNamespace(
+        effective_chat=SimpleNamespace(id=1, type="private"),
+        message=SimpleNamespace(reply_html=reply))
+    asyncio.run(admin_commands.ops_status_cmd(
+        update, SimpleNamespace(args=[])))
+    reply.assert_awaited_once()
+    text = reply.await_args.args[0]
+    assert "كاتب سجل الأحداث" in text
+    assert "منتظر 0" in text
+    assert "محتجزة بعد فشل 5" in text
+    assert "لا مصدر بث مربوط" in text
+    assert SECRET not in text and "DO-NOT-LEAK" not in text
+    assert "example.invalid" not in text
+    assert len(text) < 4096
