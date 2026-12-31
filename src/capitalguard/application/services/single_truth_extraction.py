@@ -530,6 +530,14 @@ def verify(text: str, r: Reading) -> list:
                 out.append(Failure("SIDE_EVIDENCE_MISMATCH", "side", "your side does not match the direction word in your evidence"))
     if r.market and (not _evidence_in_text(t, r.market_evidence) or not _MARKET.search(_norm_lines(r.market_evidence)) or not _MARKET.search(_norm_lines(text))):
         out.append(Failure("MARKET_NOT_STATED", "market", "a market is accepted only when the message names it"))
+    if not r.order_type and re.search(
+            r"(?:order[ _-]?type|order|نوع الطلب|نوع الأمر)\s*[:：=]\s*"
+            r"(?:stop[ _-]?market|limit|market|breakout)(?!\w)", t):
+        # A labelled selector states the order type in the author's own
+        # words; a reading that drops it is incomplete, so the AI is
+        # re-asked. The checker writes no value itself.
+        out.append(Failure("ORDER_TYPE_DROPPED", "order_type",
+                           "the message states a labelled order_type selector; carry that stated order type with its exact words as evidence, never drop it"))
     if r.order_type:
         # Evidence-bound like market: the quoted words must be in the message
         # and name this order type itself — not a longer named type that
