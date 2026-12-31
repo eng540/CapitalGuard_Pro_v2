@@ -3955,19 +3955,21 @@ class AlertService:
             return EvaluationCheckpointStore().verify_generation(
                 session, ck, generation)
         except StaleGenerationError as exc:
+            worker_generation = exc.worker_generation
+            current_generation = exc.current_generation
             outcomes = self.__dict__.setdefault(
                 "_evaluation_checkpoint_outcomes", {})
             outcomes[key] = (
                 f"stale_generation_rejected"
-                f":worker={exc.worker_generation}"
-                f":current={exc.current_generation}")
+                f":worker={worker_generation}"
+                f":current={current_generation}")
             self.__dict__.setdefault(
                 "_evaluation_checkpoint_blocked", set()).add(key)
             log.error(
                 "AlertService: stale worker result rejected whole "
                 "for %s (worker generation %s, current %s); no "
                 "financial effect committed.",
-                key, exc.worker_generation, exc.current_generation)
+                key, worker_generation, current_generation)
             raise
 
     async def _ensure_tick_generation(self, key) -> None:
@@ -4156,6 +4158,15 @@ class AlertService:
         the key rather than stealing ownership back.  Returns the
         per-key outcome names.
         """
+        # Kill switch: checkpointing switched on but not wired
+        # (shadow log disabled, no injected factory) writes
+        # NOTHING -- not even the ownership acquisition row -- so
+        # turning the shadow off after the flush thread started
+        # stops checkpoint writes entirely.  A directly driven
+        # flush with the switch off (tests/manual) is unchanged.
+        if self.__dict__.get("_evaluation_checkpoint_enabled") \
+                and not self._evaluation_checkpoint_wired():
+            return {}
         from capitalguard.application.services.evaluation_checkpoint import (
             AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
         from capitalguard.infrastructure.db.models.event_log import (

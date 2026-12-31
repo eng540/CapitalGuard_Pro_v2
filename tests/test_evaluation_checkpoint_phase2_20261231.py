@@ -1036,6 +1036,61 @@ def test_shadow_disabled_writer_is_not_wired(db_path):
     fengine.dispose()
 
 
+def test_postgresql_shadow_disabled_zero_checkpoint_writes(tmp_path):
+    """Real PostgreSQL, shadow kill switch off: even with a verified
+    phase-1 batch present and an evaluated frontier, checkpointing
+    writes NOTHING -- no ownership row, no deposit, no result row --
+    and generation verification/staging stay unwired (None/0)."""
+    from types import SimpleNamespace
+    from capitalguard.application.services import alert_service as mod
+    from capitalguard.application.services.alert_service import AlertService
+    pgserver = pytest.importorskip("pgserver")
+    server = pgserver.get_server(str(tmp_path / "pgdata"))
+    try:
+        engine = create_engine(server.get_uri())
+        Base.metadata.create_all(engine, tables=TABLES)
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        session = factory()
+        ensure_batch(session, 100, 199, batch_seq=1)
+        session.commit(); session.close()
+        service = AlertService.__new__(AlertService)
+        service.__dict__.update({
+            "_evaluated_state": {},
+            "_evaluated_lock": threading.Lock(),
+            "_evaluation_checkpoint_enabled": True,
+            "_evaluation_checkpoint_session_factory": None,
+            "_evaluation_checkpoint_generations": {},
+            "_evaluation_checkpoint_outcomes": {},
+            "_evaluation_checkpoint_blocked": set(),
+            "_evaluation_checkpoint_result_writers": {},
+            "_evaluation_result_buffer": {},
+            "_stopping": False,
+            "streamer": SimpleNamespace(
+                event_log_shadow=SimpleNamespace(enabled=False)),
+        })
+        assert service._evaluation_checkpoint_wired() is False
+        service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+        assert service._flush_evaluation_checkpoints(factory) == {}
+        mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures",
+                               "agg_start": 100, "agg_end": 199,
+                               "transitions": []})
+        obj = SimpleNamespace(asset="BTCUSDT", market="Futures")
+        session = factory()
+        assert service.verify_tick_generation(session, obj) is None
+        assert service.stage_tick_results(session, obj, [{
+            "transition_key": "recommendation_event:11",
+            "subject_type": "recommendation", "subject_id": 7,
+            "event_id": 11, "action": "ACTIVATED",
+            "result_status": "ACTIVE", "payload": {}}]) == 0
+        session.commit()
+        assert session.query(EvaluationCheckpoint).count() == 0
+        assert session.query(EvaluationIntervalDeposit).count() == 0
+        assert session.query(EvaluationResult).count() == 0
+        session.close(); engine.dispose()
+    finally:
+        server.cleanup()
+
+
 def test_stale_tick_context_from_other_service_keeps_buffer(db_path):
     """A tick context staged by another service instance (or leaked
     from an earlier tick) must not suppress this service's buffered

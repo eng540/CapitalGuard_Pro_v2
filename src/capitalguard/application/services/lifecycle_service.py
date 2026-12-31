@@ -800,10 +800,19 @@ class LifecycleService:
                 # transaction; defer to _commit_and_dispatch (the
                 # fence is verified here under the row lock, stale
                 # raises and rejects the whole transaction).
-                rec_obj = db_session.get(Recommendation, rec_id)
-                deferred = bool(
-                    rec_obj is not None
-                    and self._defer_tick_commit(db_session, rec_obj))
+                # Only fetch the recommendation when a deferral
+                # check can actually run: outside a wired tick the
+                # commit is exactly as before phase 2, and a
+                # session without .get (stub) must not break it.
+                deferred = False
+                if callable(getattr(self.alert_service,
+                                    "defer_tick_commit", None)):
+                    get = getattr(db_session, "get", None)
+                    rec_obj = (get(Recommendation, rec_id)
+                               if callable(get) else None)
+                    deferred = bool(
+                        rec_obj is not None
+                        and self._defer_tick_commit(db_session, rec_obj))
                 if not deferred:
                     db_session.commit()
             return
