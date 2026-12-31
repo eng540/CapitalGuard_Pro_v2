@@ -268,3 +268,226 @@ def test_stop_and_targets_edit_clear_only_their_unread_numbers():
     edited = tsh.apply_preview_value_fields(preview, {
         "stop": "47000", "targets": "49400@50% 51000@50%"})
     assert edited["unread_numbers"] == ["48450"]
+
+
+# --- reviewer live re-check on cc524792: one-line MARKET silent LIMIT ---
+
+def test_one_line_labelled_market_reaches_reader_as_multiline():
+    # The multiline form was held by the blocker live; the one-line pipe
+    # form was not canonicalised (labelled selector in the headline and
+    # the Average field are outside the typed-draft grammar), so the AI
+    # read a different layout and the gate depended on that reading.
+    # Formatting only: every segment survives verbatim, one per line.
+    from capitalguard.application.services.signal_text_facts import (
+        typed_draft_reader_text)
+    out = typed_draft_reader_text(PIPE_TEXT)
+    assert out.splitlines() == [
+        "BTCUSDT LONG Futures order_type=MARKET",
+        "Entry: 48500 @50, 48400 @50",
+        "Average: 48450",
+        "Stop: 47800",
+        "TP1: 49400 @50%",
+        "TP2: 49900 @50%",
+    ]
+    segment = PIPE_TEXT.replace("Futures order_type=MARKET |",
+                                "Futures | order_type=MARKET |")
+    assert "order_type=MARKET" in typed_draft_reader_text(segment).splitlines()
+
+
+def test_explicit_market_vs_limit_reading_blocked_even_if_legs_collapsed():
+    # Determinant gate must not depend on the AI carrying both legs:
+    # stated MARKET read as LIMIT is a named conflict on its own, never
+    # a silent LIMIT card. The gate names it; it never rewrites the
+    # reading's order_type.
+    preview = _preview(raw_text=PIPE_TEXT,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    blockers = tsh.preview_blockers(preview)
+    assert any("MARKET" in b and "LIMIT" in b for b in blockers)
+    assert preview["order_type"] == "LIMIT"
+
+
+def test_no_approve_button_while_order_conflict_stands():
+    # Narrowed after CI run 52865008875: hiding approve under every
+    # blocker broke five older creation contracts; only the stated-order
+    # conflict hides it, ordinary missing fields keep the button.
+    preview = _preview(raw_text=PIPE_TEXT)
+    assert tsh.preview_blockers(preview)
+    buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
+               for b in row]
+    assert not any("اعتماد واختيار القنوات" in t for t in buttons)
+    clean = _preview()
+    buttons = [b.text for row in tsh.preview_keyboard(clean).inline_keyboard
+               for b in row]
+    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+
+
+def test_replacement_card_strips_old_card_buttons():
+    # After a text edit whose card edit fails, the replacement card is
+    # sent but the old card kept its approve/edit buttons live; pressing
+    # them answered with no instructions. The old card must be stripped.
+    import asyncio
+    from types import SimpleNamespace
+
+    preview = _preview(card_message_id=111)
+    changed = _preview()
+    calls = []
+
+    class Bot:
+        async def edit_message_text(self, **kw):
+            raise RuntimeError("card cannot be edited")
+
+        async def edit_message_reply_markup(self, **kw):
+            calls.append(kw)
+
+    async def replacement(body, reply_markup=None):
+        return SimpleNamespace(message_id=222)
+
+    user_data = {tsh.PREVIEW_KEY: preview}
+    ok = asyncio.run(tsh.save_preview_values(
+        user_data, Bot(), 999, preview, changed, replacement=replacement))
+    assert ok is True
+    assert preview["card_message_id"] == 222
+    assert calls == [{"chat_id": 999, "message_id": 111, "reply_markup": None}]
+
+
+def test_analyst_chosen_order_type_settles_stated_conflict():
+    preview = _preview(raw_text=PIPE_TEXT,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    # The written levels make this the named structure blocker now,
+    # not the generic stated-vs-reading conflict.
+    assert any("يحتاج حسم بنية الدخول" in b for b in tsh.preview_blockers(preview))
+    edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
+    assert not any("يخالف" in b or "يحتاج حسم بنية الدخول" in b
+                   for b in tsh.preview_blockers(edited))
+
+
+def test_chosen_limit_settles_market_multi_level_blocker():
+    # HOLD 19279 on 48878624: the MARKET multi-level blocker re-read the
+    # raw text, so it survived the analyst explicitly choosing LIMIT;
+    # the only exits were editing the text or deleting a level. The
+    # explicit choice settles the conflict in both cases — with both
+    # levels kept and the approve action back. Choosing MARKET itself
+    # keeps the incompatibility named (mixed design still undecided).
+    preview = _preview(raw_text=PIPE_TEXT)
+    assert len(preview["entry_terms"]) == 2
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
+    assert edited["order_type"] == "LIMIT"
+    assert edited["order_type_chosen"] is True
+    assert edited["entry_terms"] == preview["entry_terms"]
+    assert tsh.preview_blockers(edited) == []
+    buttons = [b.text for row in tsh.preview_keyboard(edited).inline_keyboard
+               for b in row]
+    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+    still_market = tsh.apply_preview_value_fields(
+        preview, {"order_type": "MARKET"})
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(still_market))
+
+
+# --- reviewer HOLD on e08ed932: stated MARKET + two written levels must
+# impose the named blocker whatever the AI returns, even when the
+# reading collapses the levels to one term and drops order_type ---
+
+def _approve_shown(preview):
+    buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
+               for b in row]
+    return any("اعتماد واختيار القنوات" in t for t in buttons)
+
+
+@pytest.mark.parametrize("reading_order", ["LIMIT", None, "MARKET"])
+def test_stated_market_two_written_levels_blocks_whatever_ai_returns(reading_order):
+    # LIMIT = silent conversion, None = order_type dropped, MARKET =
+    # agreement: in every case the written MARKET + two written levels
+    # is held by the named structure blocker and approve stays hidden,
+    # although the reading collapsed the levels to a single term.
+    preview = _preview(raw_text=PIPE_TEXT, order_type=reading_order,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    blockers = tsh.preview_blockers(preview)
+    assert any("MARKET مع أكثر من مستوى" in b for b in blockers)
+    assert not _approve_shown(preview)
+    assert preview["order_type"] == reading_order  # gate never rewrites
+
+
+@pytest.mark.parametrize("reading_order", ["LIMIT", None, "MARKET"])
+def test_stated_market_two_written_levels_multiline_same_gate(reading_order):
+    text = ("BTCUSDT LONG Futures\norder_type=MARKET\n"
+            "Entry: 48500 @50, 48400 @50\nStop: 47800\n"
+            "TP1: 49400 @50.0\nTP2: 49900 @50.0")
+    preview = _preview(raw_text=text, order_type=reading_order,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    assert not _approve_shown(preview)
+
+
+def test_stated_limit_two_levels_agreement_and_absence_not_market_blocked():
+    # No inference from the level count: stated LIMIT carried as LIMIT
+    # is clean, and stated LIMIT with order_type dropped only asks the
+    # analyst to choose — the MARKET structure blocker never fires.
+    text = PIPE_TEXT.replace("order_type=MARKET", "order_type=LIMIT")
+    agree = _preview(raw_text=text, order_type="LIMIT",
+                     entry_terms=[{"price": 48500, "weight": 100}])
+    assert not any("MARKET مع أكثر من مستوى" in b
+                   for b in tsh.preview_blockers(agree))
+    absent = _preview(raw_text=text, order_type=None,
+                      entry_terms=[{"price": 48500, "weight": 100}])
+    blockers = tsh.preview_blockers(absent)
+    assert any("اختر نوع الطلب" in b for b in blockers)
+    assert not any("MARKET مع أكثر من مستوى" in b for b in blockers)
+
+
+def test_no_stated_order_two_levels_absence_not_market_blocked():
+    text = PIPE_TEXT.replace(" order_type=MARKET", "")
+    preview = _preview(raw_text=text, order_type=None,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    blockers = tsh.preview_blockers(preview)
+    assert any("اختر نوع الطلب" in b for b in blockers)
+    assert not any("MARKET مع أكثر من مستوى" in b for b in blockers)
+
+
+def test_stated_market_single_or_zone_entry_not_multi_blocked():
+    # Scope pin: one written level, or one zone range, is not two
+    # levels — the structure blocker must not fire on either.
+    single = PIPE_TEXT.replace("Entry: 48500 @50, 48400 @50", "Entry: 48500")
+    zone = PIPE_TEXT.replace("Entry: 48500 @50, 48400 @50",
+                             "Entry: 48500-48000")
+    for text in (single, zone):
+        preview = _preview(raw_text=text, order_type=None,
+                           entry_terms=[{"price": 48500, "weight": 100}])
+        assert not any("MARKET مع أكثر من مستوى" in b
+                       for b in tsh.preview_blockers(preview))
+
+
+def test_chosen_limit_settles_collapsed_stated_market_levels():
+    preview = _preview(raw_text=PIPE_TEXT, order_type=None,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    edited = tsh.apply_preview_value_fields(preview, {"order_type": "LIMIT"})
+    assert not any("MARKET مع أكثر من مستوى" in b
+                   for b in tsh.preview_blockers(edited))
+    # Choosing LIMIT settles the structure; the collapsed reading still
+    # needs the analyst to confirm both written levels before approve
+    # returns — the gate never restores them from the text itself.
+    settled = tsh.apply_preview_value_fields(
+        edited, {"entry": "48500@50 48400@50"})
+    assert tsh.preview_blockers(settled) == []
+    assert _approve_shown(settled)
+    still_market = tsh.apply_preview_value_fields(
+        preview, {"order_type": "MARKET"})
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(still_market))
+    assert not _approve_shown(still_market)
+
+
+def test_stated_market_indexed_entry_lines_block_when_collapsed():
+    text = ("BTCUSDT LONG Futures\norder_type=MARKET\n"
+            "Entry1: 48500 @50\nEntry2: 48400 @50\nStop: 47800\n"
+            "TP1: 49400 @50.0\nTP2: 49900 @50.0")
+    preview = _preview(raw_text=text, order_type=None,
+                       entry_terms=[{"price": 48500, "weight": 100}])
+    assert any("MARKET مع أكثر من مستوى" in b
+               for b in tsh.preview_blockers(preview))
+    assert not _approve_shown(preview)
