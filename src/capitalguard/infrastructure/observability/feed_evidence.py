@@ -24,7 +24,13 @@ KEY = "feed_evidence"
 # them, and no user surface ever reads this namespace (owner decision
 # 2026-12-30 08:04: system gaps are owner-only).
 HOLDS_KEY = "evidence_gap_holds"
+# Settlement debt for hold writes that did not land (stuck/failed at
+# shutdown): its own key in the same owner-only namespace, so the
+# debt itself survives the restart it was settled at and the next
+# process recovers the holds instead of forgetting them.
+HOLD_DEBT_KEY = "evidence_hold_write_debt"
 _MAX_HOLDS = 512
+_MAX_DEBT_ENTRIES = 512
 
 
 class HoldStoreError(RuntimeError):
@@ -551,6 +557,174 @@ def replace_holds(session, records) -> list:
 def holds_store_exists(session) -> bool:
     """True once any build with the durable hold store has run."""
     return _holds_row(session) is not None
+
+
+# ── Hold-write settlement debt (durable, owner-only) ─────────────────
+# A hold write that sticks or fails during shutdown is settled by
+# name as outstanding debt. That settlement must itself be durable:
+# in memory alone it died with the process, so the next start never
+# learned the hold existed and a live price could judge the very
+# period the hold was declared for. Entries carry the full hold
+# records (union-merged per identity), the settlement reason and
+# the bounded error type; startup re-holds and re-persists them,
+# and a landed hold write clears its debt in the same transaction.
+
+def _clean_debt_entry(entry: Any) -> Optional[Dict[str, Any]]:
+    if not isinstance(entry, Mapping):
+        return None
+    reason = entry.get("reason")
+    if not isinstance(reason, str) or not reason or len(reason) > 64:
+        return None
+    records = []
+    seen = set()
+    for record in entry.get("records") or ():
+        clean = _clean_hold(record)
+        if clean is None:
+            return None
+        identity = (clean["key"], clean["item_type"], clean["id"])
+        if identity in seen:
+            for index, existing in enumerate(records):
+                if (existing["key"], existing["item_type"],
+                        existing["id"]) == identity:
+                    records[index] = merge_hold(existing, clean)
+                    break
+            continue
+        seen.add(identity)
+        records.append(clean)
+    if not records:
+        return None
+    out: Dict[str, Any] = {"reason": reason, "records": records}
+    error = entry.get("error")
+    if isinstance(error, str) and error and len(error) <= 64:
+        out["error"] = error
+    settled = _iso(entry.get("settled_at"))
+    if settled:
+        out["settled_at"] = settled
+    return out
+
+
+def _debt_identities(entry) -> tuple:
+    return tuple(sorted(
+        (r["key"], r["item_type"], r["id"])
+        for r in entry.get("records") or ()))
+
+
+def _parse_debt_row(row) -> list:
+    if row is None:
+        return []
+    try:
+        data = json.loads(row.payload)
+    except (TypeError, ValueError) as exc:
+        raise HoldStoreError(
+            "evidence hold-write debt payload unreadable") from exc
+    if not isinstance(data, list):
+        raise HoldStoreError(
+            "evidence hold-write debt payload is not a list")
+    if len(data) > _MAX_DEBT_ENTRIES:
+        raise HoldStoreError("evidence hold-write debt over capacity")
+    entries = []
+    for entry in data:
+        clean = _clean_debt_entry(entry)
+        if clean is None:
+            raise HoldStoreError(
+                "evidence hold-write debt entry invalid")
+        entries.append(clean)
+    return entries
+
+
+def load_hold_write_debt(session) -> list:
+    """Durable settlement debt; [] only when none was ever stored.
+
+    Corrupt/over-capacity payloads raise HoldStoreError (fail
+    closed): unreadable debt is never read as \"no debt\"."""
+    return _parse_debt_row(_entry_query(session, HOLD_DEBT_KEY)
+                           .one_or_none())
+
+
+def _save_debt(session, entries, row=None) -> list:
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry,
+    )
+    payload = json.dumps(entries, ensure_ascii=False, sort_keys=True)
+    if row is None:
+        row = _locked_entry_row(session, HOLD_DEBT_KEY)
+    else:
+        _acquire_write_lock(session)
+    if row is None:
+        session.add(TelegramPersistenceEntry(
+            namespace=NAMESPACE, entry_key=HOLD_DEBT_KEY,
+            payload=payload))
+    else:
+        row.payload = payload
+    session.flush()
+    return entries
+
+
+def record_hold_write_debt(session, new_entries) -> list:
+    """Merge settlement entries into the durable debt (idempotent
+    per reason+identities, records union-merged per identity).
+
+    Over capacity or an invalid entry raises HoldStoreError and
+    writes nothing -- debt is never silently truncated away."""
+    cleaned = []
+    for entry in new_entries or ():
+        clean = _clean_debt_entry(entry)
+        if clean is None:
+            raise HoldStoreError(
+                "evidence hold-write debt entry invalid")
+        cleaned.append(clean)
+    if not cleaned:
+        return load_hold_write_debt(session)
+    row = _locked_entry_row(session, HOLD_DEBT_KEY)
+    entries = _parse_debt_row(row)
+    for clean in cleaned:
+        key = (clean["reason"], _debt_identities(clean))
+        for index, existing in enumerate(entries):
+            if (existing["reason"],
+                    _debt_identities(existing)) == key:
+                merged = dict(existing)
+                by_identity = {
+                    (r["key"], r["item_type"], r["id"]): r
+                    for r in existing["records"]}
+                for record in clean["records"]:
+                    identity = (record["key"], record["item_type"],
+                                record["id"])
+                    prior = by_identity.get(identity)
+                    by_identity[identity] = merge_hold(
+                        prior, record) if prior is not None else record
+                merged["records"] = list(by_identity.values())
+                if clean.get("error"):
+                    merged["error"] = clean["error"]
+                if clean.get("settled_at"):
+                    merged["settled_at"] = clean["settled_at"]
+                entries[index] = merged
+                break
+        else:
+            entries.append(clean)
+    if len(entries) > _MAX_DEBT_ENTRIES:
+        raise HoldStoreError("evidence hold-write debt over capacity")
+    return _save_debt(session, entries, row=row)
+
+
+def clear_hold_write_debt(session, identities) -> list:
+    """Drop debt records whose hold landed (or was cleared durably).
+
+    Called inside the same transaction as the landed hold write,
+    so debt and hold can never disagree across a crash. Absent
+    debt row is a no-op and never creates one."""
+    drop = {tuple(i) for i in (identities or ())}
+    if not drop:
+        return load_hold_write_debt(session)
+    row = _locked_entry_row(session, HOLD_DEBT_KEY)
+    if row is None:
+        return []
+    entries = []
+    for entry in _parse_debt_row(row):
+        kept = [r for r in entry["records"]
+                if (r["key"], r["item_type"], r["id"]) not in drop]
+        if kept:
+            entries.append({**entry, "records": kept})
+    return _save_debt(session, entries, row=row)
 
 
 def legacy_gap_scopes(data) -> list:

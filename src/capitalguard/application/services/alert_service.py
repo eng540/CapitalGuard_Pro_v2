@@ -807,23 +807,37 @@ class AlertService:
     @staticmethod
     def _persist_holds_sync(records) -> None:
         from capitalguard.infrastructure.observability.feed_evidence import (
-            add_holds)
+            add_holds, clear_hold_write_debt)
         with session_scope() as session:
             add_holds(session, records)
+            # A landed hold settles its shutdown debt in the same
+            # transaction: debt and hold never disagree on crash.
+            clear_hold_write_debt(session, [
+                AlertService._hold_identity(r) for r in records or ()])
 
     @staticmethod
     def _remove_holds_sync(identities) -> None:
         from capitalguard.infrastructure.observability.feed_evidence import (
-            remove_holds)
+            clear_hold_write_debt, remove_holds)
         with session_scope() as session:
             remove_holds(session, identities)
+            clear_hold_write_debt(session, identities)
 
     @staticmethod
     def _replace_holds_sync(records) -> None:
         from capitalguard.infrastructure.observability.feed_evidence import (
-            replace_holds)
+            clear_hold_write_debt, replace_holds)
         with session_scope() as session:
             replace_holds(session, records)
+            clear_hold_write_debt(session, [
+                AlertService._hold_identity(r) for r in records or ()])
+
+    @staticmethod
+    def _persist_hold_debt_sync(entry) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            record_hold_write_debt)
+        with session_scope() as session:
+            record_hold_write_debt(session, [entry])
 
     async def _add_holds_durable(self, records) -> None:
         store = self.__dict__.get("_evidence_hold_store")
@@ -1118,6 +1132,20 @@ class AlertService:
                     record.get("observed_head_agg_id"),
                     record.get("watermark_agg_id"), persisted=True)
         self._drop_covered_hold_pending(current)
+        # Landed records leave the in-memory settlement debt too
+        # (the durable row was cleared in the write's transaction).
+        landed = {self._hold_identity(r) for r in current or ()}
+        if landed and self.__dict__.get("_stop_unsettled_hold_writes"):
+            kept = []
+            for entry in self.__dict__["_stop_unsettled_hold_writes"]:
+                records = [r for r in entry.get("records") or ()
+                           if self._hold_identity(r) not in landed]
+                if records:
+                    kept.append({**entry, "records": records,
+                                 "identities": [
+                                     self._hold_identity(r)
+                                     for r in records]})
+            self.__dict__["_stop_unsettled_hold_writes"] = kept
         for scope in {self._scope_of_key(r["key"])
                       for r in current if r.get("key")}:
             self._reconcile_hold_persist_blocked(scope)
@@ -1433,15 +1461,19 @@ class AlertService:
                       for r in records or () if r.get("key")}:
             self._reconcile_hold_persist_blocked(scope)
 
-    def _settle_unlanded_hold_write(self, records, reason,
-                                     error=None) -> None:
+    async def _settle_unlanded_hold_write(self, records, reason,
+                                          error=None) -> None:
         """Explicit settlement for a hold write that did not land
         during shutdown (reviewer HOLD on 51826ce3): the records
         stay queued as persist debt with their scopes blocked and
         degraded, the settlement is named in
         ``_stop_unsettled_hold_writes``/``_stop_drain_errors`` and
         logged at error level -- never counted drained and never
-        swallowed. Records already covered durably need none."""
+        swallowed. The settlement itself is persisted durably
+        (bounded) so the next start recovers the debt instead of
+        forgetting it with this process; a debt write that also
+        fails is named, never hidden. Records already covered
+        durably need none."""
         uncovered = [dict(r) for r in records or ()
                      if not self._hold_covered_by_saved(r)]
         if not uncovered:
@@ -1449,14 +1481,20 @@ class AlertService:
         identities = [self._hold_identity(r) for r in uncovered]
         settlements = self.__dict__.setdefault(
             "_stop_unsettled_hold_writes", [])
-        if not any(s.get("reason") == reason
-                   and s.get("identities") == identities
-                   for s in settlements):
-            settlements.append({
+        entry = next((s for s in settlements
+                      if s.get("reason") == reason
+                      and s.get("identities") == identities), None)
+        if entry is None:
+            from datetime import datetime, timezone
+            entry = {
                 "reason": reason,
                 "identities": identities,
+                "records": uncovered,
                 "error": error,
-            })
+                "settled_at": datetime.now(timezone.utc).isoformat(),
+                "durable": False,
+            }
+            settlements.append(entry)
         errors = self.__dict__.setdefault("_stop_drain_errors", [])
         for identity in identities:
             named = "%s:%s:%s:%s" % (
@@ -1472,6 +1510,35 @@ class AlertService:
             reason, error or "no error reported")
         self._block_hold_symbols(uncovered)
         self._queue_hold_persist_retry(uncovered)
+        if not entry.get("durable"):
+            try:
+                store = self.__dict__.get("_evidence_hold_debt_store")
+                timeout = self.__dict__.get(
+                    "_hold_debt_persist_timeout_seconds", 2.0)
+                if store is not None:
+                    await asyncio.wait_for(store(dict(entry)), timeout)
+                else:
+                    await asyncio.wait_for(
+                        asyncio.to_thread(
+                            self._persist_hold_debt_sync, dict(entry)),
+                        timeout)
+                entry["durable"] = True
+            except Exception as _exc:
+                named = "hold_write_debt_persist_failed:%s:%s" % (
+                    reason, type(_exc).__name__)
+                if named not in errors:
+                    errors.append(named)
+                log.error(
+                    "AlertService: %s -- settlement debt could not "
+                    "be persisted; it stays named in memory and "
+                    "owner diagnostics, not counted durable.", named)
+
+    def _kick_hold_persist_retry_if_pending(self) -> None:
+        """Start the persist-retry owner when queued debt stands
+        (e.g. recovered at startup, where the restore itself may
+        run off-loop and cannot schedule it)."""
+        if self.__dict__.get("_hold_persist_pending"):
+            self._schedule_hold_persist_retry([])
 
     def _schedule_hold_persist_retry(self, records) -> None:
         from capitalguard.infrastructure.observability.feed_evidence import (
@@ -1592,10 +1659,16 @@ class AlertService:
         try:
             from capitalguard.infrastructure.observability.feed_evidence import (
                 add_holds, holds_store_exists, legacy_gap_scopes,
-                load_evidence, load_holds, stop_history_from_evidence)
+                load_evidence, load_hold_write_debt, load_holds,
+                stop_history_from_evidence)
             with session_scope() as session:
                 data = load_evidence(session) or {}
                 records = load_holds(session)
+                # Settlement debt from a previous shutdown: holds
+                # whose write never landed there. Read in the same
+                # fail-closed pass -- corrupt debt closes live
+                # evaluation exactly like corrupt holds.
+                debt_entries = load_hold_write_debt(session)
                 if not holds_store_exists(session):
                     scopes, legacy = legacy_gap_scopes(data)
                     if legacy:
@@ -1621,6 +1694,41 @@ class AlertService:
                             "store.", len(records))
                 stop_points = self._stop_history_from_events(session)
             self._hold_evidence_gap(records)
+            if debt_entries:
+                # Recover the debt: re-hold its records (union with
+                # any durable hold), keep scopes blocked/degraded,
+                # queue the persist retry that lands them and
+                # clears the debt, and name every entry owner-side.
+                settlements = self.__dict__.setdefault(
+                    "_stop_unsettled_hold_writes", [])
+                debt_records = []
+                for entry in debt_entries:
+                    entry_records = [dict(r) for r in
+                                     entry.get("records") or ()]
+                    debt_records.extend(entry_records)
+                    identities = [self._hold_identity(r)
+                                  for r in entry_records]
+                    if not any(s.get("reason") == entry.get("reason")
+                               and s.get("identities") == identities
+                               for s in settlements):
+                        settlements.append({
+                            "reason": entry.get("reason"),
+                            "identities": identities,
+                            "records": entry_records,
+                            "error": entry.get("error"),
+                            "settled_at": entry.get("settled_at"),
+                            "durable": True,
+                        })
+                self._hold_evidence_gap(debt_records)
+                self._block_hold_symbols(debt_records)
+                self._queue_hold_persist_retry(debt_records)
+                log.error(
+                    "AlertService: recovered %d hold-write "
+                    "settlement debt entr%s from the previous "
+                    "shutdown; holds re-held and persist retry "
+                    "queued until they land.",
+                    len(debt_entries),
+                    "y" if len(debt_entries) == 1 else "ies")
             held = self._held_map()
             for entry, pts in stop_history_from_evidence(data).items():
                 item_type, _, tid = str(entry).rpartition("#")
@@ -2827,6 +2935,22 @@ class AlertService:
             "evidence_gap_held": self.evidence_gap_held(),
             "evidence_hold_persist_blocked": sorted(
                 self.__dict__.get("_hold_persist_blocked_symbols", ())),
+            # Owner-only: hold-write settlement debt -- writes that
+            # did not land at shutdown, persisted durably and
+            # recovered at startup until the hold lands and clears
+            # them. Never on a user surface (gaps are owner-only).
+            "hold_write_debt": [
+                {"reason": entry.get("reason"),
+                 "error": entry.get("error"),
+                 "identities": [list(i) for i in
+                                entry.get("identities") or ()],
+                 "records": len(entry.get("records") or ()),
+                 "settled_at": entry.get("settled_at"),
+                 "durable": bool(entry.get("durable"))}
+                for entry in self.__dict__.get(
+                    "_stop_unsettled_hold_writes", ())],
+            "stop_drain_errors": list(
+                self.__dict__.get("_stop_drain_errors", ())),
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
@@ -3073,6 +3197,7 @@ class AlertService:
                 # Held recommendations re-simulate from their durable
                 # cursor before any live price may judge them.
                 self._schedule_held_replay()
+                self._kick_hold_persist_retry_if_pending()
 
                 log.info(
                     "AlertService v30 started — "
@@ -3133,6 +3258,7 @@ class AlertService:
         if getattr(self, "_holds_ready", True):
             self._schedule_held_replay()
             self._schedule_legacy_migration()
+            self._kick_hold_persist_retry_if_pending()
         _pending_get = None
         while True:
             try:
@@ -3147,6 +3273,7 @@ class AlertService:
                     if getattr(self, "_holds_ready", True):
                         self._schedule_held_replay()
                         self._schedule_legacy_migration()
+                        self._kick_hold_persist_retry_if_pending()
                     else:
                         await asyncio.sleep(5)
                 if self.__dict__.get("_dispatch_pending"):
@@ -7319,7 +7446,7 @@ class AlertService:
                                 remaining = deadline - loop.time()
                                 if remaining <= 0:
                                     for task in writes:
-                                        self._settle_unlanded_hold_write(
+                                        await self._settle_unlanded_hold_write(
                                             records_by_task.get(task),
                                             "hold_write_stuck_at_shutdown",
                                             error="drain_timeout_%ss"
@@ -7329,12 +7456,12 @@ class AlertService:
                                     for task in uninspected:
                                         inspected.add(id(task))
                                         if task.cancelled():
-                                            self._settle_unlanded_hold_write(
+                                            await self._settle_unlanded_hold_write(
                                                 records_by_task.get(task),
                                                 "hold_write_failed_at_shutdown",
                                                 error="CancelledError")
                                         elif task.exception() is not None:
-                                            self._settle_unlanded_hold_write(
+                                            await self._settle_unlanded_hold_write(
                                                 records_by_task.get(task),
                                                 "hold_write_failed_at_shutdown",
                                                 error=type(
@@ -7405,7 +7532,7 @@ class AlertService:
                                     inspected.add(id(task))
                                     records = records_by_task.get(task)
                                     if task.cancelled():
-                                        self._settle_unlanded_hold_write(
+                                        await self._settle_unlanded_hold_write(
                                             records,
                                             "hold_write_failed_at_shutdown",
                                             error="CancelledError")
@@ -7433,7 +7560,7 @@ class AlertService:
                                                 uncovered)
                                         snapshot[retry] = list(uncovered)
                                     else:
-                                        self._settle_unlanded_hold_write(
+                                        await self._settle_unlanded_hold_write(
                                             records,
                                             "hold_write_failed_at_shutdown",
                                             error=type(exc).__name__)

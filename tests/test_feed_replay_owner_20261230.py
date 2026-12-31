@@ -203,6 +203,82 @@ async def test_gap_hold_and_stop_history_survive_restart(registry):
         1_700_000_000_000, "96"]
 
 
+async def test_hold_write_settlement_debt_survives_restart(registry):
+    """Settlement debt is durable: a hold write that did not land
+    at shutdown is recovered by the next process -- re-held,
+    scope blocked, persist retry queued, named owner-side -- and
+    landing the hold clears the debt durably and in memory."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.observability.feed_evidence import (
+        load_hold_write_debt, load_holds)
+    record = {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+              "id": 7, "symbol": "BTCUSDT", "market": "Futures",
+              "reason": "EVIDENCE_MISSING",
+              "watermark_agg_id": 10, "observed_head_agg_id": 20}
+    dying = AlertService(None, None, None,
+                         StrategyEngine(lifecycle_service=None))
+    dying._hold_evidence_gap([record])
+    await dying._settle_unlanded_hold_write(
+        [record], "hold_write_failed_at_shutdown",
+        error="RuntimeError")
+    settlements = dying.__dict__["_stop_unsettled_hold_writes"]
+    assert settlements[0]["durable"] is True, settlements
+    assert dying.feed_diagnostics()["hold_write_debt"][0][
+        "reason"] == "hold_write_failed_at_shutdown"
+    with registry() as session:
+        debt = load_hold_write_debt(session)
+        assert load_holds(session) == []  # the write never landed
+    assert len(debt) == 1 and debt[0]["records"][0][
+        "observed_head_agg_id"] == 20, debt
+
+    fresh = AlertService(None, None, None,
+                         StrategyEngine(lifecycle_service=None))
+    fresh._hold_persist_retry_seconds = 60.0
+    try:
+        assert fresh._restore_held_and_history() is True
+        assert fresh.evidence_gap_held() == ["BTCUSDT:Futures#7"]
+        assert "BTCUSDT" in fresh._hold_persist_blocked_symbols
+        assert "BTCUSDT" in fresh._degraded_symbols
+        pending = fresh.__dict__.get("_hold_persist_pending") or []
+        assert [fresh._hold_identity(r) for r in pending] == [
+            ("BTCUSDT:Futures", "recommendation", 7)], pending
+        face = fresh.feed_diagnostics()["hold_write_debt"]
+        assert face[0]["durable"] is True
+        assert face[0]["identities"] == [
+            ["BTCUSDT:Futures", "recommendation", 7]], face
+        # The recovered persist lands: hold durable, debt cleared
+        # in the same transaction and from the owner face.
+        assert await fresh._persist_evidence_holds([record]) is True
+        with registry() as session:
+            assert load_hold_write_debt(session) == []
+            assert len(load_holds(session)) == 1
+        assert fresh.feed_diagnostics()["hold_write_debt"] == []
+        assert "BTCUSDT" not in fresh._hold_persist_blocked_symbols
+    finally:
+        task = fresh.__dict__.get("_evidence_hold_retry_task")
+        if task is not None:
+            task.cancel()
+
+
+async def test_hold_write_debt_corrupt_fails_closed(registry):
+    """Corrupt settlement debt never reads as no debt at startup."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.infrastructure.db.models.telegram_persistence import (
+        TelegramPersistenceEntry)
+    with registry() as session:
+        session.add(TelegramPersistenceEntry(
+            namespace="ops_feed",
+            entry_key="evidence_hold_write_debt",
+            payload="{corrupt"))
+        session.commit()
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    assert svc._restore_held_and_history() is False
+    assert svc._holds_ready is False
+
+
 async def test_stop_edit_inside_window_holds_never_live_closes(registry):
     """Reviewer HOLD 2: stop edited inside a collapsed window whose
     extremes cross both stops: held for owner treatment, and the

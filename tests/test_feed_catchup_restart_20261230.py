@@ -1623,6 +1623,14 @@ def _shutdown_write_service():
         streamer=_OkStreamer(),
     )
     svc._stop_drain_timeout_seconds = 0.3
+    # Settlement debt is durable in production; capture it here so
+    # these shutdown tests never write debt into the shared test
+    # database for a later service to recover.
+    svc._debt_entries = []
+
+    async def capture_debt(entry):
+        svc._debt_entries.append(entry)
+    svc._evidence_hold_debt_store = capture_debt
     return svc, threading
 
 
@@ -1683,6 +1691,11 @@ async def test_stop_bounded_and_settles_stuck_hold_write():
             ("BTCUSDT:Futures", "recommendation", 1)], pending
         assert "BTCUSDT" in svc.__dict__.get(
             "_hold_persist_blocked_symbols", set())
+        assert settlements[0]["durable"] is True
+        assert [e["reason"] for e in svc._debt_entries] == [
+            "hold_write_stuck_at_shutdown"], svc._debt_entries
+        assert svc.feed_diagnostics()["hold_write_debt"][0][
+            "durable"] is True
     finally:
         release_write.set()
         if stop_thread.is_alive():
@@ -1743,6 +1756,9 @@ async def test_stop_retries_then_settles_failed_hold_write():
             ("ETHUSDT:Futures", "recommendation", 2)], pending
         assert "ETHUSDT" in svc.__dict__.get(
             "_hold_persist_blocked_symbols", set())
+        assert settlements[0]["durable"] is True
+        assert [e["reason"] for e in svc._debt_entries] == [
+            "hold_write_failed_at_shutdown"], svc._debt_entries
     finally:
         gate.set()
         if stop_thread.is_alive():
