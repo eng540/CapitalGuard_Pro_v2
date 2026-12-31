@@ -702,6 +702,58 @@ def _feed_names(names, *, cap: int = 4, char_budget: int = 120) -> str:
     return text
 
 
+# Event-log chain / checkpoint outcome codes are internal names the
+# owner must see named (anchor verification 2027-01-01): a count of
+# problem scopes alone never told the owner an anchor problem from
+# any other chain problem.  Codes render only when they match this
+# bounded shape -- a raw message or secret can never ride through.
+_FEED_CODE_RE = re.compile(r"^[A-Za-z0-9_:\.\-+!=]{1,80}$")
+_ANCHOR_CODE_PREFIXES = ("tail_anchor", "tail_batch_deleted",
+                         "unanchored_", "anchor_", "anchored_")
+_CHAIN_PROBLEM_AR = {
+    "tail_anchor_missing": "مرساة ذيل مفقودة",
+    "unanchored_tail_batch": "دفعة ذيل غير مرسوّة",
+    "anchor_tampered": "مرساة معدّلة",
+    "tail_batch_deleted": "دفعة الذيل المرسوّة محذوفة",
+    "anchored_head_mismatch": "عدم تطابق رأس الدفعة المرسوّة",
+    "anchored_event_total_mismatch": "عدم تطابق مجموع أحداث المرساة",
+    "missing_batch_seq": "دفعة مفقودة في التسلسل",
+    "prev_link_broken": "رابط بصمة سابق مكسور",
+    "batch_range_overlaps_previous": "تداخل نطاق دفعة مع سابقتها",
+    "count_mismatch": "عدم تطابق عدد أحداث دفعة",
+    "event_tampered": "حدث معدّل",
+    "batch_tampered": "دفعة معدّلة",
+    "verify_failed": "فشل تحقق السلسلة",
+    "gap": "فجوة قبل نقطة التقدم",
+    "conflict": "تعارض نقطة تقدم",
+    "stale_generation": "جيل ملكية قديم",
+    "not_acquired": "ملكية نقطة التقدم غير مكتسبة",
+    "unverified_batch": "دفعة غير متحقق منها",
+    "invalid_interval": "فترة نقطة تقدم غير صالحة",
+    "result_writer_required": "كاتب نتائج نقطة التقدم مطلوب",
+    "late_refill_batch": "دفعة إعادة ملء متأخرة تحت العلامة",
+    "missing_result_rows": "صفوف نتائج غير مثبتة",
+    "error": "خطأ نقطة تقدم",
+}
+
+
+def _is_anchor_code(code: str) -> bool:
+    return code.startswith(_ANCHOR_CODE_PREFIXES)
+
+
+def _code_face(code) -> str:
+    """Arabic name plus the exact internal code, bounded; an
+    unrecognized-but-well-formed code still renders named, and a
+    malformed value renders as unnamed, never verbatim."""
+    text = str(code or "")
+    if not _FEED_CODE_RE.match(text):
+        return "سبب غير مسمّى"
+    label = _CHAIN_PROBLEM_AR.get(text.split(":", 1)[0])
+    if label:
+        return f"{label} ({escape(text)})"
+    return escape(text)
+
+
 def _feed_time(value) -> str:
     # Durable evidence stores ISO strings (JSON), live diagnostics carry
     # datetimes; both render. A naive or unparsable value stays honestly
@@ -1031,9 +1083,13 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                             if pending is False else "غير متاح")
             through = verification.get("through_batch_seq")
             ages = verification.get("cycle_complete_age_seconds")
+            anchored = verification.get("tail_anchored")
             through = through if isinstance(through, Mapping) else {}
             ages = ages if isinstance(ages, Mapping) else {}
-            scopes = sorted(str(k) for k in through)
+            anchored = anchored if isinstance(anchored, Mapping) else {}
+            scopes = sorted({str(k) for k in through}
+                            | {str(k) for k in ages}
+                            | {str(k) for k in anchored})
             entries = []
             for scope in scopes[:name_cap]:
                 scope_face = escape(scope) \
@@ -1046,8 +1102,17 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                             if isinstance(age, (int, float))
                             and not isinstance(age, bool)
                             else "لم يكتمل تحقق كامل بعد")
+                # Tail anchor state from the last completed cycle;
+                # anything but an explicit bool is unavailable,
+                # never assumed anchored.
+                anchor_state = anchored.get(scope)
+                anchor_face = ("الذيل مرسو" if anchor_state is True
+                               else "الذيل غير مرسو"
+                               if anchor_state is False
+                               else "حالة مرساة الذيل غير متاحة بعد")
                 entries.append(
-                    f"{scope_face} حتى دفعة {seq_face} ({age_face})")
+                    f"{scope_face} حتى دفعة {seq_face} "
+                    f"({age_face} · {anchor_face})")
             if not entries:
                 progress_face = (f"{len(scopes)} نطاقاً" if scopes
                                  else "لا نطاقات تحقق بعد")
@@ -1067,6 +1132,96 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                 + (f" · دفعات إعادة ملء متأخرة {refill_count}"
                    if refill_count else "")
                 + ".")
+        # Named chain problems (anchor verification 2027-01-01):
+        # the writer line's scope count alone never named an anchor
+        # problem.  Anchor problems sort first so the name cap can
+        # never hide one behind batch problems; remainders at both
+        # levels are declared, never dropped silently.
+        if isinstance(chain, Mapping) and chain:
+            def _problems_of(value):
+                return [str(p) for p in value] \
+                    if isinstance(value, (list, tuple)) else [str(value)]
+
+            problem_scopes = sorted(
+                ((str(k), _problems_of(v)) for k, v in chain.items()),
+                key=lambda item: (
+                    not any(_is_anchor_code(p) for p in item[1]),
+                    item[0]))
+            total_problems = sum(
+                len(problems) for _, problems in problem_scopes)
+            shown_scopes = problem_scopes[:name_cap] \
+                if name_cap > 0 else []
+            if not shown_scopes:
+                lines.append(
+                    f"مشاكل سلسلة سجل الأحداث: {total_problems} مشكلة "
+                    f"في {len(problem_scopes)} نطاقاً؛ أسماؤها "
+                    "مختصرة لحد العرض الحالي (عددها معلن).")
+            else:
+                scope_faces = []
+                for scope, scope_problems in shown_scopes:
+                    scope_face = escape(scope) \
+                        if _FEED_NAME_RE.match(scope) \
+                        else "نطاق غير مسمّى"
+                    problems = sorted(
+                        scope_problems,
+                        key=lambda p: not _is_anchor_code(p))
+                    shown = problems[:name_cap]
+                    face = "، ".join(_code_face(p) for p in shown)
+                    if len(problems) > len(shown):
+                        face += f" و{len(problems) - len(shown)} أخرى"
+                    scope_faces.append(f"{scope_face}: {face}")
+                remainder = (
+                    f"؛ و{len(problem_scopes) - len(shown_scopes)} "
+                    "نطاقاً آخر (عددها معلن)"
+                    if len(problem_scopes) > len(shown_scopes) else "")
+                lines.append(
+                    "مشاكل سلسلة سجل الأحداث مسماة: "
+                    + "؛ ".join(scope_faces) + remainder + ".")
+    # Evaluation-checkpoint outcomes (phase 2): feed_diagnostics
+    # collects the named per-key outcome -- including anchor blocks
+    # (tail_anchor_missing / unanchored_* / anchored_*) -- but the
+    # owner face never read it, so a blocked key was invisible here.
+    # Blocked outcomes render named by key and reason, anchor blocks
+    # first, bounded by the same name cap with a declared remainder;
+    # advanced/recorded/awaiting outcomes are counted, not listed.
+    checkpoints = feed.get("evaluation_checkpoints")
+    if not isinstance(checkpoints, Mapping):
+        lines.append(
+            "نقاط تقدم التقييم: غير متاحة في هذا التقرير؛ "
+            "لا يُستنتج منها غياب حجب.")
+    elif not checkpoints:
+        lines.append("نقاط تقدم التقييم المحجوبة: لا شيء مسجل بعد.")
+    else:
+        def _checkpoint_blocked(outcome: str) -> bool:
+            head = outcome.split(":", 1)[0]
+            return head not in ("advanced", "already_recorded",
+                                "awaiting_batch")
+
+        blocked = sorted(
+            ((str(k), str(v)) for k, v in checkpoints.items()
+             if _checkpoint_blocked(str(v))),
+            key=lambda item: (not _is_anchor_code(item[1]), item[0]))
+        if not blocked:
+            lines.append(
+                "نقاط تقدم التقييم المحجوبة: لا شيء "
+                f"({len(checkpoints)} مفتاحاً متقدماً أو منتظراً).")
+        elif name_cap <= 0:
+            lines.append(
+                f"نقاط تقدم التقييم المحجوبة: {len(blocked)} مفتاحاً؛ "
+                "أسماؤها مختصرة لحد العرض الحالي (عددها معلن).")
+        else:
+            faces = []
+            for key, outcome in blocked[:name_cap]:
+                key_face = escape(key) \
+                    if _FEED_NAME_RE.match(key) else "مفتاح غير مسمّى"
+                faces.append(f"{key_face}: {_code_face(outcome)}")
+            remainder = (
+                f"؛ و{len(blocked) - len(faces)} مفتاحاً محجوباً آخر "
+                "(عددها معلن)"
+                if len(blocked) > len(faces) else "")
+            lines.append(
+                "نقاط تقدم التقييم المحجوبة مسماة: "
+                + "؛ ".join(faces) + remainder + ".")
     clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
     if not clients:
         lines.append("اتصال WS وإثبات الاشتراك وملء REST: غير متاح "

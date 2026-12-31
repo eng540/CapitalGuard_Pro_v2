@@ -1017,6 +1017,9 @@ class EventLogShadowWriter:
             "next_seq": 1, "prev_fp": "", "prev_id_max": None,
             "through_seq": 0, "problems_by_seq": {},
             "anchor_problems": [], "cycle_complete_mono": None,
+            # None until a full cycle completes: unknown is never
+            # rendered as anchored (owner-face anchor naming).
+            "tail_anchored": None,
             "partial": None, "out_of_order_seqs": set(),
             "verify_error": None,
         })
@@ -1069,8 +1072,14 @@ class EventLogShadowWriter:
         return max(1.0, 4.0 * max(0.0, chunk_seconds))
 
     @staticmethod
-    def _tail_anchor_problems_bounded(session, scope: tuple) -> list:
-        """tail_anchor_problems semantics with bounded queries only."""
+    def _tail_anchor_problems_bounded(session, scope: tuple) -> tuple:
+        """tail_anchor_problems semantics with bounded queries only.
+
+        Returns ``(problems, tail_anchored)`` where tail_anchored
+        matches verify_chain: an anchor row exists and no head sits
+        beyond the anchored batch.  A tampered/mismatched anchor is
+        still named in problems; anchored only states the tail is
+        covered by the row, never that the row is sound."""
         from sqlalchemy import func
 
         from capitalguard.infrastructure.db.models.event_log import (
@@ -1082,8 +1091,8 @@ class EventLogShadowWriter:
                  .filter_by(venue=scope[0], market=scope[1],
                             symbol=scope[2]))
         if row is None:
-            return ["tail_anchor_missing"] \
-                if heads.limit(1).first() is not None else []
+            return (["tail_anchor_missing"]
+                    if heads.limit(1).first() is not None else []), False
         problems = []
         if anchor_fingerprint(
                 scope, batch_seq=row.anchored_batch_seq,
@@ -1123,7 +1132,7 @@ class EventLogShadowWriter:
             f"unanchored_tail_batch:{seq}" for seq in unanchored[:100])
         if len(unanchored) > 100:
             problems.append("unanchored_tail_batch:+more")
-        return problems
+        return problems, not unanchored
 
     def _verify_chain_chunk(self, scope: tuple) -> bool:
         """Verify one bounded chunk; True when a full cycle completed.
@@ -1366,12 +1375,13 @@ class EventLogShadowWriter:
                       .limit(1).first())
             if beyond is not None:
                 return False
-            anchor_problems = self._tail_anchor_problems_bounded(
-                session, scope)
+            anchor_problems, tail_anchored = \
+                self._tail_anchor_problems_bounded(session, scope)
             complete_mono = time.monotonic()
             with self._chain_verify_state_lock:
                 state = self._chain_state_locked(scope)
                 state["anchor_problems"] = anchor_problems
+                state["tail_anchored"] = tail_anchored
                 state["cycle_complete_mono"] = complete_mono
                 state["verify_error"] = None
                 # Next cycle re-verifies from the first batch.
@@ -1491,7 +1501,8 @@ class EventLogShadowWriter:
             chain_progress = [
                 (":".join(scope), state["through_seq"],
                  state["cycle_complete_mono"],
-                 sorted(state["out_of_order_seqs"]))
+                 sorted(state["out_of_order_seqs"]),
+                 state.get("tail_anchored"))
                 for scope, state in self._chain_state.items()]
             chain_problems = {
                 ":".join(scope): problems
@@ -1532,15 +1543,22 @@ class EventLogShadowWriter:
                     "pending": verify_pending,
                     "through_batch_seq": {
                         key: through
-                        for key, through, _, _ in chain_progress},
+                        for key, through, _, _, _ in chain_progress},
                     "cycle_complete_age_seconds": {
                         key: (round(time.monotonic() - complete_mono, 1)
                               if complete_mono else None)
-                        for key, _, complete_mono, _
+                        for key, _, complete_mono, _, _
                         in chain_progress},
+                    # Per-scope tail anchor state from the last
+                    # completed cycle; None before the first cycle
+                    # completes -- never assumed anchored.
+                    "tail_anchored": {
+                        key: anchored if type(anchored) is bool
+                        else None
+                        for key, _, _, _, anchored in chain_progress},
                     "out_of_order_batches": {
                         key: seqs
-                        for key, _, _, seqs in chain_progress
+                        for key, _, _, seqs, _ in chain_progress
                         if seqs},
                 },
                 "degraded_scopes": sorted(

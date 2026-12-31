@@ -925,3 +925,155 @@ def test_ops_status_renders_chain_verification_pending_and_progress():
     del feed["streamer"]["event_log_shadow"]["chain_verification"]
     text = _lines(feed)
     assert "لا يُستنتج منه أن السلسلة سليمة" in text
+
+
+def _shadow_feed(**shadow_overrides):
+    feed = _feed({})
+    feed["streamer"]["clients"] = []
+    shadow = {
+        "enabled": True, "written": 10, "queued": 0,
+        "pending_retained": 0, "write_failures": 0,
+        "last_write_error": None, "out_of_order_rejected": 0,
+        "conflicts": 0, "overflow_dropped": 0,
+        "retention_blocked": False, "degraded_scopes": [],
+        "chain_problems": {}, "open_gaps": {},
+        "chain_verification": {
+            "pending": False,
+            "through_batch_seq": {"binance:Futures:BTCUSDT": 7},
+            "cycle_complete_age_seconds": {
+                "binance:Futures:BTCUSDT": 42.0},
+            "tail_anchored": {"binance:Futures:BTCUSDT": True},
+            "out_of_order_batches": {},
+        },
+    }
+    shadow.update(shadow_overrides)
+    feed["streamer"]["event_log_shadow"] = shadow
+    return feed
+
+
+def test_ops_status_names_anchor_problem_and_unanchored_tail():
+    # Anchor verification 2027-01-01: the owner face showed only
+    # "مشاكل سلسلة N", so an anchor problem was indistinguishable
+    # from any other chain problem, and no tail-anchored state
+    # rendered at all.
+    feed = _shadow_feed(chain_problems={
+        "binance:Futures:BTCUSDT": [
+            "count_mismatch:3", "tail_anchor_missing",
+            "unanchored_tail_batch:8"],
+    })
+    feed["streamer"]["event_log_shadow"]["chain_verification"][
+        "tail_anchored"] = {"binance:Futures:BTCUSDT": False}
+    feed["evaluation_checkpoints"] = {
+        "BTCUSDT:Futures": "tail_anchor_missing",
+        "ETHUSDT:Futures": "advanced",
+        "SOLUSDT:Futures": "awaiting_batch",
+    }
+    text = _lines(feed)
+    assert "مشاكل سلسلة 1" in text
+    assert "مشاكل سلسلة سجل الأحداث مسماة" in text
+    assert "مرساة ذيل مفقودة (tail_anchor_missing)" in text
+    assert "دفعة ذيل غير مرسوّة (unanchored_tail_batch:8)" in text
+    assert "الذيل غير مرسو" in text
+    # Blocked checkpoint named by key and reason; healthy keys
+    # are not listed as blocked.
+    assert "نقاط تقدم التقييم المحجوبة مسماة" in text
+    assert "BTCUSDT:Futures: مرساة ذيل مفقودة (tail_anchor_missing)" \
+        in text
+    assert "ETHUSDT:Futures" not in text.split(
+        "نقاط تقدم التقييم المحجوبة مسماة")[1]
+    # Anchor problems sort ahead of batch problems under the cap.
+    assert text.index("tail_anchor_missing") < text.index(
+        "count_mismatch:3")
+
+
+def test_ops_status_anchor_face_bounds_and_unavailable_states():
+    # Many problem scopes / blocked keys stay bounded with declared
+    # remainders; malformed codes never render verbatim; missing
+    # checkpoint data and unknown anchor state never read as safe.
+    feed = _shadow_feed(chain_problems={
+        f"binance:Futures:SYM{i}USDT": ["anchor_tampered"] * 9
+        for i in range(30)})
+    feed["evaluation_checkpoints"] = {
+        f"SYM{i}USDT:Futures": "unanchored_tail_batch:5"
+        for i in range(30)}
+    text = _lines(feed)
+    assert "مرساة معدّلة (anchor_tampered)" in text
+    assert "نطاقاً آخر (عددها معلن)" in text
+    assert "مفتاحاً محجوباً آخر (عددها معلن)" in text
+    assert len(text) < 4096
+    # Compressed face (name_cap=0): counts declared, names omitted
+    # declared -- never a silent drop.
+    text = "\n".join(ops.feed_diagnosis_lines(
+        feed, name_cap=0, name_budget=0, max_clients=1))
+    assert "أسماؤها مختصرة لحد العرض الحالي (عددها معلن)" in text
+    assert "anchor_tampered" not in text
+    # Malformed problem/outcome values never echo raw text.
+    feed = _shadow_feed(chain_problems={
+        "binance:Futures:BTCUSDT": [SECRET]})
+    feed["evaluation_checkpoints"] = {"BTCUSDT:Futures": SECRET}
+    text = _lines(feed)
+    assert SECRET not in text and "DO-NOT-LEAK" not in text
+    assert "سبب غير مسمّى" in text
+    # No checkpoint data / unknown anchor state: declared
+    # unavailable, never "nothing blocked" / "anchored".
+    feed = _shadow_feed()
+    del feed["streamer"]["event_log_shadow"]["chain_verification"][
+        "tail_anchored"]
+    text = _lines(feed)
+    assert "حالة مرساة الذيل غير متاحة بعد" in text
+    assert "نقاط تقدم التقييم: غير متاحة" in text
+    assert "لا يُستنتج منها غياب حجب" in text
+    # Empty / all-healthy checkpoints are distinct declared states.
+    feed["evaluation_checkpoints"] = {}
+    assert "لا شيء مسجل بعد" in _lines(feed)
+    feed["evaluation_checkpoints"] = {"BTCUSDT:Futures": "advanced"}
+    assert "المحجوبة: لا شيء (1 مفتاحاً" in _lines(feed)
+
+
+def test_report_tail_anchored_from_completed_cycle_only(tmp_path):
+    # report() carries tail_anchored per scope from the completed
+    # verification cycle: None before any cycle, True over an
+    # anchored tail, False once the anchor row is gone -- with the
+    # anchor problem named in chain_problems either way.
+    from sqlalchemy import create_engine
+    from sqlalchemy.orm import sessionmaker
+
+    from capitalguard.application.services.event_log_shadow import (
+        EventLogShadowWriter)
+    from capitalguard.domain.market_event import event_from_payload
+    from capitalguard.infrastructure.db.models.base import Base
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+
+    engine = create_engine(f"sqlite:///{tmp_path / 'anchor.sqlite'}")
+    Base.metadata.create_all(
+        engine, tables=[MarketEventLog.__table__,
+                        MarketEventBatchHead.__table__,
+                        MarketEventLogAnchor.__table__])
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    writer = EventLogShadowWriter(factory, enabled=True)
+    scope = ("binance", "Futures", "BTCUSDT")
+    # No completed cycle yet: unknown, never assumed anchored.
+    writer._chain_state_for(scope)
+    report = writer.report()
+    assert report["chain_verification"]["tail_anchored"] == {
+        "binance:Futures:BTCUSDT": None}
+    writer.write_events([event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000001, "agg_id": 1, "replay": False},
+        market="Futures", receive_time_ms=1)])
+    writer.run_chain_verification_once()
+    report = writer.report()
+    assert report["chain_verification"]["tail_anchored"] == {
+        "binance:Futures:BTCUSDT": True}
+    assert report["chain_problems"] == {}
+    session = factory()
+    session.query(MarketEventLogAnchor).delete()
+    session.commit()
+    session.close()
+    writer.run_chain_verification_once()
+    report = writer.report()
+    assert report["chain_verification"]["tail_anchored"] == {
+        "binance:Futures:BTCUSDT": False}
+    assert "tail_anchor_missing" in report["chain_problems"][
+        "binance:Futures:BTCUSDT"]
