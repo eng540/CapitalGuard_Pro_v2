@@ -3124,11 +3124,18 @@ class AlertService:
                             self._saturation_pending().pop(sym, None)
                         self._clear_routed_horizon(sym)
                         self._replay_snapshot_map().update(horizons)
-                        if isinstance(gap_mono, (int, float)):
-                            self.__dict__.setdefault(
-                                "_gap_started_wall", {})[sym] = (
+                        _gap_walls = self.__dict__.setdefault(
+                            "_gap_started_wall", {})
+                        if isinstance(gap_mono, (int, float)) \
+                                and not isinstance(gap_mono, bool):
+                            _gap_walls[sym] = (
                                 time.time()
                                 - max(0.0, time.monotonic() - gap_mono))
+                        else:
+                            # Unknown gap start fails closed: never
+                            # let a stale start from an earlier
+                            # episode prove a trigger post-gap.
+                            _gap_walls.pop(sym, None)
                         self._degraded_symbols.add(sym)
                         log.critical(
                             "AlertService: %s stream degraded — evaluation of live ticks suspended until resync.",
@@ -4065,9 +4072,11 @@ class AlertService:
         evidence during the current degradation: created after the gap
         started and outside the replay horizon. Their live crossings are
         proven by the connected stream itself, so live ticks evaluate
-        them even while the symbol stays degraded for the gap horizon
-        (2026-12-31 live comparison: BTC MARKET / weighted BTC created
-        during degradation never recorded proven live crossings).
+        them even while the symbol stays degraded for the gap horizon.
+        (2026-12-31 live comparison, probable environmental diagnosis:
+        BTC MARKET / weighted BTC crossings went unrecorded, consistent
+        with creation during degradation, but no /ready reference older
+        than 13:32 UTC that day proves the degradation window.)
         Unknown horizon or gap start fails closed (held for replay)."""
         scope = self._scope_of_key(key)
         horizon = self._replay_snapshot_map().get(key)
@@ -4083,8 +4092,12 @@ class AlertService:
                 continue
             if created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
-            # 2s tolerance: DB timestamps are second-precision.
-            if created.timestamp() >= gap_wall - 2:
+            # Boundary fails closed, no tolerance: a creation even
+            # fractionally before the gap start stays held for
+            # ordered replay. A same-second post-gap creation whose
+            # stored timestamp truncates below the gap start is held
+            # too -- delayed, never judged on unproven evidence.
+            if created.timestamp() >= gap_wall:
                 ids.add(t.get("id"))
         return ids
 
