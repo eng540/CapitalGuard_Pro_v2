@@ -372,6 +372,12 @@ class AlertService:
         # is invented for its unproven period (owner 2026-12-30).
         self._evidence_gap_held: Dict[Any, Dict[str, Any]] = {}
         self._evidence_hold_retry_task = None
+        # Ownership registry for shielded durable hold writes:
+        # _await_hold_store_write shields the write task, so a
+        # cancelled/timed-out caller leaves it running; stop()
+        # drains every task registered here (reviewer HOLD on
+        # 11a5beae -- unregistered, the loop destroyed it pending).
+        self._hold_store_write_tasks: set = set()
         # Fail-closed gate: start() clears this until durable holds are
         # read; no live evaluation may precede that read.
         self._holds_ready: bool = True
@@ -1002,8 +1008,16 @@ class AlertService:
         for identity in identities:
             inflight[identity] = inflight.get(identity, 0) + 1
         task = asyncio.ensure_future(self._add_holds_durable(records))
+        # Registered from start until it lands: the awaiting
+        # caller shields this task, so caller cancellation or
+        # timeout must not orphan it outside stop()'s drain.
+        registry = self.__dict__.setdefault(
+            "_hold_store_write_tasks", set())
+        registry.add(task)
 
         def _done(_task, _identities=identities):
+            self.__dict__.get(
+                "_hold_store_write_tasks", set()).discard(_task)
             counts = self.__dict__.get("_hold_persist_inflight", {})
             for identity in _identities:
                 if counts.get(identity, 0) <= 1:
@@ -2985,7 +2999,8 @@ class AlertService:
                                 self.strategy_engine.initialize_state_for_recommendation(t)
 
                 # A post-commit rebuild that could not be scheduled before the loop ran is honoured as soon as it runs.
-                loop.create_task(self._rebuild_if_missed())
+                self._rebuild_task = loop.create_task(
+                    self._rebuild_if_missed())
                 # Held recommendations re-simulate from their durable
                 # cursor before any live price may judge them.
                 self._schedule_held_replay()
@@ -3474,7 +3489,7 @@ class AlertService:
 
     async def _resync_retry_loop(self, key: str, symbol: str) -> None:
         try:
-            while True:
+            while not getattr(self, "_stopping", False):
                 delay = self.__dict__.get(
                     "_resync_retry_seconds", 5.0)
                 await asyncio.sleep(max(0.01, float(delay)))
@@ -7137,7 +7152,14 @@ class AlertService:
                                      *self.__dict__.get(
                                          "_hold_cleanup_tasks", {}).values(),
                                      *self.__dict__.get(
-                                         "_hold_late_write_tasks", ()))
+                                         "_hold_late_write_tasks", ()),
+                                     *self.__dict__.get(
+                                         "_hold_store_write_tasks", ()),
+                                     *self.__dict__.get(
+                                         "_resync_retry_tasks",
+                                         {}).values(),
+                                     self.__dict__.get(
+                                         "_rebuild_task"))
                          if t is not None]
                 loop = self._bg_loop
                 def _schedule_shutdown():

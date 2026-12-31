@@ -76,6 +76,8 @@ def _service_background_tasks(svc):
     tasks += list(svc.__dict__.get("_held_replay_tasks", {}).values())
     tasks += list(svc.__dict__.get("_hold_cleanup_tasks", {}).values())
     tasks += list(svc.__dict__.get("_hold_late_write_tasks", ()))
+    tasks += list(svc.__dict__.get("_hold_store_write_tasks", ()))
+    tasks += list(svc.__dict__.get("_resync_retry_tasks", {}).values())
     return [t for t in tasks
             if isinstance(t, asyncio.Task) and not t.done()]
 
@@ -1392,3 +1394,134 @@ async def test_stop_ends_hold_background_tasks_without_cancellation():
         asyncio.gather(*background, return_exceptions=True),
         timeout=2)
     assert all(t.done() and not t.cancelled() for t in background)
+
+
+def _stop_test_service():
+    from types import SimpleNamespace
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+
+    class _Life:
+        pass
+
+    svc = AlertService(_Life(), None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc.streamer = SimpleNamespace(
+        client=SimpleNamespace(), replay_snapshot={})
+    return svc
+
+
+async def test_shielded_hold_write_registered_until_it_lands():
+    # Reviewer HOLD on 11a5beae: _await_hold_store_write shields
+    # the write task, so a cancelled/timed-out caller leaves it
+    # running -- but nothing registered it, so stop() could not
+    # drain it and the loop destroyed it pending. The write must
+    # sit in the service ownership registry from start until it
+    # lands, surviving its caller's cancellation.
+    svc = _stop_test_service()
+    gate = asyncio.Event()
+    started = asyncio.Event()
+
+    async def gated_store(records):
+        started.set()
+        await gate.wait()
+
+    svc._evidence_hold_store = gated_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    write = svc._start_hold_store_write([record])
+    generations = svc._hold_generations([record])
+
+    async def caller():
+        await svc._await_hold_store_write(
+            write, [record], generations)
+
+    waiting = asyncio.ensure_future(caller())
+    await asyncio.wait_for(started.wait(), timeout=2)
+    assert write in svc.__dict__.get("_hold_store_write_tasks", ())
+    assert write in _service_background_tasks(svc)
+    waiting.cancel()
+    await asyncio.gather(waiting, return_exceptions=True)
+    # Shielded: caller cancellation does not kill the write, and
+    # the registry still owns it while it is in flight.
+    assert not write.done()
+    assert write in svc.__dict__["_hold_store_write_tasks"]
+    gate.set()
+    await asyncio.wait_for(write, timeout=2)
+    await asyncio.sleep(0)
+    assert write not in svc.__dict__.get(
+        "_hold_store_write_tasks", ())
+    await _cancel_service_background(svc)
+
+
+async def test_stop_drains_shielded_hold_write_on_real_bg_thread():
+    # Reviewer HOLD on 11a5beae: the stop regression above runs
+    # on the test loop, where _stopping alone ends the loops.
+    # Exercise the real background thread: start() the service,
+    # park a shielded hold write in flight on its loop, then
+    # stop() must drain that registered write and the thread
+    # must exit with no pending task left on its loop.
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    write_started = threading.Event()
+
+    class _OkStreamer:
+        def __init__(self):
+            self.started = False
+
+        def start(self, *args, **kwargs):
+            self.started = True
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+
+    async def gated_store(records):
+        write_started.set()
+        await asyncio.sleep(3600)
+
+    svc._evidence_hold_store = gated_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running()), "bg thread did not start"
+
+        async def launch():
+            return svc._start_hold_store_write([record])
+
+        write = await asyncio.wait_for(
+            asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+                launch(), svc._bg_loop)),
+            timeout=5)
+        assert await _wait_for(write_started.is_set), \
+            "hold write never started on the bg loop"
+        assert write in svc.__dict__.get(
+            "_hold_store_write_tasks", ())
+        assert not write.done()
+    finally:
+        svc.stop()
+    assert await _wait_for(lambda: not svc.is_running()), \
+        "bg thread did not exit on stop()"
+    assert write.done(), "shielded hold write not drained by stop()"
+    assert write not in svc.__dict__.get(
+        "_hold_store_write_tasks", ())
+    pending = [t for t in asyncio.all_tasks(svc._bg_loop)
+               if not t.done()]
+    assert pending == [], pending
