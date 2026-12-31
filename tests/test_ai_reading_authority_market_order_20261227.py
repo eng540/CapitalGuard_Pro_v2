@@ -256,3 +256,28 @@ def test_labelled_order_type_dropped_by_reading_is_reasked(text):
     }
     codes = [f.code for f in S.verify(text, S.parse_reading(reply))]
     assert 'ORDER_TYPE_DROPPED' in codes
+
+
+@pytest.mark.parametrize('text,selector', [
+    ('BTCUSDT Futures LONG order_type=MARKET | Entry: 49500 @60% | Entry: 49200 @40% | Average: 49380 | Stop: 48800 | TP1: 50500 @50% | TP2: 51500 @50%', 'order_type=MARKET'),
+    ('BTCUSDT Futures LONG order_type=STOP_MARKET | Entry: 51200 | Stop: 50500 | TP1: 52200 @50% | TP2: 53200 @50%', 'order_type=STOP_MARKET'),
+])
+def test_dropped_feedback_quotes_exact_selector_and_shape(text, selector):
+    # Live 2026-12-31 on 03ddfcc6 both literal samples stayed unstated
+    # through every re-ask: the generic note never quoted the selector.
+    from capitalguard.application.services import single_truth_extraction as S
+    reply = {
+        'message_kind': 'SIGNAL',
+        'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
+        'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
+        'entry_kind': 'SINGLE',
+        'entries': [{'price': '49500', 'evidence': 'Entry: 49500'}] if '49500' in text else [{'price': '51200', 'evidence': 'Entry: 51200'}],
+        'stop_loss': {'value': '48800', 'evidence': 'Stop: 48800'} if '48800' in text else {'value': '50500', 'evidence': 'Stop: 50500'},
+        'targets': [{'price': '50500', 'pct': 50, 'evidence': 'TP1: 50500 @50%'}, {'price': '51500', 'pct': 50, 'evidence': 'TP2: 51500 @50%'}] if '49500' in text else [{'price': '52200', 'pct': 50, 'evidence': 'TP1: 52200 @50%'}, {'price': '53200', 'pct': 50, 'evidence': 'TP2: 53200 @50%'}],
+        'market': {'value': 'FUTURES', 'evidence': 'Futures'},
+        'order_type': {'value': None, 'evidence': ''},
+    }
+    failures = [f for f in S.verify(text, S.parse_reading(reply)) if f.code == 'ORDER_TYPE_DROPPED']
+    assert len(failures) == 1
+    assert selector in failures[0].question()
+    assert '"evidence": "' + selector + '"' in failures[0].question()
