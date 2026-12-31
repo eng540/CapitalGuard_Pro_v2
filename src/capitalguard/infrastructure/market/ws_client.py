@@ -195,6 +195,27 @@ class BinanceWSClient:
     # saturation resyncs, so the flush itself could never catch the
     # live head.
     _BACKFILL_BUFFER_COLLAPSE_OVER = 1000
+    # Fetch backpressure (live 2026-12-30 evening): recovery
+    # delivery may not run more than this many agg ids ahead of
+    # the consumer's evaluated frontier. Without it the transport
+    # watermark raced ~1M ids ahead, replay parked unevaluated in
+    # memory, and an hourly platform restart lost the parked
+    # replay so the distance regressed by the whole fetched span
+    # (BTC 908,929 -> 1,989,821) -- a catch-up longer than the
+    # restart period could never land. Bounded ahead-of-frontier
+    # delivery bounds parked memory and restart regression alike.
+    _REPLAY_UNEVALUATED_MAX_IDS = 60_000
+    # Backpressure stall bound (HOLD 19139): if the evaluated
+    # frontier does not move at all for this long while delivery
+    # waits at the bound, the frontier is stuck behind a failed
+    # interval only a re-fetch can re-simulate -- and this fetch
+    # is that re-fetch's only producer, so waiting longer is a
+    # permanent deadlock. The wait then ends by rewinding the
+    # watermark to the frontier and aborting into the paced
+    # retry, which re-fetches from the failed interval. Any
+    # frontier movement resets the clock: slow evaluation is
+    # backpressure, not a stall.
+    _REPLAY_FRONTIER_STALL_SECONDS = 30.0
     _BACKFILL_RETRY_SECONDS = 10.0       # min delay between failed backfill attempts per symbol
     _BACKFILL_MAX_FAILURES = 3           # then a cooldown, then a fresh retry budget
     _BACKFILL_EXHAUSTED_COOLDOWN = 60.0  # seconds before an exhausted symbol gets a new budget
@@ -314,6 +335,17 @@ class BinanceWSClient:
         # or evaluated still leaves a recovery point a crash can
         # replay from. Never advances; cleared on unsubscribe.
         self._seed_watermarks: Dict[str, int] = {}
+        # Consumer evaluated-frontier provider (symbol, market) ->
+        # int|None, wired by the alert service; recovery delivery
+        # backpressures against it (see _REPLAY_UNEVALUATED_MAX_IDS).
+        self._evaluated_frontier_provider = None
+        # Recovery attempt generation per symbol (HOLD 19143):
+        # every backfill attempt bumps it and stamps its
+        # resync_start and replay payloads, so the consumer can
+        # drop the previous attempt's parked copy of the span
+        # this attempt re-fetches instead of stacking a duplicate
+        # span per stall retry behind a slow worker.
+        self._recovery_gen: Dict[str, int] = {}
         # Highest agg id EVER seen per symbol (emitted, buffered, or dropped):
         # resync_done may only be emitted once the watermark covers it.
         self._observed_head: Dict[str, int] = {}
@@ -422,7 +454,7 @@ class BinanceWSClient:
             value: Any = set()
         elif name in ("_sync_gen", "_backfill_task_by_symbol",
                       "_restored_watermarks", "_emit_inflight",
-                      "_seed_watermarks"):
+                      "_seed_watermarks", "_recovery_gen"):
             value = {}
         else:
             raise AttributeError(name)
@@ -1587,12 +1619,86 @@ class BinanceWSClient:
             return {}
         return {'plan_price': price, 'plan_first_trade_id': first, 'plan_last_trade_id': last, 'plan_exact_replay': True}
 
+    def set_evaluated_frontier_provider(self, provider) -> None:
+        self._evaluated_frontier_provider = provider
+
+    async def _await_evaluation_headroom(self, symbol: str,
+                                         agg_id: int,
+                                         gen: Optional[int] = None,
+                                         prior: Optional[int] = None) -> None:
+        """Wait until delivering ``agg_id`` stays within the bounded
+        unevaluated span ahead of the consumer's evaluated frontier.
+        No provider / no frontier yet: no wait (nothing evaluated
+        this process; the seed/restored mark governs durability).
+
+        The wait must never be the deadlock (HOLD 19139): if the
+        frontier is stuck behind a failed interval, only a
+        re-fetch from that interval can advance it, and this
+        fetch is the re-fetch's only producer. So the wait ends
+        -- aborting into the paced backfill retry, symbol still
+        degraded for the owner, frontier never jumped -- when
+        either the watermark was rewound under the wait (the
+        consumer's resync request for the failed interval) or
+        the frontier has not moved at all for the stall bound
+        (a repeat failure records no new request, so the rewind
+        here is to the frontier itself, whose next id is the
+        failed interval's start)."""
+        provider = getattr(self, "_evaluated_frontier_provider", None)
+        if provider is None:
+            return
+        bound = self._REPLAY_UNEVALUATED_MAX_IDS
+        stall = float(getattr(
+            self, "_REPLAY_FRONTIER_STALL_SECONDS", 30.0) or 0.0)
+        last_frontier = None
+        last_move = time.monotonic()
+        while True:
+            self._check_backfill_current(symbol, gen)
+            if prior is not None \
+                    and self._last_agg_id.get(symbol) != prior:
+                # Rewound by a resync request while waiting: the
+                # continuity check after the wait would abort
+                # this delivery, but the wait itself was the only
+                # thing keeping it from ever being reached.
+                raise RuntimeError("continuity")
+            try:
+                frontier = provider(symbol, self.MARKET)
+            except Exception as _exc:
+                _log_swallowed(log, "ws_client:frontier_provider", _exc,
+                               level=logging.WARNING)
+                return
+            if type(frontier) is not int or agg_id - frontier <= bound:
+                return
+            now = time.monotonic()
+            if frontier != last_frontier:
+                last_frontier = frontier
+                last_move = now
+            elif stall > 0 and now - last_move >= stall:
+                current = self._last_agg_id.get(symbol)
+                if current is not None and current > frontier:
+                    self._last_agg_id[symbol] = frontier
+                log.warning(
+                    "BinanceWSClient: %s evaluated frontier stuck "
+                    "at %d for %.0fs while recovery delivery waits "
+                    "at agg_id %d; rewinding to the frontier so "
+                    "the retry re-fetches the failed interval "
+                    "instead of waiting forever.",
+                    symbol, frontier, stall, agg_id,
+                )
+                raise RuntimeError("continuity")
+            await asyncio.sleep(0.2)
+
     async def _deliver_recovery(self, symbol: str, prior: int, payload: dict,
                                 gen: Optional[int] = None) -> None:
         """Advance only after enqueueing; preserve any concurrent rewind.
         A superseded episode (unsubscribed mid-delivery, possibly
         already re-added with a fresh watermark that happens to equal
         ``prior``) must not advance the current watermark."""
+        attempt_gen = self.__dict__.setdefault(
+            "_recovery_gen", {}).get(symbol)
+        if attempt_gen is not None and payload.get("replay"):
+            payload["replay_gen"] = attempt_gen
+        await self._await_evaluation_headroom(
+            symbol, payload["agg_id"], gen, prior=prior)
         self._check_backfill_current(symbol, gen)
         if self._last_agg_id.get(symbol) != prior:
             raise RuntimeError("continuity")
@@ -1721,13 +1827,22 @@ class BinanceWSClient:
         """
         gen = self._sync_gen.get(symbol, 0)
         retry_armed = False
+        # This attempt supersedes every earlier attempt's parked
+        # copy of the span it re-fetches (HOLD 19143).
+        attempt_gen = self.__dict__.setdefault(
+            "_recovery_gen", {}).get(symbol, 0) + 1
+        self._recovery_gen[symbol] = attempt_gen
         try:
             # First, in order: the consumer snapshots its per-id horizon from
             # this point (FIFO) before any replay tick for this symbol.
+            _watermark = self._last_agg_id.get(symbol)
             await self._emit({
                 "control": "resync_start",
                 "symbol": symbol,
                 "gap_started_mono": self._gap_start_mono.get(symbol) or time.monotonic(),
+                "replay_gen": attempt_gen,
+                "replay_from": (_watermark + 1
+                                if type(_watermark) is int else None),
             })
             self._check_backfill_current(symbol, gen)
 
@@ -1950,7 +2065,8 @@ class BinanceWSClient:
             # nothing new, even while the resync_done emit below is
             # still waiting on a full consumer queue.
             self.__dict__.setdefault("_backfill_finalizing", set()).add(symbol)
-            complete = {"control": "resync_done", "symbol": symbol}
+            complete = {"control": "resync_done", "symbol": symbol,
+                        "replay_gen": attempt_gen}
             if symbol.lower() in self._plan_watch_symbols:
                 complete['plan_resync_through'] = self._last_agg_id.get(symbol)
             await self._emit(complete)

@@ -301,6 +301,11 @@ class AlertService:
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
         # End of the latest routed episode, awaiting its own worker acknowledgments.
         self._pending_resync_completion: Dict[str, set] = {}
+        # Resync episode generation per scope, bumped by the
+        # router on every routed resync_start (HOLD 19204). A
+        # deferred clear captures the generation it belongs to
+        # and must never delete a newer episode's state.
+        self._resync_episode_generation: Dict[str, int] = {}
         # Saturation drops not yet covered by a routed resync cycle:
         # symbol -> (key, earliest dropped agg_id, failure already logged,
         # accepted awaiting resync_start). While an entry exists the
@@ -2075,6 +2080,12 @@ class AlertService:
                 "market": market})
         head = None
         async for page in self._iter_held_pages(key, records):
+            # Never start another page after cancellation was
+            # requested, even if a page-boundary wait suppressed
+            # it (Python 3.11 wait_for).
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
             head = page[-1].get("a")
             await self._emit_held_points(key, records, page)
         if owner is not None and head is not None:
@@ -2117,8 +2128,29 @@ class AlertService:
                         "plan_exact_replay": True})
                 await self.price_queue.put(payload)
             await asyncio.wait_for(event.wait(), timeout=120)
+            # A cancellation landing as the page completes can be
+            # suppressed by wait_for (Python 3.11): without this
+            # check the emitter fetched and emitted the next page
+            # into a stopping router/worker and parked in the
+            # next 120s page wait -- shutdown/teardown gathered
+            # ~120s and recovery resurrected after its cancel
+            # (CI pass-after-120s, 2026-12-31). Stop at the page
+            # boundary whenever cancellation was requested.
+            current = asyncio.current_task()
+            if current is not None and current.cancelling():
+                raise asyncio.CancelledError
+            if token in self.__dict__.get(
+                    "_held_replay_failed", ()):
+                # The page-end disposition failed or was dropped
+                # unevaluated: abort promptly so the hold stands
+                # and the group retries, instead of sitting out
+                # the full 120s page wait per attempt.
+                raise RuntimeError(
+                    "held replay page not evaluated")
         finally:
             self.__dict__.get("_held_replay_events", {}).pop(token, None)
+            self.__dict__.get(
+                "_held_replay_failed", set()).discard(token)
 
     async def _held_replay_proven(self, key, records, head) -> bool:
         """Scalar holds: ordered emission evaluated = proven. Plan
@@ -2264,12 +2296,27 @@ class AlertService:
             self._maybe_lift_symbol_gate(scope)
         return fully_cleared
 
-    def _note_held_replay_complete(self, payload) -> None:
+    def _note_held_replay_complete(self, payload,
+                                   failed: bool = False) -> None:
+        """Wake the held-replay page emitter on page-end
+        disposition. Every disposition must note -- evaluated,
+        failed, dropped, gated, paused, or cancelled -- or the
+        emitter sits out its 120s page wait and the whole
+        interval retries only after that stall. A failed note
+        is sticky: a later success note for the same page never
+        clears it, so a hold can never clear on a page whose
+        end was not evaluated."""
         if isinstance(payload, dict):
             token = payload.get("_held_replay_complete")
             if token is not None:
                 event = self.__dict__.get(
                     "_held_replay_events", {}).get(token)
+                if failed and event is not None:
+                    # Only a live page can fail: a stale note for
+                    # an already-finished page must not poison
+                    # the retry that reuses its token.
+                    self.__dict__.setdefault(
+                        "_held_replay_failed", set()).add(token)
                 if event is not None:
                     event.set()
 
@@ -2706,6 +2753,15 @@ class AlertService:
             "resync_request_debt": sorted(
                 sym for sym, p in self._saturation_pending().items()
                 if not (len(p) > 3 and p[3])),
+            # Owner-only: evaluated frontier per key -- the mark the
+            # durable snapshot saves, readable while catch-up runs
+            # so its advance is proven from the saved value itself,
+            # not only from the in-memory transport distance
+            # (reviewer 19131).
+            "evaluated_frontiers": {
+                k: entry[0] for k, entry in sorted(
+                    self.__dict__.get("_evaluated_state", {}).items())
+                if entry and type(entry[0]) is int},
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -2866,6 +2922,11 @@ class AlertService:
                 # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
                 if hasattr(self.streamer, "set_active_triggers_ref"):
                     self.streamer.set_active_triggers_ref(self.active_triggers)
+                if hasattr(self.streamer,
+                           "set_evaluated_frontier_provider"):
+                    self.streamer.set_evaluated_frontier_provider(
+                        lambda sym, market: self._backpressure_frontier(
+                            sym, market))
 
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
@@ -3034,6 +3095,15 @@ class AlertService:
                         continue
                     sym = self._scope(str(payload.get("symbol") or "").upper(), payload.get("market"))
                     if ctrl == "resync_start" and sym:
+                        _episodes = self._resync_episodes()
+                        _episodes[sym] = _episodes.get(sym, 0) + 1
+                        _gen = payload.get("replay_gen")
+                        if type(_gen) is int:
+                            _gens = self._replay_generations()
+                            if _gen > (_gens.get(sym) or (0, None))[0]:
+                                _gens[sym] = (
+                                    _gen, payload.get("replay_from"))
+                                self._drop_superseded_replay(sym)
                         # Compute the per-id replay horizon NOW (FIFO point):
                         # ids loaded into the index at or before the gap start.
                         # Trigger created during the gap -> loaded after the gap
@@ -3654,8 +3724,109 @@ class AlertService:
             entry = self.__dict__.get("_evaluated_state", {}).get(key)
             return entry[0] if entry is not None else None
 
+    def _backpressure_frontier(self, symbol: str, market: str):
+        """Frontier recovery delivery backpressures against, or
+        None while this key's trailing DB pause is active
+        (HOLD 19147). The router intercepts resync controls
+        into the pause: resync_start sets market_busy, replay
+        collects into the bounded pause cursor, and the pause
+        cannot resume while market_busy -- only resync_done
+        clears it. A catch-up longer than the unevaluated
+        bound would therefore wait at the bound for a frontier
+        the pause itself freezes, resync_done would never
+        issue, and the symbol would stay degraded even after
+        the DB returns. The bound exists to cap parked
+        payloads; a pause parks none (first/through/newest
+        only), so delivery into it needs no bound. Once the
+        pause resumes, its range is noted and the bound
+        re-engages against the true frontier. The saved-mark
+        cap keeps reading _evaluated_frontier directly and
+        stays truthful throughout."""
+        key = f"{symbol}:{market}"
+        if self._paused_symbol(key) is not None:
+            return None
+        return self._evaluated_frontier(key)
+
     def _dispatch_parked(self) -> Dict[str, Any]:
         return self.__dict__.setdefault("_dispatch_pending", {})
+
+    def _replay_generations(self) -> Dict[str, Any]:
+        """Latest recovery attempt generation per scope, with the
+        agg id that attempt re-fetches from: (generation, from_id)."""
+        return self.__dict__.setdefault("_replay_generation", {})
+
+    def _is_superseded_replay(self, scope, payload) -> bool:
+        """True for a replay payload from an earlier recovery
+        attempt whose interval the current attempt re-fetches
+        (HOLD 19143): the parked copy is a duplicate of evidence
+        already on its way again, and keeping it stacks one
+        duplicate span per stall retry behind a slow worker --
+        the memory pressure that restarted the live process.
+        Payloads without a generation (held replay, live ticks)
+        and intervals before the current attempt's start (not
+        re-fetched) are never superseded."""
+        if not isinstance(payload, dict) or not payload.get("replay"):
+            return False
+        gen = payload.get("replay_gen")
+        if type(gen) is not int:
+            return False
+        current = self.__dict__.get("_replay_generation", {}).get(scope)
+        if current is None or gen >= current[0]:
+            return False
+        replay_from = current[1]
+        if type(replay_from) is not int:
+            return True
+        interval = self._payload_agg_interval(payload)
+        return interval is not None and interval[0] >= replay_from
+
+    def _drop_superseded_replay(self, scope) -> None:
+        """Drop the previous attempt's parked copy wherever the
+        router parked it: dispatch-pending and the symbol queues.
+        A copy already in the worker's hands is dropped by the
+        worker's own generation check before disposition."""
+        dropped_ids = 0
+        for key in [k for k in list(self._symbol_queues)
+                    if self._scope_of_key(k) == scope]:
+            parked = self.__dict__.get("_dispatch_pending", {}).get(key)
+            if parked:
+                kept = deque()
+                for payload in parked:
+                    if self._is_superseded_replay(scope, payload):
+                        interval = self._payload_agg_interval(payload)
+                        dropped_ids += (interval[1] - interval[0] + 1
+                                        if interval else 1)
+                        self._note_held_replay_complete(
+                            payload, failed=True)
+                    else:
+                        kept.append(payload)
+                if len(kept) != len(parked):
+                    if kept:
+                        self._dispatch_parked()[key] = kept
+                    else:
+                        self._dispatch_parked().pop(key, None)
+            queue = self._symbol_queues.get(key)
+            inner = getattr(queue, "_queue", None)
+            if inner:
+                kept = []
+                for payload in list(inner):
+                    if self._is_superseded_replay(scope, payload):
+                        interval = self._payload_agg_interval(payload)
+                        dropped_ids += (interval[1] - interval[0] + 1
+                                        if interval else 1)
+                        self._note_held_replay_complete(
+                            payload, failed=True)
+                        queue.task_done()
+                    else:
+                        kept.append(payload)
+                if len(kept) != len(inner):
+                    inner.clear()
+                    inner.extend(kept)
+        if dropped_ids:
+            log.warning(
+                "AlertService: %s dropped %d parked replay id(s) "
+                "from a superseded recovery attempt; the current "
+                "attempt re-fetches that span.",
+                scope, dropped_ids)
 
     def _flush_dispatch_pending(self) -> None:
         """Move parked replay/control payloads into their symbol queues
@@ -3677,7 +3848,10 @@ class AlertService:
             pause = self._paused_symbol(key)
             while pending:
                 if pause is not None:
-                    pause.collect(key, pending.popleft())
+                    collected = pending.popleft()
+                    pause.collect(key, collected)
+                    self._note_held_replay_complete(
+                        collected, failed=True)
                 elif not queue.full():
                     queue.put_nowait(pending.popleft())
                 else:
@@ -3699,6 +3873,7 @@ class AlertService:
             pause = self._paused_symbol(key)
             if pause is not None and not self._dispatch_parked().get(key):
                 pause.collect(key, payload)
+                self._note_held_replay_complete(payload, failed=True)
                 return  # never block the shared router on a paused symbol's queue
             # إنشاء queue + worker عند الحاجة
             if key not in self._symbol_queues:
@@ -3721,6 +3896,8 @@ class AlertService:
                 self._flush_dispatch_pending()
                 if not self._dispatch_parked().get(key):
                     pause.collect(key, payload)
+                    self._note_held_replay_complete(
+                        payload, failed=True)
                     return
 
         # A saturation drop not yet accepted for resync is retried on the
@@ -3883,7 +4060,47 @@ class AlertService:
         for k in [k for k in snap if self._scope_of_key(k) == symbol]:
             snap.pop(k, None)
 
-    def _clear_symbol_resync_state(self, symbol: str) -> None:
+    def _resync_episodes(self) -> Dict[str, int]:
+        return self.__dict__.setdefault(
+            "_resync_episode_generation", {})
+
+    def _resync_episode_token(self, symbol: str):
+        """Identity of the resync episode currently owning the
+        scope's degraded state: (generation, pending completion
+        object, saturation entry object). Captured when a pause
+        disposition detaches, so its deferred clear can prove it
+        still owns the state it is about to delete (HOLD 19204).
+        """
+        return (self._resync_episodes().get(symbol, 0),
+                self._pending_resync_completion.get(symbol),
+                self._saturation_pending().get(symbol))
+
+    def _clear_symbol_resync_state(self, symbol: str,
+                                   episode=None) -> None:
+        if episode is not None:
+            generation, pending, saturation = episode
+            if self._resync_episodes().get(symbol, 0) != generation:
+                # A newer resync_start was routed after this
+                # disposition detached: its degraded state,
+                # horizon and pending completion are not ours
+                # to delete. The newer episode lifts degradation
+                # through its own resync_done identity check.
+                return
+            if self._pending_resync_completion.get(symbol) \
+                    is not pending \
+                    and self._pending_resync_completion.get(
+                        symbol) is not None:
+                # A completion registered after capture belongs
+                # to a later disposition; leave it (and the
+                # degraded state it will lift) untouched.
+                return
+            if self._saturation_pending().get(symbol) \
+                    is not saturation \
+                    and self._saturation_pending().get(
+                        symbol) is not None:
+                # A saturation drop recorded after capture is
+                # not covered by this disposition.
+                return
         self._clear_routed_horizon(symbol)
         self._pending_resync_completion.pop(symbol, None)
         self._saturation_pending().pop(symbol, None)
@@ -4055,10 +4272,14 @@ class AlertService:
         finally:
             queue.trailing_check_in_progress = False
 
-    @staticmethod
-    def _drain_paused_symbol(key, queue, pause):
+    def _drain_paused_symbol(self, key, queue, pause):
         while not queue.empty():
-            pause.collect(key, queue.get_nowait())
+            collected = queue.get_nowait()
+            pause.collect(key, collected)
+            # Collected into the cursor unevaluated: a held
+            # page ending here aborts promptly, never parks
+            # its emitter in the 120s page wait.
+            self._note_held_replay_complete(collected, failed=True)
             queue.task_done()
 
     def _pause_trailing_db(self, key, queue, pending=None, *, replay=()):
@@ -4069,27 +4290,37 @@ class AlertService:
             log.warning('TRAILING_DB_PAUSE scope=%s: decision suspended until current stop is verified', key)
         if pending is not None:
             pause.collect(key, pending)
+            self._note_held_replay_complete(pending, failed=True)
             queue.task_done()
         for payload in replay:
             pause.collect(key, payload)
+            self._note_held_replay_complete(payload, failed=True)
         self._drain_paused_symbol(key, queue, pause)
         return pause
 
     async def _check_paused_trailing_db(self, key, queue, pause):
         self._drain_paused_symbol(key, queue, pause)
         if not await self.build_triggers_index_preserving_state():
-            return False, None, []
+            return False, None, [], False
         self._drain_paused_symbol(key, queue, pause)
         if pause.market_busy:
-            return False, None, []
+            return False, None, [], False
         through, first = pause.through, pause.first
         point = TrailingPoint.from_payload(pause.newest_live, key)
-        if pause.unsequenced or point is None or first is None or point.sequence != through:
+        if pause.replay_first is not None:
+            # HOLD 19156: replay evidence in the cursor was never
+            # evaluated, so a live point after it (e.g. a straggler
+            # collected after resync_done, before the DB returns)
+            # must not settle the interval on a proven prefix that
+            # ends at its start. Force the durable hold below,
+            # live point or not.
+            reason, fence, tape = 'REPLAY_EVIDENCE_IN_PAUSE', None, []
+        elif pause.unsequenced or point is None or first is None or point.sequence != through:
             reason, fence, tape = 'SOURCE_BOUNDARY_UNPROVEN', None, []
         else:
             reason, fence, tape = await self._prepare_trailing_restart(key, point, not_after=first)
             if reason == 'DB_UNVERIFIED':
-                return False, None, []
+                return False, None, [], False
         self._drain_paused_symbol(key, queue, pause)
         changed = (first, through) != (pause.first, pause.through) or (pause.unsequenced and fence is not None)
         if pause.market_busy or changed:
@@ -4097,27 +4328,148 @@ class AlertService:
             if fence is not None:
                 self._discard_trailing_memory(fence)
             if pause.market_busy:
-                return False, None, []
+                return False, None, [], False
             reason, fence, tape = 'INGRESS_ADVANCED_OUTSIDE_PROOF', None, []
         if reason is not None:
             if not await self.build_triggers_index_preserving_state():
-                return False, None, []
+                return False, None, [], False
             self._drain_paused_symbol(key, queue, pause)
             if pause.market_busy:
-                return False, None, []
+                return False, None, [], False
             first, through = pause.first, pause.through
         queue.trailing_db_pause = None
-        if pause.transport_started:
-            self._clear_symbol_resync_state(self._scope_of_key(key))
-        if reason is None and fence is not None:
+        # HOLD 19204: capture the episode identity this
+        # disposition owns before any wait (lock, hold write,
+        # tape evaluation) during which a newer resync_start
+        # may be routed. Every clear below is bound to it.
+        pause.clear_episode = self._resync_episode_token(
+            self._scope_of_key(key))
+        # HOLD 19193: detach the pause for routing, but do NOT
+        # clear the symbol degraded state yet. On the replay-hold
+        # path below the bounded triggers-lock wait (and the hold
+        # write) still has to land; clearing here made the
+        # unevaluated interval vanish from degraded_symbols()
+        # and /ready for the whole wait. The clear happens at
+        # each final disposition: proven tape evaluated by the
+        # worker (HOLD 19196), persisted hold, or settled gap.
+        # Timeout / no-recordable-trigger / cancellation restore
+        # the pause with degraded standing.
+        if reason is None and fence is not None \
+                and pause.replay_first is None:
             # The last paused venue point is known from its original live ingress;
             # after pause it is an ordered recovered observation, not a fresh live one.
             tape.append(dict(pause.newest_live, replay=True))
             log.info('TRAILING_DB_PAUSE_REPLAY_PROVEN scope=%s first=%s through=%s', key, first, through)
-            return True, fence, tape
+            # HOLD 19196: do NOT clear the degraded state here.
+            # The tape is only proven, not yet evaluated; clearing
+            # on return lifted /ready while the interval was still
+            # unevaluated on the live path. The worker clears it
+            # when the tape drains evaluated (pause_range claim in
+            # done()), or the interval is durably held instead.
+            return True, fence, tape, True
+        if reason is None:
+            # Replay evidence reached the cursor while the prefix
+            # was being proven (bounds unchanged): same HOLD 19156
+            # disposition -- discard the restored memory and hold
+            # the interval instead of settling over it.
+            if fence is not None:
+                self._discard_trailing_memory(fence)
+            reason = 'REPLAY_EVIDENCE_IN_PAUSE'
         self._trailing_gap(key, reason, bounds=(first, through))
+        # HOLD 19152: replay evidence collected into this pause
+        # was never evaluated (the cursor retains no prices), so
+        # the frontier must not settle over the interval. Hold
+        # every active trigger on the key durably (owner-visible)
+        # over the whole paused interval; the landed hold write
+        # schedules ordered re-simulation, and the frontier
+        # advances only as that replay evaluates. A failed write
+        # gates the symbol and retries -- it never settles here.
+        # Live-only pause gaps keep their declared-gap disposition.
+        if pause.replay_first is not None and first is not None \
+                and through is not None:
+            # Bounded lock wait (CI 52812102350 hang): a contended
+            # triggers lock must never park the symbol worker --
+            # and every router tick behind the same lock --
+            # forever. Stay paused (owner-visible degraded) and
+            # retry on the worker's next pass instead.
+            lock = self._triggers_lock
+            if lock is None:
+                triggers = list(self.active_triggers.get(key, ()))
+            else:
+                try:
+                    await asyncio.wait_for(
+                        lock.acquire(),
+                        timeout=self.__dict__.get(
+                            "_trailing_pause_lock_timeout_seconds",
+                            5.0))
+                except asyncio.CancelledError:
+                    # Worker cancelled mid-wait: the pause and its
+                    # degraded visibility stand for the next pass;
+                    # the interval is never silently dropped.
+                    queue.trailing_db_pause = pause
+                    raise
+                except (asyncio.TimeoutError, TimeoutError):
+                    queue.trailing_db_pause = pause
+                    log.warning(
+                        "TRAILING_PAUSE_REPLAY_LOCK_TIMEOUT scope=%s "
+                        "first=%s through=%s: triggers lock "
+                        "contended, pause stands for retry",
+                        key, first, through)
+                    return False, None, [], False
+                try:
+                    triggers = list(
+                        self.active_triggers.get(key, ()))
+                finally:
+                    lock.release()
+            records = [{
+                "key": key,
+                "item_type": t.get("item_type") or "recommendation",
+                "id": t.get("id"),
+                "symbol": key.partition(":")[0],
+                "market": key.partition(":")[2] or "Futures",
+                "reason": "TRAILING_PAUSE_REPLAY_UNEVALUATED",
+                "watermark_agg_id": first - 1,
+                "observed_head_agg_id": through,
+                "declared_at_ms": int(time.time() * 1000),
+            } for t in triggers if type(t.get("id")) is int]
+            if triggers and not records:
+                # Nothing holdable: stay paused (owner-visible
+                # degraded) rather than settle unevaluated.
+                queue.trailing_db_pause = pause
+                return False, None, [], False
+            if records:
+                changed = self._hold_evidence_gap(records)
+                if not changed:
+                    held = self._held_map()
+                    changed = [dict(held[(r["key"], r["item_type"],
+                                          r["id"])])
+                               for r in records
+                               if (r["key"], r["item_type"], r["id"])
+                               in held]
+                try:
+                    await self._persist_evidence_holds(changed)
+                except BaseException:
+                    # Cancelled (or failed) before the hold landed:
+                    # restore the pause so the interval retries
+                    # instead of vanishing unevaluated.
+                    queue.trailing_db_pause = pause
+                    raise
+                if pause.transport_started:
+                    self._clear_symbol_resync_state(
+                        self._scope_of_key(key),
+                        episode=pause.clear_episode)
+                log.warning(
+                    "TRAILING_PAUSE_REPLAY_HELD scope=%s first=%s "
+                    "through=%s triggers=%d: interval durably held "
+                    "for ordered re-simulation, frontier not settled",
+                    key, first, through, len(records))
+                return True, None, [], False
         # No replay result or use of a previously held point under new terms.
-        return True, None, []
+        if pause.transport_started:
+            self._clear_symbol_resync_state(
+                self._scope_of_key(key),
+                episode=pause.clear_episode)
+        return True, None, [], True
 
     async def _timed_window_points(self, key, payload):
         """Recover timed aggTrade points for a collapsed window.
@@ -4446,6 +4798,13 @@ class AlertService:
         # Paused range whose disposition completes when the proven
         # tape drains (evaluated frontier, HOLD 19065).
         pause_range = [None]
+        # HOLD 19196: a proven tape from a transport-started pause
+        # keeps the symbol degraded until the tape drains
+        # evaluated; only then is the resync state cleared.
+        pause_clear_pending = [None]
+        # Proven-tape payload expanded into ordered legs: the
+        # last leg's completion claims the pause range instead.
+        pause_tape_legs = [False]
         while True:
             replaying = bool(cold)
             handoff = check_live = False
@@ -4456,7 +4815,7 @@ class AlertService:
                 if pause is not None:
                     quiet = _TRAILING_DB_RECHECK.set(True)
                     try:
-                        resumed, fence, tape = await self._check_paused_trailing_db(key, queue, pause)
+                        resumed, fence, tape, settled = await self._check_paused_trailing_db(key, queue, pause)
                     finally:
                         _TRAILING_DB_RECHECK.reset(quiet)
                     if resumed:
@@ -4464,10 +4823,18 @@ class AlertService:
                         pause_replay_through = pause.through if tape else None
                         if tape:
                             pause_range[0] = (pause.first, pause.through)
-                        elif pause.first is not None \
+                            pause_clear_pending[0] = (
+                                pause.clear_episode
+                                if pause.transport_started else None)
+                        elif settled and pause.first is not None \
                                 and pause.through is not None:
-                            # Resumed with no tape: the paused range
-                            # was declared a gap -- a final disposition.
+                            # Resumed with no tape and a settled
+                            # disposition (declared live-only gap, or
+                            # nothing to judge): note the interval.
+                            # An unsettled interval (HOLD 19152) is
+                            # durably held for re-simulation; its
+                            # replay notes the frontier as it
+                            # evaluates, never here.
                             self._note_evaluated_interval(
                                 key, pause.first, pause.through)
                     else:
@@ -4534,6 +4901,19 @@ class AlertService:
                             pending_live = payload
                             continue
 
+                if self._is_superseded_replay(
+                        self._scope_of_key(key), payload):
+                    # Parked copy of a span the current recovery
+                    # attempt re-fetches (HOLD 19143): drop it
+                    # unevaluated; the new copy decides the
+                    # interval, the frontier never jumps it.
+                    if not replaying and not (
+                            from_legs
+                            and not payload.get("_window_last_leg")):
+                        queue.task_done()
+                    self._note_held_replay_complete(
+                        payload, failed=True)
+                    continue
                 if not replaying:
                     pause_replay_through = None
                 if check_live:
@@ -4564,6 +4944,12 @@ class AlertService:
                     from_legs and not payload.get("_window_last_leg")) \
                     else queue.task_done
                 _done_payload, _done_replaying = payload, replaying
+                _done_tape_leg = bool(
+                    from_legs and pause_tape_legs[0]
+                    and isinstance(payload, dict)
+                    and payload.get("_window_last_leg"))
+                _done_in_tape_legs = bool(
+                    from_legs and pause_tape_legs[0])
                 # A swallowed evaluation/hold-persist failure during
                 # this payload flips this off (HOLD 19073): the tick
                 # was not evaluated, so its interval must not complete
@@ -4571,6 +4957,14 @@ class AlertService:
                 _interval_complete = [True]
 
                 def done(complete: bool = True):
+                    # Page-end disposition always wakes the held
+                    # emitter; an incomplete interval notes failed
+                    # so the page aborts promptly instead of the
+                    # emitter sitting out its 120s wait.
+                    self._note_held_replay_complete(
+                        _done_payload,
+                        failed=not (complete
+                                    and _interval_complete[0]))
                     if complete and _interval_complete[0]:
                         if isinstance(_done_payload, dict) and \
                                 _done_payload.get("control"):
@@ -4588,18 +4982,32 @@ class AlertService:
                         else:
                             self._note_evaluated_payload(
                                 key, _done_payload)
-                        if _done_replaying and not cold \
+                        if (_done_replaying or _done_tape_leg) \
+                                and not cold and not legs_pending \
                                 and pause_range[0] is not None:
                             _first, _through = pause_range[0]
                             pause_range[0] = None
+                            pause_tape_legs[0] = False
                             if _first is not None and _through is not None:
                                 self._note_evaluated_interval(
                                     key, _first, _through)
-                    elif _done_replaying:
+                            # HOLD 19196: the proven tape has now
+                            # drained evaluated; only here may the
+                            # degraded state lift.
+                            if pause_clear_pending[0] is not None:
+                                _episode = pause_clear_pending[0]
+                                pause_clear_pending[0] = None
+                                self._clear_symbol_resync_state(
+                                    self._scope_of_key(key),
+                                    episode=_episode)
+                    elif _done_replaying or _done_in_tape_legs:
                         # Incomplete disposition: the pause range was
                         # not proven evaluated; never let a later
-                        # payload claim it.
+                        # payload claim it, and the degraded state
+                        # stands for the recovery that covers it.
                         pause_range[0] = None
+                        pause_tape_legs[0] = False
+                        pause_clear_pending[0] = None
                     if _queue_done is not None:
                         _queue_done()
 
@@ -4611,6 +5019,8 @@ class AlertService:
                         and payload.get("legs"):
                     expanded = await self._expand_window_legs(key, payload)
                     if expanded:
+                        if replaying and pause_range[0] is not None:
+                            pause_tape_legs[0] = True
                         legs_pending.extend(expanded)
                         continue
                 if not from_legs and isinstance(payload, dict) \
@@ -4619,6 +5029,8 @@ class AlertService:
                         and payload.get("low") != payload.get("high"):
                     points = await self._timed_window_points(key, payload)
                     if points:
+                        if replaying and pause_range[0] is not None:
+                            pause_tape_legs[0] = True
                         legs_pending.extend(points)
                         continue
 
@@ -4926,6 +5338,10 @@ class AlertService:
                     if not triggers_for_key:
                         # Keep the symbol worker and its control FIFO healthy;
                         # a held recommendation remains visible in the index.
+                        # Unevaluated for the held triggers: a held
+                        # page ending here aborts, never clears.
+                        self._note_held_replay_complete(
+                            payload, failed=True)
                         done()
                         continue
 
@@ -5036,9 +5452,12 @@ class AlertService:
                 done()
 
             except TrailingRecoveryStale as exc:
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 unresolved = [payload, *cold] if replaying else ()
                 cold.clear()
                 pause_range[0] = None
+                pause_tape_legs[0] = False
                 bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                 refreshed = await self._abandon_trailing_restart(key, fence, str(exc), bounds=bounds)
                 fence = None
@@ -5049,8 +5468,27 @@ class AlertService:
                 if not refreshed or self._paused_symbol(key) is not None:
                     self._pause_trailing_db(key, queue, pending_live, replay=unresolved)
                     pending_live = None
+                    if pause_clear_pending[0] is not None \
+                            and queue.trailing_db_pause is not None:
+                        # HOLD 19196: the transport episode stays
+                        # open across the re-pause; its final
+                        # disposition clears the degraded state.
+                        queue.trailing_db_pause.transport_started = True
+                        pause_clear_pending[0] = None
+                elif pause_clear_pending[0] is not None:
+                    # Gap declared settled by the abandon above:
+                    # final disposition, degraded state may lift.
+                    _episode = pause_clear_pending[0]
+                    pause_clear_pending[0] = None
+                    self._clear_symbol_resync_state(
+                        self._scope_of_key(key), episode=_episode)
             except asyncio.CancelledError:
                 log.debug("AlertService: worker cancelled for %s", key)
+                # A held page ending on this payload was not
+                # evaluated: wake its emitter to abort promptly
+                # instead of parking in the 120s page wait.
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 if self._stopping:
                     break
                 if waiting_without_fence:
@@ -5058,10 +5496,16 @@ class AlertService:
                 raise RuntimeError("RESYNC_WORKER_OBSERVATION_UNSETTLED") from None
             except Exception as _e:
                 log.error("AlertService: unexpected error in worker for %s (%s)", key, type(_e).__name__)
+                # Dropped unevaluated: a held page ending here
+                # aborts promptly instead of parking its emitter
+                # in the 120s page wait.
+                self._note_held_replay_complete(
+                    locals().get("payload"), failed=True)
                 if replaying or handoff:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
                     pause_range[0] = None
+                    pause_tape_legs[0] = False
                     bounds = (payload['agg_id'], pause_replay_through) if replaying and pause_replay_through is not None else None
                     refreshed = await self._abandon_trailing_restart(key, fence, 'WRITER_UNVERIFIED', bounds=bounds)
                     fence = None
@@ -5069,6 +5513,16 @@ class AlertService:
                     if paused:
                         self._pause_trailing_db(key, queue, payload if handoff else pending_live, replay=unresolved)
                         pending_live = None
+                        if pause_clear_pending[0] is not None \
+                                and queue.trailing_db_pause is not None:
+                            queue.trailing_db_pause.transport_started = True
+                            pause_clear_pending[0] = None
+                    elif pause_clear_pending[0] is not None:
+                        _episode = pause_clear_pending[0]
+                        pause_clear_pending[0] = None
+                        self._clear_symbol_resync_state(
+                            self._scope_of_key(key),
+                            episode=_episode)
                     if handoff and not paused:
                         # A generic writer failure may be after a commit. Do not re-issue it.
                         self._note_evaluated_payload(key, payload)

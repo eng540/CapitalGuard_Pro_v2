@@ -157,6 +157,16 @@ class PriceStreamer:
         """
         self.active_triggers_ref = triggers_dict
 
+    def set_evaluated_frontier_provider(self, provider) -> None:
+        """Wire the consumer's evaluated frontier into every venue
+        client so recovery fetching backpressures against it."""
+        for client in (getattr(self, "client", None),
+                       getattr(self, "spot_client", None)):
+            setter = getattr(client, "set_evaluated_frontier_provider",
+                             None)
+            if callable(setter):
+                setter(provider)
+
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         """يبدأ WebSocket + Initial Load + Pub/Sub listener + Safety Sweep."""
         if self._running:
@@ -743,6 +753,7 @@ class PriceStreamer:
             "legs":     payload.get("legs"),  # ordered turning-point legs of a collapsed window
             "agg_id":   payload.get("agg_id"),
             "replay":   bool(payload.get("replay")),
+            "replay_gen": payload.get("replay_gen"),
             "scalar_source_market": source_market if payload.get("market", FUTURES) == source_market else None,
             "_held_replay_ids": payload.get("_held_replay_ids"),
             "_held_replay_complete": payload.get("_held_replay_complete"),
