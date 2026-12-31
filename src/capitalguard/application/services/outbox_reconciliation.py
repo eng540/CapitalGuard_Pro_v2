@@ -84,6 +84,16 @@ def _record_sent(session, row: PublicationDelivery, message_id: int, now: dateti
     row.telegram_message_id = message_id
     row.sent_at = row.sent_at or now
     row.last_error = None
+    if row.operation in ("REPLY", "CLOSE"):
+        # Predecessor recognition for the one-live-event rule reads
+        # only payload_json.telegram_reply_message_id (the same field
+        # the normal send and stale-lease recovery paths record), so
+        # a settled channel notice must carry its message id there
+        # too; the scalar column alone left it standing beside its
+        # successor.  Merge, never replace: reconciliation_history /
+        # manual_settlement already recorded in the payload stand.
+        row.payload_json = {**(row.payload_json or {}),
+                            "telegram_reply_message_id": message_id}
     if row.operation in ("CREATE", "REPLACE") and row.recommendation_id:
         published = session.query(PublishedMessage).filter_by(
             recommendation_id=row.recommendation_id,
