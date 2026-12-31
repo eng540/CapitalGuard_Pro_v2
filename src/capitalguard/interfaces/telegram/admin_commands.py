@@ -103,6 +103,9 @@ async def admin_panel_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) ->
         "<code>/ops_status</code> — حالة إسقاط كل قناة وعدد تعايش الإحالات وقياس المزود\n"
         "<code>/owner_record</code> — السجل الداخلي الكامل (أحداث ونصوص محذوفة ومحاولات فاشلة وعبث بسياقه)\n"
         "<code>/ops_drill</code> — تمرين قبول الإنذار التشغيلي (حقن فشل مصمم قابل للعكس)\n"
+        "<code>/outbox_uncertain</code> — الإرسالات غير المؤكدة المختومة\n"
+        "<code>/outbox_reconcile</code> — مطابقتها من القناة الفعلية\n"
+        "<code>/outbox_settle</code> — تسويتها يدوياً بقرار المالك\n"
         "<code>/backup</code> — إنشاء وإرسال نسخة احتياطية\n"
         "إرسال ملف <code>.sql</code> أو <code>.sql.gz</code> — بدء الاسترجاع بعد تأكيد مزدوج\n\n"
         "<b>السلامة</b>\n"
@@ -1554,6 +1557,128 @@ async def owner_record_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -
     await update.message.reply_html(text)
 
 
+_OUTBOX_VERDICT_AR = {
+    "sent_recorded": "ثبت وصوله وسُجل بلا إعادة إرسال",
+    "resend_allowed": "ثبت عدم وصوله وسُمح بإعادة إرسال واحدة",
+    "inconclusive": "غير محسوم، بقي مختوماً بلا إعادة إرسال",
+    "abandoned": "تُرك بقرار المالك وسُجل",
+    "not_uncertain": "ليس إرسالاً غير مؤكد، لم يتغير شيء",
+}
+
+
+async def outbox_uncertain_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner face: sealed uncertain sends awaiting reconciliation."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.outbox_reconciliation import (
+        uncertain_deliveries,
+    )
+    from capitalguard.infrastructure.db.uow import session_scope
+    def _run():
+        with session_scope() as s:
+            return uncertain_deliveries(s)
+    try:
+        rows = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("outbox_uncertain failed: %s", type(exc).__name__)
+        await update.message.reply_text(
+            "تعذّرت قراءة الإرسالات غير المؤكدة؛ لم يتغير أي سجل.")
+        return
+    if not rows:
+        await update.message.reply_text(
+            "لا إرسالات غير مؤكدة مختومة الآن.")
+        return
+    lines = [f"إرسالات غير مؤكدة مختومة: {len(rows)}",
+             "المطابقة من القناة: /outbox_reconcile",
+             "التسوية اليدوية: /outbox_settle <الرقم> sent <رقم الرسالة> | resend | abandon"]
+    for row in rows:
+        lines.append(
+            f"#{row['delivery_id']} {row['operation']} توصية "
+            f"{row['recommendation_id']} محاولات {row['attempts']} "
+            f"مطابقات سابقة {row['reconciliations']}")
+    await update.message.reply_text("\n".join(lines)[:3800])
+
+
+async def outbox_reconcile_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner trigger: reconcile sealed sends against the real channel."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    from capitalguard.application.services.outbox_channel_reader import (
+        reconcile_uncertain,
+    )
+    from capitalguard.infrastructure.db.uow import session_scope
+    def _run():
+        with session_scope() as s:
+            verdicts = reconcile_uncertain(s)
+            s.commit()
+            return verdicts
+    try:
+        verdicts = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("outbox_reconcile failed: %s", type(exc).__name__)
+        await update.message.reply_text(
+            "تعذّرت مطابقة القناة؛ بقيت الإرسالات مختومة بلا إعادة إرسال.")
+        return
+    if not verdicts:
+        await update.message.reply_text("لا إرسالات غير مؤكدة للمطابقة.")
+        return
+    lines = ["نتيجة مطابقة القناة:"]
+    for v in verdicts:
+        lines.append(
+            f"#{v['delivery_id']} {v['operation']}: "
+            f"{_OUTBOX_VERDICT_AR.get(v['verdict'], v['verdict'])}")
+    await update.message.reply_text("\n".join(lines)[:3800])
+
+
+async def outbox_settle_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
+    """Owner manual settlement when channel reconciliation is impossible."""
+    if not _is_admin(update.effective_chat.id):
+        return
+    import asyncio
+    args = context.args or []
+    usage = ("الاستخدام: /outbox_settle <الرقم> sent <رقم الرسالة في القناة>"
+             " أو /outbox_settle <الرقم> resend أو /outbox_settle <الرقم> abandon")
+    try:
+        delivery_id = int(args[0])
+        decision = {"sent": "confirmed_sent", "resend": "resend",
+                    "abandon": "abandon"}[args[1]]
+        message_id = int(args[2]) if decision == "confirmed_sent" else None
+    except (IndexError, KeyError, TypeError, ValueError):
+        await update.message.reply_text(usage)
+        return
+    from capitalguard.application.services.outbox_reconciliation import (
+        manual_settle,
+    )
+    from capitalguard.infrastructure.db.models import PublicationDelivery
+    from capitalguard.infrastructure.db.uow import session_scope
+    actor = f"owner:{update.effective_chat.id}"
+    def _run():
+        with session_scope() as s:
+            row = s.query(PublicationDelivery).filter_by(
+                id=delivery_id).one_or_none()
+            if row is None:
+                return "missing"
+            verdict = manual_settle(
+                s, row, decision=decision, actor=actor,
+                message_id=message_id)
+            s.commit()
+            return verdict
+    try:
+        verdict = await asyncio.to_thread(_run)
+    except Exception as exc:
+        log.warning("outbox_settle failed: %s", type(exc).__name__)
+        await update.message.reply_text(
+            "تعذّرت التسوية؛ لم يتغير أي سجل.")
+        return
+    if verdict == "missing":
+        await update.message.reply_text("لا إرسال بهذا الرقم.")
+        return
+    await update.message.reply_text(
+        f"#{delivery_id}: {_OUTBOX_VERDICT_AR.get(verdict, verdict)}")
+
+
 async def ops_drill_cmd(update: Update, context: ContextTypes.DEFAULT_TYPE) -> None:
     """Owner-only G acceptance drill: inject a designed, reversible
     operational failure (accumulated/stuck/price_stream) or clean it up.
@@ -1627,7 +1752,8 @@ ADMIN_COMMAND_NAMES = (
     "verify_sample", "golden_replay_audit", "golden_replay_mae",
     "extracteval", "charteval", "grantaccess", "makeanalyst", "revokeaccess",
     "grantalpha", "setplan", "planusage", "backup", "purge_forwarded",
-    "inspect_receipt",
+    "inspect_receipt", "outbox_uncertain", "outbox_reconcile",
+    "outbox_settle",
 )
 
 
@@ -1651,6 +1777,9 @@ def register_admin_commands(app: Application) -> None:
     app.add_handler(CommandHandler("ops_status", ops_status_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("owner_record", owner_record_cmd, filters=admin_filter))
     app.add_handler(CommandHandler("ops_drill", ops_drill_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("outbox_uncertain", outbox_uncertain_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("outbox_reconcile", outbox_reconcile_cmd, filters=admin_filter))
+    app.add_handler(CommandHandler("outbox_settle", outbox_settle_cmd, filters=admin_filter))
     _jq = getattr(app, "job_queue", None)
     if _jq is not None:
         _jq.run_repeating(_owner_ops_sweep_job, interval=60, first=30,
