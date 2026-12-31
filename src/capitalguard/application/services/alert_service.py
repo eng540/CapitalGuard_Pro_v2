@@ -6919,8 +6919,9 @@ class AlertService:
                     self._crossed_always.setdefault(key, set()).add(
                         self._crossed_identity(trigger))
                     self._crossed_known.add(self._crossed_identity(trigger))
-            except Exception:
-                pass
+            except Exception as _e2:
+                _log_swallowed(
+                    log, "alert_service:crossed_sync_trigger_recovery", _e2)
 
     def _crossed_sync_remove(self, item_type, item_id):
         try:
@@ -6955,8 +6956,9 @@ class AlertService:
                     self._crossed_index = CrossedLevelIndex()
                     self._crossed_always = {}
                     self._crossed_known = set()
-            except Exception:
-                pass
+            except Exception as _e2:
+                _log_swallowed(
+                    log, "alert_service:crossed_sync_all_recovery", _e2)
 
     def _crossed_candidates(self, key, triggers, low_price, high_price):
         """Triggers a live tick must evaluate, in index order.

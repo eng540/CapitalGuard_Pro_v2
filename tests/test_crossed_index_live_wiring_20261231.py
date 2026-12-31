@@ -8,6 +8,7 @@ trigger that can produce an effect (results identical to evaluating
 all), boundary/gap cases, trailing/BE ratchet visibility, duplicate
 re-processing, concurrency, and scale.
 """
+import logging
 import threading
 from decimal import Decimal
 
@@ -288,3 +289,42 @@ def test_concurrent_sync_and_selection():
         t.join(timeout=30)
     assert not errors
     assert all(not t.is_alive() for t in threads)
+
+
+def test_secondary_recovery_failures_are_logged_and_fail_open(caplog):
+    # HOLD 19713: the fail-open recovery handlers must log their own
+    # (secondary) failure instead of swallowing it silently, while the
+    # fail-open behaviour itself is unchanged: no raise, and candidate
+    # selection still returns every trigger for evaluation.
+    trig = trigger(1)
+
+    svc = make_service()
+    svc._crossed_sync_trigger_locked = (
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("primary")))
+    svc._crossed_identity = (
+        lambda t: (_ for _ in ()).throw(ValueError("secondary")))
+    with caplog.at_level(logging.WARNING):
+        svc._crossed_sync_trigger(KEY, trig)  # must not raise
+    assert "alert_service:crossed_sync_trigger_recovery" in caplog.text
+    assert "ValueError" in caplog.text
+    assert svc._crossed_candidates(KEY, [trig], D("95"), D("96")) == [trig]
+
+    caplog.clear()
+    svc = make_service()
+    svc._crossed_sync_trigger_locked = (
+        lambda *a, **kw: (_ for _ in ()).throw(RuntimeError("primary")))
+    real_state = svc._crossed_state
+    calls = {"n": 0}
+
+    def flaky_state():
+        calls["n"] += 1
+        if calls["n"] == 2:  # the recovery attempt itself fails
+            raise KeyError("secondary")
+        return real_state()
+
+    svc._crossed_state = flaky_state
+    with caplog.at_level(logging.WARNING):
+        svc._crossed_sync_all({KEY: [trig]})  # must not raise
+    assert "alert_service:crossed_sync_all_recovery" in caplog.text
+    assert "KeyError" in caplog.text
+    assert svc._crossed_candidates(KEY, [trig], D("95"), D("96")) == [trig]
