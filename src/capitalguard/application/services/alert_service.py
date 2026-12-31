@@ -405,6 +405,10 @@ class AlertService:
         self._evaluation_checkpoint_enabled = True
         self._evaluation_checkpoint_session_factory = None
         self._evaluation_checkpoint_generations: Dict[str, int] = {}
+        # One acquisition per key per process, shared by the lifecycle
+        # staging path and the checkpoint flush thread: without it
+        # both could acquire (two generations) and fence each other.
+        self._evaluation_checkpoint_generation_lock = threading.Lock()
         self._evaluation_checkpoint_outcomes: Dict[str, str] = {}
         self._evaluation_checkpoint_blocked: set = set()
         # Per-key result writer overrides: callable(session, start,
@@ -3856,6 +3860,152 @@ class AlertService:
                            level=logging.WARNING)
             return False
 
+    def _checkpoint_session_factory(self, session_factory=None):
+        if session_factory is not None:
+            return session_factory
+        factory = self.__dict__.get(
+            "_evaluation_checkpoint_session_factory")
+        if factory is None:
+            from capitalguard.infrastructure.db.uow import _session_factory
+            factory = _session_factory
+        return factory
+
+    def _ensure_checkpoint_generation(self, key, ck,
+                                      session_factory=None) -> int:
+        """This process's ownership generation for ``key``, acquired
+        exactly once and shared by lifecycle staging and the flush
+        thread (the lock is held across check+acquire+remember, so
+        the two paths can never acquire two generations and fence
+        each other).  Only a committed acquisition is remembered: a
+        failed commit leaves no phantom generation.  Raises on
+        failure -- staging fails closed rather than saving a result
+        under no generation."""
+        from capitalguard.application.services.evaluation_checkpoint import (
+            EvaluationCheckpointStore)
+        generations = self.__dict__.setdefault(
+            "_evaluation_checkpoint_generations", {})
+        lock = self.__dict__.setdefault(
+            "_evaluation_checkpoint_generation_lock", threading.Lock())
+        with lock:
+            generation = generations.get(key)
+            if generation is not None:
+                return generation
+            factory = self._checkpoint_session_factory(session_factory)
+            session = factory()
+            try:
+                generation = EvaluationCheckpointStore().acquire(
+                    session, ck)
+                session.commit()
+            except Exception:
+                try:
+                    session.rollback()
+                except Exception as _rb_exc:
+                    _log_swallowed(
+                        log, "alert_service:checkpoint_acquire_rollback",
+                        _rb_exc, level=logging.WARNING)
+                raise
+            finally:
+                session.close()
+            generations[key] = generation
+            return generation
+
+    def _tick_checkpoint_key(self, obj):
+        """(key, CheckpointKey, ctx) when this commit belongs to the
+        current worker tick's path and checkpointing is wired, else
+        None (outside a tick, another path, or not wired)."""
+        ctx = _TICK_CONTEXT.get()
+        if ctx is None:
+            return None
+        if type(ctx.get("agg_start")) is not int \
+                or type(ctx.get("agg_end")) is not int:
+            return None
+        asset = str(getattr(getattr(obj, "asset", None), "value",
+                            getattr(obj, "asset", ""))).upper()
+        market = index_market(getattr(obj, "market", "Futures"))
+        key = f"{asset}:{market}"
+        if ctx.get("key") != key:
+            return None
+        if not self._evaluation_checkpoint_wired():
+            return None
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey)
+        return key, CheckpointKey("binance", market, asset), ctx
+
+    def verify_tick_generation(self, session, obj):
+        """Generation fence inside the lifecycle result transaction
+        (blueprint 3.3): locks the checkpoint row in ``session`` and
+        verifies this worker's generation under that lock, held
+        until the lifecycle commit, so an ownership transfer cannot
+        slip between the check and the commit.  Called by the
+        lifecycle before it flushes its events and again by staging.
+        A stale generation records the owner-visible rejection, blocks
+        the key (never steals ownership back) and raises, rejecting
+        the whole transaction with no partial effect.  Returns the
+        verified generation, or None when not wired/not this tick."""
+        found = self._tick_checkpoint_key(obj)
+        if found is None:
+            return None
+        key, ck, _ctx = found
+        from capitalguard.application.services.evaluation_checkpoint import (
+            EvaluationCheckpointStore, StaleGenerationError)
+        generation = self._ensure_checkpoint_generation(key, ck)
+        try:
+            return EvaluationCheckpointStore().verify_generation(
+                session, ck, generation)
+        except StaleGenerationError as exc:
+            outcomes = self.__dict__.setdefault(
+                "_evaluation_checkpoint_outcomes", {})
+            outcomes[key] = (
+                f"stale_generation_rejected"
+                f":worker={exc.worker_generation}"
+                f":current={exc.current_generation}")
+            self.__dict__.setdefault(
+                "_evaluation_checkpoint_blocked", set()).add(key)
+            log.error(
+                "AlertService: stale worker result rejected whole "
+                "for %s (worker generation %s, current %s); no "
+                "financial effect committed.",
+                key, exc.worker_generation, exc.current_generation)
+            raise
+
+    async def _ensure_tick_generation(self, key) -> None:
+        """Acquire this process's generation for ``key`` before tick
+        evaluation opens any lifecycle transaction (once per key;
+        later ticks are a dict hit).  Acquiring later, inside an
+        open lifecycle transaction, would need a second connection
+        writing beside it -- row-lock fine on PostgreSQL but a
+        writer-lock stall on SQLite -- and the fence check itself
+        must never be the thing that blocks the tick.  A failure
+        raises: the tick stays unevaluated and resync replays it,
+        rather than evaluating under no generation."""
+        if key in self.__dict__.get(
+                "_evaluation_checkpoint_generations", {}):
+            return
+        if not self._evaluation_checkpoint_wired():
+            return
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey)
+        symbol, _, market = key.partition(":")
+        ck = CheckpointKey("binance", market or "Futures", symbol)
+        await asyncio.to_thread(
+            self._ensure_checkpoint_generation, key, ck)
+
+    def defer_tick_commit(self, session, obj) -> bool:
+        """True when an early notice commit inside this tick must be
+        deferred to the lifecycle result transaction: the generation
+        is verified under the checkpoint row lock in ``session``
+        first (stale raises, rejecting the whole transaction), and
+        the caller leaves the commit to ``_commit_and_dispatch``,
+        which stages the result rows and commits event, notices and
+        result rows together.  Without this, a notice helper
+        committing mid-transaction would land the financial event
+        before the fence -- the exact partial effect blueprint 3.3
+        forbids.  False outside a wired tick (behaviour unchanged)."""
+        if self._tick_checkpoint_key(obj) is None:
+            return False
+        self.verify_tick_generation(session, obj)
+        return True
+
     def stage_tick_results(self, session, obj, transitions) -> int:
         """Stage this tick's per-transition result rows in the
         lifecycle transaction ``session`` (called by the lifecycle
@@ -3863,34 +4013,33 @@ class AlertService:
         with the financial events they name).  One row per
         transition, never merged.  Returns rows staged; 0 outside a
         worker tick, for another path's commit, or when checkpointing
-        is not wired.  A staging failure raises into the lifecycle
-        transaction: the tick stays unevaluated and resync replays
-        it, rather than a result committing without its row."""
-        ctx = _TICK_CONTEXT.get()
-        if ctx is None or not transitions:
+        is not wired.  The generation is verified under the
+        checkpoint row lock in this same transaction before any
+        result row is staged (blueprint 3.3): a stale worker's whole
+        transaction is rejected here, not fenced later at the marker
+        after its result already committed.  A staging failure raises
+        into the lifecycle transaction: the tick stays unevaluated
+        and resync replays it, rather than a result committing
+        without its row."""
+        if not transitions:
             return 0
-        if type(ctx.get("agg_start")) is not int \
-                or type(ctx.get("agg_end")) is not int:
+        found = self._tick_checkpoint_key(obj)
+        if found is None:
             return 0
-        asset = str(getattr(getattr(obj, "asset", None), "value",
-                            getattr(obj, "asset", ""))).upper()
-        market = index_market(getattr(obj, "market", "Futures"))
-        if ctx.get("key") != f"{asset}:{market}":
-            return 0
-        if not self._evaluation_checkpoint_wired():
-            return 0
+        _key, ck, ctx = found
+        generation = self.verify_tick_generation(session, obj)
         from capitalguard.application.services.evaluation_checkpoint import (
-            CheckpointKey, stage_result_rows)
+            stage_result_rows)
         rows = stage_result_rows(
-            session, CheckpointKey("binance", market, asset),
+            session, ck,
             agg_start=ctx["agg_start"], agg_end=ctx["agg_end"],
-            transitions=transitions)
+            transitions=transitions, generation=generation)
         ctx.setdefault("transitions", []).extend(
             t["transition_key"] for t in transitions)
         return len(rows)
 
     def _write_evaluation_results(self, session, key, start, end,
-                                  batch_seq):
+                                  batch_seq, generation):
         """Production result writer, registered by default.
 
         In the caller's checkpoint transaction: deposits the buffered
@@ -3932,7 +4081,8 @@ class AlertService:
                 stage_result_rows(
                     session, CheckpointKey("binance", market, symbol),
                     agg_start=record["agg_start"],
-                    agg_end=record["agg_end"], transitions=[record])
+                    agg_end=record["agg_end"], transitions=[record],
+                    generation=generation)
         linked = (session.query(EvaluationResult)
                   .filter_by(venue="binance", market=market, symbol=symbol)
                   .filter(EvaluationResult.agg_start <= end,
@@ -4032,14 +4182,12 @@ class AlertService:
             ck = CheckpointKey("binance", market or "Futures", symbol)
             session = session_factory()
             try:
-                generation = generations.get(key)
-                if generation is None:
-                    generation = store.acquire(session, ck)
-                    session.commit()
-                    # Only a committed acquisition is remembered: a
-                    # failed commit must not leave a phantom generation
-                    # that makes every later advance NOT_ACQUIRED.
-                    generations[key] = generation
+                # Shared single acquisition with lifecycle staging:
+                # only a committed acquisition is remembered, so a
+                # failed commit leaves no phantom generation that
+                # makes every later advance NOT_ACQUIRED.
+                generation = self._ensure_checkpoint_generation(
+                    key, ck, session_factory)
                 row = store.get(session, ck)
                 last = row.last_evaluated_agg_id if row is not None else None
                 if last is not None and last >= frontier:
@@ -4094,9 +4242,10 @@ class AlertService:
                     else:
                         result_writer = (
                             lambda sess, _k=key, _s=start,
-                            _e=head.id_max, _b=head.batch_seq:
+                            _e=head.id_max, _b=head.batch_seq,
+                            _g=generation:
                             self._write_evaluation_results(
-                                sess, _k, _s, _e, _b))
+                                sess, _k, _s, _e, _b, _g))
                     # A batch straddling the marker is consumed only
                     # above it; the overlap is named, never silent.
                     overlap = None
@@ -5794,6 +5943,10 @@ class AlertService:
                     "agg_start": _tick_interval[0] if _tick_interval else None,
                     "agg_end": _tick_interval[1] if _tick_interval else None,
                     "transitions": []})
+                if _tick_interval is not None:
+                    # Ownership generation in hand before any
+                    # lifecycle transaction opens (fencing, 3.3).
+                    await self._ensure_tick_generation(key)
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
                 trailing_states = {a.rec_id: self.strategy_engine.snapshot_item(a.rec_id) for a in strategy_actions

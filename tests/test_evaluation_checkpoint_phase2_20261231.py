@@ -402,6 +402,48 @@ def test_postgresql_atomic_deposit_and_fencing(tmp_path):
             result_writer=lambda sess: _write_result(sess, 11, 20))
         assert stale.outcome is AdvanceOutcome.STALE_GENERATION
         session.rollback()
+        # Generation fence inside the RESULT transaction itself
+        # (blueprint 3.3): the stale worker cannot even stage a
+        # result row, and the current owner's staging holds the
+        # checkpoint row lock so a concurrent ownership transfer
+        # serializes behind its commit instead of slipping between
+        # the check and the commit.
+        from capitalguard.application.services.evaluation_checkpoint import (
+            StaleGenerationError, stage_result_rows)
+        transition = [{
+            "transition_key": "recommendation_event:99",
+            "subject_type": "recommendation", "subject_id": 7,
+            "event_id": 99, "action": "FINAL_CLOSE",
+            "result_status": "CLOSED", "payload": {}}]
+        with pytest.raises(StaleGenerationError):
+            stage_result_rows(
+                session, KEY, agg_start=11, agg_end=20,
+                transitions=transition, generation=generation)
+        session.rollback()
+        assert session.query(EvaluationResult).count() == 0
+        rows = stage_result_rows(
+            session, KEY, agg_start=11, agg_end=20,
+            transitions=transition, generation=new_generation)
+        assert rows[0].generation == new_generation
+        transferred = []
+
+        def _transfer():
+            sess = factory()
+            try:
+                transferred.append(store.acquire(sess, KEY))
+                sess.commit()
+            finally:
+                sess.close()
+
+        thread = threading.Thread(target=_transfer)
+        thread.start()
+        thread.join(timeout=1.0)
+        assert thread.is_alive()  # blocked on the result txn's lock
+        session.commit()  # result row lands, lock releases
+        thread.join(timeout=10)
+        assert not thread.is_alive()
+        assert transferred == [new_generation + 1]
+        assert session.query(EvaluationResult).count() == 1
         session.close(); other.close(); engine.dispose()
     finally:
         server.cleanup()
@@ -754,6 +796,9 @@ def test_lifecycle_commit_stages_one_row_per_event_in_its_transaction(db_path):
     lifecycle.alert_service = service
     mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures", "agg_start": 100,
                            "agg_end": 199, "transitions": []})
+    # Worker ownership acquired before the lifecycle transaction
+    # opens, as the symbol worker does before tick evaluation.
+    service._ensure_checkpoint_generation("BTCUSDT:Futures", KEY, factory)
     session = factory()
     session.add(RecommendationEvent(
         recommendation_id=7, event_type="ACTIVATED",
@@ -765,13 +810,198 @@ def test_lifecycle_commit_stages_one_row_per_event_in_its_transaction(db_path):
     session.add(RecommendationEvent(
         recommendation_id=7, event_type="PRIVATE_NOTICE_INTENT",
         event_data={}))
-    obj = SimpleNamespace(asset="BTCUSDT", market="Futures",
+    obj = SimpleNamespace(id=7, asset="BTCUSDT", market="Futures",
                           status="ACTIVE")
     lifecycle._stage_tick_result_rows(session, obj)
     session.commit()
     rows = session.query(EvaluationResult).order_by(
         EvaluationResult.event_id).all()
-    assert [(r.subject_id, r.action, r.result_status) for r in rows] == [
-        (7, "ACTIVATED", "ACTIVE"), (7, "TP1_HIT", "ACTIVE")]
+    assert [(r.subject_id, r.action, r.result_status, r.generation)
+            for r in rows] == [
+        (7, "ACTIVATED", "ACTIVE", 1), (7, "TP1_HIT", "ACTIVE", 1)]
     assert len({r.transition_key for r in rows}) == 2
     session.close(); engine.dispose(); _fengine.dispose()
+
+
+# ── Real tick transition, generation fenced in the result transaction ──
+
+async def _real_tick_env(db_path, monkeypatch):
+    """Full real path: router -> symbol worker -> lifecycle commit ->
+    checkpoint flush, on an isolated full-schema SQLite database.
+    Only Telegram delivery/rebuild scheduling are stubbed (deliveries
+    stay PENDING rows); the transition, its result row and the marker
+    are all written by production code."""
+    import asyncio
+    import types
+    from decimal import Decimal
+    from unittest.mock import MagicMock
+
+    from sqlalchemy.orm import scoped_session
+
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.services.lifecycle_service import (
+        LifecycleService)
+    from capitalguard.application.services.publication_outbox_service import (
+        PublicationOutboxService)
+    from capitalguard.application.strategy.engine import StrategyEngine
+    from capitalguard.domain.entities import OrderType
+    from capitalguard.infrastructure.db import models as _models  # noqa: F401
+    from capitalguard.infrastructure.db import uow
+    from capitalguard.infrastructure.db.models import (
+        PublishedMessage, Recommendation, RecommendationStatusEnum)
+    from capitalguard.infrastructure.db.repository import (
+        RecommendationRepository, UserRepository)
+
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    Base.metadata.create_all(engine)
+    factory = sessionmaker(bind=engine, expire_on_commit=False)
+    scoped = scoped_session(factory, scopefunc=uow._session_scope_key)
+    monkeypatch.setattr(uow, "SessionScoped", scoped)
+    monkeypatch.setattr(uow, "_session_factory", factory)
+    session = factory()
+    user = UserRepository(session).find_or_create(
+        telegram_id=7912, first_name="A")
+    rec = Recommendation(
+        analyst_id=user.id, asset="BTCUSDT", side="LONG",
+        entry=Decimal("100"), stop_loss=Decimal("90"),
+        targets=[{"price": "110", "close_percent": 100}],
+        status=RecommendationStatusEnum.ACTIVE, market="Futures",
+        order_type=OrderType.LIMIT)
+    session.add(rec)
+    session.commit()
+    session.add(PublishedMessage(
+        recommendation_id=rec.id, telegram_channel_id=-1009990002,
+        telegram_message_id=20))
+    ensure_batch(session, 100, 199, batch_seq=1)
+    session.commit()
+    rec_id = rec.id
+    session.close()
+
+    repo = RecommendationRepository()
+    life = LifecycleService(
+        repo=repo, notifier=MagicMock(),
+        outbox_service=PublicationOutboxService(repo, MagicMock()))
+
+    async def _no_cached_price(asset, market):
+        return None
+
+    svc = AlertService(
+        life, types.SimpleNamespace(get_cached_price=_no_cached_price),
+        repo, StrategyEngine(lifecycle_service=life))
+    svc._triggers_lock = asyncio.Lock()
+    svc._workers_lock = asyncio.Lock()
+    life.alert_service = svc
+    svc.schedule_rebuild_index = lambda: True
+    svc._evaluation_checkpoint_session_factory = factory
+    svc.price_queue = asyncio.Queue()
+    assert await svc.build_triggers_index()
+    router = asyncio.ensure_future(svc._route_ticks())
+    return types.SimpleNamespace(
+        engine=engine, factory=factory, scoped=scoped, svc=svc,
+        life=life, rec_id=rec_id, router=router)
+
+
+async def _feed_stop_tick(env):
+    import asyncio
+    await env.svc.price_queue.put({
+        "symbol": "BTCUSDT", "market": "Futures", "low": "88",
+        "high": "92", "close": "88.5", "agg_id": 199})
+    await asyncio.wait_for(env.svc.price_queue.join(), 10)
+    queue = env.svc._symbol_queues.get("BTCUSDT:Futures")
+    if queue is not None:
+        await asyncio.wait_for(queue.join(), 10)
+
+
+async def _stop_tick_env(env):
+    import asyncio
+    tasks = [env.router] + list(env.svc._symbol_workers.values())
+    for task in tasks:
+        task.cancel()
+    for task in tasks:
+        try:
+            await task
+        except (asyncio.CancelledError, Exception):
+            pass
+    env.scoped.remove()
+    env.engine.dispose()
+
+
+@pytest.mark.asyncio
+async def test_real_tick_transition_generation_checked_in_result_transaction(
+        db_path, monkeypatch):
+    """End to end, no manual transition: a real stop tick closes the
+    recommendation through the lifecycle, its one actual result row
+    carries the worker generation verified inside that same commit,
+    and the checkpoint flush links it atomically with deposit+marker."""
+    from capitalguard.infrastructure.db.models import (
+        Recommendation, RecommendationEvent, RecommendationStatusEnum)
+    env = await _real_tick_env(db_path, monkeypatch)
+    try:
+        await _feed_stop_tick(env)
+        env.svc._flush_evaluation_checkpoints(env.factory)
+        check = env.factory()
+        rec = check.get(Recommendation, env.rec_id)
+        assert rec.status == RecommendationStatusEnum.CLOSED
+        events = check.query(RecommendationEvent).filter_by(
+            recommendation_id=env.rec_id).all()
+        assert [e.event_type for e in events] == ["FINAL_CLOSE"]
+        rows = check.query(EvaluationResult).all()
+        assert [(r.subject_id, r.event_id, r.action, r.generation,
+                 r.checkpoint_batch_seq) for r in rows] == [
+            (env.rec_id, events[0].id, "FINAL_CLOSE", 1, 1)]
+        store = EvaluationCheckpointStore()
+        assert store.resume_after(check, KEY) == 199
+        deposit = check.query(EvaluationIntervalDeposit).one()
+        assert (deposit.result_count, deposit.generation) == (1, 1)
+        check.close()
+    finally:
+        await _stop_tick_env(env)
+
+
+@pytest.mark.asyncio
+async def test_stale_worker_real_tick_transition_rejected_whole(
+        db_path, monkeypatch):
+    """Frozen worker wakes after ownership transfer: its real stop
+    tick transition is rejected inside the result transaction, whole
+    -- no status change, no financial event, no result row, no
+    delivery, no marker -- and the rejection is named owner-visible
+    with the worker and current generations."""
+    from capitalguard.infrastructure.db.models import (
+        PublicationDelivery, Recommendation, RecommendationEvent,
+        RecommendationStatusEnum)
+    env = await _real_tick_env(db_path, monkeypatch)
+    try:
+        store = EvaluationCheckpointStore()
+        session = env.factory()
+        worker_generation = store.acquire(session, KEY)
+        session.commit()
+        env.svc._evaluation_checkpoint_generations[
+            "BTCUSDT:Futures"] = worker_generation
+        # Ownership transfers while this worker is frozen.
+        current_generation = store.acquire(session, KEY)
+        session.commit()
+        session.close()
+        assert current_generation == worker_generation + 1
+
+        await _feed_stop_tick(env)
+
+        check = env.factory()
+        rec = check.get(Recommendation, env.rec_id)
+        assert rec.status == RecommendationStatusEnum.ACTIVE
+        assert check.query(RecommendationEvent).filter_by(
+            recommendation_id=env.rec_id).count() == 0
+        assert check.query(EvaluationResult).count() == 0
+        assert check.query(PublicationDelivery).count() == 0
+        assert check.query(EvaluationIntervalDeposit).count() == 0
+        assert store.resume_after(check, KEY) is None
+        outcome = env.svc._evaluation_checkpoint_outcomes[
+            "BTCUSDT:Futures"]
+        assert outcome == (
+            f"stale_generation_rejected:worker={worker_generation}"
+            f":current={current_generation}")
+        assert "BTCUSDT:Futures" in \
+            env.svc._evaluation_checkpoint_blocked
+        check.close()
+    finally:
+        await _stop_tick_env(env)

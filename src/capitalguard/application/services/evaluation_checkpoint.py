@@ -25,6 +25,17 @@ Transaction ownership: this service only flushes.  The caller commits the
 checkpoint advance in the same transaction as the interval's results, so
 results and marker are durable together or not at all.  No lifecycle rule
 is read or changed here; this is progress bookkeeping only.
+
+Fencing (blueprint 3.3, exact text): the generation is verified inside
+the result-saving transaction itself, under the checkpoint row lock
+(``SELECT ... FOR UPDATE`` on PostgreSQL) held until that transaction
+commits -- never in a later checkpoint transaction after a result row
+has already committed.  A stale worker therefore cannot commit a
+financial result and only then be fenced at the marker: its whole
+transaction is rejected with no partial effect, and the rejection names
+the path, the worker generation and the current generation for the
+owner.  Ownership transfer serializes on the same row lock, so a worker
+cannot pass the check before a transfer and commit after it.
 """
 
 from __future__ import annotations
@@ -84,6 +95,25 @@ class AdvanceResult:
     outcome: AdvanceOutcome
     last_evaluated_agg_id: int | None
     generation: int | None
+
+
+class StaleGenerationError(ValueError):
+    """A worker tried to save results under a generation that is no
+    longer current (or was never acquired).  Raised inside the
+    result-saving transaction so the caller rolls it back whole: no
+    financial event, result row or notice from the stale worker
+    commits.  Carries the path and both generations for the owner
+    rejection record (blueprint 3.3)."""
+
+    def __init__(self, key: CheckpointKey, worker_generation,
+                 current_generation):
+        self.key = key
+        self.worker_generation = worker_generation
+        self.current_generation = current_generation
+        super().__init__(
+            "stale_generation_rejected:"
+            f"{key.venue}:{key.market}:{key.symbol}"
+            f":worker={worker_generation}:current={current_generation}")
 
 
 def interval_fingerprint(key: CheckpointKey, *, start: int, end: int,
@@ -193,6 +223,25 @@ class EvaluationCheckpointStore:
             return True
         except IntegrityError:
             return False
+
+    def verify_generation(self, session: Session, key: CheckpointKey,
+                          generation) -> int:
+        """Fence check inside the caller's result-saving transaction.
+
+        Locks the checkpoint row (``SELECT ... FOR UPDATE`` on
+        PostgreSQL; the lock is held until the caller commits or rolls
+        back, serializing any ownership transfer against this commit)
+        and verifies the worker's generation is still the exact
+        current one under that lock, before any result row is staged.
+        A stale, future or never-acquired generation raises
+        ``StaleGenerationError`` so the whole transaction is rejected
+        with no partial effect.  Returns the verified generation."""
+        key = key.normalized()
+        row = self._row(session, key, lock=True)
+        current = None if row is None else row.generation
+        if type(generation) is not int or current != generation:
+            raise StaleGenerationError(key, generation, current)
+        return current
 
     def verified_interval_fingerprint(self, session, key, *, start, end, batch_seq):
         """Public recomputation used by the wired flusher before advance."""
@@ -381,19 +430,28 @@ def result_fingerprint(key: CheckpointKey, *, agg_start: int, agg_end: int,
 
 def stage_result_rows(session: Session, key: CheckpointKey, *,
                       agg_start: int, agg_end: int,
-                      transitions: list) -> list:
+                      transitions: list, generation) -> list:
     """Stage one actual result row per transition in ``session``.
 
     Called inside the lifecycle transaction itself, so each result
     row commits or rolls back with the financial event it names --
     a process crash after that commit loses no result, and replay
     links the durable row instead of re-issuing the transition.
+    The worker ``generation`` is verified first, under the
+    checkpoint row lock in this same session (blueprint 3.3): a
+    stale worker raises ``StaleGenerationError`` before any result
+    row is staged and its whole transaction rolls back, instead of
+    committing a result that a later checkpoint transaction would
+    only then fence.  Each row records the verified generation.
     Idempotent per transition identity: re-staging the identical
-    transition (ambiguous commit retried) returns the existing row;
+    transition (ambiguous commit retried, or replay by the new
+    owner) returns the existing row with its original generation;
     the same identity with different content is a named conflict,
     never silently chosen.  Only flushes; the caller commits.
     """
     key = key.normalized()
+    EvaluationCheckpointStore().verify_generation(
+        session, key, generation)
     rows = []
     for transition in transitions:
         payload_json = canonical_payload(transition.get("payload"))
@@ -430,7 +488,8 @@ def stage_result_rows(session: Session, key: CheckpointKey, *,
             event_id=transition.get("event_id"),
             action=transition["action"],
             result_status=transition.get("result_status"),
-            payload_json=payload_json, fingerprint=fingerprint)
+            payload_json=payload_json, fingerprint=fingerprint,
+            generation=generation)
         session.add(row)
         rows.append(row)
     session.flush()

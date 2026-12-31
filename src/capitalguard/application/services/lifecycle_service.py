@@ -507,6 +507,12 @@ class LifecycleService:
         except Exception as _e:
             logger.error("Index rebuild scheduling failed after commit (%s)", type(_e).__name__)
 
+    def _defer_tick_commit(self, session: Session, obj: Any) -> bool:
+        """True when the alert service fences this tick and defers an
+        early notice commit to the result transaction (phase 2)."""
+        defer = getattr(self.alert_service, "defer_tick_commit", None)
+        return bool(callable(defer) and defer(session, obj))
+
     def _stage_tick_result_rows(self, session: Session, obj: Any) -> None:
         """Architecture phase 2: stage one actual result row per new
         financial event in THIS transaction, so each row commits or
@@ -529,6 +535,12 @@ class LifecycleService:
             and id(o) not in seen]
         if not new_events:
             return
+        # Fencing first (blueprint 3.3): verify this worker's
+        # generation under the checkpoint row lock in THIS
+        # transaction, before flushing the financial events, so a
+        # stale worker's transaction is rejected whole and the lock
+        # serializes any ownership transfer against this commit.
+        self.alert_service.verify_tick_generation(session, obj)
         session.flush()  # assign event ids inside this transaction
         status = getattr(obj, "status", None)
         status = getattr(status, "value", status)
@@ -769,7 +781,18 @@ class LifecycleService:
                         notice_event_seq=analyst_seq,
                         notice_event_at=notice_event_at)
             if not defer_commit:
-                db_session.commit()
+                # Architecture phase 2 fencing: inside a wired tick
+                # this commit must not land the financial event
+                # before the generation check in the result
+                # transaction; defer to _commit_and_dispatch (the
+                # fence is verified here under the row lock, stale
+                # raises and rejects the whole transaction).
+                rec_obj = db_session.get(Recommendation, rec_id)
+                deferred = bool(
+                    rec_obj is not None
+                    and self._defer_tick_commit(db_session, rec_obj))
+                if not deferred:
+                    db_session.commit()
             return
         
         if msgs:
@@ -1135,7 +1158,13 @@ class LifecycleService:
                 return
             if staged:
                 if commit_durable:
-                    session.commit()
+                    # Same fencing deferral as notify_reply: a wired
+                    # tick's trade event commits with its result row
+                    # in the lifecycle transaction, never before the
+                    # generation check.
+                    deferred = self._defer_tick_commit(session, trade)
+                    if not deferred:
+                        session.commit()
                 return
             text = self._trade_notice_text(session, trade, title, detail, mode)
             await self._notify_user_trade_update(trade.user_id, text, session=session)

@@ -69,6 +69,7 @@ def upgrade():
         sa.Column('payload_json', sa.Text(), nullable=False,
                   server_default='{}'),
         sa.Column('fingerprint', sa.String(64), nullable=False),
+        sa.Column('generation', sa.BigInteger(), nullable=False),
         sa.Column('checkpoint_batch_seq', sa.BigInteger(), nullable=True),
         sa.Column('created_at', sa.DateTime(timezone=True), nullable=False),
         sa.UniqueConstraint('venue', 'market', 'symbol', 'transition_key',

@@ -135,6 +135,12 @@ class EvaluationResult(Base):
     payload_json = Column(Text, nullable=False, default="{}",
                           server_default="{}")
     fingerprint = Column(String(64), nullable=False)
+    # Ownership generation of the worker that wrote this row, verified
+    # under the checkpoint row lock inside the result transaction
+    # itself (blueprint 3.3): a stale worker's transaction is rejected
+    # whole before any result row lands, so every durable row names
+    # the generation that was current when it committed.
+    generation = Column(BigInteger, nullable=False)
     checkpoint_batch_seq = Column(BigInteger, nullable=True)
     created_at = Column(
         DateTime(timezone=True), nullable=False,
