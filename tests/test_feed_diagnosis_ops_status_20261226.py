@@ -793,3 +793,34 @@ def test_blind_face_names_both_markets_when_both_dead(monkeypatch):
     text = _lines(feed)
     assert "عمى مؤكد في Futures وSpot" in text
     assert "Futures لا تيك" in text and "Spot لا تيك" in text
+
+
+def test_ops_status_renders_event_log_writer_error_bounded(db_session):
+    # Reviewer HOLD 19633: report() collected last_write_error but
+    # feed_diagnosis_lines never read streamer.event_log_shadow, so
+    # /ops_status could not show the writer failure it claimed.
+    client, _ = _client()
+    feed = _feed(client.diagnostics())
+    feed["streamer"]["event_log_shadow"] = {
+        "enabled": True, "written": 123456, "queued": 7,
+        "write_failures": 42, "last_write_error": "ValueError",
+        "out_of_order_rejected": 3, "conflicts": 1,
+        "overflow_dropped": 2, "retention_blocked": True,
+        "degraded_scopes": [f"binance:Futures:SYM{i}USDT"
+                             for i in range(30)],
+        "chain_problems": {f"scope{i}": ["x"] for i in range(30)},
+        "open_gaps": {f"scope{i}": [[1, 2]] for i in range(30)},
+    }
+    text = ops.owner_operations_text(
+        db_session, now=datetime(2026, 12, 31, 12, 0, tzinfo=timezone.utc),
+        feed_diagnosis=feed)
+    assert "كاتب سجل الأحداث" in text
+    assert "ValueError" in text
+    assert "إخفاقات كتابة 42" in text
+    assert "مرفوض خارج الترتيب 3" in text
+    assert len(text) < 4096
+    # A raw/secret-bearing error value never renders verbatim.
+    feed["streamer"]["event_log_shadow"]["last_write_error"] = SECRET
+    text = "\n".join(ops.feed_diagnosis_lines(feed))
+    assert SECRET not in text and "DO-NOT-LEAK" not in text
+    assert len(text) < 4096

@@ -976,7 +976,43 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                     if len(names) > name_cap else "")
             lines.append(
                 f"أخطاء تصريف الإيقاف: {len(names)} ({shown}{rest}).")
+    # Event-log writer (reviewer HOLD 19633 on 3db9f883): report()
+    # collecting last_write_error is not the owner face -- render it
+    # here, bounded, before the no-streamer early return. Error type
+    # name only (name-regex), counters via _number_face, scope lists
+    # capped with declared remainders; raw messages never render.
     streamer = feed.get("streamer")
+    shadow = streamer.get("event_log_shadow") \
+        if isinstance(streamer, Mapping) else None
+    if isinstance(shadow, Mapping):
+        def _count(key):
+            value = shadow.get(key)
+            return _number_face(value) if type(value) is int \
+                else "غير متاح"
+        error = str(shadow.get("last_write_error") or "")
+        error_face = escape(error) if _FEED_NAME_RE.match(error) \
+            else "لا خطأ كتابة مسجل"
+        degraded_scopes = shadow.get("degraded_scopes")
+        scopes_face = _feed_names(
+            degraded_scopes, cap=name_cap, char_budget=name_budget) \
+            if isinstance(degraded_scopes, (list, tuple)) \
+            and degraded_scopes else "لا شيء"
+        chain = shadow.get("chain_problems")
+        gaps = shadow.get("open_gaps")
+        lines.append(
+            "كاتب سجل الأحداث: "
+            + ("مفعّل" if shadow.get("enabled") else "غير مفعّل")
+            + f" · مكتوب {_count('written')} · منتظر {_count('queued')}"
+            + f" · إخفاقات كتابة {_count('write_failures')}"
+            + f" · آخر خطأ كتابة {error_face}"
+            + f" · مرفوض خارج الترتيب {_count('out_of_order_rejected')}"
+            + f" · تعارضات {_count('conflicts')}"
+            + f" · مسقط فائض {_count('overflow_dropped')}"
+            + (" · حد الاحتفاظ مانع" if shadow.get("retention_blocked")
+               else "")
+            + f" · نطاقات متدهورة {scopes_face}"
+            + f" · مشاكل سلسلة {len(chain) if isinstance(chain, Mapping) else 'غير متاح'}"
+            + f" · فجوات مفتوحة {len(gaps) if isinstance(gaps, Mapping) else 'غير متاح'}.")
     clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
     if not clients:
         lines.append("اتصال WS وإثبات الاشتراك وملء REST: غير متاح "
