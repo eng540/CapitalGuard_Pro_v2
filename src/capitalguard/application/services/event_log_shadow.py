@@ -56,6 +56,10 @@ class EventLogShadowWriter:
         self._dropped_disabled = 0
         self._enabled_provider_failures = 0
         self._sequence_gaps = 0
+        self._open_gaps: dict = {}
+        self._gap_scopes: set = set()
+        self._late_refills = 0
+        self._out_of_order_rejected = 0
         self._chain_problems: dict = {}
         self._chain_verified_mono = 0.0
         self._known_scopes: set = set()
@@ -295,22 +299,37 @@ class EventLogShadowWriter:
                                             symbol=scope[2])
                                  .order_by(MarketEventBatchHead.batch_seq.desc())
                                  .first())
-                    # Sequence gaps are named owner-visible, never
-                    # silently bridged: between the previous batch and
-                    # this one, and inside this batch (window-aware).
-                    cursor = None
-                    if last_head is not None and fresh[0].first_agg_id > last_head.id_max + 1:
-                        cursor = last_head.id_max + 1
+                    # Order between batches is enforced, not assumed:
+                    # a fresh interval overlapping already-covered ids
+                    # (other than an exact duplicate, merged above) is
+                    # rejected whole; a fresh interval landing in an
+                    # open gap or below the covered minimum is a late
+                    # refill, accepted and named.  Open gaps are
+                    # recomputed from covered intervals after the
+                    # write, so a refill that closes the last gap
+                    # clears the gap degradation instead of leaving a
+                    # stale marker behind.
+                    covered = self._covered_intervals(session, scope)
                     for event in fresh:
-                        if cursor is not None and event.first_agg_id > cursor:
-                            with self._lock:
-                                self._sequence_gaps += 1
-                                self._degraded_scopes.add(":".join(scope))
-                            log.warning(
-                                "event_log_shadow sequence gap in %s: "
-                                "ids %s..%s not in log", scope, cursor,
-                                event.first_agg_id - 1)
-                        cursor = max(cursor or 0, event.agg_id + 1)
+                        for cov_start, cov_end in covered:
+                            if event.first_agg_id <= cov_end and \
+                                    event.agg_id >= cov_start:
+                                with self._lock:
+                                    self._out_of_order_rejected += 1
+                                    self._degraded_scopes.add(
+                                        ":".join(scope))
+                                raise ValueError(
+                                    "event_log_shadow out-of-order "
+                                    f"interval {event.first_agg_id}.."
+                                    f"{event.agg_id} overlaps covered "
+                                    f"{cov_start}..{cov_end} in {scope}")
+                    if covered and fresh[0].first_agg_id <= covered[-1][1]:
+                        with self._lock:
+                            self._late_refills += 1
+                        log.warning(
+                            "event_log_shadow late refill in %s: "
+                            "ids %s..%s", scope,
+                            fresh[0].first_agg_id, fresh[-1].agg_id)
                     with self._lock:
                         self._known_scopes.add(scope)
                     batch_seq = (last_head.batch_seq + 1) if last_head else 1
@@ -348,6 +367,7 @@ class EventLogShadowWriter:
                         self._approx_bytes += sum(
                             len(e.canonical()) + 64 for e in fresh)
                 session.commit()
+                self._refresh_open_gaps(scope, session)
             except Exception:
                 session.rollback()
                 raise
@@ -357,6 +377,45 @@ class EventLogShadowWriter:
         with self._lock:
             self._written += total_written
         return total_written
+
+    @staticmethod
+    def _covered_intervals(session, scope: tuple) -> list:
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventLog)
+        rows = (session.query(MarketEventLog.agg_id,
+                              MarketEventLog.window_n)
+                .filter_by(venue=scope[0], market=scope[1],
+                           symbol=scope[2]).all())
+        intervals = sorted(
+            (agg_id - (window_n - 1 if type(window_n) is int
+                       and window_n > 1 else 0), agg_id)
+            for agg_id, window_n in rows)
+        merged: list = []
+        for start, end in intervals:
+            if merged and start <= merged[-1][1] + 1:
+                merged[-1] = (merged[-1][0], max(merged[-1][1], end))
+            else:
+                merged.append((start, end))
+        return merged
+
+    def _refresh_open_gaps(self, scope: tuple, session) -> None:
+        covered = self._covered_intervals(session, scope)
+        gaps = [(covered[i][1] + 1, covered[i + 1][0] - 1)
+                for i in range(len(covered) - 1)
+                if covered[i + 1][0] > covered[i][1] + 1]
+        with self._lock:
+            if gaps:
+                self._open_gaps[scope] = gaps
+                self._gap_scopes.add(":".join(scope))
+            else:
+                self._open_gaps.pop(scope, None)
+                self._gap_scopes.discard(":".join(scope))
+            self._sequence_gaps = sum(
+                len(v) for v in self._open_gaps.values())
+        for gap_start, gap_end in gaps:
+            log.warning(
+                "event_log_shadow sequence gap in %s: ids %s..%s "
+                "not in log", scope, gap_start, gap_end)
 
     @staticmethod
     def _acquire_db_scope_lock(session, scope: tuple) -> None:
@@ -405,6 +464,8 @@ class EventLogShadowWriter:
             problems = []
             prev_fp = ""
             expected_seq = 1
+            prev_id_max = None
+            out_of_order_batches = []
             for head in heads:
                 if head.batch_seq != expected_seq:
                     problems.append(
@@ -413,6 +474,15 @@ class EventLogShadowWriter:
                 expected_seq += 1
                 if head.prev_fingerprint != prev_fp:
                     problems.append(f"prev_link_broken:{head.batch_seq}")
+                if prev_id_max is not None and head.id_min <= prev_id_max:
+                    if head.id_max > prev_id_max:
+                        problems.append(
+                            f"batch_range_overlaps_previous:{head.batch_seq}")
+                    else:
+                        # Wholly below the previous head: a late
+                        # refill batch, named but not a chain break.
+                        out_of_order_batches.append(head.batch_seq)
+                prev_id_max = max(prev_id_max or head.id_max, head.id_max)
                 rows = (session.query(MarketEventLog)
                         .filter_by(venue=scope[0], market=scope[1],
                                    symbol=scope[2],
@@ -445,6 +515,7 @@ class EventLogShadowWriter:
                     problems.append(f"batch_tampered:{head.batch_seq}")
                 prev_fp = head.fingerprint
             return {"scope": ":".join(scope), "batches": len(heads),
+                    "out_of_order_batches": out_of_order_batches,
                     "ok": not problems, "problems": problems,
                     # Recorded limit: deleting the TAIL batch (head and
                     # its events) leaves a shorter valid chain, so
@@ -500,8 +571,13 @@ class EventLogShadowWriter:
                     self._enabled_provider_failures,
                 "write_failures": self._write_failures,
                 "sequence_gaps": self._sequence_gaps,
+                "open_gaps": {":".join(k): [list(g) for g in v]
+                              for k, v in self._open_gaps.items()},
+                "late_refills": self._late_refills,
+                "out_of_order_rejected": self._out_of_order_rejected,
                 "chain_problems": dict(self._chain_problems),
-                "degraded_scopes": sorted(self._degraded_scopes),
+                "degraded_scopes": sorted(
+                    self._degraded_scopes | self._gap_scopes),
                 "write_p95_seconds": (round(p95, 4) if p95 is not None
                                       else None),
                 "approx_daily_growth_bytes": int(

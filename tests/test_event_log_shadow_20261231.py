@@ -361,3 +361,42 @@ def test_events_ordered_by_agg_id_and_gap_named(writer):
     writer._chain_verified_mono = 0.0
     report = writer.report()
     assert report["chain_problems"]
+
+
+def test_late_refill_clears_gap_marker(writer):
+    writer.write_events(events([tick(1), tick(2), tick(3)]))
+    writer.write_events(events([tick(5)]))  # 4 missing: open gap
+    report = writer.report()
+    assert report["sequence_gaps"] == 1
+    assert report["open_gaps"] == {"binance:Futures:BTCUSDT": [[4, 4]]}
+    assert report["degraded_scopes"]
+    # Late refill of the missing id, in a later batch below the head.
+    writer.write_events(events([tick(4, replay=True)]))
+    report = writer.report()
+    assert report["sequence_gaps"] == 0
+    assert report["open_gaps"] == {}
+    assert report["late_refills"] == 1
+    assert report["degraded_scopes"] == []
+    result = writer.verify_chain(SCOPE)
+    assert result["ok"]
+    assert result["out_of_order_batches"] == [3]
+
+
+def test_out_of_order_overlapping_batch_rejected(writer):
+    writer.write_events(events([tick(i) for i in range(1, 6)]))
+    # A window covering 4..6 overlaps covered 4..5: rejected whole,
+    # nothing of it lands, and the rejection is named owner-visible.
+    window = event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000006, "agg_id": 6, "window": 3,
+         "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000006},
+        market="Futures", receive_time_ms=1)
+    with pytest.raises(ValueError, match="out-of-order"):
+        writer.write_events([window])
+    session = writer._session_factory()
+    assert session.query(MarketEventLog).count() == 5
+    assert session.query(MarketEventBatchHead).count() == 1
+    report = writer.report()
+    assert report["out_of_order_rejected"] == 1
+    assert report["degraded_scopes"]
+    assert writer.verify_chain(SCOPE)["ok"]
