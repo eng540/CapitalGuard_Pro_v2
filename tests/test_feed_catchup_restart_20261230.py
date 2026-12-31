@@ -1600,3 +1600,150 @@ async def test_stop_drains_rebuild_tasks_on_real_bg_thread():
     pending = [t for t in asyncio.all_tasks(svc._bg_loop)
                if not t.done()]
     assert pending == [], pending
+
+
+def _shutdown_write_service():
+    import threading
+    from unittest.mock import MagicMock
+
+    from capitalguard.application.services.alert_service import AlertService
+
+    class _OkStreamer:
+        def start(self, *args, **kwargs):
+            pass
+
+        def stop(self):
+            pass
+
+    svc = AlertService(
+        lifecycle_service=MagicMock(),
+        price_service=MagicMock(),
+        repo=MagicMock(),
+        strategy_engine=MagicMock(),
+        streamer=_OkStreamer(),
+    )
+    svc._stop_drain_timeout_seconds = 0.3
+    return svc, threading
+
+
+async def _launch_shutdown_write(svc, record):
+    async def launch():
+        return svc._start_hold_store_write([record])
+
+    return await asyncio.wait_for(
+        asyncio.wrap_future(asyncio.run_coroutine_threadsafe(
+            launch(), svc._bg_loop)),
+        timeout=5)
+
+
+async def test_stop_bounded_and_settles_stuck_hold_write():
+    # Reviewer HOLD on 51826ce3: stop() awaited write landing
+    # with no bound, so a permanently stuck writer meant stop()
+    # never returned. The drain must be bounded, name the stuck
+    # write, and settle it explicitly as outstanding debt --
+    # never count it drained.
+    svc, threading = _shutdown_write_service()
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 1,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=5)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a stuck hold writer"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_stuck_at_shutdown"], settlements
+        assert settlements[0]["identities"] == [
+            ("BTCUSDT:Futures", "recommendation", 1)]
+        assert any(
+            "hold_write_stuck_at_shutdown" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        pending = svc.__dict__.get("_hold_persist_pending", [])
+        assert [svc._hold_identity(r) for r in pending] == [
+            ("BTCUSDT:Futures", "recommendation", 1)], pending
+        assert "BTCUSDT" in svc.__dict__.get(
+            "_hold_persist_blocked_symbols", set())
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
+async def test_stop_retries_then_settles_failed_hold_write():
+    # Reviewer HOLD on 51826ce3: a write failing during
+    # shutdown was gathered with return_exceptions=True and
+    # counted drained with no durable hold. It must get one
+    # bounded retry inside the drain budget, then be settled
+    # explicitly as outstanding debt with a named error.
+    svc, threading = _shutdown_write_service()
+    attempts = []
+    gate = threading.Event()
+
+    def failing_store(records):
+        attempts.append(list(records))
+        gate.wait(timeout=30)
+        raise RuntimeError("durable store down")
+
+    svc._persist_holds_sync = failing_store
+    record = {"key": "ETHUSDT:Futures",
+              "item_type": "recommendation", "id": 2,
+              "symbol": "ETHUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(lambda: len(attempts) == 1)
+        stop_thread.start()
+        await asyncio.sleep(0.05)
+        gate.set()
+        stop_thread.join(timeout=5)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a failing hold store"
+        assert len(attempts) == 2, \
+            "failed shutdown write got no bounded retry"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_failed_at_shutdown"], settlements
+        assert settlements[0]["error"] == "RuntimeError"
+        assert settlements[0]["identities"] == [
+            ("ETHUSDT:Futures", "recommendation", 2)]
+        assert any(
+            "hold_write_failed_at_shutdown" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        pending = svc.__dict__.get("_hold_persist_pending", [])
+        assert [svc._hold_identity(r) for r in pending] == [
+            ("ETHUSDT:Futures", "recommendation", 2)], pending
+        assert "ETHUSDT" in svc.__dict__.get(
+            "_hold_persist_blocked_symbols", set())
+    finally:
+        gate.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)

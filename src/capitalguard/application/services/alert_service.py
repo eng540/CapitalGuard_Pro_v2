@@ -378,6 +378,19 @@ class AlertService:
         # drains every task registered here (reviewer HOLD on
         # 11a5beae -- unregistered, the loop destroyed it pending).
         self._hold_store_write_tasks: set = set()
+        # Records behind each registered write, so a write that
+        # fails or sticks during shutdown can be retried once and
+        # then settled explicitly as outstanding debt instead of
+        # being counted drained (reviewer HOLD on 51826ce3).
+        self._hold_store_write_records: Dict[Any, Any] = {}
+        # Bounded shutdown drain: 30s is 3x the 10s persist
+        # timeout -- in-flight landing, one retry, and cleanup
+        # spawned by a landing write -- after which stop()
+        # settles what is stuck by name and returns; a stuck
+        # writer must never make stop() hang forever.
+        self._stop_drain_timeout_seconds: float = 30.0
+        self._stop_unsettled_hold_writes: list = []
+        self._stop_drain_errors: list = []
         # Startup rebuild task and every future submitted through
         # _schedule_on_background_loop: tracked so stop() drains
         # them instead of leaving them pending on the loop
@@ -1020,10 +1033,14 @@ class AlertService:
         registry = self.__dict__.setdefault(
             "_hold_store_write_tasks", set())
         registry.add(task)
+        self.__dict__.setdefault(
+            "_hold_store_write_records", {})[task] = records
 
         def _done(_task, _identities=identities):
             self.__dict__.get(
                 "_hold_store_write_tasks", set()).discard(_task)
+            self.__dict__.get(
+                "_hold_store_write_records", {}).pop(_task, None)
             counts = self.__dict__.get("_hold_persist_inflight", {})
             for identity in _identities:
                 if counts.get(identity, 0) <= 1:
@@ -1393,7 +1410,8 @@ class AlertService:
             if self._scope_of_key(worker_key) == scope:
                 self._worker_degraded.discard(worker_key)
 
-    def _schedule_hold_persist_retry(self, records) -> None:
+    def _queue_hold_persist_retry(self, records) -> None:
+        """Queue uncovered hold records as persist debt (no task)."""
         from capitalguard.infrastructure.observability.feed_evidence import (
             merge_hold)
         pending = self.__dict__.setdefault("_hold_persist_pending", [])
@@ -1414,6 +1432,51 @@ class AlertService:
         for scope in {self._scope_of_key(r["key"])
                       for r in records or () if r.get("key")}:
             self._reconcile_hold_persist_blocked(scope)
+
+    def _settle_unlanded_hold_write(self, records, reason,
+                                     error=None) -> None:
+        """Explicit settlement for a hold write that did not land
+        during shutdown (reviewer HOLD on 51826ce3): the records
+        stay queued as persist debt with their scopes blocked and
+        degraded, the settlement is named in
+        ``_stop_unsettled_hold_writes``/``_stop_drain_errors`` and
+        logged at error level -- never counted drained and never
+        swallowed. Records already covered durably need none."""
+        uncovered = [dict(r) for r in records or ()
+                     if not self._hold_covered_by_saved(r)]
+        if not uncovered:
+            return
+        identities = [self._hold_identity(r) for r in uncovered]
+        settlements = self.__dict__.setdefault(
+            "_stop_unsettled_hold_writes", [])
+        if not any(s.get("reason") == reason
+                   and s.get("identities") == identities
+                   for s in settlements):
+            settlements.append({
+                "reason": reason,
+                "identities": identities,
+                "error": error,
+            })
+        errors = self.__dict__.setdefault("_stop_drain_errors", [])
+        for identity in identities:
+            named = "%s:%s:%s:%s" % (
+                reason, identity[0], identity[1], identity[2])
+            if error:
+                named = "%s:%s" % (named, error)
+            if named not in errors:
+                errors.append(named)
+        log.error(
+            "AlertService: %s -- hold write did not land during "
+            "shutdown (%s); records kept as persist debt with "
+            "scopes blocked, not counted drained.",
+            reason, error or "no error reported")
+        self._block_hold_symbols(uncovered)
+        self._queue_hold_persist_retry(uncovered)
+
+    def _schedule_hold_persist_retry(self, records) -> None:
+        from capitalguard.infrastructure.observability.feed_evidence import (
+            merge_hold)
+        self._queue_hold_persist_retry(records)
         task = self.__dict__.get("_evidence_hold_retry_task")
         if task is not None and not task.done():
             return
@@ -7140,6 +7203,17 @@ class AlertService:
         self._stopping = True
         self._guard_stopped_at = time.monotonic()
         self._loop_heartbeat_mono = None
+        # Bounded drain budget (see __init__): 3x the persist
+        # timeout by default. stop() always returns within the
+        # budget plus a short cancellation/exit grace, settling
+        # stuck/failed hold writes by name instead of hanging or
+        # counting them drained (reviewer HOLD on 51826ce3).
+        try:
+            drain_budget = float(self.__dict__.get(
+                "_stop_drain_timeout_seconds", 30.0) or 30.0)
+        except (TypeError, ValueError):
+            drain_budget = 30.0
+        drain_budget = max(0.05, drain_budget)
         try:
             if self.streamer and hasattr(self.streamer, "stop"):
                 self.streamer.stop()
@@ -7171,52 +7245,210 @@ class AlertService:
                                          "_rebuild_task"))
                          if t is not None]
                 loop = self._bg_loop
+                # Snapshot in-flight writes with their records now:
+                # one failing before the shutdown task runs must
+                # still be retried/settled, not lost with its
+                # registry entry.
+                snapshot = {
+                    t: list(records) for t, records in
+                    self.__dict__.get(
+                        "_hold_store_write_records", {}).items()}
+                for t in self.__dict__.get(
+                        "_hold_store_write_tasks", ()):
+                    snapshot.setdefault(t, [])
                 def _schedule_shutdown():
                     async def _shutdown():
-                        # Durable hold writes are never cancelled
-                        # here: cancelling the asyncio wrapper does
-                        # not wait for its to_thread worker, so the
-                        # loop could stop before the DB write lands
-                        # (reviewer HOLD on fa515e07). Await every
-                        # registered write to actual landing, and
-                        # repeat until late/cleanup work spawned by
-                        # a landing write is drained too.
-                        while True:
-                            writes = [t for t in self.__dict__.get(
-                                "_hold_store_write_tasks", ())
-                                if not t.done()]
-                            others = []
-                            seen = set()
-                            candidates = list(owned)
-                            candidates += list(self.__dict__.get(
-                                "_held_replay_tasks", {}).values())
-                            candidates += list(self.__dict__.get(
-                                "_hold_cleanup_tasks", {}).values())
-                            candidates += list(self.__dict__.get(
-                                "_hold_late_write_tasks", ()))
-                            candidates += list(self.__dict__.get(
-                                "_resync_retry_tasks", {}).values())
-                            candidates += list(self.__dict__.get(
-                                "_background_futures", ()))
-                            candidates.append(self.__dict__.get(
-                                "_rebuild_task"))
-                            for task in candidates:
-                                if task is None or task.done() \
-                                        or id(task) in seen \
-                                        or task in writes:
-                                    continue
-                                seen.add(id(task))
-                                others.append(task)
-                            if not writes and not others:
-                                break
-                            for task in others:
-                                task.cancel()
-                            await asyncio.gather(
-                                *[t if isinstance(t, asyncio.Task)
-                                  else asyncio.wrap_future(t, loop=loop)
-                                  for t in others + writes],
-                                return_exceptions=True)
-                        loop.stop()
+                        # Durable hold writes are not cancelled
+                        # while they can still land: cancelling
+                        # the asyncio wrapper does not wait for
+                        # its to_thread worker, so the loop could
+                        # stop before the DB write lands (fa515e07
+                        # HOLD). But the wait is bounded by the
+                        # drain budget (51826ce3 HOLD): a stuck
+                        # writer is settled by name as outstanding
+                        # debt and stop() returns; a failed write
+                        # gets one bounded retry inside the budget
+                        # and is then settled the same way, never
+                        # gathered away as drained.
+                        deadline = loop.time() + drain_budget
+                        retried = set()
+                        inspected = set()
+                        try:
+                            while True:
+                                records_by_task = dict(snapshot)
+                                records_by_task.update({
+                                    t: list(records) for t, records in
+                                    self.__dict__.get(
+                                        "_hold_store_write_records",
+                                        {}).items()})
+                                writes = [t for t in records_by_task
+                                          if not t.done()]
+                                uninspected = [
+                                    t for t in records_by_task
+                                    if t.done()
+                                    and id(t) not in inspected]
+                                others = []
+                                seen = set()
+                                candidates = list(owned)
+                                candidates += list(self.__dict__.get(
+                                    "_held_replay_tasks",
+                                    {}).values())
+                                candidates += list(self.__dict__.get(
+                                    "_hold_cleanup_tasks",
+                                    {}).values())
+                                candidates += list(self.__dict__.get(
+                                    "_hold_late_write_tasks", ()))
+                                candidates += list(self.__dict__.get(
+                                    "_resync_retry_tasks",
+                                    {}).values())
+                                candidates += list(self.__dict__.get(
+                                    "_background_futures", ()))
+                                candidates.append(self.__dict__.get(
+                                    "_rebuild_task"))
+                                write_ids = {id(t) for t in writes}
+                                for task in candidates:
+                                    if task is None or task.done() \
+                                            or id(task) in seen \
+                                            or id(task) in write_ids:
+                                        continue
+                                    seen.add(id(task))
+                                    others.append(task)
+                                if not writes and not others \
+                                        and not uninspected:
+                                    break
+                                remaining = deadline - loop.time()
+                                if remaining <= 0:
+                                    for task in writes:
+                                        self._settle_unlanded_hold_write(
+                                            records_by_task.get(task),
+                                            "hold_write_stuck_at_shutdown",
+                                            error="drain_timeout_%ss"
+                                            % drain_budget)
+                                        inspected.add(id(task))
+                                        task.cancel()
+                                    for task in uninspected:
+                                        inspected.add(id(task))
+                                        if task.cancelled():
+                                            self._settle_unlanded_hold_write(
+                                                records_by_task.get(task),
+                                                "hold_write_failed_at_shutdown",
+                                                error="CancelledError")
+                                        elif task.exception() is not None:
+                                            self._settle_unlanded_hold_write(
+                                                records_by_task.get(task),
+                                                "hold_write_failed_at_shutdown",
+                                                error=type(
+                                                    task.exception()
+                                                ).__name__)
+                                    if others:
+                                        errors = self.__dict__.setdefault(
+                                            "_stop_drain_errors", [])
+                                        named = ("stop_drain_timeout:"
+                                                 "others=%d" % len(others))
+                                        if named not in errors:
+                                            errors.append(named)
+                                        log.error(
+                                            "AlertService: %s -- "
+                                            "background tasks did not "
+                                            "end inside the drain "
+                                            "budget; cancelling and "
+                                            "returning.", named)
+                                    for task in others:
+                                        task.cancel()
+                                    # Short grace for cancellation
+                                    # delivery only; still bounded.
+                                    try:
+                                        await asyncio.wait_for(
+                                            asyncio.gather(
+                                                *[t if isinstance(
+                                                    t, asyncio.Task)
+                                                  else asyncio.wrap_future(
+                                                      t, loop=loop)
+                                                  for t in others + writes],
+                                                return_exceptions=True),
+                                            timeout=1.0)
+                                    except asyncio.TimeoutError:
+                                        log.error(
+                                            "AlertService: "
+                                            "stop_drain_cancel_grace_"
+                                            "timeout -- returning "
+                                            "without the stuck tasks.")
+                                    break
+                                for task in others:
+                                    task.cancel()
+                                if writes or others:
+                                    try:
+                                        await asyncio.wait_for(
+                                            asyncio.shield(asyncio.gather(
+                                                *[t if isinstance(
+                                                    t, asyncio.Task)
+                                                  else asyncio.wrap_future(
+                                                      t, loop=loop)
+                                                  for t in others + writes],
+                                                return_exceptions=True)),
+                                            timeout=remaining)
+                                    except asyncio.TimeoutError:
+                                        log.warning(
+                                            "AlertService: shutdown "
+                                            "drain budget exhausted; "
+                                            "settling stuck writes "
+                                            "by name.")
+                                        continue
+                                # Inspect every finished write:
+                                # success lands, failure retries
+                                # once inside the budget, then
+                                # settles by name.
+                                for task in list(records_by_task):
+                                    if not task.done() \
+                                            or id(task) in inspected:
+                                        continue
+                                    inspected.add(id(task))
+                                    records = records_by_task.get(task)
+                                    if task.cancelled():
+                                        self._settle_unlanded_hold_write(
+                                            records,
+                                            "hold_write_failed_at_shutdown",
+                                            error="CancelledError")
+                                        continue
+                                    exc = task.exception()
+                                    if exc is None:
+                                        continue
+                                    uncovered = [
+                                        r for r in records or ()
+                                        if not self._hold_covered_by_saved(r)]
+                                    key = frozenset(
+                                        self._hold_identity(r)
+                                        for r in uncovered)
+                                    if uncovered and key not in retried \
+                                            and loop.time() < deadline:
+                                        retried.add(key)
+                                        log.warning(
+                                            "AlertService: hold write "
+                                            "failed during shutdown "
+                                            "(%s); one bounded retry "
+                                            "inside the drain budget.",
+                                            type(exc).__name__)
+                                        retry = \
+                                            self._start_hold_store_write(
+                                                uncovered)
+                                        snapshot[retry] = list(uncovered)
+                                    else:
+                                        self._settle_unlanded_hold_write(
+                                            records,
+                                            "hold_write_failed_at_shutdown",
+                                            error=type(exc).__name__)
+                        except Exception as _exc:
+                            errors = self.__dict__.setdefault(
+                                "_stop_drain_errors", [])
+                            named = "stop_drain_failed:%s" % \
+                                type(_exc).__name__
+                            if named not in errors:
+                                errors.append(named)
+                            log.error(
+                                "AlertService: %s -- shutdown drain "
+                                "failed; returning bounded.", named)
+                        finally:
+                            loop.stop()
                     loop.create_task(_shutdown())
                 loop.call_soon_threadsafe(_schedule_shutdown)
             elif self._bg_loop and not self._bg_loop.is_closed():
@@ -7231,10 +7463,21 @@ class AlertService:
                     except Exception as exc:
                         log.warning("AlertService heartbeat drain failed (%s)", type(exc).__name__)
             if self._bg_thread:
-                # No timeout: stop() returns only after the loop
-                # thread exits, which is only after every durable
-                # hold write has actually landed (fa515e07 HOLD).
-                self._bg_thread.join()
+                # Bounded join: drain budget plus 5s for the loop
+                # thread to exit after loop.stop(). A thread that
+                # still has not exited is named, never waited on
+                # forever (51826ce3 HOLD).
+                self._bg_thread.join(timeout=drain_budget + 5.0)
+                if self._bg_thread.is_alive():
+                    errors = self.__dict__.setdefault(
+                        "_stop_drain_errors", [])
+                    named = "stop_bg_thread_join_timeout"
+                    if named not in errors:
+                        errors.append(named)
+                    log.error(
+                        "AlertService: %s -- background thread did "
+                        "not exit inside the bounded join; stop() "
+                        "returns with the failure named.", named)
             self._heartbeat_task = None
             self._loop_heartbeat_mono = None
         except Exception as _e:
