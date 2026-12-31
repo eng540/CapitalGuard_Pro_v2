@@ -33,11 +33,16 @@ def test_forward_card_has_follow_edit_cancel_and_no_publish_or_order_type_or_his
 
 def test_typed_creation_has_one_values_editor_no_simulation_and_keeps_approval():
     p = fp(); p["source"] = None
+    # ن2: approve stays hidden while the order type is unresolved; it returns
+    # once the type is resolved — LIMIT here, named explicitly.
+    assert p["order_type"] is None
+    assert not any(d.startswith("txtrec:ok:") for d in buttons(p))
+    assert any("نوع الطلب" in b for b in tsh.preview_blockers(p))
+    p["order_type"] = "LIMIT"
     data = buttons(p)
     assert any(d.startswith("txtrec:ok:") for d in data)
     assert sum(d.startswith("txtrec:ed:values:") for d in data) == 1
     assert not any(d.startswith(("txtrec:fw:", "txtrec:rr:", "txtrec:hist:", "txtrec:ot:", "txtrec:mk:")) for d in data)
-    assert any("نوع الطلب" in b for b in tsh.preview_blockers(p))
 
 
 def test_forward_complete_reading_is_followable_without_market_or_order_type():
