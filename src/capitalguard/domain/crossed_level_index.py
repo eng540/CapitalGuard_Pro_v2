@@ -351,16 +351,35 @@ class CrossedLevelIndex:
             self._reserved.add(id(crossing.level))
             self._freeze(scope, crossing.level.recommendation_id, event_id)
 
+    def _live_crossings(self, crossings):
+        """Drop stale crossings whose level is no longer indexed.
+
+        A deferred (or held) crossing can outlive its level: consuming
+        one edge of a zone leg removes the far-edge sibling, so a far
+        edge deferred behind a held event is stale by the time it would
+        release and must never fill the leg a second time.
+        """
+        return tuple(c for c in crossings if id(c.level) in self._level_at)
+
     def _drain_deferred(self, scope):
         """Release deferred crossings whose recommendation is no longer
         frozen, in event order.  A deferred unproven group whose order
         is ambiguous becomes a held event of its own and re-freezes its
-        recommendation for everything behind it."""
+        recommendation for everything behind it.  Stale deferred
+        crossings (level already consumed, e.g. a zone far edge whose
+        near-edge sibling filled) are filtered and never released;
+        each released crossing is consumed immediately so a sibling in
+        a later deferred event is stale before its turn."""
         released: list[Crossing] = []
         held: list[tuple[str, str]] = []
         events = self._deferred.get(scope, {})
         for event_id in sorted(list(events)):
             entry = events[event_id]
+            live = self._live_crossings(entry.crossings)
+            if not live:
+                del events[event_id]
+                continue
+            entry = _DeferredEvent(live, entry.proven_continuous)
             by_rec: dict[str, list[Crossing]] = {}
             for crossing in entry.crossings:
                 by_rec.setdefault(crossing.level.recommendation_id, []).append(crossing)
@@ -376,21 +395,26 @@ class CrossedLevelIndex:
             for crossing in entry.crossings:
                 decision = decisions[crossing.level.recommendation_id]
                 if decision == 'release':
+                    # A sibling consumed earlier in this drain (zone near
+                    # edge) makes this crossing stale before its turn.
+                    if id(crossing.level) not in self._level_at:
+                        continue
                     released.append(crossing)
+                    self._consume((crossing,))
                 elif decision == 'wait':
                     remaining.append(crossing)
             for rec_id, group in by_rec.items():
                 if decisions[rec_id] == 'hold':
-                    self._hold(scope, event_id, group)
-                    held.append((rec_id, 'UNPROVEN_ORDER_STOP_VS_ENTRY_OR_TARGET'))
+                    live_group = self._live_crossings(group)
+                    if live_group:
+                        self._hold(scope, event_id, live_group)
+                        held.append((rec_id, 'UNPROVEN_ORDER_STOP_VS_ENTRY_OR_TARGET'))
             if remaining:
                 events[event_id] = _DeferredEvent(tuple(remaining), entry.proven_continuous)
             else:
                 del events[event_id]
         if events == {} and scope in self._deferred:
             del self._deferred[scope]
-        if released:
-            self._consume(released)
         return released, held
 
     def apply_event(self, *, market: str, symbol: str, event_id: int,
@@ -427,9 +451,17 @@ class CrossedLevelIndex:
                 freezing.discard(event_id)
                 if not freezing and scope in self._frozen:
                     self._frozen[scope].pop(rec_id, None)
-            self._consume(held_crossings)
+            # Filter stale held crossings sequentially: consuming a zone
+            # near edge removes its far-edge sibling, so a far edge held
+            # in the same (or a later) event never fills the leg again.
+            live_held: list[Crossing] = []
+            for crossing in held_crossings:
+                if id(crossing.level) not in self._level_at:
+                    continue
+                live_held.append(crossing)
+                self._consume((crossing,))
             released, held = self._drain_deferred(scope)
-            return CrossedResult(crossings=tuple(held_crossings) + tuple(released),
+            return CrossedResult(crossings=tuple(live_held) + tuple(released),
                                  held=tuple(sorted(held)))
         deferred = self._deferred.get(scope, {}).get(event_id)
         if deferred is not None:
