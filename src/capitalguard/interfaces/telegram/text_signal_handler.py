@@ -377,57 +377,52 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
         blockers.append("اختر نوع الطلب (LIMIT أو MARKET أو STOP_MARKET)")
     _terms = preview.get("entry_terms") or []
     _market_multi_named = False
-    if not _is_forward(preview) and not preview.get("order_type_chosen"):
-        # Stated selector vs reading conflict, independent of how many
-        # legs the reading carried: explicit MARKET read as LIMIT (the
-        # one-line pipe form live on cc524792) must never stand as a
-        # silent LIMIT card. Logic gate only — it names the conflict
-        # for the analyst to settle in «تعديل القيم», never rewrites
-        # the AI reading's order_type.
+    _stated_order = None
+    _stated_multi = False
+    if not _is_forward(preview):
+        # Stated selector and stated level count from the author's own
+        # structured text, independent of what the AI reading returned:
+        # explicit MARKET with two written levels must impose the named
+        # structure blocker whether the reading came back LIMIT (silent
+        # conversion), without order_type, or agreeing MARKET with the
+        # levels collapsed to one term (HOLD on e08ed932). Logic gate
+        # only — it names the conflict for the analyst to settle in
+        # «تعديل القيم», never rewrites the AI reading's order_type and
+        # never infers an order type from the level count itself.
         try:
             from capitalguard.application.services.signal_text_facts import (
-                explicit_market_and_order_type)
-            _stated_order = explicit_market_and_order_type(
-                str(preview.get("raw_text") or ""))[1]
+                explicit_market_and_order_type, stated_multiple_entry_levels)
+            _raw_text = str(preview.get("raw_text") or "")
+            _stated_order = explicit_market_and_order_type(_raw_text)[1]
+            _stated_multi = stated_multiple_entry_levels(_raw_text)
         except Exception:
-            _stated_order = None
-        _reading_order = str(preview.get("order_type") or "").upper()
-        if _stated_order and _reading_order and _stated_order != _reading_order \
-                and not (len(_terms) > 1 and _stated_order == "MARKET"):
-            blockers.append(
-                f"نوع الطلب المكتوب صراحة {_stated_order} يخالف قراءة المعاينة "
-                f"{_reading_order}؛ لم يُحوّل صامتاً. حسّم نوع الطلب من «تعديل القيم» "
-                "أو صحّح النص قبل الاعتماد.")
-    if len(_terms) > 1 and not _is_forward(preview):
+            _stated_order, _stated_multi = None, False
+    _reading_order = str(preview.get("order_type") or "").upper()
+    # The analyst's explicit order-type choice settles the stated
+    # conflict (HOLD 19279): chosen LIMIT clears it with both levels
+    # kept; a chosen MARKET still blocks, on the written levels too.
+    _market_multi = not _is_forward(preview) and (len(_terms) > 1 or _stated_multi) and (
+        _reading_order == "MARKET"
+        or (_stated_order == "MARKET" and not preview.get("order_type_chosen")))
+    if not _is_forward(preview) and not preview.get("order_type_chosen") \
+            and _stated_order and _reading_order \
+            and _stated_order != _reading_order and not _market_multi:
+        blockers.append(
+            f"نوع الطلب المكتوب صراحة {_stated_order} يخالف قراءة المعاينة "
+            f"{_reading_order}؛ لم يُحوّل صامتاً. حسّم نوع الطلب من «تعديل القيم» "
+            "أو صحّح النص قبل الاعتماد.")
+    if _market_multi:
         # Explicit MARKET cannot carry multiple entry levels: a market
-        # order fills once at the current price. Name the incompatibility
-        # instead of silently showing the plan as LIMIT (HOLD 19168).
-        # No order type is inferred from the level count itself.
-        _explicit_order = None
-        if not preview.get("order_type_chosen"):
-            # The analyst's explicit order-type choice settles the
-            # stated-vs-chosen conflict here exactly as in the
-            # stated-vs-reading gate above (HOLD 19279): re-reading the
-            # raw text after he chose LIMIT kept this blocker standing
-            # with no exit but editing the text or deleting a level.
-            # A chosen MARKET still blocks via the preview order_type.
-            try:
-                from capitalguard.application.services.signal_text_facts import (
-                    explicit_market_and_order_type)
-                _explicit_order = explicit_market_and_order_type(
-                    str(preview.get("raw_text") or ""))[1]
-            except Exception:
-                _explicit_order = None
-        if _explicit_order == "MARKET" or str(preview.get("order_type") or "").upper() == "MARKET":
-            # Held, not finally rejected: a first MARKET entry followed
-            # by additional LIMIT levels is an owner design still to be
-            # decided (2026-12-31). Until then the structure must be
-            # named and chosen, never silently shown as plain LIMIT.
-            _market_multi_named = True
-            blockers.append(
-                "MARKET مع أكثر من مستوى دخول يحتاج حسم بنية الدخول قبل الاعتماد: "
-                "دخول أول MARKET ثم مستويات إضافية LIMIT تصميم لم يُعتمد بعد، "
-                "فاختر مستوى واحداً مع MARKET أو نوع طلب محدداً للمستويات الموزونة.")
+        # order fills once at the current price. Held, not finally
+        # rejected: a first MARKET entry followed by additional LIMIT
+        # levels is an owner design still to be decided (2026-12-31).
+        # Until then the structure must be named and chosen, never
+        # silently shown as plain LIMIT (HOLD 19168).
+        _market_multi_named = True
+        blockers.append(
+            "MARKET مع أكثر من مستوى دخول يحتاج حسم بنية الدخول قبل الاعتماد: "
+            "دخول أول MARKET ثم مستويات إضافية LIMIT تصميم لم يُعتمد بعد، "
+            "فاختر مستوى واحداً مع MARKET أو نوع طلب محدداً للمستويات الموزونة.")
     if _is_spot(preview) and str(preview.get("side") or "").upper() == "SHORT":
         blockers.append("سبوت يدعم الاتجاه LONG فقط — عدّل الاتجاه أو السوق")
     if _is_spot(preview) and _has_leverage(preview):

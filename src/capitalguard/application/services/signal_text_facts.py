@@ -454,3 +454,50 @@ def draft_order_type_mentioned(text: str) -> bool:
             if _ORDER_LABEL.fullmatch(segment) or _HEADER.fullmatch(segment) or _ORDER_TOKEN.fullmatch(segment):
                 return True
     return False
+
+
+_ENTRY_FIELD = re.compile(
+    r"^\s*(?:[^\w\s]+\s*)?(?:entries|entry\s+levels|entry|مستويات\s+الدخول|الدخول|دخول)"
+    r"\s*(?P<index>[1-9][0-9]*)?\s*[:：=]\s*(?P<body>.+?)\s*$", re.I)
+_ENTRY_LEVEL_ITEM = re.compile(
+    r"\$?(?:\d{1,3}(?:,\d{3})+(?:\.\d+)?|\d+(?:\.\d+)?)(?:(?-i:[kKMB]))?"
+    r"(?:\s*@\s*\d+(?:\.\d+)?\s*%?|\s*\(\s*\d+(?:\.\d+)?\s*%\s*\)"
+    r"|\s+\d+(?:\.\d+)?\s*%)?")
+_ENTRY_SEPARATOR = re.compile(r"[\s,;؛،/·|]+")
+
+
+def stated_multiple_entry_levels(text: str) -> bool:
+    """True only when the author's own structured entry field writes two
+    or more entry levels (``Entry: 48500 @50, 48400 @50``, ``Entry1:`` /
+    ``Entry2:`` lines, pipe or multiline). Logic gate only, like
+    ``explicit_market_and_order_type``: it never writes a level, a weight
+    or an order type into any reading — it lets the preview name a
+    stated-MARKET/multi-level conflict even when the AI reading collapsed
+    the levels to one term or dropped ``order_type``. A single level and
+    a single zone range (``Entry: 48500-48000``) are not multiple levels,
+    and free prose is never parsed: the whole entry-field body must be
+    level items and separators, nothing else."""
+    indexed: set = set()
+    for line in (text or "").translate(_AR).splitlines():
+        for segment in _PIPE.split(line):
+            field = _ENTRY_FIELD.fullmatch(segment.strip())
+            if not field:
+                continue
+            if field["index"]:
+                indexed.add(int(field["index"]))
+                continue
+            body, pos, levels = field["body"], 0, 0
+            while pos < len(body):
+                sep = _ENTRY_SEPARATOR.match(body, pos)
+                if sep:
+                    pos = sep.end()
+                    continue
+                item = _ENTRY_LEVEL_ITEM.match(body, pos)
+                if not item:
+                    levels = 0
+                    break
+                levels += 1
+                pos = item.end()
+            if levels >= 2:
+                return True
+    return len(indexed) >= 2
