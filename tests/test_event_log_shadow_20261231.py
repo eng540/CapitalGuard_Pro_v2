@@ -444,3 +444,38 @@ def test_window_and_tick_same_batch_exact_tick_wins(writer):
     assert [r.agg_id for r in session.query(MarketEventLog).all()] == [2]
     assert writer.report()["out_of_order_rejected"] == 1
     assert writer.verify_chain(SCOPE)["ok"]
+
+
+def test_rejected_counter_exact_after_commit_failure_retry(writer):
+    # Reviewer blocker: a commit failure rolls the transaction back
+    # and flush_once retries the retained batch; counters bumped
+    # before commit counted the same rejected window twice.
+    writer.write_events(events([tick(i) for i in range(1, 6)]))
+    window = event_from_payload(
+        {"symbol": "BTCUSDT", "market": "Futures", "price": 49735.0,
+         "venue_ts": 1798670000006, "agg_id": 6, "window": 3,
+         "low": 1.0, "high": 2.0, "venue_ts_end": 1798670000006},
+        market="Futures", receive_time_ms=1)
+    batch = [window] + events([tick(7)])
+    real_factory = writer._session_factory
+    state = {"fail": True}
+
+    class FlakySession:
+        def __init__(self, inner):
+            self._inner = inner
+
+        def __getattr__(self, name):
+            return getattr(self._inner, name)
+
+        def commit(self):
+            if state["fail"]:
+                state["fail"] = False
+                raise RuntimeError("commit failed")
+            return self._inner.commit()
+
+    writer._session_factory = lambda: FlakySession(real_factory())
+    with pytest.raises(RuntimeError):
+        writer.write_events(batch)
+    assert writer.report()["out_of_order_rejected"] == 0
+    assert writer.write_events(batch) == 1
+    assert writer.report()["out_of_order_rejected"] == 1
