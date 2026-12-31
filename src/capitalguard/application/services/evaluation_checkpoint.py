@@ -575,6 +575,9 @@ class EvaluationCheckpointStore:
 
 
     def advance_with_deposit(self, session, key, *, result_writer=None,
+                             financially_committed: bool = False,
+                             outbox_intent_keys=(),
+                             no_transition: bool = False,
                              **kwargs) -> AdvanceResult:
         """Advance + interval result deposit in ONE transaction.
 
@@ -589,6 +592,16 @@ class EvaluationCheckpointStore:
         split this contract forbids, so it is never silently
         allowed.  A replay of an already recorded interval writes
         no result and deposits nothing twice (unique path+end).
+
+        The five progress points move in the same transaction
+        (final audit section 5.1): Received/Persisted coverage for
+        the verified batch, then Evaluated, then Financially
+        committed only when the caller declares proof
+        (``financially_committed`` with outbox intent keys committed
+        in this session, or a proven no-transition interval).
+        Without that declaration the financial bound stays behind
+        with a named hole for boot reconciliation -- never assumed
+        from the deposit alone.
         """
         if result_writer is None:
             row = self._row(session, key.normalized(), lock=False)
@@ -610,6 +623,35 @@ class EvaluationCheckpointStore:
                 result_count=int(result_count),
                 result_fingerprint=result_fingerprint))
             session.flush()
+            # Five progress points in this same transaction: the
+            # batch was just verified by advance() (chain segment +
+            # tail anchor), so its receipts/persisted coverage fold
+            # in under that verification, then Evaluated, then
+            # Financially committed only on declared proof.
+            from capitalguard.application.services.progress_checkpoints \
+                import ProgressCheckpointStore
+            progress = ProgressCheckpointStore()
+            progress.ensure_receipts_for_batch(
+                session, k, batch_seq=kwargs["batch_seq"])
+            _state, problems = progress.sync_persisted(
+                session, k,
+                verified_through_batch_seq=kwargs["batch_seq"])
+            if problems:
+                raise ValueError(
+                    "progress_persisted_blocked:" + ";".join(problems))
+            progress.mark_evaluated(
+                session, k,
+                start=kwargs["interval_start_agg_id"],
+                end=kwargs["interval_end_agg_id"],
+                generation=kwargs["generation"])
+            if financially_committed:
+                progress.mark_financially_committed(
+                    session, k,
+                    start=kwargs["interval_start_agg_id"],
+                    end=kwargs["interval_end_agg_id"],
+                    generation=kwargs["generation"],
+                    outbox_intent_keys=tuple(outbox_intent_keys),
+                    no_transition=no_transition)
         return result
 
 

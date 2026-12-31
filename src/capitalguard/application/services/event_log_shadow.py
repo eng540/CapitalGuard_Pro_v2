@@ -421,6 +421,9 @@ class EventLogShadowWriter:
                         [e.agg_id for e in order])).all()
                 }
                 fresh = []
+                merged_events = []
+                retention_blocked_events = []
+                batch_seq = None
                 for event in order:
                     row = existing.get(event.agg_id)
                     if row is None:
@@ -449,8 +452,10 @@ class EventLogShadowWriter:
                         sources.add(event.source)
                         row.sources = "+".join(sorted(sources))
                     pending["duplicates_merged"] += 1
+                    merged_events.append(event)
                 if fresh and self._retention_exceeded(session, fresh):
                     pending["retention_blocked"] += len(fresh)
+                    retention_blocked_events = list(fresh)
                     pending["degraded"] = True
                     log.warning(
                         "event_log_shadow retention cap reached in %s; "
@@ -559,6 +564,37 @@ class EventLogShadowWriter:
                     total_written += len(fresh)
                     pending["approx_bytes"] += sum(
                         len(e.canonical()) + 64 for e in fresh)
+                # Five progress points (final audit section 5.1) in
+                # this same transaction: durable Received receipts
+                # for every accepted observation (merged duplicates
+                # and retention-blocked events were still received;
+                # overlap-rejected/conflicting copies are excluded
+                # and already named degraded above), then Persisted
+                # coverage for the batch just landed with its head
+                # and tail anchor.  A crash keeps receipts, batch,
+                # anchor and progress together or none of them.
+                receipt_events = merged_events + retention_blocked_events \
+                    + list(fresh)
+                if receipt_events:
+                    from capitalguard.application.services.\
+                        evaluation_checkpoint import CheckpointKey
+                    from capitalguard.application.services.\
+                        progress_checkpoints import (
+                            ProgressCheckpointStore, ReceiptInput)
+                    progress = ProgressCheckpointStore()
+                    progress_key = CheckpointKey(*scope)
+                    progress.record_received(session, progress_key, [
+                        ReceiptInput(
+                            first_agg_id=e.first_agg_id, agg_id=e.agg_id,
+                            fingerprint=e.fingerprint(),
+                            source=e.source,
+                            receive_time_ms=e.receive_time_ms)
+                        for e in receipt_events])
+                    if fresh:
+                        progress.record_persisted_intervals(
+                            session, progress_key,
+                            [(e.first_agg_id, e.agg_id) for e in fresh],
+                            batch_seq=batch_seq)
                 session.commit()
                 with self._lock:
                     self._duplicates_merged += pending["duplicates_merged"]

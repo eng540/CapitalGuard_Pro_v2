@@ -30,13 +30,17 @@ from capitalguard.infrastructure.db.models.event_log import (
     MarketEventLog,
     MarketEventLogAnchor,
 )
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
 KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
 TABLES = [EvaluationCheckpoint.__table__,
           EvaluationIntervalDeposit.__table__,
           EvaluationResult.__table__, MarketEventLog.__table__,
           MarketEventBatchHead.__table__,
-          MarketEventLogAnchor.__table__]
+          MarketEventLogAnchor.__table__,
+          PathProgressCheckpoint.__table__,
+          MarketEventReceipt.__table__, EvidenceManifest.__table__]
 
 
 @pytest.fixture(autouse=True)

@@ -13,6 +13,8 @@ from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog,
     MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
 SCOPE = ("binance", "Futures", "BTCUSDT")
 
@@ -23,7 +25,9 @@ def writer(tmp_path):
     Base.metadata.create_all(
         engine, tables=[MarketEventLog.__table__,
                         MarketEventBatchHead.__table__,
-          MarketEventLogAnchor.__table__])
+          MarketEventLogAnchor.__table__, PathProgressCheckpoint.__table__,
+                        MarketEventReceipt.__table__,
+                        EvidenceManifest.__table__])
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     return EventLogShadowWriter(factory, enabled=True, max_queue=10, batch_size=5)
 
@@ -261,7 +265,9 @@ def test_two_writers_postgresql_advisory_lock():
         Base.metadata.create_all(
             engine, tables=[MarketEventLog.__table__,
                             MarketEventBatchHead.__table__,
-          MarketEventLogAnchor.__table__])
+          MarketEventLogAnchor.__table__, PathProgressCheckpoint.__table__,
+                        MarketEventReceipt.__table__,
+                        EvidenceManifest.__table__])
         factory = sessionmaker(bind=engine, expire_on_commit=False)
         writers = [EventLogShadowWriter(factory, enabled=True),
                    EventLogShadowWriter(factory, enabled=True)]

@@ -1,0 +1,394 @@
+"""Boot resumer over the five progress checkpoints (final
+architecture audit 2026-12-31, section 5.1 boot steps and section
+8.7: kill at every boundary between the five points, then boot with
+no skip, no repeat, no lost committed work, holes named).
+
+Within this owner's boundary the resumer performs boot steps
+(2)-(6) and (9) for one scope at a time:
+
+2. load progress points, holes and the evaluation marker;
+3. verify chain + tail anchor + ordering before any use -- a
+   tampered, deleted or unanchored tail consumes nothing;
+4. reconcile ambiguous commitments: legacy receipts reconstructed
+   named from the log, persisted coverage folded from the verified
+   log, evaluated coverage backfilled from committed deposits,
+   archive manifests adopted/orphaned/regressed by probe, and
+   financially-committed proof supplied explicitly per interval
+   (never assumed from a deposit alone);
+6. evaluate VERIFIED_READY intervals oldest first -- and, where no
+   selective-recovery provider is wired, the verified contiguous
+   unevaluated intervals of the existing recovery plan -- in true
+   agg_id order, stopping named at the first gap, unverified
+   interval or non-ready state: never jumping over it, never
+   repeating an already-recorded interval;
+9. each interval's results, deposit, marker and progress points
+   commit in one transaction, so a kill between intervals or
+   between points resumes exactly at the last committed bound.
+
+Steps (1) lease/shard acquisition, (5) condition-index build,
+(7) gap capture priority and (8)/(10) subscription/degradation
+belong to their owners; this resumer takes the existing evaluation
+generation fencing as its ownership token and accepts
+VERIFIED_READY intervals through a provider so selective recovery
+feeds it without either side touching the other's files.  A
+VERIFIED_READY interval whose evidence is not persisted in a
+verified event-log batch is a named blocker
+(``verified_ready_not_persisted``), never evaluated on trust.
+No lifecycle or financial rule is read or changed here: the
+evaluator callback owns evaluation, this module owns progress.
+"""
+
+from __future__ import annotations
+
+from dataclasses import dataclass
+
+from capitalguard.application.services.evaluation_checkpoint import (
+    AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
+from capitalguard.application.services.progress_checkpoints import (
+    ProgressCheckpointStore, ProgressPoint)
+from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+    EvaluationIntervalDeposit)
+from capitalguard.infrastructure.db.models.event_log import (
+    MarketEventBatchHead)
+
+
+@dataclass(frozen=True)
+class VerifiedReadyInterval:
+    start_agg_id: int
+    end_agg_id: int
+    batch_seq: int | None = None
+    state: str = "VERIFIED_READY"
+    gap_id: str | None = None
+
+
+@dataclass(frozen=True)
+class EvaluationOutcome:
+    """What the evaluator hands back for one interval.
+
+    ``result_writer(session)`` links/deposits the interval's actual
+    result rows in the checkpoint transaction and returns
+    ``(result_count, result_fingerprint)`` (existing contract).
+    Financially committed advances in the same transaction only
+    with proof: ``outbox_intent_keys`` the evaluator committed in
+    this session, or ``no_transition=True`` backed by the evaluated
+    action row.  Without proof the interval is evaluated and the
+    financial hole is named, never assumed."""
+    result_writer: object
+    outbox_intent_keys: tuple = ()
+    no_transition: bool = False
+
+
+@dataclass(frozen=True)
+class ResumeReport:
+    key: CheckpointKey
+    generation: int | None
+    evaluated_intervals: tuple
+    financially_committed_intervals: tuple
+    already_recorded_intervals: tuple
+    reconciled: tuple
+    blockers: tuple
+    snapshot: object
+
+
+class BootProgressResumer:
+    def __init__(self, session_factory, evaluator, *,
+                 verified_ready_provider=None,
+                 financial_proof_provider=None,
+                 object_probe=None,
+                 orphan_after_seconds: int = 3600):
+        self._session_factory = session_factory
+        self._evaluator = evaluator
+        self._verified_ready_provider = verified_ready_provider
+        self._financial_proof_provider = financial_proof_provider
+        self._object_probe = object_probe
+        self._orphan_after_seconds = orphan_after_seconds
+        self._progress = ProgressCheckpointStore()
+        self._checkpoints = EvaluationCheckpointStore()
+
+    def resume_all(self, keys, *, frontier_agg_id=None) -> dict:
+        """Per-scope isolation: one scope's blocker or failure stops
+        that scope named, never the others (section 8.6)."""
+        reports = {}
+        for key in keys:
+            try:
+                reports[key.normalized().scope] = self.resume_scope(
+                    key, frontier_agg_id=frontier_agg_id)
+            except Exception as exc:  # named per scope, others continue
+                reports[key.normalized().scope] = ResumeReport(
+                    key.normalized(), None, (), (), (), (),
+                    (f"resume_failed:{type(exc).__name__}:{exc}",), None)
+        return reports
+
+    def resume_scope(self, key: CheckpointKey, *, generation=None,
+                     frontier_agg_id=None) -> ResumeReport:
+        key = key.normalized()
+        reconciled: list = []
+        blockers: list = []
+        session = self._session_factory()
+        try:
+            if generation is None:
+                generation = self._checkpoints.acquire(session, key)
+                session.commit()
+                reconciled.append(f"ownership_acquired:{generation}")
+            # (3) Verify before any use.  An empty scope has no chain
+            # to verify and simply awaits its first batch.
+            heads = self._heads(session, key)
+            if heads:
+                problems = self._progress.verify_chain_and_anchor(
+                    session, key)
+                if problems:
+                    session.rollback()
+                    return ResumeReport(
+                        key, generation, (), (), (),
+                        tuple(reconciled), problems,
+                        self._progress.snapshot(session, key))
+            # (4) Reconcile ambiguous commitments, one transaction.
+            reconstructed = self._progress.reconcile_legacy_receipts(
+                session, key)
+            if reconstructed:
+                reconciled.append(
+                    f"legacy_receipts_reconstructed:{reconstructed}")
+            _state, problems = self._progress.sync_persisted(session, key)
+            if problems and problems != ("awaiting_batch",):
+                session.rollback()
+                return ResumeReport(
+                    key, generation, (), (), (), tuple(reconciled),
+                    problems, self._progress.snapshot(session, key))
+            if self._progress.backfill_evaluated_from_deposits(
+                    session, key) is not None:
+                reconciled.append("evaluated_backfilled_from_deposits")
+            manifest_problems = self._progress.reconcile_manifests(
+                session, key, object_probe=self._object_probe,
+                orphan_after_seconds=self._orphan_after_seconds)
+            reconciled.extend(manifest_problems)
+            financial_done = self._reconcile_financial(
+                session, key, generation, reconciled, blockers)
+            violations = self._progress.snapshot(session, key).violations
+            if violations:
+                session.rollback()
+                return ResumeReport(
+                    key, generation, (), tuple(financial_done), (),
+                    tuple(reconciled), tuple(violations),
+                    self._progress.snapshot(session, key))
+            session.commit()
+        finally:
+            session.close()
+
+        # (6)/(9) Evaluate ready intervals oldest first, one
+        # transaction per interval segment.
+        evaluated: list = []
+        already: list = []
+        session = self._session_factory()
+        try:
+            snapshot = self._progress.snapshot(session, key)
+            evaluated_bound = snapshot.bound(ProgressPoint.EVALUATED)
+            origin = snapshot.points[ProgressPoint.RECEIVED].origin_agg_id
+            expected = (evaluated_bound + 1 if evaluated_bound is not None
+                        else origin)
+            candidates, plan_blocker = self._candidates(
+                session, key, frontier_agg_id=frontier_agg_id)
+            if plan_blocker:
+                blockers.append(plan_blocker)
+            for candidate in candidates:
+                if candidate.state != "VERIFIED_READY":
+                    blockers.append(
+                        f"not_verified_ready:{candidate.state}:"
+                        f"{candidate.start_agg_id}-{candidate.end_agg_id}")
+                    break
+                if expected is not None \
+                        and candidate.end_agg_id < expected:
+                    already.append((candidate.start_agg_id,
+                                    candidate.end_agg_id))
+                    continue
+                start = candidate.start_agg_id if expected is None \
+                    else max(candidate.start_agg_id, expected)
+                if expected is not None and start > expected:
+                    # No jump over an unevaluated hole.
+                    blockers.append(
+                        f"gap:{expected}-{start - 1}")
+                    break
+                segments = self._segments(
+                    session, key, start, candidate.end_agg_id,
+                    candidate.batch_seq)
+                if segments is None:
+                    blockers.append(
+                        "verified_ready_not_persisted:"
+                        f"{start}-{candidate.end_agg_id}")
+                    break
+                stopped = False
+                for seg_start, seg_end, batch_seq in segments:
+                    outcome_blocker = self._evaluate_segment(
+                        session, key, seg_start, seg_end, batch_seq,
+                        generation, evaluated, financial_done)
+                    if outcome_blocker:
+                        blockers.append(outcome_blocker)
+                        stopped = True
+                        break
+                    expected = seg_end + 1
+                if stopped:
+                    break
+            snapshot = self._progress.snapshot(session, key)
+            for point in ProgressPoint:
+                for hole in snapshot.points[point].holes:
+                    blockers.append(
+                        f"hole:{point.value}:{hole.start}-{hole.end}:"
+                        f"{hole.reason}")
+            return ResumeReport(
+                key, generation, tuple(evaluated),
+                tuple(financial_done), tuple(already),
+                tuple(reconciled), tuple(dict.fromkeys(blockers)),
+                snapshot)
+        finally:
+            session.close()
+
+    # -- internals ------------------------------------------------------
+    def _heads(self, session, key):
+        return (session.query(MarketEventBatchHead)
+                .filter_by(venue=key.venue, market=key.market,
+                           symbol=key.symbol)
+                .order_by(MarketEventBatchHead.batch_seq).all())
+
+    def _reconcile_financial(self, session, key, generation,
+                             reconciled, blockers) -> list:
+        """Advance Financially committed over already-evaluated
+        deposits only with explicit proof per interval.  Stops at
+        the first unproven interval and names the hole; evaluating
+        newer intervals is not blocked by financial lag (ordering
+        allows Evaluated >= Financially committed)."""
+        done: list = []
+        snapshot = self._progress.snapshot(session, key)
+        financial_bound = snapshot.bound(
+            ProgressPoint.FINANCIALLY_COMMITTED)
+        deposits = (session.query(EvaluationIntervalDeposit)
+                    .filter_by(venue=key.venue, market=key.market,
+                               symbol=key.symbol)
+                    .order_by(
+                        EvaluationIntervalDeposit.interval_start_agg_id)
+                    .all())
+        for deposit in deposits:
+            start, end = (deposit.interval_start_agg_id,
+                          deposit.interval_end_agg_id)
+            if financial_bound is not None and end <= financial_bound:
+                continue
+            expected = None if financial_bound is None \
+                else financial_bound + 1
+            if expected is not None and start > expected:
+                blockers.append(
+                    f"financial_proof_pending:{expected}-{start - 1}")
+                break
+            proof = self._financial_proof_provider(key, start, end) \
+                if self._financial_proof_provider is not None else None
+            if proof is None:
+                blockers.append(
+                    f"financial_proof_pending:{start}-{end}")
+                break
+            outbox_keys, no_transition = proof
+            self._progress.mark_financially_committed(
+                session, key, start=start, end=end,
+                generation=generation,
+                outbox_intent_keys=tuple(outbox_keys),
+                no_transition=bool(no_transition))
+            done.append((start, end))
+            financial_bound = end
+            reconciled.append(f"financial_reconciled:{start}-{end}")
+        return done
+
+    def _candidates(self, session, key, *, frontier_agg_id):
+        candidates: list = []
+        plan_blocker = None
+        if self._verified_ready_provider is not None:
+            provided = self._verified_ready_provider(key) or ()
+            for item in provided:
+                if isinstance(item, VerifiedReadyInterval):
+                    candidates.append(item)
+                else:  # duck-typed interval from selective recovery
+                    candidates.append(VerifiedReadyInterval(
+                        start_agg_id=item.start_agg_id,
+                        end_agg_id=item.end_agg_id,
+                        batch_seq=getattr(item, "batch_seq", None),
+                        state=getattr(item, "state", "VERIFIED_READY"),
+                        gap_id=getattr(item, "gap_id", None)))
+        plan = self._checkpoints.verified_recovery_plan(
+            session, key, frontier_agg_id=frontier_agg_id)
+        for interval in plan.intervals:
+            candidates.append(VerifiedReadyInterval(
+                start_agg_id=interval.start_agg_id,
+                end_agg_id=interval.end_agg_id,
+                batch_seq=interval.batch_seq))
+        if plan.blocked_reason and plan.blocked_reason not in (
+                "awaiting_batch",):
+            plan_blocker = plan.blocked_reason
+        elif not candidates and plan.blocked_reason:
+            plan_blocker = plan.blocked_reason
+        candidates.sort(key=lambda c: (c.start_agg_id, c.end_agg_id))
+        # Dedupe identical intervals from provider + plan.
+        deduped = []
+        seen = set()
+        for candidate in candidates:
+            identity = (candidate.start_agg_id, candidate.end_agg_id,
+                        candidate.state)
+            if identity not in seen:
+                seen.add(identity)
+                deduped.append(candidate)
+        return deduped, plan_blocker
+
+    def _segments(self, session, key, start, end, batch_seq):
+        """Split [start, end] into per-batch segments the checkpoint
+        contract can advance; None when no verified batch covers
+        some id (evidence not persisted -- never evaluated)."""
+        heads = self._heads(session, key)
+        if batch_seq is not None:
+            heads = [h for h in heads if h.batch_seq == batch_seq] or heads
+        segments = []
+        cursor = start
+        for head in sorted(heads, key=lambda h: h.id_min):
+            if head.id_max < cursor or head.id_min > end:
+                continue
+            if head.id_min > cursor:
+                return None
+            seg_end = min(end, head.id_max)
+            if self._checkpoints.verified_interval_fingerprint(
+                    session, key, start=cursor, end=seg_end,
+                    batch_seq=head.batch_seq) is None:
+                return None
+            segments.append((cursor, seg_end, head.batch_seq))
+            cursor = seg_end + 1
+            if cursor > end:
+                return segments
+        return segments if cursor > end else None
+
+    def _evaluate_segment(self, session, key, start, end, batch_seq,
+                          generation, evaluated, financial_done):
+        fingerprint = self._checkpoints.verified_interval_fingerprint(
+            session, key, start=start, end=end, batch_seq=batch_seq)
+        if fingerprint is None:
+            return f"unverified_batch:{start}-{end}"
+        try:
+            outcome = self._evaluator(
+                session, key,
+                VerifiedReadyInterval(start, end, batch_seq))
+            financially = bool(outcome.outbox_intent_keys) \
+                or outcome.no_transition
+            result = self._checkpoints.advance_with_deposit(
+                session, key, interval_start_agg_id=start,
+                interval_end_agg_id=end, batch_seq=batch_seq,
+                interval_fingerprint=fingerprint,
+                generation=generation,
+                result_writer=outcome.result_writer,
+                financially_committed=financially,
+                outbox_intent_keys=tuple(outcome.outbox_intent_keys),
+                no_transition=outcome.no_transition)
+        except Exception as exc:
+            session.rollback()
+            return f"evaluation_failed:{start}-{end}:{type(exc).__name__}"
+        if result.outcome is AdvanceOutcome.ALREADY_RECORDED:
+            session.rollback()
+            return None
+        if result.outcome is not AdvanceOutcome.ADVANCED:
+            session.rollback()
+            return f"{result.outcome.value}:{start}-{end}"
+        session.commit()
+        evaluated.append((start, end))
+        if financially:
+            financial_done.append((start, end))
+        return None
