@@ -110,6 +110,32 @@ class PriceStreamer:
         # the horizon (activation horizon). Captured at routing and closed at the ordered resync_done.
         self.replay_snapshot: Dict[str, frozenset] = {}
 
+        # Architecture phase 1 shadow event log: beside the live path,
+        # never blocking it; kill switch in settings.
+        self.event_log_shadow = None
+        try:
+            from capitalguard.config import settings as _settings
+            from capitalguard.application.services.event_log_shadow import (
+                EventLogShadowWriter)
+            from capitalguard.infrastructure.db.uow import _session_factory
+
+            def _shadow_enabled() -> bool:
+                raw = os.environ.get("EVENT_LOG_SHADOW_ENABLED")
+                if raw is None:
+                    return bool(_settings.EVENT_LOG_SHADOW_ENABLED)
+                return raw.strip().lower() in ("1", "true", "yes", "on")
+
+            self.event_log_shadow = EventLogShadowWriter(
+                _session_factory,
+                enabled_provider=_shadow_enabled,
+                max_queue=_settings.EVENT_LOG_SHADOW_MAX_QUEUE,
+                batch_size=_settings.EVENT_LOG_SHADOW_BATCH_SIZE,
+                flush_seconds=_settings.EVENT_LOG_SHADOW_FLUSH_SECONDS,
+                max_queue_bytes=_settings.EVENT_LOG_SHADOW_MAX_QUEUE_BYTES,
+                max_total_bytes=_settings.EVENT_LOG_SHADOW_MAX_TOTAL_BYTES)
+        except Exception as _exc:
+            log.warning("event_log_shadow unavailable: %s",
+                        type(_exc).__name__)
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
         self._held_plan_retry_task: Optional[asyncio.Task] = None
@@ -147,6 +173,10 @@ class PriceStreamer:
             "subscribed_spot": sorted(
                 getattr(self, "_subscribed_spot", None) or []),
             "spot_enabled": bool(getattr(self, "spot_enabled", False)),
+            "event_log_shadow": (
+                self.event_log_shadow.report()
+                if getattr(self, "event_log_shadow", None) is not None
+                else None),
         }
 
     def set_active_triggers_ref(self, triggers_dict: Dict) -> None:
@@ -193,6 +223,8 @@ class PriceStreamer:
                 asyncio.create_task(self.spot_client.start(partial(self._handle_price, source_market=SPOT)))
             asyncio.create_task(self._startup_sequence())
 
+        if getattr(self, "event_log_shadow", None) is not None:
+            self.event_log_shadow.start(self._loop)
         from capitalguard.infrastructure.sched import symbol_events
         symbol_events.register(self._loop, self._handle_symbol_event)
         log.info("PriceStreamer v8 (Pub/Sub mode) started.")
@@ -211,6 +243,11 @@ class PriceStreamer:
                 except Exception as _exc:
                     _log_swallowed(log, "price_streamer:135", _exc, level=logging.DEBUG)
 
+        if getattr(self, "event_log_shadow", None) is not None \
+                and self._loop and self._loop.is_running():
+            self._loop.call_soon_threadsafe(
+                lambda: asyncio.ensure_future(
+                    self.event_log_shadow.stop(), loop=self._loop))
         if self._loop and self._loop.is_running():
             try:
                 self._loop.call_soon_threadsafe(
@@ -739,6 +776,11 @@ class PriceStreamer:
         if "control" in payload:
             await self.price_queue.put(payload)
             return
+        # Shadow event log: non-blocking offer beside the live path;
+        # overflow/failure degrades to the owner face only.
+        shadow = getattr(self, "event_log_shadow", None)
+        if shadow is not None and source_market is not None:
+            shadow.offer(payload, market=source_market)
         symbol = payload["symbol"]
         price = payload["price"]
         await self.price_queue.put({

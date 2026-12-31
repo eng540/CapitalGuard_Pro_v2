@@ -113,6 +113,21 @@ class Settings(BaseSettings):
     HISTORY_SESSION_SECRET_REF: str | None = None
     HISTORY_ALLOWED_CHANNEL_IDS: str = ""
 
+    # Architecture phase 1: shadow market-event log beside the live path.
+    # OFF by default.  The streamer re-reads EVENT_LOG_SHADOW_ENABLED
+    # from the environment on every offer/flush, so flipping it stops
+    # or starts the writer without a deploy; no decision reads the log
+    # in this phase.  Queue bytes and total retained bytes are hard
+    # caps; the retention cap stops the shadow, never deletes raw rows.
+    EVENT_LOG_SHADOW_ENABLED: bool = False
+    EVENT_LOG_SHADOW_MAX_QUEUE: int = Field(default=20000, ge=100, le=200000)
+    EVENT_LOG_SHADOW_BATCH_SIZE: int = Field(default=500, ge=10, le=5000)
+    EVENT_LOG_SHADOW_FLUSH_SECONDS: float = Field(default=1.0, ge=0.1, le=60.0)
+    EVENT_LOG_SHADOW_MAX_QUEUE_BYTES: int = Field(
+        default=16 * 1024 * 1024, ge=65536, le=256 * 1024 * 1024)
+    EVENT_LOG_SHADOW_MAX_TOTAL_BYTES: int = Field(
+        default=256 * 1024 * 1024, ge=1048576, le=4 * 1024 * 1024 * 1024)
+
 
 settings = Settings()
 
