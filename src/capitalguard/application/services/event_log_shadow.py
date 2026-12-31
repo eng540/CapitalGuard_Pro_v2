@@ -1011,30 +1011,62 @@ class EventLogShadowWriter:
             session.close()
 
     # -- background chain verification for the owner report -----------
-    def _chain_state_for(self, scope: tuple) -> dict:
-        # Table insertion under the short state lock so report()'s
-        # snapshot can never race a new scope appearing; the state
-        # dict itself is then mutated only by the one verification
-        # cycle holding the run lock.
-        with self._chain_verify_state_lock:
-            return self._chain_state.setdefault(scope, {
-                "next_seq": 1, "prev_fp": "", "prev_id_max": None,
-                "through_seq": 0, "problems_by_seq": {},
-                "anchor_problems": [], "cycle_complete_mono": None,
-            })
+    def _chain_state_locked(self, scope: tuple) -> dict:
+        """State dict for scope; caller holds the state lock."""
+        return self._chain_state.setdefault(scope, {
+            "next_seq": 1, "prev_fp": "", "prev_id_max": None,
+            "through_seq": 0, "problems_by_seq": {},
+            "anchor_problems": [], "cycle_complete_mono": None,
+            "partial": None, "out_of_order_seqs": set(),
+            "verify_error": None,
+        })
 
-    def _publish_chain_problems(self, scope: tuple) -> None:
-        state = self._chain_state_for(scope)
+    def _chain_state_for(self, scope: tuple) -> dict:
+        with self._chain_verify_state_lock:
+            return self._chain_state_locked(scope)
+
+    @staticmethod
+    def _problems_for_state(state: dict) -> list:
         problems = [problem
                     for seq in sorted(state["problems_by_seq"])
                     for problem in state["problems_by_seq"][seq]]
         problems.extend(state["anchor_problems"])
+        if state["verify_error"]:
+            problems.append(state["verify_error"])
+        return problems
+
+    def _publish_chain_problems(self, scope: tuple) -> None:
+        # Snapshot under the short state lock (the worker publishes
+        # every state-field update under the same lock, so problems
+        # and progress can never be read torn or mixed across
+        # heads), then publish the copy under the counters lock.
+        # Locks are never nested here: state first, released, then
+        # counters -- the one order every path follows.
+        with self._chain_verify_state_lock:
+            problems = self._problems_for_state(
+                self._chain_state_locked(scope))
         with self._lock:
             if problems:
                 self._chain_problems[":".join(scope)] = problems
                 self._degraded_scopes.add(":".join(scope))
             else:
                 self._chain_problems.pop(":".join(scope), None)
+
+    def _record_chain_verify_failure(self, scope: tuple,
+                                     exc: Exception) -> None:
+        with self._chain_verify_state_lock:
+            self._chain_state_locked(scope)["verify_error"] = \
+                f"verify_failed:{type(exc).__name__}"
+        self._publish_chain_problems(scope)
+
+    @staticmethod
+    def _chain_verify_duty_sleep(chunk_seconds: float) -> float:
+        """Sleep after a chunk so verification stays at most ~20%
+        of one core: sleep >= 4x the chunk's own duration, with a
+        1s floor for tiny chunks (which only lowers the duty).
+        No upper cap: capping the sleep at 30s silently broke the
+        declared ratio for any chunk over 7.5s (reviewer 19944)."""
+        return max(1.0, 4.0 * max(0.0, chunk_seconds))
 
     @staticmethod
     def _tail_anchor_problems_bounded(session, scope: tuple) -> list:
@@ -1096,44 +1128,95 @@ class EventLogShadowWriter:
     def _verify_chain_chunk(self, scope: tuple) -> bool:
         """Verify one bounded chunk; True when a full cycle completed.
 
-        Same checks as verify_chain (missing seq, prev link, count,
-        event and batch fingerprints, tail anchor at cycle end),
-        spread over chunks so no caller or loop ever pays for the
-        whole log at once.  Problems are kept per batch_seq and
-        replaced when a later cycle re-verifies that batch, so a
-        repaired batch clears and a newly tampered old batch is
-        found on the next cycle.
+        Same checks as verify_chain (missing seq, prev link, batch
+        id-range overlap vs late refill, count, event and batch
+        fingerprints, tail anchor at cycle end), spread over chunks
+        so no caller or loop ever pays for the whole log at once.
+        The event bound is strict: each head query fetches at most
+        the chunk's remaining budget + 1 row (the +1 only proves
+        more rows exist), at most _CHAIN_VERIFY_CHUNK_EVENTS rows
+        are hashed per chunk, and a single head larger than the
+        budget is verified across chunks from a saved partial
+        offset instead of being fetched whole or skipped.  Problems
+        are kept per batch_seq and replaced when a later cycle
+        re-verifies that batch, so a repaired batch clears and a
+        newly tampered old batch is found on the next cycle.
+
+        All state-field updates are published under the short state
+        lock in one critical section per head (or per partial /
+        cycle completion); IO and hashing happen outside it, on
+        local copies, so report()'s snapshot under the same lock
+        is never torn or mixed across heads (reviewer 19945).
         """
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventBatchHead, MarketEventLog)
-        state = self._chain_state_for(scope)
+        with self._chain_verify_state_lock:
+            state = self._chain_state_locked(scope)
+            next_seq = state["next_seq"]
+            prev_fp = state["prev_fp"]
+            prev_id_max = state["prev_id_max"]
+            partial = None
+            if state["partial"] is not None:
+                partial = {
+                    "seq": state["partial"]["seq"],
+                    "offset": state["partial"]["offset"],
+                    "fingerprints": list(
+                        state["partial"]["fingerprints"]),
+                    "problems": list(state["partial"]["problems"]),
+                    "out_of_order": state["partial"]["out_of_order"],
+                }
         session = self._session_factory()
         try:
             heads = (session.query(MarketEventBatchHead)
                      .filter_by(venue=scope[0], market=scope[1],
                                 symbol=scope[2])
                      .filter(MarketEventBatchHead.batch_seq
-                             >= state["next_seq"])
+                             >= next_seq)
                      .order_by(MarketEventBatchHead.batch_seq)
                      .limit(_CHAIN_VERIFY_CHUNK_HEADS).all())
             events_done = 0
             for head in heads:
-                problems = []
-                if head.batch_seq != state["next_seq"]:
-                    problems.append(
-                        f"missing_batch_seq:{state['next_seq']}")
-                if head.prev_fingerprint != state["prev_fp"]:
-                    problems.append(
-                        f"prev_link_broken:{head.batch_seq}")
+                if events_done >= _CHAIN_VERIFY_CHUNK_EVENTS:
+                    break
+                remaining = _CHAIN_VERIFY_CHUNK_EVENTS - events_done
+                if partial is not None \
+                        and partial["seq"] == head.batch_seq:
+                    problems = partial["problems"]
+                    fingerprints = partial["fingerprints"]
+                    offset = partial["offset"]
+                    out_of_order = partial["out_of_order"]
+                else:
+                    partial = None
+                    problems = []
+                    fingerprints = []
+                    offset = 0
+                    out_of_order = False
+                    if head.batch_seq != next_seq:
+                        problems.append(
+                            f"missing_batch_seq:{next_seq}")
+                    if head.prev_fingerprint != prev_fp:
+                        problems.append(
+                            f"prev_link_broken:{head.batch_seq}")
+                    if prev_id_max is not None \
+                            and head.id_min <= prev_id_max:
+                        if head.id_max > prev_id_max:
+                            problems.append(
+                                "batch_range_overlaps_previous:"
+                                f"{head.batch_seq}")
+                        else:
+                            # Wholly below the previous head: a
+                            # late refill batch, named in the
+                            # report but not a chain break --
+                            # exactly verify_chain's semantics.
+                            out_of_order = True
                 rows = (session.query(MarketEventLog)
                         .filter_by(venue=scope[0], market=scope[1],
                                    symbol=scope[2],
                                    batch_seq=head.batch_seq)
-                        .order_by(MarketEventLog.position).all())
-                if len(rows) != head.event_count:
-                    problems.append(
-                        f"count_mismatch:{head.batch_seq}")
-                fingerprints = []
+                        .order_by(MarketEventLog.position)
+                        .offset(offset).limit(remaining + 1).all())
+                overflow = len(rows) > remaining
+                rows = rows[:remaining]
                 for row in rows:
                     event = MarketEvent(
                         venue=row.venue, market=row.market,
@@ -1151,6 +1234,34 @@ class EventLogShadowWriter:
                             f"event_tampered:{head.batch_seq}"
                             f":{row.agg_id}")
                     fingerprints.append(row.fingerprint)
+                events_done += len(rows)
+                if overflow:
+                    # Budget spent mid-head: save the partial so
+                    # the next chunk resumes this head at the next
+                    # row; progress (through_seq) does not advance
+                    # past an unverified head.  Declared limit: the
+                    # partial holds this one head's fingerprints
+                    # (the batch fingerprint needs them all); writer
+                    # batches are at most batch_size*4 events, so a
+                    # head past the chunk budget is corrupt/direct
+                    # data, still verified rather than skipped.
+                    partial = {
+                        "seq": head.batch_seq,
+                        "offset": offset + len(rows),
+                        "fingerprints": fingerprints,
+                        "problems": problems,
+                        "out_of_order": out_of_order,
+                    }
+                    with self._chain_verify_state_lock:
+                        self._chain_state_locked(scope)["partial"] = {
+                            **partial,
+                            "fingerprints": list(fingerprints),
+                            "problems": list(problems),
+                        }
+                    break
+                if offset + len(rows) != head.event_count:
+                    problems.append(
+                        f"count_mismatch:{head.batch_seq}")
                 if batch_fingerprint(
                         scope=scope, batch_seq=head.batch_seq,
                         id_min=head.id_min, id_max=head.id_max,
@@ -1158,19 +1269,33 @@ class EventLogShadowWriter:
                         prev_fingerprint=head.prev_fingerprint) \
                         != head.fingerprint:
                     problems.append(f"batch_tampered:{head.batch_seq}")
-                if problems:
-                    state["problems_by_seq"][head.batch_seq] = problems
-                else:
-                    state["problems_by_seq"].pop(head.batch_seq, None)
-                state["prev_fp"] = head.fingerprint
-                state["prev_id_max"] = max(
-                    state["prev_id_max"] or head.id_max, head.id_max)
-                state["through_seq"] = head.batch_seq
-                state["next_seq"] = head.batch_seq + 1
-                events_done += len(rows)
-                if events_done >= _CHAIN_VERIFY_CHUNK_EVENTS:
-                    break
+                prev_fp = head.fingerprint
+                prev_id_max = max(prev_id_max or head.id_max,
+                                  head.id_max)
+                next_seq = head.batch_seq + 1
+                partial = None
+                with self._chain_verify_state_lock:
+                    state = self._chain_state_locked(scope)
+                    if problems:
+                        state["problems_by_seq"][head.batch_seq] = \
+                            list(problems)
+                    else:
+                        state["problems_by_seq"].pop(
+                            head.batch_seq, None)
+                    if out_of_order:
+                        state["out_of_order_seqs"].add(head.batch_seq)
+                    else:
+                        state["out_of_order_seqs"].discard(
+                            head.batch_seq)
+                    state["prev_fp"] = prev_fp
+                    state["prev_id_max"] = prev_id_max
+                    state["through_seq"] = head.batch_seq
+                    state["next_seq"] = next_seq
+                    state["partial"] = None
+                    state["verify_error"] = None
             self._publish_chain_problems(scope)
+            if partial is not None:
+                return False
             if len(heads) == _CHAIN_VERIFY_CHUNK_HEADS and \
                     events_done < _CHAIN_VERIFY_CHUNK_EVENTS:
                 return False
@@ -1180,18 +1305,24 @@ class EventLogShadowWriter:
                       .filter_by(venue=scope[0], market=scope[1],
                                  symbol=scope[2])
                       .filter(MarketEventBatchHead.batch_seq
-                              >= state["next_seq"])
+                              >= next_seq)
                       .limit(1).first())
             if beyond is not None:
                 return False
-            state["anchor_problems"] = \
-                self._tail_anchor_problems_bounded(session, scope)
-            state["cycle_complete_mono"] = time.monotonic()
-            self._chain_verified_mono = state["cycle_complete_mono"]
-            # Next cycle re-verifies from the first batch, in chunks.
-            state["next_seq"] = 1
-            state["prev_fp"] = ""
-            state["prev_id_max"] = None
+            anchor_problems = self._tail_anchor_problems_bounded(
+                session, scope)
+            complete_mono = time.monotonic()
+            with self._chain_verify_state_lock:
+                state = self._chain_state_locked(scope)
+                state["anchor_problems"] = anchor_problems
+                state["cycle_complete_mono"] = complete_mono
+                state["verify_error"] = None
+                # Next cycle re-verifies from the first batch.
+                state["next_seq"] = 1
+                state["prev_fp"] = ""
+                state["prev_id_max"] = None
+                state["partial"] = None
+                self._chain_verified_mono = complete_mono
             self._publish_chain_problems(scope)
             return True
         finally:
@@ -1211,10 +1342,7 @@ class EventLogShadowWriter:
                     while not self._verify_chain_chunk(scope):
                         pass
                 except Exception as exc:
-                    with self._lock:
-                        self._chain_problems[":".join(scope)] = [
-                            f"verify_failed:{type(exc).__name__}"]
-                        self._degraded_scopes.add(":".join(scope))
+                    self._record_chain_verify_failure(scope, exc)
 
     def _chain_verification_worker(self, scopes: list) -> None:
         # The run lock is held across chunk IO and duty-cap sleeps;
@@ -1230,17 +1358,17 @@ class EventLogShadowWriter:
                     try:
                         complete = self._verify_chain_chunk(scope)
                     except Exception as exc:
-                        with self._lock:
-                            self._chain_problems[":".join(scope)] = [
-                                f"verify_failed:{type(exc).__name__}"]
-                            self._degraded_scopes.add(":".join(scope))
+                        self._record_chain_verify_failure(scope, exc)
                         break
                     if complete:
                         break
                     # Duty cap: verification may use at most ~20%
-                    # of one core, however large the log grows.
+                    # of one core, however large the log grows or
+                    # however long one chunk takes (no sleep cap
+                    # that would break the ratio, reviewer 19944).
                     chunk_seconds = time.monotonic() - started
-                    time.sleep(min(30.0, max(1.0, 4.0 * chunk_seconds)))
+                    time.sleep(
+                        self._chain_verify_duty_sleep(chunk_seconds))
         finally:
             # Short state lock only, and only clear our own
             # reference: a successor thread must never be erased.
@@ -1295,14 +1423,23 @@ class EventLogShadowWriter:
         # (never the run lock a scan holds across IO/sleep), and
         # read the enabled provider outside the counters lock so a
         # slow provider cannot park offer()/report() behind it.
+        # One coherent snapshot: pending, progress, problems and
+        # late-refill batches all derive from the same state under
+        # the same lock acquisition, so a report mid-cycle can
+        # never mix one head's progress with another's problems.
         with self._chain_verify_state_lock:
             verify_pending = bool(
                 self._chain_verify_thread is not None
                 and self._chain_verify_thread.is_alive())
             chain_progress = [
                 (":".join(scope), state["through_seq"],
-                 state["cycle_complete_mono"])
+                 state["cycle_complete_mono"],
+                 sorted(state["out_of_order_seqs"]))
                 for scope, state in self._chain_state.items()]
+            chain_problems = {
+                ":".join(scope): problems
+                for scope, state in self._chain_state.items()
+                if (problems := self._problems_for_state(state))}
         enabled = self.enabled
         with self._lock:
             latencies = sorted(self._latencies)
@@ -1333,16 +1470,21 @@ class EventLogShadowWriter:
                               for k, v in self._open_gaps.items()},
                 "late_refills": self._late_refills,
                 "out_of_order_rejected": self._out_of_order_rejected,
-                "chain_problems": dict(self._chain_problems),
+                "chain_problems": chain_problems,
                 "chain_verification": {
                     "pending": verify_pending,
                     "through_batch_seq": {
                         key: through
-                        for key, through, _ in chain_progress},
+                        for key, through, _, _ in chain_progress},
                     "cycle_complete_age_seconds": {
                         key: (round(time.monotonic() - complete_mono, 1)
                               if complete_mono else None)
-                        for key, _, complete_mono in chain_progress},
+                        for key, _, complete_mono, _
+                        in chain_progress},
+                    "out_of_order_batches": {
+                        key: seqs
+                        for key, _, _, seqs in chain_progress
+                        if seqs},
                 },
                 "degraded_scopes": sorted(
                     self._degraded_scopes | self._gap_scopes),

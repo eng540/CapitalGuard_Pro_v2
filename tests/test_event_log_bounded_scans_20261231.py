@@ -213,3 +213,136 @@ def test_large_log_write_stays_correct(writer):
     assert report["written"] == 5002
     assert report["open_gaps"] == {}
     assert writer.verify_chain(SCOPE)["ok"]
+
+
+def _rewrite_head_range(writer, batch_seq, id_min, id_max):
+    """Move a head's id range and re-sign it, isolating the range
+    classification from batch/anchor tamper problems."""
+    from capitalguard.domain.market_event import batch_fingerprint
+    session = writer._session_factory()
+    head = session.query(MarketEventBatchHead).filter_by(
+        batch_seq=batch_seq).one()
+    rows = (session.query(MarketEventLog)
+            .filter_by(batch_seq=batch_seq)
+            .order_by(MarketEventLog.position).all())
+    head.id_min = id_min
+    head.id_max = id_max
+    head.fingerprint = batch_fingerprint(
+        scope=SCOPE, batch_seq=batch_seq, id_min=id_min,
+        id_max=id_max,
+        event_fingerprints=[r.fingerprint for r in rows],
+        prev_fingerprint=head.prev_fingerprint)
+    session.commit()
+    session.close()
+
+
+def test_background_chunk_names_partial_batch_range_overlap(writer):
+    # Reviewer 19942: the background chunk tracked prev_id_max but
+    # never checked it, so a partially overlapping batch range --
+    # a chain problem in verify_chain -- passed silently.
+    writer.write_events(events([tick(1), tick(2)]))
+    writer.write_events(events([tick(3), tick(4)]))
+    _rewrite_head_range(writer, 2, id_min=2, id_max=4)
+    writer.run_chain_verification_once()
+    problems = writer.report()["chain_problems"][KEY]
+    assert "batch_range_overlaps_previous:2" in problems
+
+
+def test_background_chunk_late_refill_named_not_a_problem(writer):
+    # Wholly below the previous head keeps verify_chain's late
+    # refill semantics: named in the report, not a chain problem.
+    writer.write_events(events([tick(1), tick(2)]))
+    writer.write_events(events([tick(3), tick(4)]))
+    _rewrite_head_range(writer, 2, id_min=1, id_max=2)
+    writer.run_chain_verification_once()
+    report = writer.report()
+    assert report["chain_verification"]["out_of_order_batches"] == {
+        KEY: [2]}
+    problems = report["chain_problems"].get(KEY, [])
+    assert not any("overlaps" in p for p in problems)
+
+
+def test_chunk_event_bound_strict_across_oversized_head(
+        writer, monkeypatch):
+    # Reviewer 19940/3: the per-head query fetched every row before
+    # the bound was checked.  With a 5-event budget, a 12-event
+    # head verifies across three chunks, progress advancing only
+    # when the head completes, never hashing past the budget.
+    from capitalguard.application.services import event_log_shadow
+    monkeypatch.setattr(
+        event_log_shadow, "_CHAIN_VERIFY_CHUNK_EVENTS", 5)
+    writer.write_events(events([tick(i) for i in range(1, 13)]))
+    assert writer._verify_chain_chunk(SCOPE) is False
+    state = writer._chain_state[SCOPE]
+    assert state["partial"]["offset"] == 5
+    assert state["through_seq"] == 0
+    assert writer._verify_chain_chunk(SCOPE) is False
+    assert writer._chain_state[SCOPE]["partial"]["offset"] == 10
+    assert writer._verify_chain_chunk(SCOPE) is True
+    report = writer.report()
+    assert report["chain_problems"] == {}
+    assert report["chain_verification"]["through_batch_seq"][KEY] == 1
+    # A lying event_count cannot force an unbounded fetch either:
+    # the limited query still proves the count mismatch.
+    session = writer._session_factory()
+    head = session.query(MarketEventBatchHead).one()
+    head.event_count = 999999
+    session.commit()
+    session.close()
+    writer.run_chain_verification_once()
+    assert "count_mismatch:1" in writer.report()["chain_problems"][KEY]
+
+
+def test_duty_sleep_holds_ratio_for_long_chunks(writer, monkeypatch):
+    # Reviewer 19944: sleep capped at 30s broke the declared ~20%
+    # duty for chunks over 7.5s.  A 10s chunk now sleeps 40s.
+    from capitalguard.application.services import event_log_shadow
+    sleep = EventLogShadowWriter._chain_verify_duty_sleep
+    assert sleep(10.0) == 40.0
+    assert 10.0 / (10.0 + sleep(10.0)) <= 0.20
+    assert sleep(7.5) == 30.0
+    assert sleep(0.1) == 1.0  # floor only lowers the duty
+    # And the worker actually wires that sleep in.
+    sleeps = []
+    clock = iter([0.0, 10.0, 10.0, 10.0])
+    monkeypatch.setattr(event_log_shadow.time, "monotonic",
+                        lambda: next(clock, 10.0))
+    monkeypatch.setattr(event_log_shadow.time, "sleep",
+                        sleeps.append)
+    outcomes = iter([False, True])
+    monkeypatch.setattr(writer, "_verify_chain_chunk",
+                        lambda scope: next(outcomes))
+    writer._chain_verification_worker([SCOPE])
+    assert sleeps == [40.0]
+
+
+def test_report_snapshot_coherent_during_concurrent_verification(
+        writer):
+    # Reviewer 19940/4 + 19945: state creation/updates and report()
+    # reads are synchronized; a report mid-cycle never raises on a
+    # mutating dict and never mixes progress with another head's
+    # problems (problem keys are always a subset of progress keys,
+    # a completion age only appears with progress behind it).
+    for start in range(1, 301, 10):
+        writer.write_events(events(
+            [tick(i) for i in range(start, start + 10)]))
+    worker = threading.Thread(
+        target=writer.run_chain_verification_once, daemon=True)
+    worker.start()
+    reports = 0
+    while worker.is_alive() or reports < 50:
+        report = writer.report()
+        verification = report["chain_verification"]
+        through = verification["through_batch_seq"]
+        assert set(report["chain_problems"]) <= set(through)
+        for key, age in verification[
+                "cycle_complete_age_seconds"].items():
+            assert age is None or through[key] >= 1
+        assert isinstance(verification["pending"], bool)
+        reports += 1
+    worker.join(timeout=30)
+    assert not worker.is_alive()
+    final = writer.report()
+    assert final["chain_problems"] == {}
+    assert final["chain_verification"][
+        "cycle_complete_age_seconds"][KEY] is not None

@@ -1014,6 +1014,59 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
             + f" · نطاقات متدهورة {scopes_face}"
             + f" · مشاكل سلسلة {len(chain) if isinstance(chain, Mapping) else 'غير متاح'}"
             + f" · فجوات مفتوحة {len(gaps) if isinstance(gaps, Mapping) else 'غير متاح'}.")
+        # Chain-verification transparency (reviewer 19940): an empty
+        # chain_problems before the first background cycle completes
+        # -- or mid-cycle -- must never read as "healthy".  Render
+        # pending, per-scope progress and last completion age,
+        # bounded by the same name cap with a declared remainder.
+        verification = shadow.get("chain_verification")
+        if not isinstance(verification, Mapping):
+            lines.append(
+                "تحقق سلسلة سجل الأحداث: غير متاح في هذا التقرير؛ "
+                "لا يُستنتج منه أن السلسلة سليمة.")
+        else:
+            pending = verification.get("pending")
+            pending_face = ("جارٍ الآن" if pending is True
+                            else "لا تحقق جارٍ الآن"
+                            if pending is False else "غير متاح")
+            through = verification.get("through_batch_seq")
+            ages = verification.get("cycle_complete_age_seconds")
+            through = through if isinstance(through, Mapping) else {}
+            ages = ages if isinstance(ages, Mapping) else {}
+            scopes = sorted(str(k) for k in through)
+            entries = []
+            for scope in scopes[:name_cap]:
+                scope_face = escape(scope) \
+                    if _FEED_NAME_RE.match(scope) else "نطاق غير مسمّى"
+                seq = through.get(scope)
+                seq_face = _number_face(seq) if type(seq) is int \
+                    else "غير متاح"
+                age = ages.get(scope)
+                age_face = (f"آخر اكتمال قبل {_seconds_face(age)} ثانية"
+                            if isinstance(age, (int, float))
+                            and not isinstance(age, bool)
+                            else "لم يكتمل تحقق كامل بعد")
+                entries.append(
+                    f"{scope_face} حتى دفعة {seq_face} ({age_face})")
+            if not entries:
+                progress_face = (f"{len(scopes)} نطاقاً" if scopes
+                                 else "لا نطاقات تحقق بعد")
+            else:
+                progress_face = "؛ ".join(entries)
+                if len(scopes) > len(entries):
+                    progress_face += \
+                        f"؛ و{len(scopes) - len(entries)} نطاقاً آخر"
+            refills = verification.get("out_of_order_batches")
+            refill_count = sum(
+                len(v) for v in refills.values()
+                if isinstance(v, (list, tuple))) \
+                if isinstance(refills, Mapping) else 0
+            lines.append(
+                f"تحقق سلسلة سجل الأحداث: {pending_face}"
+                f" · التقدم {progress_face}"
+                + (f" · دفعات إعادة ملء متأخرة {refill_count}"
+                   if refill_count else "")
+                + ".")
     clients = streamer.get("clients") if isinstance(streamer, Mapping) else None
     if not clients:
         lines.append("اتصال WS وإثبات الاشتراك وملء REST: غير متاح "
