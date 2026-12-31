@@ -136,6 +136,34 @@ class PriceStreamer:
         except Exception as _exc:
             log.warning("event_log_shadow unavailable: %s",
                         type(_exc).__name__)
+        # Architecture phase 3: path partitioning platform x market x
+        # symbol at this delivery point.  Offering never blocks the
+        # venue callback; one path's backlog/crash degrades that
+        # path alone.  Disabled only by explicit setting, which
+        # restores the legacy awaited put.
+        self.path_partitions = None
+        try:
+            from capitalguard.config import settings as _settings3
+            if _settings3.PATH_PARTITIONS_ENABLED:
+                from capitalguard.infrastructure.sched.path_partitions import (
+                    PathPartitionSupervisor)
+                self.path_partitions = PathPartitionSupervisor(
+                    price_queue,
+                    governing_platform=(
+                        _settings3.PATH_PARTITIONS_GOVERNING_PLATFORM),
+                    max_queue_per_path=(
+                        _settings3.PATH_PARTITIONS_MAX_QUEUE_PER_PATH),
+                    max_bytes_per_path=(
+                        _settings3.PATH_PARTITIONS_MAX_BYTES_PER_PATH),
+                    max_total_bytes=(
+                        _settings3.PATH_PARTITIONS_MAX_TOTAL_BYTES),
+                    crash_cap=_settings3.PATH_PARTITIONS_CRASH_CAP,
+                    quarantine_seconds=(
+                        _settings3.PATH_PARTITIONS_QUARANTINE_SECONDS),
+                    resync_requester=self._partition_resync)
+        except Exception as _exc:
+            log.warning("path_partitions unavailable: %s",
+                        type(_exc).__name__)
         self._pubsub_task: Optional[asyncio.Task] = None
         self._sweep_task:  Optional[asyncio.Task] = None
         self._held_plan_retry_task: Optional[asyncio.Task] = None
@@ -177,7 +205,33 @@ class PriceStreamer:
                 self.event_log_shadow.report()
                 if getattr(self, "event_log_shadow", None) is not None
                 else None),
+            "path_partitions": (
+                self.path_partitions.report()
+                if getattr(self, "path_partitions", None) is not None
+                else None),
         }
+
+    def _partition_resync(self, key, agg_id) -> bool:
+        """Recovery request for a saturated/crashed partition path,
+        through that market's own venue client."""
+        if agg_id is None:
+            return False
+        client = self.client_for_market(key.market)
+        force = getattr(client, "force_resync_from", None)
+        if force is None:
+            return False
+        return force(key.symbol, agg_id) is True
+
+    async def _deliver(self, payload: dict, *,
+                       source_market: Optional[str] = None) -> None:
+        """Deliver one payload to the router queue through its path
+        partition (non-blocking offer); legacy awaited put only when
+        partitioning is explicitly disabled/unavailable."""
+        partitions = getattr(self, "path_partitions", None)
+        if partitions is None:
+            await self.price_queue.put(payload)
+            return
+        partitions.offer(payload, source_market=source_market)
 
     def set_active_triggers_ref(self, triggers_dict: Dict) -> None:
         """
@@ -225,6 +279,8 @@ class PriceStreamer:
 
         if getattr(self, "event_log_shadow", None) is not None:
             self.event_log_shadow.start(self._loop)
+        if getattr(self, "path_partitions", None) is not None:
+            self.path_partitions.attach(self._loop)
         from capitalguard.infrastructure.sched import symbol_events
         symbol_events.register(self._loop, self._handle_symbol_event)
         log.info("PriceStreamer v8 (Pub/Sub mode) started.")
@@ -243,6 +299,12 @@ class PriceStreamer:
                 except Exception as _exc:
                     _log_swallowed(log, "price_streamer:135", _exc, level=logging.DEBUG)
 
+        if getattr(self, "path_partitions", None) is not None:
+            if self._loop and self._loop.is_running():
+                self._loop.call_soon_threadsafe(
+                    self.path_partitions.stop)
+            else:
+                self.path_partitions.stop()
         if getattr(self, "event_log_shadow", None) is not None \
                 and self._loop and self._loop.is_running():
             self._loop.call_soon_threadsafe(
@@ -765,7 +827,7 @@ class PriceStreamer:
             candle = payload["plan_kline"]
             if (owner is not None and source_market is not None and payload.get("market") == source_market
                     and owner.observe_candle(source_market, candle)):
-                await self.price_queue.put({"control": "plan_candle_ready", "symbol": candle.symbol, "market": source_market})
+                await self._deliver({"control": "plan_candle_ready", "symbol": candle.symbol, "market": source_market}, source_market=source_market)
             return  # A finalized bar can never masquerade as a live scalar tick or update its cache.
         if owner is not None and source_market is not None and payload.get("market", FUTURES) == source_market:
             owner.observe_point(source_market, payload)
@@ -774,7 +836,7 @@ class PriceStreamer:
         if payload.get("control") == "plan_connection_lost":
             return  # PLAN-only control never changes unrelated trigger or quote state.
         if "control" in payload:
-            await self.price_queue.put(payload)
+            await self._deliver(payload, source_market=source_market)
             return
         # Shadow event log: non-blocking offer beside the live path;
         # overflow/failure degrades to the owner face only.
@@ -783,7 +845,7 @@ class PriceStreamer:
             shadow.offer(payload, market=source_market)
         symbol = payload["symbol"]
         price = payload["price"]
-        await self.price_queue.put({
+        _tick = {
             "symbol":   symbol,
             "market":   payload.get("market") or "Futures",
             "low":      payload.get("low", price),     # replay WINDOW: extremes; live tick: the point
@@ -800,6 +862,11 @@ class PriceStreamer:
             "_held_replay_ids": payload.get("_held_replay_ids"),
             "_held_replay_complete": payload.get("_held_replay_complete"),
             "enq_mono": time.monotonic(),  # diagnostic: lets the router measure its own lag
-        })
+        }
+        if payload.get("platform"):
+            # Explicit platform only: the governing Binance payloads
+            # stay byte-identical to the pre-partition delivery.
+            _tick["platform"] = payload["platform"]
+        await self._deliver(_tick, source_market=source_market)
 
 #--- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE: src/capitalguard/infrastructure/sched/price_streamer.py ---
