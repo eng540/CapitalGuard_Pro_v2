@@ -14,6 +14,7 @@ def setup(monkeypatch, *, kind='private', owner=42):
     draft = tsh.new_preview_state('synthetic', dict(asset='LINKUSDT', side='LONG', market='Futures',
                     entry=10, stop_loss=7, targets=[{'price': 12, 'close_percent':100}]), 13, None)
     draft.update(order_type='LIMIT', card_message_id=12, entry_resolved_from_market=True)
+    tsh.record_displayed_version(draft, 12)  # as send_creation_preview does at send
     context = NS(user_data={tsh.PREVIEW_KEY:draft}, bot=NS(edit_message_text=AsyncMock(),delete_message=AsyncMock()))
     source = NS(chat_id=42, chat=NS(type=kind), message_id=12,
                 reply_html=AsyncMock(return_value=NS(message_id=91)))
