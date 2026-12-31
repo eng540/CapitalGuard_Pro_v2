@@ -11,8 +11,9 @@ the three audit reader lanes, and both pause automatically while the
 live path is degraded, so historical work never competes with live
 proof.  The audit cap is the governor's own queued lane around every
 reader request -- it binds across audit jobs, not per job.  Caps are
-operating limits measured on the current host, not capacity claims;
-raising a cap is not a bottleneck treatment.
+deployment-profile operating limits, not architectural ceilings or
+capacity claims; a larger environment raises them by configuration
+with the same lane contract.
 
 This module lives in infrastructure because the market transport (the
 recovery lane's caller) must not import the application layer; the
@@ -313,6 +314,13 @@ class ResourceGovernor:
             }
 
 
-# One process-wide governor: lanes are process resources on the current
-# host; when workers split physically the same contract moves with them.
-governor = ResourceGovernor()
+# One process-wide governor.  Lane caps come from the deployment
+# profile; when workers split physically the same contract moves with
+# them and each role sizes its profile to its environment.
+from capitalguard.config import settings as _settings
+
+governor = ResourceGovernor(caps={
+    Lane.RECOVERY: _settings.RESOURCE_LANE_RECOVERY_CAP,
+    Lane.SIMULATION: _settings.RESOURCE_LANE_SIMULATION_CAP,
+    Lane.AUDIT: _settings.RESOURCE_LANE_AUDIT_CAP,
+})

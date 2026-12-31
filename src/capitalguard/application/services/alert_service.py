@@ -132,11 +132,15 @@ def _created_after_venue_ts(trigger: Dict[str, Any], venue_ts_ms: Any) -> bool:
     return False
 
 
-ROUTER_QUEUE_SIZE = 5_000
+from capitalguard.config import settings as _deployment_settings
+
+# Deployment-profile backpressure bounds (defaults preserve the current
+# profile; larger environments raise them by configuration).
+ROUTER_QUEUE_SIZE = _deployment_settings.ROUTER_QUEUE_SIZE
 
 # حجم كل symbol queue (الطبقة 2)
 # كل رمز يحصل على تيك واحد في الثانية → 10 تيكات كافية
-SYMBOL_QUEUE_SIZE = 1000
+SYMBOL_QUEUE_SIZE = _deployment_settings.SYMBOL_QUEUE_SIZE
 # Parked replay/control payloads per symbol key while its worker queue
 # is full. Replay evidence and controls are NEVER saturation-dropped
 # (live 2026-12-30: an exact-page burst of 5000 ticks on a 1000 queue
@@ -150,7 +154,8 @@ SYMBOL_QUEUE_SIZE = 1000
 # parks past the bound, bounded per episode by the backfill volume
 # (exact pages, then collapsed windows), and crossing the bound is
 # logged once per key and counted in the owner feed diagnostics.
-DISPATCH_PARKED_MAX_PER_KEY = 20_000
+DISPATCH_PARKED_MAX_PER_KEY = (
+    _deployment_settings.DISPATCH_PARKED_MAX_PER_KEY)
 PRICE_CACHE_FLUSH_INTERVAL_S = 0.25  # latest-price WebApp cache writer period
 PRICE_CACHE_WRITE_TIMEOUT_S = 0.5
 
@@ -3352,12 +3357,14 @@ class AlertService:
                 loop = asyncio.new_event_loop()
                 self._bg_loop = loop
                 asyncio.set_event_loop(loop)
-                # Bounded worker pool: the default executor sizes by
-                # host cpu_count (not the 0.3 vCPU quota), so blocked
-                # DB writes could mint dozens of threads against a
-                # 5+10 connection pool. Eight queue instead.
+                # Bounded worker pool sized by deployment profile:
+                # the default executor sizes by host cpu_count, not
+                # the container CPU quota or DB pool, so blocked DB
+                # writes could mint threads beyond either.  The
+                # profile sizes threads and pool together.
                 loop.set_default_executor(ThreadPoolExecutor(
-                    max_workers=8, thread_name_prefix="alert-db"))
+                    max_workers=_deployment_settings.ALERT_DB_THREAD_WORKERS,
+                    thread_name_prefix="alert-db"))
 
                 # ── Tier 1: Router Queue ───────────────────────────────────
                 self.price_queue = asyncio.Queue(maxsize=ROUTER_QUEUE_SIZE)
@@ -8379,7 +8386,7 @@ class AlertService:
                 # Pure decision first, on this loop: a tick that touches
                 # no level must not pay a worker thread + fresh event
                 # loop (measured ~550us vs ~0.1us direct, per tick per
-                # trigger, on a 0.3 vCPU host). Only a planned lifecycle
+                # trigger, on the current small deployment profile). Only a planned lifecycle
                 # DB write is offloaded, preserving order and the
                 # mark-mutated-after-write contract.
                 # Peek the first effect on this loop: no effect (the

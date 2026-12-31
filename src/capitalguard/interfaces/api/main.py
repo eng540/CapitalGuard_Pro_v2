@@ -214,9 +214,11 @@ async def on_startup():
     try:
         from concurrent.futures import ThreadPoolExecutor
         asyncio.get_running_loop().set_default_executor(ThreadPoolExecutor(
-            max_workers=8, thread_name_prefix="core-io"))
+            max_workers=settings.CORE_IO_THREAD_WORKERS,
+            thread_name_prefix="core-io"))
         import anyio
-        anyio.to_thread.current_default_thread_limiter().total_tokens = 8
+        anyio.to_thread.current_default_thread_limiter().total_tokens = (
+            settings.CORE_IO_THREAD_WORKERS)
     except Exception as _exc:
         log.warning("Thread pool bound not applied (%s)", type(_exc).__name__)
     app.state.runtime_status = "starting"

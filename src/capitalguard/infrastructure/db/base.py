@@ -70,6 +70,12 @@ def connect_args_for(database_url: str) -> dict:
 
 connect_args = connect_args_for(settings.DATABASE_URL)
 
+# Pool sizing is a deployment-profile setting (defaults preserve the
+# former implicit 5+10); SQLite test/dev pools do not accept it.
+_pool_kwargs = {} if settings.DATABASE_URL.startswith("sqlite") else {
+    "pool_size": settings.DB_POOL_SIZE,
+    "max_overflow": settings.DB_MAX_OVERFLOW,
+}
 engine = create_engine(
     settings.DATABASE_URL,
     connect_args=connect_args,
@@ -77,6 +83,7 @@ engine = create_engine(
     pool_pre_ping=True,
     pool_recycle=1800,
     pool_timeout=POOL_TIMEOUT_SECONDS,
+    **_pool_kwargs,
 )
 
 

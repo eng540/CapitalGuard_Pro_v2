@@ -120,13 +120,13 @@ class Settings(BaseSettings):
     # in this phase.  Queue bytes and total retained bytes are hard
     # caps; the retention cap stops the shadow, never deletes raw rows.
     EVENT_LOG_SHADOW_ENABLED: bool = False
-    EVENT_LOG_SHADOW_MAX_QUEUE: int = Field(default=20000, ge=100, le=200000)
-    EVENT_LOG_SHADOW_BATCH_SIZE: int = Field(default=500, ge=10, le=5000)
-    EVENT_LOG_SHADOW_FLUSH_SECONDS: float = Field(default=1.0, ge=0.1, le=60.0)
+    EVENT_LOG_SHADOW_MAX_QUEUE: int = Field(default=20000, ge=100)
+    EVENT_LOG_SHADOW_BATCH_SIZE: int = Field(default=500, ge=10)
+    EVENT_LOG_SHADOW_FLUSH_SECONDS: float = Field(default=1.0, ge=0.1)
     EVENT_LOG_SHADOW_MAX_QUEUE_BYTES: int = Field(
-        default=16 * 1024 * 1024, ge=65536, le=256 * 1024 * 1024)
+        default=16 * 1024 * 1024, ge=65536)
     EVENT_LOG_SHADOW_MAX_TOTAL_BYTES: int = Field(
-        default=256 * 1024 * 1024, ge=1048576, le=4 * 1024 * 1024 * 1024)
+        default=256 * 1024 * 1024, ge=1048576)
 
     # Architecture phase 3: path partitioning platform x market x
     # symbol at the PriceStreamer delivery point.  Each path owns a
@@ -137,14 +137,40 @@ class Settings(BaseSettings):
     PATH_PARTITIONS_ENABLED: bool = True
     PATH_PARTITIONS_GOVERNING_PLATFORM: str = "binance"
     PATH_PARTITIONS_MAX_QUEUE_PER_PATH: int = Field(
-        default=1000, ge=10, le=100000)
+        default=1000, ge=10)
     PATH_PARTITIONS_MAX_BYTES_PER_PATH: int = Field(
-        default=8 * 1024 * 1024, ge=65536, le=256 * 1024 * 1024)
+        default=8 * 1024 * 1024, ge=65536)
     PATH_PARTITIONS_MAX_TOTAL_BYTES: int = Field(
-        default=64 * 1024 * 1024, ge=1048576, le=1024 * 1024 * 1024)
+        default=64 * 1024 * 1024, ge=1048576)
     PATH_PARTITIONS_CRASH_CAP: int = Field(default=3, ge=1, le=100)
     PATH_PARTITIONS_QUARANTINE_SECONDS: float = Field(
         default=30.0, ge=0.0, le=3600.0)
+
+    # Deployment profile (owner decision 2026-12-31 21:17/21:18 Aden):
+    # CapitalGuard is built complete and host-agnostic.  The defaults
+    # below preserve the current small deployment profile only; they are
+    # operating settings, never architectural ceilings.  A larger
+    # environment raises them by configuration with the same contracts,
+    # without redesigning or shrinking the system.  Bounded queues and
+    # lanes remain backpressure/safety controls, and venue-official
+    # limits remain binding regardless of profile.
+    DEPLOYMENT_PROFILE: str = "current"
+    ROUTER_QUEUE_SIZE: int = Field(default=5000, ge=10)
+    SYMBOL_QUEUE_SIZE: int = Field(default=1000, ge=10)
+    DISPATCH_PARKED_MAX_PER_KEY: int = Field(default=20000, ge=10)
+    RESOURCE_LANE_RECOVERY_CAP: int = Field(default=2, ge=1)
+    RESOURCE_LANE_SIMULATION_CAP: int = Field(default=1, ge=1)
+    RESOURCE_LANE_AUDIT_CAP: int = Field(default=3, ge=1)
+    CORE_IO_THREAD_WORKERS: int = Field(default=8, ge=1)
+    ALERT_DB_THREAD_WORKERS: int = Field(default=8, ge=1)
+    DB_POOL_SIZE: int = Field(default=5, ge=1)
+    DB_MAX_OVERFLOW: int = Field(default=10, ge=0)
+    AGGTRADES_FUTURES_CALLS_PER_MINUTE: float = Field(default=60.0, gt=0)
+    AGGTRADES_FUTURES_BURST_CALLS: int = Field(default=5, ge=0)
+    AGGTRADES_SPOT_CALLS_PER_MINUTE: float = Field(default=40.0, gt=0)
+    AGGTRADES_SPOT_BURST_CALLS: int = Field(default=3, ge=0)
+    AGGTRADES_SPOT_RESERVED_CALLS_PER_MINUTE: float = Field(default=16.0, ge=0)
+    AGGTRADES_SPOT_RESERVED_BURST_CALLS: int = Field(default=1, ge=0)
 
 
 settings = Settings()

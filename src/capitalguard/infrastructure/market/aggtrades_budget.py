@@ -326,12 +326,41 @@ class AggTradesBudget:
         return max(0.0, time.monotonic() - started)
 
 
+def _validate_profile_pace(*, calls_per_minute: float, burst_calls: int,
+                           weight: int,
+                           weight_limit_per_minute: int) -> None:
+    """Deployment profile may raise the local pace, never past venue law.
+
+    Sustained calls plus declared burst are the worst rolling minute
+    the profile budget can admit, so that whole minute must fit the
+    venue-official IP weight limit.  Other endpoints sharing the IP
+    are covered by choosing a profile pace below it, not by an
+    architectural local cap.  Test doubles that disable pacing via
+    configure_aggtrades_budget never reach production profile loading.
+    """
+    if (calls_per_minute + burst_calls) * weight > weight_limit_per_minute:
+        raise ValueError("aggTrades profile pace exceeds venue weight limit")
+
+
 def _default_budgets() -> dict:
+    from capitalguard.config import settings
+
+    _validate_profile_pace(
+        calls_per_minute=settings.AGGTRADES_FUTURES_CALLS_PER_MINUTE,
+        burst_calls=settings.AGGTRADES_FUTURES_BURST_CALLS,
+        weight=FUTURES_AGGTRADES_WEIGHT,
+        weight_limit_per_minute=FUTURES_WEIGHT_LIMIT_PER_MINUTE)
+    _validate_profile_pace(
+        calls_per_minute=settings.AGGTRADES_SPOT_CALLS_PER_MINUTE,
+        burst_calls=settings.AGGTRADES_SPOT_BURST_CALLS,
+        weight=SPOT_AGGTRADES_WEIGHT,
+        weight_limit_per_minute=SPOT_WEIGHT_LIMIT_PER_MINUTE)
+
     return {
         "FUTURES": AggTradesBudget(
             "FUTURES",
-            calls_per_minute=FUTURES_BUDGET_CALLS_PER_MINUTE,
-            burst_calls=FUTURES_BUDGET_BURST_CALLS,
+            calls_per_minute=settings.AGGTRADES_FUTURES_CALLS_PER_MINUTE,
+            burst_calls=settings.AGGTRADES_FUTURES_BURST_CALLS,
             weight=FUTURES_AGGTRADES_WEIGHT,
             weight_limit_per_minute=FUTURES_WEIGHT_LIMIT_PER_MINUTE),
         "SPOT": AggTradesBudget(
@@ -340,8 +369,10 @@ def _default_budgets() -> dict:
             burst_calls=SPOT_BUDGET_BURST_CALLS,
             weight=SPOT_AGGTRADES_WEIGHT,
             weight_limit_per_minute=SPOT_WEIGHT_LIMIT_PER_MINUTE,
-            reserved_calls_per_minute=SPOT_RESERVED_CALLS_PER_MINUTE,
-            reserved_burst_calls=SPOT_RESERVED_BURST_CALLS),
+            reserved_calls_per_minute=(
+                settings.AGGTRADES_SPOT_RESERVED_CALLS_PER_MINUTE),
+            reserved_burst_calls=(
+                settings.AGGTRADES_SPOT_RESERVED_BURST_CALLS)),
     }
 
 
