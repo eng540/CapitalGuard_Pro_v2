@@ -233,13 +233,16 @@ async def test_spot_long_distance_replays_not_abandoned():
 
 async def test_shared_budget_arithmetic_keeps_declared_margin():
     """Per-symbol pace alone spends the whole venue limit with two
-    symbols (2 x 60 calls/min x 20 weight = 2400). The shared budget
-    caps sustained spend at half the Futures limit and the worst
-    rolling minute (burst + refill) at 1300/2400; Spot, a separate
+    symbols. The shared budget caps sustained Futures spend at
+    2000/2400 weight/min and the worst rolling minute (burst +
+    refill) at 2100/2400, leaving a declared 300 weight/min margin
+    (raised from 60 calls/min 2026-12-31: the 1000 ids/s combined
+    fill ceiling sat below the live agg rate and the BTC+ETH
+    distance grew net with both fills running); Spot, a separate
     venue limit (6000/min, weight 4), caps at 160 sustained / 172
     worst minute."""
     for cls, market, sustained, worst in (
-            (BinanceWSClient, "FUTURES", 1200, 1300),
+            (BinanceWSClient, "FUTURES", 2000, 2100),
             (BinanceSpotWSClient, "SPOT", 160, 172)):
         budget = aggtrades_budget(market)
         assert budget.calls_per_minute * budget.weight == sustained

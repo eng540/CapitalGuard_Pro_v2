@@ -168,18 +168,22 @@ class BinanceWSClient:
     # process-wide per-venue executor in aggtrades_budget.py, shared
     # with BinancePricing.get_timed_spot_price and
     # BinanceClient.fetch_agg_trades, not a per-client bucket
-    # (reviewer HOLD 2026-12-29, cause 2). Sustained 60 calls/min
-    # = 1200 weight/min (50% of the venue limit, the other half left to
-    # the rest of the bot), burst 5 calls (the exact-replay pages), so
-    # the worst rolling minute is 65 calls = 1300 weight, a declared
-    # 46% margin under the venue limit. Futures and Spot do NOT share a
+    # (reviewer HOLD 2026-12-29, cause 2). Sustained 100 calls/min
+    # = 2000 weight/min, burst 5 calls (the exact-replay pages), so
+    # the worst rolling minute is 105 calls = 2100 weight, a declared
+    # 300 weight/min margin under the venue limit for the sporadic
+    # klines/ticker/exchangeInfo calls. Raised from 60/min
+    # 2026-12-31: 60 shared calls/min x 1000 ids/page capped combined
+    # BTC+ETH fill at 1000 ids/s, below the live agg rate -- timed
+    # readings showed the 3.83M-id distance growing net +69.85 ids/s
+    # with both fills running, so catch-up could never complete. Futures and Spot do NOT share a
     # limit (fapi 2400/min vs api 6000/min, separate products), so each
     # venue has its own budget.
     # The pace is a minimum interval between page STARTS, not a fixed
     # sleep added after REST latency: sleeping pace+latency serially
     # capped throughput below the live agg rate of a busy symbol, so the
     # watermark advanced forever without catching the head.
-    _BACKFILL_COLLAPSED_PAGE_PACE = 1.0  # min seconds between collapsed page starts
+    _BACKFILL_COLLAPSED_PAGE_PACE = 0.6  # min seconds between collapsed page starts (100/min budget pace: one symbol alone may use the whole shared budget; two symbols are governed by the budget, not the pace)
     # Mirrors of the aggtrades_budget constants (single source there).
     _AGGTRADES_WEIGHT = FUTURES_AGGTRADES_WEIGHT
     _REST_WEIGHT_LIMIT_PER_MINUTE = FUTURES_WEIGHT_LIMIT_PER_MINUTE

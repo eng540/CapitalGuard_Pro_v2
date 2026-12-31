@@ -9,10 +9,16 @@ budget never saw. Every aggTrades REST call in the program now draws
 from the ONE budget of its venue here:
 
 - Futures (fapi): aggTrades weight 20, venue IP limit 2400 weight/min.
-  Sustained cap 60 calls/min = 1200 weight (50% of the limit), burst 5,
-  worst rolling minute 65 calls = 1300 weight -- a declared 46% margin
-  left to the rest of the bot (klines/ticker are not aggTrades and are
-  not governed here; the margin is what covers them).
+  Sustained cap 100 calls/min = 2000 weight, burst 5, worst rolling
+  minute 105 calls = 2100 weight -- a declared 300 weight/min margin
+  left to the rest of the bot (klines/ticker/exchangeInfo are not
+  aggTrades and are not governed here; the margin covers them, each
+  costing 1-10 weight sporadically). Raised from 60/min on
+  2026-12-31: at 60 shared calls/min x 1000 ids/page the fill ceiling
+  was 1000 ids/s COMBINED across symbols, and live BTC+ETH distance
+  (3.83M ids) grew net +69.85 ids/s with both fills running -- the
+  ceiling sat below the live agg rate, so catch-up could never
+  complete. 100/min lifts the ceiling to ~1667 ids/s combined.
 - Spot (api): aggTrades weight 4, venue IP limit 6000 weight/min -- a
   separate product limit from fapi, so a separate budget. Sustained cap
   40 calls/min = 160 weight (2.7% of the limit), burst 3, worst rolling
@@ -71,7 +77,7 @@ log = logging.getLogger(__name__)
 # Declared budget arithmetic (Binance docs, re-verified 2026-12-29).
 FUTURES_AGGTRADES_WEIGHT = 20
 FUTURES_WEIGHT_LIMIT_PER_MINUTE = 2400
-FUTURES_BUDGET_CALLS_PER_MINUTE = 60.0
+FUTURES_BUDGET_CALLS_PER_MINUTE = 100.0
 FUTURES_BUDGET_BURST_CALLS = 5
 
 SPOT_AGGTRADES_WEIGHT = 4
@@ -151,6 +157,7 @@ class AggTradesBudget:
         # their deadlines are one interval apart and shift together
         # when an earlier reservation is refunded.
         self._pending: list[_Reservation] = []
+        self._admitted_total = 0  # owner diagnostics: sends admitted
         self._reserved_pending: list[_Reservation] = []
 
     def _lane(self, reserved: bool):
@@ -208,8 +215,25 @@ class AggTradesBudget:
         """The wait completed; the caller is about to send."""
         _, _, pending = self._lane(reserved)
         with self._lock:
+            self._admitted_total += 1
             if reservation in pending:
                 pending.remove(reservation)
+
+    def snapshot(self) -> dict:
+        """Owner-only budget state: declared rate, sends admitted in
+        this process, and reservations still waiting -- so a timed
+        pair of readings proves whether the budget or the consumer
+        frontier bounds catch-up (2026-12-31)."""
+        with self._lock:
+            return {
+                "calls_per_minute": self.calls_per_minute,
+                "burst_calls": self.burst_calls,
+                "weight": self.weight,
+                "weight_limit_per_minute": self.weight_limit_per_minute,
+                "admitted_total": self._admitted_total,
+                "pending": len(self._pending),
+                "reserved_pending": len(self._reserved_pending),
+            }
 
     def _refund(self, reservation: _Reservation, *,
                 reserved: bool = False) -> None:

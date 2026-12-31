@@ -3227,6 +3227,10 @@ class AlertService:
                     self.__dict__.get("_dispatch_pending", {}).items())
                 if v},
             "streamer": streamer_snapshot,
+            # Owner-only: aggTrades REST budget state per venue, so
+            # timed readings prove whether budget admission or the
+            # evaluated frontier bounds catch-up (2026-12-31).
+            "aggtrades_budgets": self._aggtrades_budget_snapshots(),
         }
 
     def diagnostics(self, rec_id: Optional[int] = None) -> Dict[str, Any]:
@@ -4155,7 +4159,14 @@ class AlertService:
                         "subject_type": "path", "subject_id": None,
                         "event_id": None, "action": "evaluated",
                         "result_status": "evaluated", "payload": {}}
-                    if record not in records:
+                    # O(1) dedup by transition identity: the list
+                    # scan made every evaluated window O(buffered
+                    # rows), quadratic over a million-id catch-up
+                    # whose checkpoint prune lags (2026-12-31).
+                    keys = self.__dict__.setdefault(
+                        "_evaluation_result_keys", {}).setdefault(key, set())
+                    if record["transition_key"] not in keys:
+                        keys.add(record["transition_key"])
                         records.append(record)
             self._schedule_evaluation_checkpoint_flush()
         except Exception as _exc:
@@ -4528,6 +4539,11 @@ class AlertService:
             if key in buffer:
                 buffer[key] = [r for r in buffer[key]
                                if r["agg_end"] > through]
+                keys = self.__dict__.get(
+                    "_evaluation_result_keys", {}).get(key)
+                if keys is not None:
+                    keys.intersection_update(
+                        r["transition_key"] for r in buffer[key])
 
     def _reconcile_evaluation_results(self, session, key, through) -> int:
         """Ambiguous-commit reconciliation: the marker already covers
@@ -4563,6 +4579,10 @@ class AlertService:
                         "_evaluation_result_buffer", {})
                     if key in buffer and record in buffer[key]:
                         buffer[key].remove(record)
+                        keys = self.__dict__.get(
+                            "_evaluation_result_keys", {}).get(key)
+                        if keys is not None:
+                            keys.discard(record["transition_key"])
             else:
                 unproven += 1
         return unproven
@@ -4733,6 +4753,18 @@ class AlertService:
             finally:
                 session.close()
         return dict(outcomes)
+
+    @staticmethod
+    def _aggtrades_budget_snapshots() -> Dict[str, Any]:
+        try:
+            from capitalguard.infrastructure.market.aggtrades_budget import (
+                aggtrades_budget)
+            return {m: aggtrades_budget(m).snapshot()
+                    for m in ("FUTURES", "SPOT")}
+        except Exception as _exc:
+            _log_swallowed(log, "alert_service:budget_snapshot", _exc,
+                           level=logging.WARNING)
+            return {}
 
     def _backpressure_frontier(self, symbol: str, market: str):
         """Frontier recovery delivery backpressures against, or
