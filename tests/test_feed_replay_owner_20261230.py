@@ -387,6 +387,27 @@ async def test_hold_write_debt_persist_retry_and_hard_outage():
     assert face["durable"] is False and face["persist_attempts"] == 3
 
 
+async def test_stop_join_reserves_full_debt_write_budget():
+    """Timing gap: the 30s drain expires first, then the debt
+    rewrite runs up to 3x2s attempts plus 0.25+0.5s sleeps
+    (6.75s) and a late-landing window, while the outer join was
+    only drain+5=35s -- stop() could return (and the process
+    exit) before the settlement landed. The join must reserve
+    the full debt-write limit on top of the drain, the 1s cancel
+    grace, and the loop-exit grace."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    debt_budget = svc._hold_debt_persist_budget_seconds()
+    # 3 attempts x 2s + 0.25s + 0.5s sleeps + one 2s window for
+    # an in-flight worker to land late.
+    assert debt_budget == 8.75, debt_budget
+    join_budget = svc._stop_join_timeout_seconds(30.0)
+    assert join_budget == 30.0 + debt_budget + 1.0 + 5.0, join_budget
+    assert join_budget > 35.0
+
+
 async def test_stop_edit_inside_window_holds_never_live_closes(registry):
     """Reviewer HOLD 2: stop edited inside a collapsed window whose
     extremes cross both stops: held for owner treatment, and the

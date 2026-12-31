@@ -839,6 +839,50 @@ class AlertService:
         with session_scope() as session:
             record_hold_write_debt(session, [entry])
 
+    def _hold_debt_persist_params(self):
+        """Validated (per-attempt timeout, attempts) for the
+        settlement-debt write, shared by the write itself and by
+        stop()'s join reserve so the two can never drift apart."""
+        try:
+            timeout = float(self.__dict__.get(
+                "_hold_debt_persist_timeout_seconds", 2.0))
+        except (TypeError, ValueError):
+            timeout = 2.0
+        if not timeout > 0:
+            timeout = 2.0
+        attempts = self.__dict__.get(
+            "_hold_debt_persist_attempts", 3)
+        attempts = attempts if type(attempts) is int \
+            and attempts > 0 else 3
+        return timeout, attempts
+
+    def _hold_debt_persist_budget_seconds(self) -> float:
+        """Full worst-case limit of one settlement-debt write:
+        every attempt timing out, the retry sleeps between them,
+        plus one final per-attempt window for a worker already
+        in flight to land late (its timeout never cancels it).
+        Defaults: 3x2s + 0.25s + 0.5s + 2s = 8.75s."""
+        timeout, attempts = self._hold_debt_persist_params()
+        sleeps = sum(0.25 * attempt
+                     for attempt in range(1, attempts))
+        return attempts * timeout + sleeps + timeout
+
+    def _stop_join_timeout_seconds(self, drain_budget,
+                                   settlements=1) -> float:
+        """Outer join reserve for stop(): the drain budget, then
+        the full debt-write limit per settlement that may still
+        run after the drain expires, the 1s cancel grace, and
+        5s for the loop thread to exit. Joining for only
+        drain+5 returned before a 6.75s+ debt rewrite starting
+        at drain expiry could land."""
+        try:
+            count = max(1, int(settlements))
+        except (TypeError, ValueError):
+            count = 1
+        return (float(drain_budget)
+                + count * self._hold_debt_persist_budget_seconds()
+                + 1.0 + 5.0)
+
     async def _add_holds_durable(self, records) -> None:
         store = self.__dict__.get("_evidence_hold_store")
         if store is not None:
@@ -1524,25 +1568,50 @@ class AlertService:
             # scopes stay blocked while this process lives, and
             # recovery after a restart is never claimed for it.
             store = self.__dict__.get("_evidence_hold_debt_store")
-            timeout = self.__dict__.get(
-                "_hold_debt_persist_timeout_seconds", 2.0)
-            attempts = self.__dict__.get(
-                "_hold_debt_persist_attempts", 3)
-            attempts = attempts if type(attempts) is int \
-                and attempts > 0 else 3
+            timeout, attempts = self._hold_debt_persist_params()
             last_exc = None
+            # A per-attempt timeout must not cancel the wrapper:
+            # the to_thread worker keeps running and may land
+            # late, after a hard-outage declaration would already
+            # have been made. Shield every attempt, track the
+            # in-flight tasks, let a late landing mark the entry
+            # durable, and wait one final window for workers
+            # still in flight before naming the failure. The
+            # debt write is idempotent per reason+identities, so
+            # a retry beside a late worker never duplicates it.
+            in_flight = self.__dict__.setdefault(
+                "_hold_debt_write_tasks", set())
+            entry_tasks = []
+
+            def _landed(task, _entry=entry):
+                in_flight.discard(task)
+                if task.cancelled():
+                    return
+                if task.exception() is None:
+                    _entry["durable"] = True
+                    # Landing after the failure was named (past
+                    # the late window, loop still alive) retracts
+                    # the hard-outage name: the debt is durable.
+                    named = _entry.pop("persist_failed_named", None)
+                    if named and named in errors:
+                        errors.remove(named)
+
             for attempt in range(1, attempts + 1):
+                if entry.get("durable"):
+                    break
                 entry["persist_attempts"] = attempt
+                if store is not None:
+                    coro = store(dict(entry))
+                else:
+                    coro = asyncio.to_thread(
+                        self._persist_hold_debt_sync, dict(entry))
+                task = asyncio.ensure_future(coro)
+                in_flight.add(task)
+                entry_tasks.append(task)
+                task.add_done_callback(_landed)
                 try:
-                    if store is not None:
-                        await asyncio.wait_for(
-                            store(dict(entry)), timeout)
-                    else:
-                        await asyncio.wait_for(
-                            asyncio.to_thread(
-                                self._persist_hold_debt_sync,
-                                dict(entry)),
-                            timeout)
+                    await asyncio.wait_for(
+                        asyncio.shield(task), timeout)
                     entry["durable"] = True
                     break
                 except Exception as _exc:
@@ -1550,8 +1619,23 @@ class AlertService:
                     if attempt < attempts:
                         await asyncio.sleep(0.25 * attempt)
             if not entry.get("durable"):
+                pending = [t for t in entry_tasks if not t.done()]
+                if pending:
+                    # Late-landing window, inside the reserved
+                    # budget: workers already in flight get one
+                    # more per-attempt window to land before the
+                    # hard-outage exception is named.
+                    try:
+                        await asyncio.wait_for(
+                            asyncio.shield(asyncio.gather(
+                                *pending, return_exceptions=True)),
+                            timeout)
+                    except Exception as _exc:
+                        last_exc = _exc
+            if not entry.get("durable"):
                 named = "hold_write_debt_persist_failed:%s:%s" % (
                     reason, type(last_exc).__name__)
+                entry["persist_failed_named"] = named
                 if named not in errors:
                     errors.append(named)
                 log.error(
@@ -7620,11 +7704,21 @@ class AlertService:
                     except Exception as exc:
                         log.warning("AlertService heartbeat drain failed (%s)", type(exc).__name__)
             if self._bg_thread:
-                # Bounded join: drain budget plus 5s for the loop
-                # thread to exit after loop.stop(). A thread that
-                # still has not exited is named, never waited on
-                # forever (51826ce3 HOLD).
-                self._bg_thread.join(timeout=drain_budget + 5.0)
+                # Bounded join reserving the full debt-write
+                # limit: settlement debt writes start only when
+                # the drain expires and run up to the whole
+                # _hold_debt_persist_budget_seconds each (one
+                # settlement per snapshotted write), then the 1s
+                # cancel grace and 5s loop-exit grace. Joining
+                # for drain+5 alone returned before the debt
+                # rewrite could land. A thread that still has
+                # not exited is named, never waited on forever
+                # (51826ce3 HOLD).
+                settlements = len(locals().get("snapshot") or ()) \
+                    or 1
+                self._bg_thread.join(
+                    timeout=self._stop_join_timeout_seconds(
+                        drain_budget, settlements))
                 if self._bg_thread.is_alive():
                     errors = self.__dict__.setdefault(
                         "_stop_drain_errors", [])

@@ -1703,6 +1703,79 @@ async def test_stop_bounded_and_settles_stuck_hold_write():
         await asyncio.sleep(0.1)
 
 
+async def test_stop_real_thread_debt_write_lands_late():
+    # Timing gap on a real bg thread: the hold write is stuck,
+    # the drain expires, and the settlement debt write itself is
+    # a real thread that lands only after each per-attempt
+    # timeout. The timeout must not cancel the wrapper and lose
+    # the landing, and stop()'s join must reserve the full
+    # debt-write limit so it returns only once the debt is
+    # durable -- never declaring a hard outage for a write that
+    # lands late inside the reserved budget.
+    import time as _time
+
+    svc, threading = _shutdown_write_service()
+    svc._stop_drain_timeout_seconds = 0.2
+    svc._hold_debt_persist_timeout_seconds = 0.15
+    svc._hold_debt_persist_attempts = 3
+    # Real sync debt path (to_thread), not the async capture.
+    svc._evidence_hold_debt_store = None
+    debt_landed = threading.Event()
+    debt_entries = []
+
+    def slow_debt_store(entry):
+        _time.sleep(0.6)
+        debt_entries.append(entry)
+        debt_landed.set()
+
+    svc._persist_hold_debt_sync = slow_debt_store
+    write_started = threading.Event()
+    release_write = threading.Event()
+
+    def stuck_store(records):
+        write_started.set()
+        release_write.wait(timeout=30)
+
+    svc._persist_holds_sync = stuck_store
+    record = {"key": "BTCUSDT:Futures",
+              "item_type": "recommendation", "id": 3,
+              "symbol": "BTCUSDT", "market": "Futures"}
+    svc.start()
+    stop_thread = threading.Thread(target=svc.stop)
+    try:
+        assert await _wait_for(
+            lambda: svc.is_running()
+            and svc._bg_loop is not None
+            and svc._bg_loop.is_running())
+        await _launch_shutdown_write(svc, record)
+        assert await _wait_for(write_started.is_set)
+        stop_thread.start()
+        stop_thread.join(timeout=10)
+        assert not stop_thread.is_alive(), \
+            "stop() never returned with a late-landing debt write"
+        assert debt_landed.is_set(), \
+            "stop() returned before the debt write landed"
+        settlements = svc.__dict__.get(
+            "_stop_unsettled_hold_writes", [])
+        assert [s["reason"] for s in settlements] == [
+            "hold_write_stuck_at_shutdown"], settlements
+        assert settlements[0]["durable"] is True, settlements
+        assert not any(
+            "hold_write_debt_persist_failed" in error
+            for error in svc.__dict__.get(
+                "_stop_drain_errors", [])), \
+            svc.__dict__.get("_stop_drain_errors")
+        assert "stop_bg_thread_join_timeout" not in \
+            svc.__dict__.get("_stop_drain_errors", [])
+        assert debt_entries and debt_entries[0]["reason"] == \
+            "hold_write_stuck_at_shutdown", debt_entries
+    finally:
+        release_write.set()
+        if stop_thread.is_alive():
+            stop_thread.join(timeout=5)
+        await asyncio.sleep(0.1)
+
+
 async def test_stop_retries_then_settles_failed_hold_write():
     # Reviewer HOLD on 51826ce3: a write failing during
     # shutdown was gathered with return_exceptions=True and
