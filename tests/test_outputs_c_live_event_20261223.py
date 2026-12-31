@@ -626,3 +626,30 @@ async def test_accumulated_card_edits_supersede_to_latest(scene):
     await scene.outbox.process_due_once()
     assert scene.notifier.edit_recommendation_card_by_ids.await_count == 1
     assert second.status == "SENT"
+
+
+@pytest.mark.asyncio
+async def test_successful_update_never_deletes_event_message(scene):
+    # UPDATE edits the standing card only: it is not a channel notice,
+    # so a successful UPDATE must never delete the live event message
+    # (PUBLICATION_OUTBOX_DESIGN.md, predecessor-deletion criterion 4).
+    await _publish_card(scene)
+    event, = scene.outbox.enqueue_operation(
+        scene.db, scene.rec.id, [CHANNEL], "REPLY", "event:1",
+        payload={"text": "▶️ #BTCUSDT LONG — تفعّلت التوصية عند 100,000"})
+    scene.db.commit()
+    assert (await scene.outbox._deliver_one(event.id, _entity(scene)))["bucket"] == "success"
+    event_message_id = event.payload_json["telegram_reply_message_id"]
+    scene.notifier.delete_channel_message.reset_mock()
+    scene.notifier.edit_recommendation_card_by_ids.reset_mock()
+    update, = scene.outbox.enqueue_operation(
+        scene.db, scene.rec.id, [CHANNEL], "UPDATE", "event:2")
+    scene.db.commit()
+    assert "previous_live_message_id" not in (update.payload_json or {})
+    assert (await scene.outbox._deliver_one(update.id, _entity(scene)))["bucket"] == "success"
+    assert update.status == "SENT"
+    scene.notifier.edit_recommendation_card_by_ids.assert_awaited_once()
+    scene.notifier.delete_channel_message.assert_not_awaited()
+    assert "previous_live_outcome" not in (update.payload_json or {})
+    assert event.status == "SENT"
+    assert event.payload_json["telegram_reply_message_id"] == event_message_id
