@@ -26,8 +26,13 @@ recovery plan is handed out, over a batch whose chain segment from
 the checkpoint's recorded batch to the candidate does not verify --
 sequence, prev-fingerprint links, every head fingerprint recomputed
 from its rows -- or whose scope tail anchor names a deleted or
-mismatched batch.  A scope with no anchor row yet is the named
-legacy state, never claimed anchored.
+mismatched batch.  Heads with no anchor row yet (pre-anchor
+legacy batches), or heads beyond the anchored tail, are the
+named blockers ``tail_anchor_missing`` / ``unanchored_tail_batch``:
+no interval advances and no recovery plan is handed out over
+unanchored data until an anchored write adopts it with its
+cumulative total or it is otherwise verified -- a truncated
+unanchored tail is never consumed as a shorter valid chain.
 
 Transaction ownership: this service only flushes.  The caller commits the
 checkpoint advance in the same transaction as the interval's results, so
@@ -341,9 +346,11 @@ class EvaluationCheckpointStore:
         candidate batch: every existing head from the checkpoint's
         recorded batch (exclusive) to the candidate recomputes from
         its rows, consecutive heads link by prev_fingerprint, and
-        the scope tail anchor (when present) names an existing,
-        matching batch.  A missing candidate or a broken link is
-        unverified -- the marker never advances over it."""
+        the scope tail anchor names an existing, matching batch
+        covering every head: a missing anchor row over existing
+        heads, or a head beyond the anchored tail, is unverified
+        unanchored data.  A missing candidate or a broken link is
+        likewise unverified -- the marker never advances over it."""
         if type(to_batch_seq) is not int or to_batch_seq <= 0:
             return False
         heads = session.execute(
@@ -408,9 +415,14 @@ class EvaluationCheckpointStore:
         Walks batch heads after the recorded batch, verifying each
         head (rows, fingerprint, prev link, tail anchor) before
         including it; stops at the first gap, unverified batch or
-        frontier bound and names the reason.  Already-recorded
-        intervals are excluded, so a restart replays only what was
-        never durably evaluated -- no loss, no skip, no repeat."""
+        frontier bound and names the reason.  Unanchored data --
+        heads with no anchor row (``tail_anchor_missing``) or
+        beyond the anchored tail (``unanchored_tail_batch``) --
+        hands out no interval at all until adopted/verified, so a
+        truncated unanchored tail is never consumed as a shorter
+        valid chain.  Already-recorded intervals are excluded, so
+        a restart replays only what was never durably evaluated --
+        no loss, no skip, no repeat."""
         key = key.normalized()
         row = self._row(session, key, lock=False)
         last = None if row is None else row.last_evaluated_agg_id
@@ -425,12 +437,19 @@ class EvaluationCheckpointStore:
             tail_anchor_problems)
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventLogAnchor)
-        anchored = session.execute(
+        anchor_row = session.execute(
             select(MarketEventLogAnchor).where(
                 MarketEventLogAnchor.venue == key.venue,
                 MarketEventLogAnchor.market == key.market,
                 MarketEventLogAnchor.symbol == key.symbol,
-            )).scalar_one_or_none() is not None
+            )).scalar_one_or_none()
+        # Anchored only when the row names the actual tail: heads
+        # beyond it are unanchored, and no row over existing heads
+        # is the blocked legacy state -- neither is claimed
+        # anchored to the caller.
+        anchored = anchor_row is not None and all(
+            head.batch_seq <= anchor_row.anchored_batch_seq
+            for head in heads)
         problems = tail_anchor_problems(session, key.scope, heads)
         if problems:
             return RecoveryPlan(key, last, (), problems[0], anchored)

@@ -4639,12 +4639,19 @@ class AlertService:
                 # Verify-before-use at the recovery entry: chain
                 # segment + tail anchor verify before any batch is
                 # walked; a deleted/tampered anchored tail stops
-                # this key named, other keys continue.
+                # this key named, other keys continue.  Unanchored
+                # data stops it the same way: heads with no anchor
+                # row (tail_anchor_missing, the pre-anchor legacy
+                # state) or beyond the anchored tail
+                # (unanchored_tail_batch) are never walked or
+                # consumed until an anchored write adopts them --
+                # a truncated unanchored tail must not pass as a
+                # shorter valid chain.
                 plan = store.verified_recovery_plan(
                     session, ck, frontier_agg_id=frontier)
                 if plan.blocked_reason and plan.blocked_reason.startswith(
-                        ("tail_batch_deleted", "anchor_",
-                         "anchored_")):
+                        ("tail_batch_deleted", "tail_anchor_missing",
+                         "unanchored_", "anchor_", "anchored_")):
                     outcomes[key] = plan.blocked_reason
                     continue
                 heads = (session.query(MarketEventBatchHead)

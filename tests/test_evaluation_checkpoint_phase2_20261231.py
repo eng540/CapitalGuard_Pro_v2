@@ -90,14 +90,25 @@ def ensure_batch(session, start, end, batch_seq=None, key=KEY):
                 .filter(MarketEventBatchHead.batch_seq < batch_seq)
                 .order_by(MarketEventBatchHead.batch_seq.desc()).first())
     prev_fp = previous.fingerprint if previous is not None else ""
+    head_fp = batch_fingerprint(
+        scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
+        event_fingerprints=[event.fingerprint()],
+        prev_fingerprint=prev_fp)
     session.add(MarketEventBatchHead(
         venue=key.venue, market=key.market, symbol=key.symbol,
         batch_seq=batch_seq, id_min=start, id_max=end, event_count=1,
-        fingerprint=batch_fingerprint(
-            scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
-            event_fingerprints=[event.fingerprint()],
-            prev_fingerprint=prev_fp),
+        fingerprint=head_fp,
         prev_fingerprint=prev_fp))
+    session.flush()
+    # A batch as the production writer lands it: tail anchor in the
+    # same transaction.  Heads seeded without an anchor are the
+    # blocked pre-anchor legacy state (tail_anchor_missing), which
+    # the anchor-recovery tests exercise explicitly.
+    from capitalguard.application.services.event_log_shadow import (
+        upsert_tail_anchor)
+    upsert_tail_anchor(session, key.scope, batch_seq=batch_seq,
+                       head_fingerprint=head_fp, id_max=end,
+                       event_count=1)
     session.flush()
     return batch_seq
 
