@@ -249,9 +249,21 @@ async def test_streamer_delivery_never_blocks_on_full_router_queue():
         streamer._handle_price(
             {"symbol": "BTCUSDT", "market": "Futures", "price": 100.0,
              "agg_id": 7}, source_market="Futures"), 1.0)
-    diag = streamer.feed_diagnostics()
-    assert diag["path_partitions"]["paths"][
-        "binance:Futures:BTCUSDT"]["queued"] == 1
+    # Let the path forwarder run: it pops the payload into in-flight
+    # and blocks on the full router queue there, never in the venue
+    # callback.  Whether it has run yet is scheduling-dependent, so
+    # wait for that state instead of asserting the transient queued
+    # count (queued=1 before the forwarder runs, queued=0 with
+    # inflight after -- the payload is held by its path either way).
+    for _ in range(100):
+        path = streamer.feed_diagnostics()["path_partitions"]["paths"][
+            "binance:Futures:BTCUSDT"]
+        if path["inflight"]:
+            break
+        await asyncio.sleep(0)
+    assert path["inflight"] is True
+    assert path["queued"] == 0
+    assert path["queued"] + int(path["inflight"]) == 1
     got = await drain(queue, 2)
     assert got[1]["symbol"] == "BTCUSDT"
     assert got[1]["agg_id"] == 7
