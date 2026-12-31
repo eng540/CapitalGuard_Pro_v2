@@ -548,7 +548,7 @@ def _market_band_blockers(preview: Dict[str, Any]) -> List[str]:
     if observed is None:
         if preview.get(MARKET_QUOTE_UNAVAILABLE_KEY) or isinstance(quote, dict):
             return ["لا يوجد سعر سوق موثّق وحديث الآن لفحص نطاق الانزلاق قبل الاعتماد، "
-                    "فلم يُعتمد شيء. اضغط «اعتماد واختيار القنوات» لتحديث السعر، "
+                    "فلم يُعتمد شيء. اضغط «اعتماد ومراجعة النشر» لتحديث السعر، "
                     "أو عدّل القيم من «تعديل القيم»."]
         return []
     try:
@@ -1388,7 +1388,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "هذه معاينة واحدة: اعتمادها يفتح اختيار القنوات على وجه البطاقة كما ستُنشر بقيمه حرفياً، ويُضاف عند التسليم رقمها ورابط قناتها. "
+                     else "هذه معاينة واحدة: اعتمادها يفتح المراجعة النهائية على وجه البطاقة كما ستُنشر بقيمها حرفياً، بقنوات افتراضية معلنة على وجه المراجعة، واختيار القنوات يدوياً اختياري بعدها قبل «اعتماد ونشر»، ويُضاف عند التسليم رقمها ورابط قناتها. "
                           "تنتهي خلال 10 دقائق، وبعدها تُحفظ مسودتك وتستأنفها دون إعادة إدخال.")
     return "\n".join(lines)
 
@@ -1488,7 +1488,7 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("سيناريو متساوٍ منفصل خارج المقام", callback_data=f"txtrec:sh:equal_separate:{pid}")],
             [InlineKeyboardButton("إكمال الحصص يدوياً", callback_data=f"txtrec:sh:manual:{pid}")],
         ]
-    proceed = "✅ اعتماد واختيار القنوات"
+    proceed = "✅ اعتماد ومراجعة النشر"
     # No approve button before the shares choice is complete: a press
     # queued before the choice must never approve after it.
     shares_incomplete = (shares_unstated(preview) or (preview.get("shares_choice") == "manual"

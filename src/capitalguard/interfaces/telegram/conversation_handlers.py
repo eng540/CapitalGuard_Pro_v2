@@ -593,6 +593,27 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     pid = parts[-1] if len(parts) >= 3 else ""
     preview = tsh.get_preview(context)
     if not tsh.pid_matches(preview, pid):
+        # A retired-pid press (e.g. a queued double-tap of the first
+        # approve button) is refused server-side: nothing is created or
+        # published. It must not wipe a live face or end the conversation:
+        # after the first press the final review card IS this same
+        # message edited in place, so expiring the pressed card would
+        # erase the live review the analyst is about to confirm, and
+        # END would strand its signed token. Alert only and keep the
+        # current state (returning None leaves it unchanged) whenever a
+        # signed review draft is live, or the pressed message is the
+        # current preview's own card face under a rotated pid.
+        draft = context.user_data.get(DRAFT_KEY)
+        live_review = isinstance(draft, dict) and bool(draft.get("token"))
+        pressed_id = getattr(getattr(query, "message", None), "message_id", None)
+        live_preview_face = (
+            preview is not None and pressed_id is not None
+            and preview.get("card_message_id") == pressed_id)
+        if live_review or live_preview_face:
+            await query.answer(
+                "⚠️ هذه المعاينة لم تعد صالحة، ولم يُنشأ أو يُنشر شيء. "
+                "بطاقتك الحالية كما هي؛ تابع منها.", show_alert=True)
+            return None
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
         await tsh.expire_pressed_card(query)
         return ConversationHandler.END
