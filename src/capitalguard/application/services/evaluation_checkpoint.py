@@ -75,6 +75,7 @@ class AdvanceOutcome(Enum):
     NOT_ACQUIRED = "not_acquired"
     UNVERIFIED_BATCH = "unverified_batch"
     INVALID_INTERVAL = "invalid_interval"
+    EFFECT_WRITER_REQUIRED = "effect_writer_required"
 
 
 @dataclass(frozen=True)
@@ -321,15 +322,31 @@ class EvaluationCheckpointStore:
             AdvanceOutcome.ADVANCED, interval_end_agg_id, row.generation)
 
 
-    def advance_with_deposit(self, session, key, **kwargs) -> AdvanceResult:
-        """Advance + interval deposit in the caller's one transaction.
+    def advance_with_deposit(self, session, key, *, effect_writer=None,
+                             **kwargs) -> AdvanceResult:
+        """Advance + interval effect deposit in ONE transaction.
 
-        The deposit row and the marker move together: the caller
-        commits both or rolls back both.  A replay of an already
-        recorded interval deposits nothing twice (unique path+end).
+        ``effect_writer(session)`` writes the interval's actual
+        effect rows in this same session and returns
+        ``(effect_count, effect_fingerprint)``; it runs only when
+        the marker advances, before the deposit row is added, so
+        caller commit/rollback keeps or drops effects, deposit and
+        marker together.  Without an effect writer the advance is
+        refused whole: a metadata-only deposit in a separate
+        transaction from the effect writes is exactly the split
+        this contract forbids, so it is never silently allowed.
+        A replay of an already recorded interval writes no effect
+        and deposits nothing twice (unique path+end).
         """
+        if effect_writer is None:
+            row = self._row(session, key.normalized(), lock=False)
+            return AdvanceResult(
+                AdvanceOutcome.EFFECT_WRITER_REQUIRED,
+                None if row is None else row.last_evaluated_agg_id,
+                None if row is None else row.generation)
         result = self.advance(session, key, **kwargs)
         if result.outcome is AdvanceOutcome.ADVANCED:
+            effect_count, effect_fingerprint = effect_writer(session)
             k = key.normalized()
             session.add(EvaluationIntervalDeposit(
                 venue=k.venue, market=k.market, symbol=k.symbol,
@@ -337,6 +354,8 @@ class EvaluationCheckpointStore:
                 interval_end_agg_id=kwargs["interval_end_agg_id"],
                 batch_seq=kwargs["batch_seq"],
                 interval_fingerprint=kwargs["interval_fingerprint"],
-                generation=kwargs["generation"]))
+                generation=kwargs["generation"],
+                effect_count=int(effect_count),
+                effect_fingerprint=effect_fingerprint))
             session.flush()
         return result

@@ -400,6 +400,11 @@ class AlertService:
         self._evaluation_checkpoint_generations: Dict[str, int] = {}
         self._evaluation_checkpoint_outcomes: Dict[str, str] = {}
         self._evaluation_checkpoint_blocked: set = set()
+        # Per-key effect writers: callable(session, start, end) ->
+        # (count, fingerprint) writing the interval's actual effect
+        # rows in the checkpoint transaction.  No writer registered
+        # means no advance: metadata alone never moves the marker.
+        self._evaluation_checkpoint_effect_writers: Dict[str, Any] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
 
@@ -3864,13 +3869,31 @@ class AlertService:
                     if fingerprint is None:
                         outcome = AdvanceOutcome.UNVERIFIED_BATCH.value
                         break
+                    writers = self.__dict__.get(
+                        "_evaluation_checkpoint_effect_writers") or {}
+                    effect_writer = writers.get(key)
+                    if effect_writer is None:
+                        outcome = AdvanceOutcome.EFFECT_WRITER_REQUIRED.value
+                        break
+                    # A batch straddling the marker is consumed only
+                    # above it; the overlap is named, never silent.
+                    overlap = None
+                    if last is not None and head.id_min <= last:
+                        overlap = (f"overlap_batch:{head.batch_seq}:"
+                                   f"{head.id_min}-{last}")
                     result = store.advance_with_deposit(
                         session, ck, interval_start_agg_id=start,
                         interval_end_agg_id=head.id_max,
                         batch_seq=head.batch_seq,
                         interval_fingerprint=fingerprint,
-                        generation=generation)
+                        generation=generation,
+                        effect_writer=lambda sess, _w=effect_writer,
+                        _s=start, _e=head.id_max: _w(sess, _s, _e))
                     outcome = result.outcome.value
+                    if overlap and result.outcome in (
+                            AdvanceOutcome.ADVANCED,
+                            AdvanceOutcome.ALREADY_RECORDED):
+                        outcome = f"{outcome}:{overlap}"
                     if result.outcome in (AdvanceOutcome.ADVANCED,
                                           AdvanceOutcome.ALREADY_RECORDED):
                         # Deposit + marker commit atomically per batch.

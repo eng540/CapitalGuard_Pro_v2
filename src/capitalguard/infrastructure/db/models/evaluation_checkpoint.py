@@ -80,6 +80,13 @@ class EvaluationIntervalDeposit(Base):
     batch_seq = Column(BigInteger, nullable=False)
     interval_fingerprint = Column(String(64), nullable=False)
     generation = Column(BigInteger, nullable=False)
+    # The interval's actual effect writes, deposited in this same
+    # transaction by the caller's effect writer: how many effect rows
+    # it wrote and their fingerprint.  A deposit with no effect
+    # writer is refused by the store, never metadata alone.
+    effect_count = Column(BigInteger, nullable=False, default=0,
+                          server_default="0")
+    effect_fingerprint = Column(String(64), nullable=True)
     created_at = Column(
         DateTime(timezone=True), nullable=False,
         default=lambda: datetime.now(timezone.utc))

@@ -81,6 +81,19 @@ def ensure_batch(session, start, end, batch_seq=None, key=KEY):
     return batch_seq
 
 
+def _write_effect(session, start, end):
+    """Actual effect write in the checkpoint transaction: one durable
+    row keyed by the interval end, fingerprinted."""
+    import hashlib
+    session.add(MarketEventBatchHead(
+        venue="effect", market="Futures", symbol="BTCUSDT",
+        batch_seq=end, id_min=start, id_max=end, event_count=1,
+        fingerprint=hashlib.sha256(f"{start}-{end}".encode()).hexdigest(),
+        prev_fingerprint=""))
+    session.flush()
+    return 1, hashlib.sha256(f"{start}-{end}".encode()).hexdigest()
+
+
 def advance(store, session, start, end, generation=1, fingerprint=None,
             batch_seq=None, create_batch=True, key=KEY):
     if create_batch:
@@ -317,6 +330,9 @@ def test_alert_service_wires_checkpoint_to_evaluated_frontier(db_path):
         "_evaluation_checkpoint_generations": {},
         "_evaluation_checkpoint_outcomes": {},
         "_evaluation_checkpoint_blocked": set(),
+        "_evaluation_checkpoint_effect_writers": {
+            "BTCUSDT:Futures": lambda sess, start, end: (
+                _write_effect(sess, start, end))},
         "_stopping": False,
     })
     factory_engine = create_engine(
@@ -357,7 +373,8 @@ def test_postgresql_atomic_deposit_and_fencing(tmp_path):
         result = store.advance_with_deposit(
             session, KEY, interval_start_agg_id=1,
             interval_end_agg_id=10, batch_seq=1,
-            interval_fingerprint=fingerprint, generation=generation)
+            interval_fingerprint=fingerprint, generation=generation,
+            effect_writer=lambda sess: _write_effect(sess, 1, 10))
         assert result.outcome is AdvanceOutcome.ADVANCED
         session.rollback()
         assert store.resume_after(session, KEY) is None
@@ -366,7 +383,8 @@ def test_postgresql_atomic_deposit_and_fencing(tmp_path):
         result = store.advance_with_deposit(
             session, KEY, interval_start_agg_id=1,
             interval_end_agg_id=10, batch_seq=1,
-            interval_fingerprint=fingerprint, generation=generation)
+            interval_fingerprint=fingerprint, generation=generation,
+            effect_writer=lambda sess: _write_effect(sess, 1, 10))
         assert result.outcome is AdvanceOutcome.ADVANCED
         session.commit()
         assert store.resume_after(session, KEY) == 10
@@ -379,9 +397,93 @@ def test_postgresql_atomic_deposit_and_fencing(tmp_path):
         stale = store.advance_with_deposit(
             session, KEY, interval_start_agg_id=11,
             interval_end_agg_id=20, batch_seq=2,
-            interval_fingerprint="x" * 64, generation=generation)
+            interval_fingerprint="x" * 64, generation=generation,
+            effect_writer=lambda sess: _write_effect(sess, 11, 20))
         assert stale.outcome is AdvanceOutcome.STALE_GENERATION
         session.rollback()
         session.close(); other.close(); engine.dispose()
     finally:
         server.cleanup()
+
+
+def test_deposit_without_effect_writer_refused(db_path):
+    store = EvaluationCheckpointStore()
+    engine, session = open_session(db_path)
+    gen = acquired(store, session)
+    ensure_batch(session, 1, 10, batch_seq=1)
+    session.commit()
+    fingerprint = store.verified_interval_fingerprint(
+        session, KEY, start=1, end=10, batch_seq=1)
+    result = store.advance_with_deposit(
+        session, KEY, interval_start_agg_id=1, interval_end_agg_id=10,
+        batch_seq=1, interval_fingerprint=fingerprint, generation=gen)
+    assert result.outcome is AdvanceOutcome.EFFECT_WRITER_REQUIRED
+    session.rollback()
+    assert store.resume_after(session, KEY) is None
+    assert session.query(EvaluationIntervalDeposit).count() == 0
+    session.close(); engine.dispose()
+
+
+def test_effect_and_marker_commit_or_roll_back_together(db_path):
+    store = EvaluationCheckpointStore()
+    engine, session = open_session(db_path)
+    gen = acquired(store, session)
+    ensure_batch(session, 1, 10, batch_seq=1)
+    session.commit()
+    fingerprint = store.verified_interval_fingerprint(
+        session, KEY, start=1, end=10, batch_seq=1)
+    kwargs = dict(interval_start_agg_id=1, interval_end_agg_id=10,
+                  batch_seq=1, interval_fingerprint=fingerprint,
+                  generation=gen,
+                  effect_writer=lambda sess: _write_effect(sess, 1, 10))
+    assert store.advance_with_deposit(
+        session, KEY, **kwargs).outcome is AdvanceOutcome.ADVANCED
+    session.rollback()  # effect row, deposit and marker all vanish
+    assert store.resume_after(session, KEY) is None
+    assert session.query(EvaluationIntervalDeposit).count() == 0
+    assert session.query(MarketEventBatchHead).filter_by(
+        venue="effect").count() == 0
+    assert store.advance_with_deposit(
+        session, KEY, **kwargs).outcome is AdvanceOutcome.ADVANCED
+    session.commit()
+    deposit = session.query(EvaluationIntervalDeposit).one()
+    assert deposit.effect_count == 1
+    assert deposit.effect_fingerprint
+    assert store.resume_after(session, KEY) == 10
+    session.close(); engine.dispose()
+
+
+def test_overlapping_batch_above_marker_named(db_path):
+    """Batch [90,110] with marker 100: suffix consumed, overlap named."""
+    from capitalguard.application.services.alert_service import AlertService
+    engine, session = open_session(db_path)
+    ensure_batch(session, 1, 100, batch_seq=1)
+    ensure_batch(session, 90, 110, batch_seq=2)
+    session.commit(); session.close(); engine.dispose()
+    service = AlertService.__new__(AlertService)
+    service.__dict__.update({
+        "_evaluated_state": {"BTCUSDT:Futures": [110, {}]},
+        "_evaluated_lock": threading.Lock(),
+        "_evaluation_checkpoint_enabled": False,
+        "_evaluation_checkpoint_session_factory": None,
+        "_evaluation_checkpoint_generations": {},
+        "_evaluation_checkpoint_outcomes": {},
+        "_evaluation_checkpoint_blocked": set(),
+        "_evaluation_checkpoint_effect_writers": {
+            "BTCUSDT:Futures": lambda sess, start, end: (
+                _write_effect(sess, start, end))},
+        "_stopping": False,
+    })
+    factory_engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    factory = sessionmaker(bind=factory_engine, expire_on_commit=False)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"] == \
+        "advanced:overlap_batch:2:90-100"
+    check = factory()
+    assert EvaluationCheckpointStore().resume_after(check, KEY) == 110
+    deposits = check.query(EvaluationIntervalDeposit).order_by(
+        EvaluationIntervalDeposit.interval_end_agg_id).all()
+    assert [(d.interval_start_agg_id, d.interval_end_agg_id)
+            for d in deposits] == [(1, 100), (101, 110)]
+    check.close(); factory_engine.dispose()
