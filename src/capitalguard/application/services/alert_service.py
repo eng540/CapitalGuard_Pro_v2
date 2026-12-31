@@ -1470,9 +1470,12 @@ class AlertService:
         ``_stop_unsettled_hold_writes``/``_stop_drain_errors`` and
         logged at error level -- never counted drained and never
         swallowed. The settlement itself is persisted durably
-        (bounded) so the next start recovers the debt instead of
-        forgetting it with this process; a debt write that also
-        fails is named, never hidden. Records already covered
+        (bounded retry) so the next start recovers the debt instead
+        of forgetting it with this process. The sole exception is a
+        hard storage outage where the debt write itself fails on
+        every attempt: then no durable record exists, durable stays
+        False, the failure is named owner-side, and restart
+        recovery is explicitly not claimed. Records already covered
         durably need none."""
         uncovered = [dict(r) for r in records or ()
                      if not self._hold_covered_by_saved(r)]
@@ -1511,27 +1514,53 @@ class AlertService:
         self._block_hold_symbols(uncovered)
         self._queue_hold_persist_retry(uncovered)
         if not entry.get("durable"):
-            try:
-                store = self.__dict__.get("_evidence_hold_debt_store")
-                timeout = self.__dict__.get(
-                    "_hold_debt_persist_timeout_seconds", 2.0)
-                if store is not None:
-                    await asyncio.wait_for(store(dict(entry)), timeout)
-                else:
-                    await asyncio.wait_for(
-                        asyncio.to_thread(
-                            self._persist_hold_debt_sync, dict(entry)),
-                        timeout)
-                entry["durable"] = True
-            except Exception as _exc:
+            # Bounded retry of the debt write itself (reviewer HOLD
+            # 19535): a transient storage failure must not lose the
+            # settlement. If every attempt fails the storage is in
+            # hard outage and no durable record can exist in it --
+            # that is the one explicit exception to restart
+            # survival: durable stays False, the failure is named
+            # in _stop_drain_errors, the owner face and the log, the
+            # scopes stay blocked while this process lives, and
+            # recovery after a restart is never claimed for it.
+            store = self.__dict__.get("_evidence_hold_debt_store")
+            timeout = self.__dict__.get(
+                "_hold_debt_persist_timeout_seconds", 2.0)
+            attempts = self.__dict__.get(
+                "_hold_debt_persist_attempts", 3)
+            attempts = attempts if type(attempts) is int \
+                and attempts > 0 else 3
+            last_exc = None
+            for attempt in range(1, attempts + 1):
+                entry["persist_attempts"] = attempt
+                try:
+                    if store is not None:
+                        await asyncio.wait_for(
+                            store(dict(entry)), timeout)
+                    else:
+                        await asyncio.wait_for(
+                            asyncio.to_thread(
+                                self._persist_hold_debt_sync,
+                                dict(entry)),
+                            timeout)
+                    entry["durable"] = True
+                    break
+                except Exception as _exc:
+                    last_exc = _exc
+                    if attempt < attempts:
+                        await asyncio.sleep(0.25 * attempt)
+            if not entry.get("durable"):
                 named = "hold_write_debt_persist_failed:%s:%s" % (
-                    reason, type(_exc).__name__)
+                    reason, type(last_exc).__name__)
                 if named not in errors:
                     errors.append(named)
                 log.error(
                     "AlertService: %s -- settlement debt could not "
-                    "be persisted; it stays named in memory and "
-                    "owner diagnostics, not counted durable.", named)
+                    "be persisted after %s attempts (hard storage "
+                    "outage exception); it stays named in memory, "
+                    "owner diagnostics and the owner face, is not "
+                    "counted durable, and restart recovery is not "
+                    "claimed for it.", named, attempts)
 
     def _kick_hold_persist_retry_if_pending(self) -> None:
         """Start the persist-retry owner when queued debt stands
@@ -2946,7 +2975,8 @@ class AlertService:
                                 entry.get("identities") or ()],
                  "records": len(entry.get("records") or ()),
                  "settled_at": entry.get("settled_at"),
-                 "durable": bool(entry.get("durable"))}
+                 "durable": bool(entry.get("durable")),
+                 "persist_attempts": entry.get("persist_attempts")}
                 for entry in self.__dict__.get(
                     "_stop_unsettled_hold_writes", ())],
             "stop_drain_errors": list(

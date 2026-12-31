@@ -279,6 +279,114 @@ async def test_hold_write_debt_corrupt_fails_closed(registry):
     assert svc._holds_ready is False
 
 
+async def test_hold_write_debt_on_owner_face_text():
+    """Reviewer HOLD 19535 (1): the debt and drain errors render in
+    the actual /ops_status owner text (feed_diagnosis_lines), not
+    only in the raw feed_diagnostics dict -- including when no
+    streamer is bound (before the early return)."""
+    from capitalguard.application.services.owner_operations import (
+        feed_diagnosis_lines)
+    feed = {
+        "watched_keys": ["BTCUSDT:Futures"],
+        "active_trigger_count": 1,
+        "degraded_symbols": ["BTCUSDT:Futures"],
+        "hold_write_debt": [{
+            "reason": "hold_write_failed_at_shutdown",
+            "error": "RuntimeError",
+            "identities": [["BTCUSDT:Futures", "recommendation", 7]],
+            "records": 1,
+            "settled_at": "2026-12-31T07:33:29+00:00",
+            "durable": True,
+            "persist_attempts": 1,
+        }, {
+            "reason": "hold_write_stuck_at_shutdown",
+            "error": None,
+            "identities": [["ETHUSDT:Futures", "recommendation", 9]],
+            "records": 1,
+            "settled_at": "2026-12-31T07:33:30+00:00",
+            "durable": False,
+            "persist_attempts": 3,
+        }],
+        "stop_drain_errors": [
+            "hold_write_failed_at_shutdown:BTCUSDT:Futures:"
+            "recommendation:7:RuntimeError",
+            "hold_write_debt_persist_failed:"
+            "hold_write_stuck_at_shutdown:OSError",
+        ],
+    }
+    text = "\n".join(feed_diagnosis_lines(feed))
+    assert "دين كتابة الحجز: 2 تسوية" in text, text
+    assert "BTCUSDT:Futures" in text and "ETHUSDT:Futures" in text
+    assert "دين دائم محفوظ، يسترد عند بدء التشغيل التالي" in text
+    # Non-durable debt: hard-storage-outage exception named, restart
+    # survival explicitly not claimed.
+    assert "استثناء انقطاع التخزين الصلب" in text, text
+    assert "لا ينجو من إعادة التشغيل" in text
+    assert "أخطاء تصريف الإيقاف: 2" in text, text
+    assert "hold_write_debt_persist_failed" in text
+    # Empty state is declared on the face too, never silent absence.
+    empty = "\n".join(feed_diagnosis_lines({
+        "watched_keys": [], "active_trigger_count": 0,
+        "degraded_symbols": [], "hold_write_debt": [],
+        "stop_drain_errors": []}))
+    assert "دين كتابة الحجز: لا شيء." in empty, empty
+    assert "أخطاء تصريف الإيقاف: لا شيء." in empty, empty
+
+
+async def test_hold_write_debt_persist_retry_and_hard_outage():
+    """Reviewer HOLD 19535 (2): the debt write itself retries
+    (bounded); a transient failure still lands durable, and a hard
+    storage outage leaves durable=False named in drain errors --
+    the explicit exception, never a claimed restart recovery."""
+    from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.application.strategy.engine import StrategyEngine
+    record = {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+              "id": 7, "symbol": "BTCUSDT", "market": "Futures",
+              "reason": "EVIDENCE_MISSING",
+              "watermark_agg_id": 10, "observed_head_agg_id": 20}
+
+    calls = {"n": 0, "entries": []}
+
+    async def flaky_store(entry):
+        calls["n"] += 1
+        if calls["n"] < 3:
+            raise OSError("transient")
+        calls["entries"].append(entry)
+
+    svc = AlertService(None, None, None,
+                       StrategyEngine(lifecycle_service=None))
+    svc._evidence_hold_debt_store = flaky_store
+    svc._hold_evidence_gap([record])
+    await svc._settle_unlanded_hold_write(
+        [record], "hold_write_failed_at_shutdown",
+        error="RuntimeError")
+    entry = svc.__dict__["_stop_unsettled_hold_writes"][0]
+    assert entry["durable"] is True, entry
+    assert entry["persist_attempts"] == 3, entry
+    assert calls["n"] == 3 and len(calls["entries"]) == 1
+    assert not any("hold_write_debt_persist_failed" in e
+                   for e in svc.__dict__["_stop_drain_errors"])
+
+    async def dead_store(entry):
+        raise OSError("storage down")
+
+    svc2 = AlertService(None, None, None,
+                        StrategyEngine(lifecycle_service=None))
+    svc2._evidence_hold_debt_store = dead_store
+    svc2._hold_evidence_gap([record])
+    await svc2._settle_unlanded_hold_write(
+        [record], "hold_write_failed_at_shutdown",
+        error="RuntimeError")
+    entry2 = svc2.__dict__["_stop_unsettled_hold_writes"][0]
+    assert entry2["durable"] is False, entry2
+    assert entry2["persist_attempts"] == 3, entry2
+    assert ("hold_write_debt_persist_failed:"
+            "hold_write_failed_at_shutdown:OSError") in \
+        svc2.__dict__["_stop_drain_errors"]
+    face = svc2.feed_diagnostics()["hold_write_debt"][0]
+    assert face["durable"] is False and face["persist_attempts"] == 3
+
+
 async def test_stop_edit_inside_window_holds_never_live_closes(registry):
     """Reviewer HOLD 2: stop edited inside a collapsed window whose
     extremes cross both stops: held for owner treatment, and the
