@@ -25,7 +25,21 @@ from capitalguard.interfaces.telegram.presentation_adapter import (
 SIGNAL_AT = datetime(2026, 12, 30, 7, 22, tzinfo=timezone.utc)  # 10:22 Aden
 
 
-def _btc_zone_card():
+def _shares_review(*, status="COMPLETE", money_blocked=False,
+                   sources=("STATED", "STATED"), shares=("50", "50")):
+    return {
+        "issues": [("SHARES_NOT_CARRIED", "targets")],
+        "data_contract": {"shares": {
+            "status": status, "money_blocked": money_blocked,
+            "targets": [
+                {"n": i, "share_pct": share, "share_source": source}
+                for i, (share, source) in enumerate(zip(shares, sources), 1)
+            ],
+        }},
+    }
+
+
+def _btc_zone_card(review=None):
     candidate = {
         "asset": "BTCUSDT", "side": "LONG", "market": "FUTURES",
         "entry": "48500", "entry_high": "48000", "stop_loss": "47000",
@@ -49,7 +63,7 @@ def _btc_zone_card():
             "costs_label_ar": "قبل الرسوم والتمويل والانزلاق — لم تُحتسب",
         },
     }
-    provenance = {"structured_review": {"issues": [("SHARES_NOT_CARRIED", "targets")]}}
+    provenance = {"structured_review": _shares_review() if review is None else review}
     return build_single_result_card(
         candidate, temporal_route="HISTORICAL_CANDIDATE",
         source_timestamp=SIGNAL_AT, source_title="قناة",
@@ -68,6 +82,22 @@ def test_shares_warning_absent_when_stated_shares_carried_and_result_computed():
     text = _btc_zone_card()
     assert "تعذّر ربط كل حصة" not in text
     assert "50%" in text  # shares still displayed
+
+
+def test_shares_warning_kept_when_source_evidence_conflicts_with_reading():
+    """Reading 50/50 against source evidence 40/60 is a real conflict:
+    retiring the warning on carried shares alone would hide it."""
+    review = _shares_review(status="CONFLICTING", money_blocked=True,
+                            sources=("CONFLICTING", "CONFLICTING"))
+    text = _btc_zone_card(review)
+    assert "تعذّر ربط كل حصة" in text
+
+
+def test_shares_warning_kept_without_source_evidence_to_check():
+    """No source-vs-reading evidence in provenance: the warning cannot be
+    retired on the reading's own shares alone."""
+    text = _btc_zone_card({"issues": [("SHARES_NOT_CARRIED", "targets")]})
+    assert "تعذّر ربط كل حصة" in text
 
 
 def test_analysis_price_falls_back_to_timed_quote_source():
