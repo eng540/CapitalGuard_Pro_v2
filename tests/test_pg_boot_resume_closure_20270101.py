@@ -351,3 +351,104 @@ def test_pg_corrupt_new_batch_after_horizon_blocks(pg_factory):
     finally:
         session.close()
     assert any("event_tampered:21" in p for p in problems), problems
+
+
+def test_pg_keyset_and_page_index_plans(pg_factory):
+    engine, factory = pg_factory
+    _seed_large(engine, heads=3000)
+    with engine.begin() as conn:
+        conn.execute(insert(EvaluationIntervalDeposit), [dict(
+            venue="binance", market="Futures", symbol="BTCUSDT",
+            interval_start_agg_id=i, interval_end_agg_id=i,
+            batch_seq=i, interval_fingerprint="f" * 64, generation=1,
+            result_count=0) for i in range(1, 3001)])
+        conn.execute(insert(EvidenceManifest), [dict(
+            venue="binance", market="Futures", symbol="BTCUSDT",
+            interval_start_agg_id=i, interval_end_agg_id=i,
+            object_key=f"obj-{i}", object_fingerprint="f" * 64,
+            object_size=1, status="COMMITTED")
+            for i in range(1, 3001)])
+        conn.execute(text("ANALYZE evaluation_interval_deposits"))
+        conn.execute(text("ANALYZE evidence_manifests"))
+        conn.execute(text("ANALYZE path_progress_checkpoints"))
+    queries = {
+        "uq_market_event_batch_head": (
+            "EXPLAIN SELECT venue, market, symbol "
+            "FROM market_event_batch_head WHERE "
+            "(venue, market, symbol) > ('binance','Futures','BTCUSDT') "
+            "ORDER BY venue, market, symbol LIMIT 1"),
+        "ix_evaluation_deposit_scope_start": (
+            "EXPLAIN SELECT interval_start_agg_id "
+            "FROM evaluation_interval_deposits WHERE venue='binance' "
+            "AND market='Futures' AND symbol='BTCUSDT' "
+            "AND interval_start_agg_id > 2990 "
+            "ORDER BY interval_start_agg_id LIMIT 250"),
+        "ix_evidence_manifest_scope_id": (
+            "EXPLAIN SELECT id FROM evidence_manifests "
+            "WHERE venue='binance' AND market='Futures' "
+            "AND symbol='BTCUSDT' AND id > 2990 ORDER BY id LIMIT 250"),
+    }
+    with engine.connect() as conn:
+        for index_name, query in queries.items():
+            plan = "\n".join(str(r[0]) for r in conn.execute(text(query)))
+            assert "Seq Scan" not in plan, (index_name, plan)
+            assert "Index" in plan, (index_name, plan)
+
+
+def test_pg_disconnect_during_commit_retry_no_duplicate(pg_factory):
+    """Backend terminated as COMMIT is issued: client outcome is
+    unknown; bounded retry reconciles from durable state and
+    duplicates nothing either way the commit landed."""
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.progress_resumer import (
+        BootProgressResumer)
+    engine, factory = pg_factory
+    _seed_large(engine, heads=30)
+    real = BootProgressResumer(factory)
+
+    class KillOnCommit:
+        calls = 0
+
+        def resume_scope(self, key, *, generation=None,
+                         frontier_agg_id=None):
+            KillOnCommit.calls += 1
+            if KillOnCommit.calls > 1:
+                return real.resume_scope(
+                    key, generation=generation,
+                    frontier_agg_id=frontier_agg_id)
+            session = factory()
+            pid = session.execute(
+                text("SELECT pg_backend_pid()")).scalar()
+            session.execute(text(
+                "INSERT INTO market_event_receipts "
+                "(venue, market, symbol, agg_id, first_agg_id, "
+                "fingerprint, source, receive_time_ms, created_at) VALUES "
+                "('binance','Futures','BTCUSDT',1,1,:fp,"
+                "'legacy_log_reconcile',1000,now()) "
+                "ON CONFLICT DO NOTHING"), {"fp": "a" * 64})
+            with engine.connect() as conn:
+                conn.execute(text(
+                    "SELECT pg_terminate_backend(:pid)"),
+                    {"pid": pid})
+                conn.commit()
+            try:
+                session.commit()
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                session.close()
+            raise OperationalError(
+                "commit", None, Exception("outcome unknown"))
+
+    reports = resume_scopes_with_lease(
+        factory, KillOnCommit(), [BTC], retry_delays=(0, 0))
+    assert KillOnCommit.calls >= 2, reports[BTC.scope].blockers
+    assert reports[BTC.scope].snapshot.bound(
+        ProgressPoint.PERSISTED) == 30
+    session = factory()
+    try:
+        assert session.query(MarketEventReceipt).count() == 30
+    finally:
+        session.close()

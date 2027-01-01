@@ -21,7 +21,7 @@ import uuid
 from dataclasses import replace
 
 from capitalguard.application.services.progress_resumer import (
-    BootProgressResumer, ResumeReport, discover_progress_scopes,
+    BootProgressResumer, ResumeReport, iter_progress_scopes,
     existing_financial_proof_provider)
 from capitalguard.application.services.worker_lease import (
     LeaseHeldError, WorkerLeaseStore)
@@ -45,9 +45,10 @@ def _transient_db_failure(exc) -> bool:
     idempotent (deposits/progress unique, already-recorded
     intervals excluded), so a landed commit is observed, never
     repeated."""
-    from sqlalchemy.exc import DBAPIError, OperationalError
-    if isinstance(exc, (OperationalError, TimeoutError,
-                        ConnectionError)):
+    from sqlalchemy.exc import (
+        DBAPIError, OperationalError, TimeoutError as SATimeoutError)
+    if isinstance(exc, (OperationalError, SATimeoutError,
+                        TimeoutError, ConnectionError)):
         return True
     return isinstance(exc, DBAPIError) and bool(
         getattr(exc, "connection_invalidated", False))
@@ -111,9 +112,11 @@ def resume_scopes_with_lease(session_factory,
     owner_id = lease_owner_id or f"boot-resumer:{uuid.uuid4().hex}"
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
     reports = {}
-    for index, key in enumerate(keys, start=1):
+    total = len(keys) if hasattr(keys, "__len__") else None
+    done = 0
+    for key in keys:
         if progress_callback is not None:
-            progress_callback(index - 1, len(keys), key.scope)
+            progress_callback(done, total, key.scope)
         key = key.normalized()
         attempt = 0
         while True:
@@ -156,8 +159,9 @@ def resume_scopes_with_lease(session_factory,
                 if grant is not None and key.scope in reports:
                     _release(session_factory, lease_store, key,
                              owner_id, grant, reports)
+        done += 1
     if progress_callback is not None:
-        progress_callback(len(keys), len(keys), None)
+        progress_callback(done, total, None)
     return reports
 
 def run_boot_progress_resume(session_factory, evaluator=None, *,
@@ -177,7 +181,7 @@ def run_boot_progress_resume(session_factory, evaluator=None, *,
     to a resume bookkeeping failure, and no result is invented
     either way.
     """
-    keys = discover_progress_scopes(session_factory)
+    keys = iter_progress_scopes(session_factory)
     if financial_proof_provider is None:
         financial_proof_provider = existing_financial_proof_provider(
             session_factory)

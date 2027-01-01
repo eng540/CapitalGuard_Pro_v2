@@ -1112,7 +1112,10 @@ class EventLogShadowWriter:
         return max(1.0, 19.0 * max(0.0, chunk_seconds))
 
     @staticmethod
-    def _tail_anchor_problems_bounded(session, scope: tuple) -> tuple:
+    def _tail_anchor_problems_bounded(
+            session, scope: tuple, *,
+            trusted_through_batch_seq=None,
+            trusted_event_total=None) -> tuple:
         """tail_anchor_problems semantics with bounded queries only.
 
         Returns ``(problems, tail_anchored)`` where tail_anchored
@@ -1152,15 +1155,28 @@ class EventLogShadowWriter:
                 or anchored.id_max != row.anchored_id_max:
             problems.append(
                 f"anchored_head_mismatch:{row.anchored_batch_seq}")
-        total = session.query(
+        # Cumulative total without rescanning settled heads: a
+        # caller-validated trusted horizon supplies the settled
+        # total, so only heads after it sum.  Without one (first
+        # boot / standalone audit) the full aggregate runs once.
+        total_query = session.query(
             func.coalesce(func.sum(
                 MarketEventBatchHead.event_count), 0)).filter_by(
             venue=scope[0], market=scope[1], symbol=scope[2]).filter(
             MarketEventBatchHead.batch_seq
-            <= row.anchored_batch_seq).scalar()
-        if int(total) != row.anchored_event_total:
+            <= row.anchored_batch_seq)
+        base_total = 0
+        if trusted_through_batch_seq is not None \
+                and trusted_event_total is not None \
+                and trusted_through_batch_seq <= row.anchored_batch_seq:
+            base_total = int(trusted_event_total)
+            total_query = total_query.filter(
+                MarketEventBatchHead.batch_seq
+                > trusted_through_batch_seq)
+        total = base_total + int(total_query.scalar() or 0)
+        if total != row.anchored_event_total:
             problems.append(
-                f"anchored_event_total_mismatch:{int(total)}"
+                f"anchored_event_total_mismatch:{total}"
                 f"!={row.anchored_event_total}")
         unanchored = [seq for (seq,) in session.query(
             MarketEventBatchHead.batch_seq).filter_by(

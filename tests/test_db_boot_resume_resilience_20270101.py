@@ -308,3 +308,52 @@ def test_per_scope_transient_retry_and_sanitized_blocker(tmp_path):
     assert blocker == "resume_failed:OperationalError:57014"
     assert "must never be logged" not in blocker
     engine.dispose()
+
+
+def test_sqlalchemy_pool_timeout_is_transient_and_retried(tmp_path):
+    from sqlalchemy.exc import TimeoutError as SATimeoutError
+
+    from capitalguard.application.services.boot_resume_wiring import (
+        _transient_db_failure, resume_scopes_with_lease)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.progress_resumer import (
+        ResumeReport)
+    assert _transient_db_failure(SATimeoutError("pool timeout"))
+    engine, factory = _full_factory(tmp_path)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+
+    class Flaky:
+        calls = 0
+
+        def resume_scope(self, key, *, generation=None,
+                         frontier_agg_id=None):
+            Flaky.calls += 1
+            if Flaky.calls == 1:
+                raise SATimeoutError("pool timeout sentinel")
+            return ResumeReport(key, generation, (), (), (), (), (), None)
+
+    reports = resume_scopes_with_lease(
+        factory, Flaky(), [key], retry_delays=(0,))
+    assert Flaky.calls == 2
+    assert reports[key.scope].blockers == ()
+    engine.dispose()
+
+
+def test_safe_blocker_never_leaks_exception_text():
+    from capitalguard.application.services.progress_resumer import (
+        _safe_blocker, fatal_boot_blockers, ResumeReport)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    assert _safe_blocker(ValueError(
+        "ordering:evaluated>persisted:5>3")) == \
+        "ordering:evaluated>persisted:5>3"
+    assert _safe_blocker(ValueError(
+        "host=db.internal password=sentinel")) == "ValueError"
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+    fatal = ResumeReport(key, 1, (), (), (), (),
+                         ("event_tampered:3:9",), None)
+    benign = ResumeReport(key, 1, (), (), (), (),
+                          ("boot_evaluator_unavailable:1-9",), None)
+    assert fatal_boot_blockers({key.scope: fatal})
+    assert not fatal_boot_blockers({key.scope: benign})

@@ -204,15 +204,18 @@ class VerifiedChainContext:
     tail_head_fingerprint: str | None
     trusted_through_batch_seq: int | None
     problems: tuple
+    verified_event_total: int | None = None
 
 
-def _verified_fingerprint(key, row, verified_seq, verified_head_fp):
+def _verified_fingerprint(key, row, verified_seq, verified_head_fp,
+                          verified_event_total=None):
     coverage = _coverage_of(row)
     canonical = "|".join([
         "path_progress_verified", key.venue, key.market, key.symbol,
         str(row.origin_agg_id), str(row.contiguous_bound),
         ",".join(f"{a}-{b}" for a, b in coverage),
-        str(verified_seq), str(verified_head_fp)])
+        str(verified_seq), str(verified_head_fp),
+        str(verified_event_total)])
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
@@ -304,14 +307,17 @@ class ProgressCheckpointStore:
                     f"progress_bound_mismatch:{point.value}")
             if point is ProgressPoint.PERSISTED and (
                     row.verified_batch_seq is not None
+                    or row.verified_event_total is not None
                     or row.verified_head_fingerprint is not None
                     or row.verified_fingerprint is not None):
                 if not row.verified_batch_seq \
+                        or row.verified_event_total is None \
                         or not row.verified_head_fingerprint \
                         or row.verified_fingerprint != \
                         _verified_fingerprint(
                             key, row, row.verified_batch_seq,
-                            row.verified_head_fingerprint):
+                            row.verified_head_fingerprint,
+                            row.verified_event_total):
                     violations.append("verified_horizon_tampered")
         # Evaluated progress must agree with the authoritative
         # evaluation marker; disagreement is named, never averaged.
@@ -413,7 +419,8 @@ class ProgressCheckpointStore:
             # the new coverage/bound in the same transaction.
             row.verified_fingerprint = _verified_fingerprint(
                 key, row, row.verified_batch_seq,
-                row.verified_head_fingerprint)
+                row.verified_head_fingerprint,
+                row.verified_event_total)
         row.updated_at = datetime.now(timezone.utc)
         session.flush()
         return points[point]
@@ -682,18 +689,20 @@ class ProgressCheckpointStore:
         named and nothing is trusted."""
         row = self._rows(session, key).get(ProgressPoint.PERSISTED)
         if row is None or row.verified_batch_seq is None:
-            return None, None, ()
+            return None, None, None, ()
         seq, head_fp = row.verified_batch_seq, \
             row.verified_head_fingerprint
+        total = row.verified_event_total
         state = self._state(row, ProgressPoint.PERSISTED)
-        if not seq or not head_fp or row.verified_fingerprint != \
-                _verified_fingerprint(key, row, seq, head_fp) \
+        if not seq or total is None or not head_fp \
+                or row.verified_fingerprint != \
+                _verified_fingerprint(key, row, seq, head_fp, total) \
                 or (row.fingerprint and row.fingerprint !=
                     _point_fingerprint(
                         key, ProgressPoint.PERSISTED,
                         state.origin_agg_id, state.contiguous_bound,
                         state.coverage)):
-            return None, None, ("verified_horizon_tampered",)
+            return None, None, None, ("verified_horizon_tampered",)
         head = session.execute(
             select(MarketEventBatchHead.fingerprint).where(
                 MarketEventBatchHead.venue == key.venue,
@@ -701,10 +710,11 @@ class ProgressCheckpointStore:
                 MarketEventBatchHead.symbol == key.symbol,
                 MarketEventBatchHead.batch_seq == seq)).scalar()
         if head != head_fp:
-            return None, None, (f"verified_horizon_head_mismatch:{seq}",)
-        return seq, head_fp, ()
+            return None, None, None, (f"verified_horizon_head_mismatch:{seq}",)
+        return seq, head_fp, total, ()
 
-    def _record_verified_horizon(self, session, key, seq, head_fp):
+    def _record_verified_horizon(self, session, key, seq, head_fp,
+                                 event_total=None):
         if seq is None or not head_fp:
             return
         row = self._rows(session, key).get(ProgressPoint.PERSISTED)
@@ -713,10 +723,13 @@ class ProgressCheckpointStore:
         if row.verified_batch_seq is not None \
                 and row.verified_batch_seq > seq:
             return  # never regress a further verified horizon
+        if event_total is None:
+            return
         row.verified_batch_seq = seq
+        row.verified_event_total = event_total
         row.verified_head_fingerprint = head_fp
         row.verified_fingerprint = _verified_fingerprint(
-            key, row, seq, head_fp)
+            key, row, seq, head_fp, event_total)
         session.flush()
 
     def verify_chain_context(self, session: Session,
@@ -738,9 +751,6 @@ class ProgressCheckpointStore:
         key = key.normalized()
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems_bounded)
-        problems, _anchored = tail_anchor_problems_bounded(
-            session, key.scope)
-        problems = list(problems)
         tail = session.execute(
             select(MarketEventBatchHead.batch_seq,
                    MarketEventBatchHead.fingerprint).where(
@@ -749,12 +759,17 @@ class ProgressCheckpointStore:
                 MarketEventBatchHead.symbol == key.symbol)
             .order_by(MarketEventBatchHead.batch_seq.desc())
             .limit(1)).first()
+        trusted_seq, trusted_fp, trusted_total, horizon_problems = \
+            self._trusted_horizon(session, key)
+        problems, _anchored = tail_anchor_problems_bounded(
+            session, key.scope,
+            trusted_through_batch_seq=trusted_seq,
+            trusted_event_total=trusted_total)
+        problems = list(problems)
+        problems.extend(horizon_problems)
         if tail is None:
             return VerifiedChainContext(
                 key, None, None, None, tuple(problems))
-        trusted_seq, trusted_fp, horizon_problems = \
-            self._trusted_horizon(session, key)
-        problems.extend(horizon_problems)
         if horizon_problems:
             return VerifiedChainContext(
                 key, tail.batch_seq, tail.fingerprint, None,
@@ -766,12 +781,9 @@ class ProgressCheckpointStore:
                 key, tail.batch_seq, tail.fingerprint, None,
                 tuple(problems))
         if trusted_seq == tail.batch_seq:
-            # Anchor + horizon binding + tail head already checked
-            # above; no event-log or head-page query over settled
-            # history on a repeated boot.
             return VerifiedChainContext(
                 key, tail.batch_seq, tail.fingerprint, trusted_seq,
-                tuple(problems))
+                tuple(problems), verified_event_total=trusted_total)
         from capitalguard.domain.market_event import MarketEvent
         event_stmt = select(
             MarketEventLog.batch_seq, MarketEventLog.agg_id,
@@ -794,6 +806,7 @@ class ProgressCheckpointStore:
             .execution_options(stream_results=True, yield_per=1000)))
         pending = next(row_stream, None)
         seen_rows = 0
+        verified_total = trusted_total or 0
         prev_fp = trusted_fp or ""
         expected_seq = trusted_seq + 1 if trusted_seq else None
         cursor = trusted_seq or 0
@@ -811,6 +824,7 @@ class ProgressCheckpointStore:
                 break
             for head in heads:
                 cursor = head.batch_seq
+                verified_total += head.event_count
                 if expected_seq is not None \
                         and head.batch_seq != expected_seq:
                     problems.append(f"missing_batch_seq:{expected_seq}")
@@ -868,12 +882,13 @@ class ProgressCheckpointStore:
                     problems = problems[:100] + ["chain_problems:+more"]
                     return VerifiedChainContext(
                         key, tail.batch_seq, tail.fingerprint,
-                        trusted_seq, tuple(problems))
+                        trusted_seq, tuple(problems),
+                        verified_event_total=verified_total)
             if len(heads) < page_size:
                 break
         return VerifiedChainContext(
             key, tail.batch_seq, tail.fingerprint, trusted_seq,
-            tuple(problems))
+            tuple(problems), verified_event_total=verified_total)
 
     def verify_chain_and_anchor(self, session: Session,
                                 key: CheckpointKey) -> tuple:
@@ -902,6 +917,7 @@ class ProgressCheckpointStore:
             through = verified_context.through_batch_seq
             tail_fp = verified_context.tail_head_fingerprint
             trusted_seq = verified_context.trusted_through_batch_seq
+            verified_total = verified_context.verified_event_total
         else:
             context = self.verify_chain_context(session, key)
             if context.problems:
@@ -914,6 +930,8 @@ class ProgressCheckpointStore:
             tail_fp = context.tail_head_fingerprint \
                 if through == context.through_batch_seq else None
             trusted_seq = context.trusted_through_batch_seq
+            verified_total = context.verified_event_total \
+                if through == context.through_batch_seq else None
         if through is None:
             return None, ("awaiting_batch",)
         rows_by_point = self._rows(session, key)
@@ -978,7 +996,7 @@ class ProgressCheckpointStore:
             state = self._state(persisted_row, ProgressPoint.PERSISTED)
             if tail_fp:
                 self._record_verified_horizon(
-                    session, key, through, tail_fp)
+                    session, key, through, tail_fp, verified_total)
             return state, ()
         stmt = select(
             MarketEventLog.agg_id, MarketEventLog.window_n).where(
@@ -1022,7 +1040,7 @@ class ProgressCheckpointStore:
         # actually folded here, in the same transaction.
         if tail_fp and folded_through == through:
             self._record_verified_horizon(
-                session, key, through, tail_fp)
+                session, key, through, tail_fp, verified_total)
         return state, ()
 
     def record_persisted_intervals(self, session: Session,
@@ -1042,7 +1060,8 @@ class ProgressCheckpointStore:
         if type(batch_seq) is int:
             head = session.execute(
                 select(MarketEventBatchHead.fingerprint,
-                       MarketEventBatchHead.prev_fingerprint).where(
+                       MarketEventBatchHead.prev_fingerprint,
+                       MarketEventBatchHead.event_count).where(
                     MarketEventBatchHead.venue == key.venue,
                     MarketEventBatchHead.market == key.market,
                     MarketEventBatchHead.symbol == key.symbol,
@@ -1052,12 +1071,18 @@ class ProgressCheckpointStore:
                 ProgressPoint.PERSISTED)
             if head is not None and row is not None:
                 trusted = row.verified_batch_seq
-                if (trusted == batch_seq - 1 and head.prev_fingerprint
-                        == row.verified_head_fingerprint) or (
-                        trusted is None and batch_seq == 1
-                        and head.prev_fingerprint == ""):
+                if trusted == batch_seq - 1 \
+                        and head.prev_fingerprint \
+                        == row.verified_head_fingerprint \
+                        and row.verified_event_total is not None:
                     self._record_verified_horizon(
-                        session, key, batch_seq, head.fingerprint)
+                        session, key, batch_seq, head.fingerprint,
+                        row.verified_event_total + head.event_count)
+                elif trusted is None and batch_seq == 1 \
+                        and head.prev_fingerprint == "":
+                    self._record_verified_horizon(
+                        session, key, batch_seq, head.fingerprint,
+                        head.event_count)
         return state
 
     # -- Evaluated / Financially committed -----------------------------

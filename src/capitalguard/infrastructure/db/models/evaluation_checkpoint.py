@@ -15,7 +15,8 @@ flushes; the caller commits), so a crash either keeps both or neither.
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    BigInteger, Column, DateTime, Integer, String, Text, UniqueConstraint)
+    BigInteger, Column, DateTime, Index, Integer, String, Text,
+    UniqueConstraint)
 
 from .base import Base
 
@@ -70,6 +71,8 @@ class EvaluationIntervalDeposit(Base):
             "venue", "market", "symbol", "interval_end_agg_id",
             name="uq_evaluation_deposit_path_end",
         ),
+        Index("ix_evaluation_deposit_scope_start",
+              "venue", "market", "symbol", "interval_start_agg_id"),
     )
 
     id = Column(Integer, primary_key=True)

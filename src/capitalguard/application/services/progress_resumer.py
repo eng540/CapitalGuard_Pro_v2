@@ -73,6 +73,9 @@ picks up exactly there, with no loss and no repeat.
 from __future__ import annotations
 
 from dataclasses import dataclass
+import heapq
+import itertools
+import re
 
 from capitalguard.application.services.evaluation_checkpoint import (
     AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
@@ -124,6 +127,43 @@ class ResumeReport:
     snapshot: object
 
 
+_SAFE_BLOCKER_RE = re.compile(
+    r"[a-z][a-z0-9_]*(?::[a-z0-9_]+(?:>[a-z0-9_]+)?)*(?::[0-9]+(?:-[0-9]+)?(?:>[0-9]+)?)?")
+
+
+def _safe_blocker(exc) -> str:
+    """Named blocker code only: a well-formed internal code passes,
+    arbitrary exception text (hosts/SQL/secrets) never does."""
+    text = str(exc).split(";")[0].strip()
+    if _SAFE_BLOCKER_RE.fullmatch(text):
+        return text
+    return type(exc).__name__
+
+
+# Blockers that are designed non-fatal states: verification
+# completed, the named owner/next step is pending, and live
+# evaluation over proven bounds may start.  Everything else
+# (chain/anchor/horizon tamper, resume failure, ordering,
+# reconcile refusal) is fatal to Ready: fail-closed.
+NONFATAL_BLOCKER_PREFIXES = (
+    "boot_evaluator_unavailable:",
+    "evidence_manifest_probe_unavailable:",
+    "financial_proof_pending:",
+    "hole:financially_committed:",
+    "hole:evidence_complete:",
+    "lease_held_by_live_owner:",
+)
+
+
+def fatal_boot_blockers(reports) -> dict:
+    return {
+        scope: tuple(b for b in report.blockers
+                     if not b.startswith(NONFATAL_BLOCKER_PREFIXES))
+        for scope, report in reports.items()
+        if any(not b.startswith(NONFATAL_BLOCKER_PREFIXES)
+               for b in report.blockers)}
+
+
 class BootProgressResumer:
     def __init__(self, session_factory, evaluator=None, *,
                  verified_ready_provider=None,
@@ -158,6 +198,7 @@ class BootProgressResumer:
             # to verify and simply awaits its first batch.
             context = self._progress.verify_chain_context(
                 session, key)
+            self._last_context = context
             if context.through_batch_seq is not None:
                 problems = context.problems
                 if problems:
@@ -210,7 +251,7 @@ class BootProgressResumer:
                 session.rollback()
                 return ResumeReport(
                     key, generation, (), (), (), tuple(reconciled),
-                    (f"reconcile_blocked:{exc}",),
+                    (f"reconcile_blocked:{_safe_blocker(exc)}",),
                     self._progress.snapshot(session, key))
             violations = self._progress.snapshot(session, key).violations
             if violations:
@@ -406,7 +447,8 @@ class BootProgressResumer:
                 # transaction still commit; newer evaluation is not
                 # blocked by financial lag.
                 blockers.append(
-                    f"financial_reconcile_blocked:{start}-{end}:{exc}")
+                    f"financial_reconcile_blocked:{start}-{end}:"
+                    f"{_safe_blocker(exc)}")
                 break
             done.append((start, end))
             financial_bound = end
@@ -434,9 +476,14 @@ class BootProgressResumer:
         # remote round trips live, 2027-01-01) with no consumer.
         # The first interval still verifies in full; nothing is
         # deposited or consumed past it either way.
+        context = getattr(self, "_last_context", None)
         plan = self._checkpoints.verified_recovery_plan(
             session, key, frontier_agg_id=frontier_agg_id,
-            max_intervals=1 if self._evaluator is None else None)
+            max_intervals=1 if self._evaluator is None else None,
+            trusted_through_batch_seq=(
+                context.through_batch_seq if context else None),
+            trusted_event_total=(
+                context.verified_event_total if context else None))
         for interval in plan.intervals:
             candidates.append(VerifiedReadyInterval(
                 start_agg_id=interval.start_agg_id,
@@ -463,10 +510,14 @@ class BootProgressResumer:
         """Split [start, end] into per-batch segments the checkpoint
         contract can advance; None when no verified batch covers
         some id (evidence not persisted -- never evaluated)."""
-        heads = list(self._heads(session, key, start=start, end=end,
-                                 batch_seq=batch_seq))
-        if batch_seq is not None and not heads:
-            heads = self._heads(session, key, start=start, end=end)
+        heads = self._heads(session, key, start=start, end=end,
+                            batch_seq=batch_seq)
+        if batch_seq is not None:
+            first = next(heads, None)
+            if first is None:
+                heads = self._heads(session, key, start=start, end=end)
+            else:
+                heads = itertools.chain([first], heads)
         segments = []
         cursor = start
         for head in heads:
@@ -562,14 +613,14 @@ def existing_financial_proof_provider(session_factory):
     return proof
 
 
-def _skip_scan_scopes(session, model) -> set:
-    """Scopes in one table by index skip-scan: one LIMIT 1 seek per
-    scope over the (venue, market, symbol, ...) unique index, never
-    a DISTINCT scan whose cost grows with rows per scope."""
+def _skip_scan_scopes(session, model):
+    """Scopes in one table by index skip-scan, streamed: one
+    LIMIT 1 seek per scope over the (venue, market, symbol, ...)
+    unique index, never a DISTINCT scan whose cost grows with
+    rows per scope, and never a materialized scope set."""
     from sqlalchemy import tuple_
 
     columns = (model.venue, model.market, model.symbol)
-    scopes = set()
     last = None
     while True:
         query = session.query(*columns)
@@ -577,35 +628,42 @@ def _skip_scan_scopes(session, model) -> set:
             query = query.filter(tuple_(*columns) > last)
         row = query.order_by(*columns).limit(1).first()
         if row is None:
-            return scopes
+            return
         last = (row[0], row[1], row[2])
         venue, market, symbol = last
         if venue and market and symbol:
-            scopes.add(CheckpointKey(
+            yield CheckpointKey(
                 str(venue), str(market),
-                str(symbol)).normalized().scope)
+                str(symbol)).normalized().scope
+
+
+def iter_progress_scopes(session_factory):
+    """Every scope with durable progress state, streamed in
+    sorted order with cross-table dedupe by merge: memory is
+    O(1) in scope count.  Union of batch heads, progress rows
+    and evaluation markers.  Raises on database failure; the
+    caller names it and retries bounded -- a partial scope
+    stream must never pass as the whole resume (the wiring
+    loop only completes after the stream exhausts)."""
+    session = session_factory()
+    try:
+        streams = [_skip_scan_scopes(session, model)
+                   for model in (MarketEventBatchHead,
+                                 PathProgressCheckpoint,
+                                 EvaluationCheckpoint)]
+        previous = None
+        for scope in heapq.merge(*streams):
+            if scope != previous:
+                previous = scope
+                yield CheckpointKey(*scope)
+    finally:
+        session.close()
 
 
 def discover_progress_scopes(session_factory) -> tuple:
-    """Every scope with durable progress state, from the tables.
-
-    Union of batch heads (persisted evidence), progress rows and
-    evaluation markers: a scope known only to one of them (legacy
-    log before progress rows, marker before any batch) is still
-    resumed and reconciled, never silently dropped at boot.  Every
-    table enumerates by index skip-scan, so discovery cost follows
-    scope count, never history size.  Raises on a database failure
-    -- the caller names it owner-visible and retries bounded; a
-    partial scope list must never pass as the whole resume."""
-    session = session_factory()
-    try:
-        scopes = set()
-        for model in (MarketEventBatchHead, PathProgressCheckpoint,
-                      EvaluationCheckpoint):
-            scopes |= _skip_scan_scopes(session, model)
-        return tuple(CheckpointKey(*scope) for scope in sorted(scopes))
-    finally:
-        session.close()
+    """Materialized form for tests/diagnostics; production boot
+    streams via ``iter_progress_scopes``."""
+    return tuple(iter_progress_scopes(session_factory))
 
 
 def boot_resume_summary(reports) -> dict:

@@ -381,7 +381,9 @@ class EvaluationCheckpointStore:
 
     def _verified_chain_segment(
             self, session: Session, key: CheckpointKey, *,
-            from_batch_seq, to_batch_seq) -> bool:
+            from_batch_seq, to_batch_seq,
+            trusted_through_batch_seq=None,
+            trusted_event_total=None) -> bool:
         """Verify-before-use over the chain segment ending at the
         candidate batch: every existing head from the checkpoint's
         recorded batch (exclusive) to the candidate recomputes from
@@ -396,7 +398,9 @@ class EvaluationCheckpointStore:
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems_bounded)
         problems, _anchored = tail_anchor_problems_bounded(
-            session, key.scope)
+            session, key.scope,
+            trusted_through_batch_seq=trusted_through_batch_seq,
+            trusted_event_total=trusted_event_total)
         if problems:
             return False
         start_seq = 1 if type(from_batch_seq) is not int \
@@ -444,7 +448,9 @@ class EvaluationCheckpointStore:
 
     def verified_recovery_plan(
             self, session: Session, key: CheckpointKey, *,
-            frontier_agg_id=None, max_intervals=None) -> RecoveryPlan:
+            frontier_agg_id=None, max_intervals=None,
+            trusted_through_batch_seq=None,
+            trusted_event_total=None) -> RecoveryPlan:
         """Restart/recovery entry: the verified contiguous intervals
         still unevaluated after the checkpoint, in true event order.
 
@@ -481,7 +487,9 @@ class EvaluationCheckpointStore:
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems_bounded)
         problems, anchored = tail_anchor_problems_bounded(
-            session, key.scope)
+            session, key.scope,
+            trusted_through_batch_seq=trusted_through_batch_seq,
+            trusted_event_total=trusted_event_total)
         if problems:
             return RecoveryPlan(key, last, (), problems[0], anchored)
         intervals = []

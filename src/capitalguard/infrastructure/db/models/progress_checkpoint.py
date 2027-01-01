@@ -24,7 +24,8 @@ MISSING_INCIDENT are named, never silently dropped).
 from datetime import datetime, timezone
 
 from sqlalchemy import (
-    BigInteger, Column, DateTime, Integer, String, Text, UniqueConstraint)
+    BigInteger, Column, DateTime, Index, Integer, String, Text,
+    UniqueConstraint)
 
 from .base import Base
 
@@ -71,6 +72,7 @@ class PathProgressCheckpoint(Base):
     # never trusted.  NULL on pre-existing rows = verify in full
     # once, then record the horizon.
     verified_batch_seq = Column(BigInteger, nullable=True)
+    verified_event_total = Column(BigInteger, nullable=True)
     verified_head_fingerprint = Column(String(64), nullable=True)
     verified_fingerprint = Column(String(64), nullable=True)
     # Fingerprint of (scope, point, origin, bound, coverage): a
@@ -134,6 +136,11 @@ class EvidenceManifest(Base):
     __tablename__ = "evidence_manifests"
     __table_args__ = (
         UniqueConstraint("object_key", name="uq_evidence_manifest_object"),
+        Index("ix_evidence_manifest_scope_id",
+              "venue", "market", "symbol", "id"),
+        Index("ix_evidence_manifest_scope_status_start",
+              "venue", "market", "symbol", "status",
+              "interval_start_agg_id"),
     )
 
     id = Column(Integer, primary_key=True)

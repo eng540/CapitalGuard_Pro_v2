@@ -151,7 +151,7 @@ def _run_boot_progress_resume() -> None:
     from capitalguard.application.services.boot_resume_wiring import (
         run_boot_progress_resume)
     from capitalguard.application.services.progress_resumer import (
-        boot_resume_summary)
+        boot_resume_summary, fatal_boot_blockers)
     from capitalguard.infrastructure.db.uow import _session_factory
 
     def _progress(done, total, scope):
@@ -160,8 +160,8 @@ def _run_boot_progress_resume() -> None:
             "scopes_total": total,
             "current_scope": ":".join(scope) if scope else None}
         log.info(
-            "Boot progress resume: %d/%d scope(s) done%s.",
-            done, total,
+            "Boot progress resume: %d/%s scope(s) done%s.",
+            done, total if total is not None else "?",
             f", next {':'.join(scope)}" if scope else "")
 
     delays = tuple(BOOT_RESUME_RETRY_DELAYS_SECONDS)
@@ -201,6 +201,27 @@ def _run_boot_progress_resume() -> None:
                 sqlstate or "unknown", delay)
             time.sleep(delay)
     summary = boot_resume_summary(reports)
+    fatal = fatal_boot_blockers(reports)
+    if fatal:
+        # Verification failed for at least one scope (tamper,
+        # anchor/horizon, ordering, resume failure): fail-closed.
+        # Observers/outbox do not start and Ready is never
+        # declared over unverified bounds; designed non-fatal
+        # states (evaluator unavailable, financial proof pending,
+        # probe unavailable) do not land here.
+        app.state.boot_progress_resume = {
+            "status": "blocked", "scopes": summary,
+            "fatal_blockers": {
+                ":".join(scope): list(blockers)
+                for scope, blockers in fatal.items()},
+            "attempts": attempt}
+        log.error(
+            "Boot progress resume blocked by verification failure "
+            "in %d scope(s); not ready.", len(fatal))
+        for scope, blockers in sorted(fatal.items()):
+            log.error("Boot resume fatal blocker %s: %s",
+                      ":".join(scope), "; ".join(blockers))
+        return
     app.state.boot_progress_resume = {
         "status": "completed", "scopes": summary,
         "attempts": attempt}

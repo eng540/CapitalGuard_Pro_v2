@@ -461,8 +461,8 @@ def test_boot_no_evaluator_verifies_first_interval_only(db_path):
     assert bound(btc, ProgressPoint.PERSISTED) == 300
     assert any(b.startswith("boot_evaluator_unavailable:1-10:")
                for b in btc.blockers), btc.blockers
-    assert progress[0] == (0, 1, BTC.scope)
-    assert progress[-1] == (1, 1, None)
+    assert progress[0] == (0, None, BTC.scope)  # streamed scopes: total unknown
+    assert progress[-1] == (1, None, None)
 
     # The plan itself: bounded walk returns the first verified
     # interval only; the unbounded walk still returns all.

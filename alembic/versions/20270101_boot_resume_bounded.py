@@ -20,13 +20,26 @@ down_revision = '20261231_progress_checkpoints'
 branch_labels = None
 depends_on = None
 
-INDEX = 'ix_market_event_log_scope_batch_position'
-COLUMNS = ('venue', 'market', 'symbol', 'batch_seq', 'position')
+INDEXES = (
+    ('ix_market_event_log_scope_batch_position', 'market_event_log',
+     ('venue', 'market', 'symbol', 'batch_seq', 'position')),
+    ('ix_evaluation_deposit_scope_start',
+     'evaluation_interval_deposits',
+     ('venue', 'market', 'symbol', 'interval_start_agg_id')),
+    ('ix_evidence_manifest_scope_id', 'evidence_manifests',
+     ('venue', 'market', 'symbol', 'id')),
+    ('ix_evidence_manifest_scope_status_start', 'evidence_manifests',
+     ('venue', 'market', 'symbol', 'status',
+      'interval_start_agg_id')),
+)
 
 
 def upgrade() -> None:
     op.add_column('path_progress_checkpoints',
                   sa.Column('verified_batch_seq', sa.BigInteger(),
+                            nullable=True))
+    op.add_column('path_progress_checkpoints',
+                  sa.Column('verified_event_total', sa.BigInteger(),
                             nullable=True))
     op.add_column('path_progress_checkpoints',
                   sa.Column('verified_head_fingerprint',
@@ -36,21 +49,27 @@ def upgrade() -> None:
                             nullable=True))
     if op.get_bind().dialect.name == 'postgresql':
         with op.get_context().autocommit_block():
-            op.execute(f'DROP INDEX IF EXISTS {INDEX}')
-            op.execute(
-                f'CREATE INDEX CONCURRENTLY {INDEX} '
-                f'ON market_event_log ({", ".join(COLUMNS)})')
+            for name, table, columns in INDEXES:
+                op.execute(f'DROP INDEX IF EXISTS {name}')
+                op.execute(
+                    f'CREATE INDEX CONCURRENTLY {name} '
+                    f'ON {table} ({", ".join(columns)})')
     else:
-        op.create_index(INDEX, 'market_event_log', list(COLUMNS))
+        for name, table, columns in INDEXES:
+            op.create_index(name, table, list(columns))
 
 
 def downgrade() -> None:
     if op.get_bind().dialect.name == 'postgresql':
         with op.get_context().autocommit_block():
-            op.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {INDEX}')
+            for name, _table, _columns in reversed(INDEXES):
+                op.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {name}')
     else:
-        op.drop_index(INDEX, table_name='market_event_log')
+        for name, table, _columns in reversed(INDEXES):
+            op.drop_index(name, table_name=table)
     op.drop_column('path_progress_checkpoints', 'verified_fingerprint')
     op.drop_column('path_progress_checkpoints',
                    'verified_head_fingerprint')
+    op.drop_column('path_progress_checkpoints',
+                   'verified_event_total')
     op.drop_column('path_progress_checkpoints', 'verified_batch_seq')
