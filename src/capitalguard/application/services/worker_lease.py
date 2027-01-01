@@ -38,11 +38,15 @@ before a measured threshold, no lifecycle rule change):
   evaluation is not -- it needs the lease.
 
 Transaction ownership matches the checkpoint store: this service
-only flushes; the caller commits acquisition/renewal/evacuation,
-and rolls back whole on any raised refusal.  Wiring into
-``alert_service`` is the named next step after the bot-slowness
-owner releases that file; nothing here touches it, and no
-Kafka/NATS/Redis is introduced.
+only flushes; the caller commits acquisition/renewal/evacuation/
+release, and rolls back whole on any raised refusal.  Wired live
+into ``alert_service`` symbol workers: a worker acquires before it
+evaluates a tick, the checkpoint thread renews every held lease
+(and releases a retired symbol's lease once its frontier is
+flushed), ``verify_fencing`` runs inside the lifecycle result
+transaction and before every checkpoint advance, and ``stop()``
+releases every lease so the next owner acquires at once instead
+of waiting out the TTL.  No Kafka/NATS/Redis is introduced.
 """
 
 from __future__ import annotations
@@ -360,6 +364,31 @@ class WorkerLeaseStore:
         if result.rowcount != 1:  # pragma: no cover - locked above
             raise LeaseRenewalFailed(key, owner_id, generation)
         session.flush()
+
+    def release(self, session: Session, key: CheckpointKey,
+                owner_id: str, generation: int) -> bool:
+        """Voluntary release by the exact owner at its generation
+        (worker retired, process stopping): the lease evacuates at
+        once, so the next owner CAS-acquires immediately with a
+        higher generation instead of waiting out the TTL, and this
+        owner's later writes fence as stale.  A foreign owner or a
+        stale generation releases nothing and returns ``False`` --
+        the live lease stands.  Unlike evacuation there is no drain
+        bound: the caller has already stopped accepting work for
+        the path, and the next owner resumes after the durable
+        checkpoint marker, never before it."""
+        key = key.normalized()
+        result = session.execute(
+            update(PathLease)
+            .where(*self._scope_where(key),
+                   PathLease.owner_id == owner_id,
+                   PathLease.generation == generation,
+                   PathLease.state.in_(("active", "evacuating")))
+            .values(state="evacuated", drain_until_agg_id=None,
+                    expires_at=self._now_expr(session),
+                    updated_at=self._now_expr(session)))
+        session.flush()
+        return result.rowcount == 1
 
     # -- fencing inside the write transaction --
 

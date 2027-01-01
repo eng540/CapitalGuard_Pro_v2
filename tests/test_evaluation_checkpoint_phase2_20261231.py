@@ -30,6 +30,7 @@ from capitalguard.infrastructure.db.models.event_log import (
     MarketEventLog,
     MarketEventLogAnchor,
 )
+from capitalguard.infrastructure.db.models.path_lease import PathLease
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
@@ -40,7 +41,10 @@ TABLES = [EvaluationCheckpoint.__table__,
           MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__,
           PathProgressCheckpoint.__table__,
-          MarketEventReceipt.__table__, EvidenceManifest.__table__]
+          MarketEventReceipt.__table__, EvidenceManifest.__table__,
+          # Live lease wiring: symbol workers acquire path_leases
+          # before evaluating/flushing (audit 4.5).
+          PathLease.__table__]
 
 
 @pytest.fixture(autouse=True)
@@ -793,7 +797,16 @@ def test_process_crash_after_lifecycle_commit_replay_links_staged_rows(db_path):
     service, factory, fengine = _real_service(db_path)
     _stage_two_transitions(service, factory)
     # Crash: discard the service and every in-memory buffer/frontier.
+    # Its lease stands until the TTL expires in the database clock;
+    # only then may the restarted process acquire (no stealing from
+    # a possibly-live owner).
     del service
+    from sqlalchemy import text as _text
+    _expire = factory()
+    _expire.execute(_text(
+        "UPDATE path_leases SET expires_at = "
+        "datetime('now', '-1 second')"))
+    _expire.commit(); _expire.close()
     mod._TICK_CONTEXT.set(None)
     restarted, factory2, fengine2 = _real_service(db_path)
     restarted._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
@@ -1007,16 +1020,29 @@ async def test_stale_worker_real_tick_transition_rejected_whole(
         RecommendationStatusEnum)
     env = await _real_tick_env(db_path, monkeypatch)
     try:
+        from sqlalchemy import text as _text
+        from capitalguard.application.services.worker_lease import (
+            WorkerLeaseStore)
         store = EvaluationCheckpointStore()
+        leases = WorkerLeaseStore()
         session = env.factory()
-        worker_generation = store.acquire(session, KEY)
+        grant = leases.acquire(
+            session, KEY, env.svc._lease_owner_id())
         session.commit()
+        worker_generation = grant.generation
+        env.svc._worker_lease_grants["BTCUSDT:Futures"] = grant
         env.svc._evaluation_checkpoint_generations[
             "BTCUSDT:Futures"] = worker_generation
-        # Ownership transfers while this worker is frozen.
-        current_generation = store.acquire(session, KEY)
+        # This worker freezes past its lease TTL (database clock);
+        # ownership transfers to a live owner at a higher generation.
+        session.execute(_text(
+            "UPDATE path_leases SET expires_at = "
+            "datetime('now', '-1 second')"))
+        session.commit()
+        current = leases.acquire(session, KEY, "worker-live-owner")
         session.commit()
         session.close()
+        current_generation = current.generation
         assert current_generation == worker_generation + 1
 
         await _feed_stop_tick(env)
@@ -1033,10 +1059,15 @@ async def test_stale_worker_real_tick_transition_rejected_whole(
         outcome = env.svc._evaluation_checkpoint_outcomes[
             "BTCUSDT:Futures"]
         assert outcome == (
-            f"stale_generation_rejected:worker={worker_generation}"
+            f"stale_lease_rejected:worker={worker_generation}"
             f":current={current_generation}")
         assert "BTCUSDT:Futures" in \
             env.svc._evaluation_checkpoint_blocked
+        # Fenced, not failed: no evaluation-failure record and no
+        # catch-up/resync request for a path the live owner holds.
+        assert "BTCUSDT:Futures" not in \
+            env.svc.__dict__.get("_eval_failure_pending", {})
+        assert "BTCUSDT" not in env.svc._degraded_symbols
         check.close()
     finally:
         await _stop_tick_env(env)
@@ -1110,6 +1141,8 @@ def test_postgresql_shadow_disabled_zero_checkpoint_writes(tmp_path):
         assert session.query(EvaluationCheckpoint).count() == 0
         assert session.query(EvaluationIntervalDeposit).count() == 0
         assert session.query(EvaluationResult).count() == 0
+        # Lease wiring follows the same gate: no lease row either.
+        assert session.query(PathLease).count() == 0
         session.close(); engine.dispose()
     finally:
         server.cleanup()
@@ -1131,3 +1164,34 @@ def test_stale_tick_context_from_other_service_keeps_buffer(db_path):
     assert [(r["agg_start"], r["agg_end"]) for r in buffered] == [
         (100, 199)]
     fengine.dispose()
+
+
+def test_flush_lease_held_symbol_isolated_other_symbol_advances(db_path):
+    """Live lease wiring in the flush: BTC held by another live
+    owner stops only BTC (named lease_held, marker unmoved, no
+    generation stolen); ETH acquires its lease and advances in the
+    same flush."""
+    from capitalguard.application.services.worker_lease import (
+        WorkerLeaseStore)
+    eth_key = CheckpointKey("binance", "Futures", "ETHUSDT")
+    engine, session = open_session(db_path)
+    ensure_batch(session, 100, 199, batch_seq=1)
+    ensure_batch(session, 100, 199, batch_seq=1, key=eth_key)
+    WorkerLeaseStore().acquire(session, KEY, "worker-live-owner")
+    session.commit(); session.close(); engine.dispose()
+    service, factory, fengine = _real_service(db_path)
+    service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    service._note_evaluated_interval("ETHUSDT:Futures", 100, 199)
+    outcomes = service._flush_evaluation_checkpoints(factory)
+    assert outcomes["BTCUSDT:Futures"].startswith(
+        "lease_held:owner=worker-live-owner")
+    assert outcomes["ETHUSDT:Futures"] == "advanced"
+    check = factory()
+    store = EvaluationCheckpointStore()
+    assert store.resume_after(check, KEY) is None
+    assert store.resume_after(check, eth_key) == 199
+    # The held symbol's generation was not bumped by the attempt.
+    assert store.get(check, KEY).generation == 1
+    assert WorkerLeaseStore().get(check, eth_key).owner_id == \
+        service._lease_owner_id()
+    check.close(); fengine.dispose()
