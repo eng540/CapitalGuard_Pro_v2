@@ -8,6 +8,7 @@ capped at 20% of one core (two-thirds of the compact quota), shadow
 receipts were inserted one ORM row per aggTrade event, and a serial
 outbox batch never yielded the API loop between deliveries.
 """
+import asyncio
 import threading
 import time
 
@@ -36,6 +37,9 @@ class _Dispatch:
         if self.fail:
             raise RuntimeError("db down")
         return self.value
+
+    async def apply(self, eligible, points, claim=None):
+        self.applied = getattr(self, "applied", 0) + 1
 
 
 def _wait_for(predicate, timeout=5.0):
@@ -79,10 +83,63 @@ def test_diagnostics_read_failure_stays_false():
     owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
     assert owner.diagnostics()[
         "native_spot_acceptance_order_verified"] is False
-    assert _wait_for(lambda: dispatch.calls >= 1)
-    time.sleep(0.1)
+    # The failed read lands fail-closed named read-error, never fresh:
+    # no verdict was verified (reviewer note on dc787bc0).
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_state"] == "read-error")
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert 0 <= result["native_spot_acceptance_order_age_seconds"] <= 5
+    # Within the short False window the failing query is not re-run.
+    calls = dispatch.calls
+    owner.diagnostics()
+    assert dispatch.calls == calls
+
+
+def test_fresh_false_expires_on_committed_evidence_and_sees_true():
+    # CI PostgreSQL Stage B 2027-01-01: diagnostics called before the
+    # marker committed cached a fresh False, and the 30s window hid
+    # the marker committed seconds later. Committing evidence through
+    # this owner expires that False at once.
+    dispatch = _Dispatch(value=False)
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner.diagnostics()
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_state"] == "fresh")
     assert owner.diagnostics()[
         "native_spot_acceptance_order_verified"] is False
+    dispatch.value = True  # the marker the apply below commits
+    asyncio.run(owner._apply_verified([], []))
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "unknown"
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_verified"] is True)
+    # New evidence never expires a fresh True into fail-closed flicker.
+    calls = dispatch.calls
+    asyncio.run(owner._apply_verified([], []))
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is True
+    assert result["native_spot_acceptance_order_state"] == "fresh"
+    assert dispatch.calls == calls
+
+
+def test_false_verdict_expires_after_short_window():
+    # Even when the marker is committed elsewhere, a cached False is
+    # re-read after seconds, not after the full True window.
+    dispatch = _Dispatch(value=True)
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner._acceptance_order_cache = (
+        False, time.monotonic() - 6, "fresh")
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "stale"
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_verified"] is True)
 
 
 def test_diagnostics_without_dispatch_is_false():
@@ -110,7 +167,7 @@ def test_expired_true_is_fail_closed_with_age_while_refresh_hangs():
     dispatch.delay = 1
     dispatch.entered.clear()
     dispatch.release.clear()
-    owner._acceptance_order_cache = (True, time.monotonic() - 45)
+    owner._acceptance_order_cache = (True, time.monotonic() - 45, "fresh")
     started = time.monotonic()
     result = owner.diagnostics()
     assert time.monotonic() - started < 0.5
@@ -133,7 +190,7 @@ def test_expired_true_is_fail_closed_with_age_while_refresh_hangs():
         ["native_spot_acceptance_order_state"] == "fresh")
     landed = owner.diagnostics()
     assert landed["native_spot_acceptance_order_verified"] is False
-    assert landed["native_spot_acceptance_order_age_seconds"] <= 30
+    assert landed["native_spot_acceptance_order_age_seconds"] <= 5
 
 
 def test_chain_verify_duty_cap_yields_to_live_path():
