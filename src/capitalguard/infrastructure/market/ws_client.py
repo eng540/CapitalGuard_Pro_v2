@@ -1660,7 +1660,10 @@ class BinanceWSClient:
         newly extended gap episode.  Unset (default) changes nothing:
         degraded/backfill behaviour is identical with or without it,
         and a sink failure is logged by type and swallowed -- gap
-        recording must never break the live feed.
+        recording must never break the live feed.  The dedupe key is
+        recorded only after the sink succeeds, so a transient sink
+        failure leaves the episode unrecorded and the next detection
+        re-notifies it instead of losing the gap record silently.
         """
         self._gap_sink = sink
 
@@ -1678,7 +1681,6 @@ class BinanceWSClient:
         key = (start_id, end_id, start_ms, end_ms, cause)
         if self._gap_notified.get(symbol) == key:
             return  # same episode already recorded; retries stay quiet
-        self._gap_notified[symbol] = key
         payload = {
             "owner_only": True,
             "venue": "binance",
@@ -1694,9 +1696,16 @@ class BinanceWSClient:
         try:
             sink(payload)
         except Exception as exc:  # recording never breaks the feed
+            # No dedupe key on failure: the next detection of this
+            # same episode must re-notify, or one transient sink
+            # failure would silence the gap record permanently.
             log.warning(
                 "BinanceWSClient: gap sink failed for %s (%s); "
-                "feed state unchanged.", symbol, type(exc).__name__)
+                "feed state unchanged, gap left unrecorded for "
+                "re-notification.", symbol, type(exc).__name__)
+            return
+        # Dedupe only after the sink actually recorded the gap.
+        self._gap_notified[symbol] = key
 
     async def _await_evaluation_headroom(self, symbol: str,
                                          agg_id: int,
