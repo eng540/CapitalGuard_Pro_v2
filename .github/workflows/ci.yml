@@ -354,7 +354,35 @@ jobs:
         # what the server was doing if it is cancelled or fails. Nothing about the tests themselves changes.
         timeout-minutes: 12
         run: |
-          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=660 --durations=20 tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py
+          # Migration-lock hardening (reviewer 20793 blocker 3): its
+          # PostgreSQL proofs must run in this step, never skip
+          # silently -- missing PG variables fail the step by name
+          # before pytest, and the junit guard below fails it if
+          # any case of that file skipped or did not run.
+          if [ -z "$CG_TEST_PG_URL" ] || [ -z "$CG_TEST_PG_CLUSTER_ID" ]; then
+            echo "::error::CG_TEST_PG_URL/CG_TEST_PG_CLUSTER_ID missing; migration-lock PostgreSQL tests must not skip in this step"
+            exit 1
+          fi
+          pytest -q -rsx -p no:cacheprovider -o faulthandler_timeout=660 --durations=20 --junitxml=pg_migrations.xml tests/test_pg_alembic_env_url.py tests/test_pg_migrations_roundtrip.py tests/test_pg_migrations_reconcile.py tests/test_pg_migrations_legacy_review_column.py tests/test_pg_dump_restore_historical.py tests/test_migration_lock_retry_20270101.py
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = [case for case in ET.parse('pg_migrations.xml').getroot().findall('.//testcase')
+                   if case.get('classname') == 'tests.test_migration_lock_retry_20270101']
+          required = {
+              'test_head_migration_succeeds_after_lock_releases',
+              'test_head_migration_permanent_lock_fails_named_bounded',
+              'test_autocommit_phase_timeouts_are_declared_values',
+              'test_autocommit_phase_lock_timeout_is_55p03',
+              'test_autocommit_phase_statement_timeout_is_57014',
+              'test_anchor_repair_converges_with_guard_trigger_present',
+              'test_partial_production_state_completes_and_rerun_is_noop',
+          }
+          names = {case.get('name') for case in cases}
+          skipped = sum(case.find('skipped') is not None for case in cases)
+          print(f"Migration-lock PostgreSQL: {len(cases)} cases, {skipped} skipped")
+          if skipped or len(cases) < 11 or not required <= names:
+              sys.exit(f"Migration-lock tests must all run on PostgreSQL (cases={len(cases)}, skipped={skipped}, missing={sorted(required - names)})")
+          PY
       - name: Verify scalar trailing restart on PostgreSQL (no skips)
         timeout-minutes: 5
         run: |

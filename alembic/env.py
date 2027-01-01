@@ -113,21 +113,34 @@ def run_migrations_online() -> None:
                 target_metadata=target_metadata)
             with context.begin_transaction():
                 if connection.dialect.name == "postgresql":
-                    # SET LOCAL never leaks to a pooled client.
-                    # Note it dies at any commit inside the run
-                    # (autocommit_block concurrent-index builds),
-                    # so migrations that follow such a block
-                    # re-apply it themselves (see
-                    # 20270101_boot_resume_bounded).
+                    # SESSION level, not SET LOCAL: SET LOCAL dies
+                    # at the first commit inside the run, and
+                    # autocommit_block concurrent-index builds are
+                    # exactly such commits -- the index phase then
+                    # ran under the provider's undeclared defaults
+                    # (reviewer 20793 blocker 1).  Session level
+                    # survives every commit in the run.  It cannot
+                    # leak to a pooled client: this engine is
+                    # NullPool, the connection is dedicated to this
+                    # attempt and closed with it, and both settings
+                    # are RESET below after a successful run.
                     connection.execute(text(
                         "SELECT set_config('lock_timeout', "
-                        ":lock_ms, true), "
+                        ":lock_ms, false), "
                         "set_config('statement_timeout', "
-                        ":statement_ms, true)"),
+                        ":statement_ms, false)"),
                         {"lock_ms": str(lock_timeout * 1000),
                          "statement_ms": str(
                              statement_timeout * 1000)})
                 context.run_migrations()
+                if connection.dialect.name == "postgresql":
+                    # Safe restore: the declared bounds governed
+                    # the migration run only; the session returns
+                    # to server defaults before it is closed.
+                    connection.execute(text(
+                        "RESET lock_timeout"))
+                    connection.execute(text(
+                        "RESET statement_timeout"))
 
     from capitalguard.infrastructure.db.migration_retry import (
         run_migration_with_lock_retry)
