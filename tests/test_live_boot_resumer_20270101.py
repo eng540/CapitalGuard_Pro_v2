@@ -351,14 +351,14 @@ def test_boot_resume_verifies_chain_once_per_scope(db_path, monkeypatch):
     seed(db_path, [(ETH, 1, 5, 1), (ETH, 6, 9, 2)])
     engine, factory = factory_for(db_path)
     calls = []
-    original = ProgressCheckpointStore.verify_chain_and_anchor
+    original = ProgressCheckpointStore.verify_chain_context
 
     def counting(self, session, key):
         calls.append(key.scope)
         return original(self, session, key)
 
     monkeypatch.setattr(ProgressCheckpointStore,
-                        "verify_chain_and_anchor", counting)
+                        "verify_chain_context", counting)
     try:
         reports = run_boot_progress_resume(factory)
     finally:

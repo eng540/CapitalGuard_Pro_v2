@@ -156,10 +156,10 @@ class BootProgressResumer:
                 reconciled.append(f"ownership_acquired:{generation}")
             # (3) Verify before any use.  An empty scope has no chain
             # to verify and simply awaits its first batch.
-            heads = self._heads(session, key)
-            if heads:
-                problems = self._progress.verify_chain_and_anchor(
-                    session, key)
+            context = self._progress.verify_chain_context(
+                session, key)
+            if context.through_batch_seq is not None:
+                problems = context.problems
                 if problems:
                     session.rollback()
                     return ResumeReport(
@@ -177,14 +177,11 @@ class BootProgressResumer:
                 if reconstructed:
                     reconciled.append(
                         f"legacy_receipts_reconstructed:{reconstructed}")
-                # The whole chain was just verified above in this
-                # same transaction; pass that horizon so sync does
-                # not re-verify every batch/row a second time
-                # (double full-chain scan per scope at boot).
+                # Reuse the one verification context from above:
+                # sync neither reloads heads nor rechecks the
+                # anchor nor reverifies settled history.
                 _state, problems = self._progress.sync_persisted(
-                    session, key,
-                    verified_through_batch_seq=(
-                        heads[-1].batch_seq if heads else None))
+                    session, key, verified_context=context)
                 if problems and problems != ("awaiting_batch",):
                     session.rollback()
                     return ResumeReport(
@@ -311,11 +308,34 @@ class BootProgressResumer:
             session.close()
 
     # -- internals ------------------------------------------------------
-    def _heads(self, session, key):
-        return (session.query(MarketEventBatchHead)
-                .filter_by(venue=key.venue, market=key.market,
-                           symbol=key.symbol)
-                .order_by(MarketEventBatchHead.batch_seq).all())
+    def _heads(self, session, key, *, start=None, end=None,
+               batch_seq=None):
+        """Heads overlapping one interval (or one batch), paged by
+        batch_seq cursor: never the scope's whole head history and
+        never truncated at an arbitrary page count."""
+        cursor = 0
+        while True:
+            query = session.query(MarketEventBatchHead).filter_by(
+                venue=key.venue, market=key.market, symbol=key.symbol)
+            query = query.filter(
+                MarketEventBatchHead.batch_seq > cursor)
+            if batch_seq is not None:
+                query = query.filter(
+                    MarketEventBatchHead.batch_seq == batch_seq)
+            if start is not None:
+                query = query.filter(
+                    MarketEventBatchHead.id_max >= start)
+            if end is not None:
+                query = query.filter(
+                    MarketEventBatchHead.id_min <= end)
+            page = query.order_by(
+                MarketEventBatchHead.batch_seq).limit(250).all()
+            if not page:
+                return
+            yield from page
+            cursor = page[-1].batch_seq
+            if len(page) < 250:
+                return
 
     def _reconcile_financial(self, session, key, generation,
                              reconciled, blockers) -> list:
@@ -339,9 +359,25 @@ class BootProgressResumer:
             query = query.filter(
                 EvaluationIntervalDeposit.interval_end_agg_id
                 > financial_bound)
-        deposits = (query.order_by(
-            EvaluationIntervalDeposit.interval_start_agg_id).all())
-        for deposit in deposits:
+        def _deposit_pages():
+            cursor = None
+            while True:
+                page_query = query
+                if cursor is not None:
+                    page_query = page_query.filter(
+                        EvaluationIntervalDeposit
+                        .interval_start_agg_id > cursor)
+                page = (page_query.order_by(
+                    EvaluationIntervalDeposit.interval_start_agg_id)
+                    .limit(250).all())
+                if not page:
+                    return
+                yield from page
+                cursor = page[-1].interval_start_agg_id
+                if len(page) < 250:
+                    return
+
+        for deposit in _deposit_pages():
             start, end = (deposit.interval_start_agg_id,
                           deposit.interval_end_agg_id)
             if financial_bound is not None and end <= financial_bound:
@@ -427,12 +463,13 @@ class BootProgressResumer:
         """Split [start, end] into per-batch segments the checkpoint
         contract can advance; None when no verified batch covers
         some id (evidence not persisted -- never evaluated)."""
-        heads = self._heads(session, key)
-        if batch_seq is not None:
-            heads = [h for h in heads if h.batch_seq == batch_seq] or heads
+        heads = list(self._heads(session, key, start=start, end=end,
+                                 batch_seq=batch_seq))
+        if batch_seq is not None and not heads:
+            heads = self._heads(session, key, start=start, end=end)
         segments = []
         cursor = start
-        for head in sorted(heads, key=lambda h: h.id_min):
+        for head in heads:
             if head.id_max < cursor or head.id_min > end:
                 continue
             if head.id_min > cursor:
@@ -505,22 +542,18 @@ def existing_financial_proof_provider(session_factory):
         key = key.normalized()
         session = session_factory()
         try:
-            rows = (session.query(
-                        EvaluationResult.action,
-                        EvaluationResult.agg_start,
-                        EvaluationResult.agg_end)
+            base = (session.query(EvaluationResult.id)
                     .filter_by(venue=key.venue, market=key.market,
                                symbol=key.symbol)
                     .filter(EvaluationResult.agg_start <= end,
-                            EvaluationResult.agg_end >= start)
-                    .all())
-            evaluated = any(
-                row.action == "evaluated"
-                and row.agg_start <= start and row.agg_end >= end
-                for row in rows)
-            transitions = [row for row in rows
-                           if row.action != "evaluated"]
-            if evaluated and not transitions:
+                            EvaluationResult.agg_end >= start))
+            evaluated = base.filter(
+                EvaluationResult.action == "evaluated",
+                EvaluationResult.agg_start <= start,
+                EvaluationResult.agg_end >= end).limit(1).first()
+            transition = base.filter(
+                EvaluationResult.action != "evaluated").limit(1).first()
+            if evaluated is not None and transition is None:
                 return ((), True)
             return None
         finally:
@@ -529,32 +562,20 @@ def existing_financial_proof_provider(session_factory):
     return proof
 
 
-def _batch_head_scopes(session) -> set:
-    """Scopes present in the batch-head table, by index skip-scan.
-
-    The head table grows one row per persisted batch without bound,
-    so a ``SELECT DISTINCT venue, market, symbol`` over it scans
-    every head ever written at each boot -- under restart-storm load
-    that scan is exactly what a 30s statement timeout kills first
-    (2027-01-01 boot incident).  The unique index on
-    ``(venue, market, symbol, batch_seq)`` already orders scopes, so
-    one ``LIMIT 1`` seek per scope (plus the final empty probe)
-    enumerates the same set in scope-count index probes, legacy
-    scopes without an anchor row included.  Semantics are
-    unchanged; only the read cost stops growing with history.
-    """
+def _skip_scan_scopes(session, model) -> set:
+    """Scopes in one table by index skip-scan: one LIMIT 1 seek per
+    scope over the (venue, market, symbol, ...) unique index, never
+    a DISTINCT scan whose cost grows with rows per scope."""
     from sqlalchemy import tuple_
 
-    columns = (MarketEventBatchHead.venue, MarketEventBatchHead.market,
-               MarketEventBatchHead.symbol)
+    columns = (model.venue, model.market, model.symbol)
     scopes = set()
     last = None
     while True:
         query = session.query(*columns)
         if last is not None:
             query = query.filter(tuple_(*columns) > last)
-        query = query.order_by(*columns).limit(1)
-        row = query.first()
+        row = query.order_by(*columns).limit(1).first()
         if row is None:
             return scopes
         last = (row[0], row[1], row[2])
@@ -571,24 +592,17 @@ def discover_progress_scopes(session_factory) -> tuple:
     Union of batch heads (persisted evidence), progress rows and
     evaluation markers: a scope known only to one of them (legacy
     log before progress rows, marker before any batch) is still
-    resumed and reconciled, never silently dropped at boot.  Batch
-    heads are enumerated by index skip-scan (see
-    ``_batch_head_scopes``); the progress and marker tables hold a
-    bounded row count per scope, so one distinct query each stays
-    cheap.  Raises on a database failure -- the caller names it
-    owner-visible and retries bounded; a partial scope list must
-    never pass as the whole resume."""
+    resumed and reconciled, never silently dropped at boot.  Every
+    table enumerates by index skip-scan, so discovery cost follows
+    scope count, never history size.  Raises on a database failure
+    -- the caller names it owner-visible and retries bounded; a
+    partial scope list must never pass as the whole resume."""
     session = session_factory()
     try:
-        scopes = _batch_head_scopes(session)
-        for model in (PathProgressCheckpoint, EvaluationCheckpoint):
-            rows = (session.query(model.venue, model.market,
-                                  model.symbol).distinct().all())
-            for venue, market, symbol in rows:
-                if venue and market and symbol:
-                    scopes.add(CheckpointKey(
-                        str(venue), str(market),
-                        str(symbol)).normalized().scope)
+        scopes = set()
+        for model in (MarketEventBatchHead, PathProgressCheckpoint,
+                      EvaluationCheckpoint):
+            scopes |= _skip_scan_scopes(session, model)
         return tuple(CheckpointKey(*scope) for scope in sorted(scopes))
     finally:
         session.close()

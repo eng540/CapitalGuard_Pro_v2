@@ -16,6 +16,7 @@ is what the decisive acceptance gate proves: reachability with
 from __future__ import annotations
 
 import logging
+import time
 import uuid
 from dataclasses import replace
 
@@ -26,6 +27,30 @@ from capitalguard.application.services.worker_lease import (
     LeaseHeldError, WorkerLeaseStore)
 
 log = logging.getLogger(__name__)
+
+
+def _named_failure(exc) -> str:
+    """Type + SQLSTATE only: raw exception text may carry hosts,
+    credentials or SQL and must never reach reports/logs."""
+    from capitalguard.infrastructure.observability.swallow import (
+        sqlstate_of)
+    code = sqlstate_of(exc)
+    return f"{type(exc).__name__}" + (f":{code}" if code else "")
+
+
+def _transient_db_failure(exc) -> bool:
+    """Connection/statement/lock failures worth one bounded retry.
+    A commit whose outcome is unknown surfaces here too: retrying
+    the whole scope is safe because every resume step is
+    idempotent (deposits/progress unique, already-recorded
+    intervals excluded), so a landed commit is observed, never
+    repeated."""
+    from sqlalchemy.exc import DBAPIError, OperationalError
+    if isinstance(exc, (OperationalError, TimeoutError,
+                        ConnectionError)):
+        return True
+    return isinstance(exc, DBAPIError) and bool(
+        getattr(exc, "connection_invalidated", False))
 
 
 def _acquire_boot_lease(session_factory, key, owner_id):
@@ -48,18 +73,41 @@ def _acquire_boot_lease(session_factory, key, owner_id):
     return grant
 
 
+def _release(session_factory, lease_store, key, owner_id, grant,
+             reports):
+    session = session_factory()
+    try:
+        lease_store.release(session, key, owner_id, grant.generation)
+        session.commit()
+    except Exception as exc:
+        session.rollback()
+        log.error(
+            "Boot resume lease release failed for %s (%s); lease "
+            "left to expire by TTL.", key.scope, _named_failure(exc))
+        report = reports.get(key.scope)
+        if report is not None and not any(
+                b.startswith("lease_release_failed")
+                for b in report.blockers):
+            reports[key.scope] = replace(
+                report,
+                blockers=report.blockers + (
+                    f"lease_release_failed:{_named_failure(exc)}",))
+    finally:
+        session.close()
+
+
 def resume_scopes_with_lease(session_factory,
                              resumer: BootProgressResumer,
                              keys, *, lease_owner_id=None,
                              frontier_agg_id=None,
-                             progress_callback=None) -> dict:
-    """Resume each scope under its own acquired lease generation.
-
-    Per-scope isolation: one scope's blocker or failure stops
-    that scope named, never the others (architecture audit
-    section 8.6).  The lease is held only for that scope's
-    resume, never across scopes.
-    """
+                             progress_callback=None,
+                             retry_delays=(2, 5)) -> dict:
+    """Resume each scope under its own acquired lease generation,
+    with bounded retry on transient database failure (including a
+    commit whose outcome is unknown -- resume is idempotent, so
+    the retry observes a landed commit instead of repeating it).
+    One scope's blocker or failure stops that scope named, never
+    the others; the lease is held only for that scope."""
     owner_id = lease_owner_id or f"boot-resumer:{uuid.uuid4().hex}"
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
     reports = {}
@@ -67,57 +115,47 @@ def resume_scopes_with_lease(session_factory,
         if progress_callback is not None:
             progress_callback(index - 1, len(keys), key.scope)
         key = key.normalized()
-        try:
-            grant = _acquire_boot_lease(
-                session_factory, key, owner_id)
-        except LeaseHeldError as held:
-            reports[key.scope] = ResumeReport(
-                key, None, (), (), (), (),
-                (f"lease_held_by_live_owner:"
-                 f"owner={held.owner_id}"
-                 f":generation={held.generation}"
-                 f":state={held.state}",), None)
-            continue
-        except Exception as exc:  # named per scope, others continue
-            reports[key.scope] = ResumeReport(
-                key, None, (), (), (), (),
-                (f"resume_failed:{type(exc).__name__}:{exc}",), None)
-            continue
-        try:
-            # The generation resume_scope fences with is the
-            # lease grant's -- acquired above for this same
-            # scope, never minted inside the resumer past the
-            # ownership CAS.
-            reports[key.scope] = resumer.resume_scope(
-                key, generation=grant.generation,
-                frontier_agg_id=frontier_agg_id)
-        except Exception as exc:  # named per scope, others continue
-            reports[key.scope] = ResumeReport(
-                key, grant.generation, (), (), (), (),
-                (f"resume_failed:{type(exc).__name__}:{exc}",), None)
-        finally:
-            # Release at once: boot resume must not hold the
-            # path against the live worker that starts next.
-            session = session_factory()
+        attempt = 0
+        while True:
+            attempt += 1
+            grant = None
             try:
-                lease_store.release(
-                    session, key, owner_id, grant.generation)
-                session.commit()
+                grant = _acquire_boot_lease(
+                    session_factory, key, owner_id)
+                reports[key.scope] = resumer.resume_scope(
+                    key, generation=grant.generation,
+                    frontier_agg_id=frontier_agg_id)
+                break
+            except LeaseHeldError as held:
+                reports[key.scope] = ResumeReport(
+                    key, None, (), (), (), (),
+                    (f"lease_held_by_live_owner:"
+                     f"owner={held.owner_id}"
+                     f":generation={held.generation}"
+                     f":state={held.state}",), None)
+                break
             except Exception as exc:
-                session.rollback()
-                log.error(
-                    "Boot resume lease release failed for %s "
-                    "(%s); lease left to expire by TTL.",
-                    key.scope, type(exc).__name__)
-                report = reports.get(key.scope)
-                if report is not None:
-                    reports[key.scope] = replace(
-                        report,
-                        blockers=report.blockers + (
-                            "lease_release_failed:"
-                            f"{type(exc).__name__}",))
+                if _transient_db_failure(exc) \
+                        and attempt <= len(retry_delays):
+                    log.error(
+                        "Boot resume scope %s attempt %d failed "
+                        "(%s); retrying, no bound consumed on trust.",
+                        key.scope, attempt, _named_failure(exc))
+                    if grant is not None:
+                        _release(session_factory, lease_store, key,
+                                 owner_id, grant, reports)
+                    time.sleep(retry_delays[attempt - 1])
+                    continue
+                reports[key.scope] = ResumeReport(
+                    key,
+                    grant.generation if grant is not None else None,
+                    (), (), (), (),
+                    (f"resume_failed:{_named_failure(exc)}",), None)
+                break
             finally:
-                session.close()
+                if grant is not None and key.scope in reports:
+                    _release(session_factory, lease_store, key,
+                             owner_id, grant, reports)
     if progress_callback is not None:
         progress_callback(len(keys), len(keys), None)
     return reports

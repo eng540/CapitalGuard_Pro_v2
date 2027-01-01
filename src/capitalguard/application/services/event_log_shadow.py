@@ -1608,3 +1608,9 @@ class EventLogShadowWriter:
                 "approx_daily_growth_bytes": int(
                     self._approx_bytes / elapsed * 86400),
             }
+
+
+# Public bounded form for boot/recovery callers: same semantics as
+# tail_anchor_problems without loading every head into memory.
+tail_anchor_problems_bounded = (
+    EventLogShadowWriter._tail_anchor_problems_bounded)

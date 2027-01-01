@@ -329,7 +329,7 @@ def test_model_registered_and_single_alembic_head():
             if namespace.get("down_revision"):
                 downs.add(namespace["down_revision"])
     heads = set(revisions) - downs
-    assert heads == {"20261231_progress_checkpoints"}
+    assert heads == {"20270101_boot_resume_bounded"}
 
 
 # ── Live wiring into AlertService symbol workers ─────────────────────

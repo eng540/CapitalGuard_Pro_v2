@@ -189,6 +189,33 @@ def _point_fingerprint(key: CheckpointKey, point: ProgressPoint,
     return hashlib.sha256(canonical.encode()).hexdigest()
 
 
+@dataclass(frozen=True)
+class VerifiedChainContext:
+    """One boot verification result reused by every later stage.
+
+    ``through_batch_seq`` is the anchored tail verified in this
+    transaction (batches at/below ``trusted_through_batch_seq`` were
+    verified before that horizon was recorded and are bound to it
+    by head fingerprint; batches after it were verified row by row
+    here).  Later stages consume this context instead of reloading
+    heads, rechecking the anchor, or reverifying history."""
+    key: CheckpointKey
+    through_batch_seq: int | None
+    tail_head_fingerprint: str | None
+    trusted_through_batch_seq: int | None
+    problems: tuple
+
+
+def _verified_fingerprint(key, row, verified_seq, verified_head_fp):
+    coverage = _coverage_of(row)
+    canonical = "|".join([
+        "path_progress_verified", key.venue, key.market, key.symbol,
+        str(row.origin_agg_id), str(row.contiguous_bound),
+        ",".join(f"{a}-{b}" for a, b in coverage),
+        str(verified_seq), str(verified_head_fp)])
+    return hashlib.sha256(canonical.encode()).hexdigest()
+
+
 def _coverage_of(row: PathProgressCheckpoint) -> list:
     try:
         raw = json.loads(row.coverage_json or "[]")
@@ -275,6 +302,17 @@ class ProgressCheckpointStore:
             if row.contiguous_bound != state.contiguous_bound:
                 violations.append(
                     f"progress_bound_mismatch:{point.value}")
+            if point is ProgressPoint.PERSISTED and (
+                    row.verified_batch_seq is not None
+                    or row.verified_head_fingerprint is not None
+                    or row.verified_fingerprint is not None):
+                if not row.verified_batch_seq \
+                        or not row.verified_head_fingerprint \
+                        or row.verified_fingerprint != \
+                        _verified_fingerprint(
+                            key, row, row.verified_batch_seq,
+                            row.verified_head_fingerprint):
+                    violations.append("verified_horizon_tampered")
         # Evaluated progress must agree with the authoritative
         # evaluation marker; disagreement is named, never averaged.
         marker = session.execute(
@@ -367,6 +405,15 @@ class ProgressCheckpointStore:
             row.generation = generation
         if last_batch_seq is not None:
             row.last_batch_seq = last_batch_seq
+        if point is ProgressPoint.PERSISTED \
+                and row.verified_batch_seq is not None \
+                and row.verified_head_fingerprint:
+            # Coverage legitimately advanced by this code path; the
+            # verified horizon itself is unchanged, so rebind it to
+            # the new coverage/bound in the same transaction.
+            row.verified_fingerprint = _verified_fingerprint(
+                key, row, row.verified_batch_seq,
+                row.verified_head_fingerprint)
         row.updated_at = datetime.now(timezone.utc)
         session.flush()
         return points[point]
@@ -428,7 +475,8 @@ class ProgressCheckpointStore:
             origin_explicit=origin_explicit)
 
     def _missing_receipt_log_rows(self, session, key, *,
-                                  through_batch_seq=None):
+                                  through_batch_seq=None,
+                                  after_agg_id=None):
         """Log rows with no receipt yet (outer join on the unique
         receipt key), optionally only up to one batch.  This is the
         legacy-repair set; scopes whose receipts are complete return
@@ -450,8 +498,13 @@ class ProgressCheckpointStore:
         if through_batch_seq is not None:
             stmt = stmt.where(
                 MarketEventLog.batch_seq <= through_batch_seq)
+        if after_agg_id is not None:
+            # Settled received coverage needs no anti-join rescan:
+            # only ids past the contiguous bound can be missing.
+            stmt = stmt.where(MarketEventLog.agg_id > after_agg_id)
         return session.execute(
-            stmt.order_by(MarketEventLog.agg_id)).all()
+            stmt.order_by(MarketEventLog.agg_id)
+            .execution_options(stream_results=True, yield_per=1000))
 
     @staticmethod
     def _legacy_receipt(row) -> ReceiptInput:
@@ -475,19 +528,28 @@ class ProgressCheckpointStore:
         live advance path repairing a pre-progress scope in its own
         transaction, once, instead of failing ordering forever)."""
         key = key.normalized()
-        missing = self._missing_receipt_log_rows(
-            session, key, through_batch_seq=through_batch_seq)
         rows = self._rows(session, key)
         received_row = rows.get(ProgressPoint.RECEIVED)
-        if not missing and received_row is not None:
-            # Receipts complete and coverage row present: coverage
-            # was folded when each receipt landed.  Nothing to scan.
-            return 0
-        receipts = [self._legacy_receipt(row) for row in missing]
+        after = received_row.contiguous_bound \
+            if received_row is not None else None
+        if after is not None:
+            # Received bound already covers every persisted head:
+            # no anti-join over the event log at all.
+            head_stmt = select(func.max(
+                MarketEventBatchHead.id_max)).where(
+                MarketEventBatchHead.venue == key.venue,
+                MarketEventBatchHead.market == key.market,
+                MarketEventBatchHead.symbol == key.symbol)
+            if through_batch_seq is not None:
+                head_stmt = head_stmt.where(
+                    MarketEventBatchHead.batch_seq
+                    <= through_batch_seq)
+            max_id = session.execute(head_stmt).scalar()
+            if max_id is None or after >= max_id:
+                return 0
         if received_row is None:
-            # Coverage row absent (pre-progress scope, or lost):
-            # fold the intervals of receipts that already exist too,
-            # bounded to the same batch horizon when one is named.
+            # Fold existing receipts streamed/merged (memory follows
+            # holes), bounded to the named batch horizon.
             stmt = select(
                 MarketEventReceipt.first_agg_id,
                 MarketEventReceipt.agg_id).where(
@@ -505,20 +567,37 @@ class ProgressCheckpointStore:
                 if horizon is not None:
                     stmt = stmt.where(
                         MarketEventReceipt.first_agg_id <= horizon)
-            intervals = [(int(first), int(agg)) for first, agg
-                         in session.execute(stmt)]
-            intervals.extend(
-                (r.first_agg_id, r.agg_id) for r in receipts)
-            if not intervals:
-                return 0
-            # Insert the missing receipts, then fold every interval.
-            if receipts:
-                self._insert_receipts(session, key, receipts)
-            self._apply(session, key, ProgressPoint.RECEIVED, intervals)
-            return len(receipts)
-        if receipts:
-            self.record_received(session, key, receipts)
-        return len(receipts)
+            intervals = []
+            for first, agg in session.execute(
+                    stmt.order_by(MarketEventReceipt.first_agg_id)
+                    .execution_options(stream_results=True,
+                                       yield_per=1000)):
+                first, agg = int(first), int(agg)
+                if intervals and first <= intervals[-1][1] + 1:
+                    intervals[-1] = (intervals[-1][0],
+                                     max(intervals[-1][1], agg))
+                else:
+                    intervals.append((first, agg))
+            if intervals:
+                self._apply(session, key, ProgressPoint.RECEIVED,
+                            intervals)
+        # Missing receipts in bounded chunks; each chunk records
+        # idempotently, so an ambiguous commit retry observes the
+        # landed receipts instead of duplicating them.
+        total = 0
+        chunk = []
+        for row in self._missing_receipt_log_rows(
+                session, key, through_batch_seq=through_batch_seq,
+                after_agg_id=after):
+            chunk.append(self._legacy_receipt(row))
+            if len(chunk) >= 1000:
+                self.record_received(session, key, chunk)
+                total += len(chunk)
+                chunk = []
+        if chunk:
+            self.record_received(session, key, chunk)
+            total += len(chunk)
+        return total
 
     def _insert_receipts(self, session, key, receipts) -> None:
         for receipt in receipts:
@@ -595,204 +674,312 @@ class ProgressCheckpointStore:
             session, key, through_batch_seq=batch_seq)
 
     # -- Persisted ------------------------------------------------------
-    def verify_chain_and_anchor(self, session: Session,
-                                key: CheckpointKey) -> tuple:
-        """Verify-before-use over the whole scope chain: batch
-        sequence, prev links, every head fingerprint recomputed
-        from its rows, and the tail anchor.  Returns named problems;
-        empty means the persisted log may be consumed.
+    def _trusted_horizon(self, session, key):
+        """(seq, head_fp, problems): the recorded verified horizon,
+        trusted only when its binding fingerprint recomputes, the
+        progress row itself recomputes, and the head at that seq
+        still carries the recorded fingerprint.  Anything else is
+        named and nothing is trusted."""
+        row = self._rows(session, key).get(ProgressPoint.PERSISTED)
+        if row is None or row.verified_batch_seq is None:
+            return None, None, ()
+        seq, head_fp = row.verified_batch_seq, \
+            row.verified_head_fingerprint
+        state = self._state(row, ProgressPoint.PERSISTED)
+        if not seq or not head_fp or row.verified_fingerprint != \
+                _verified_fingerprint(key, row, seq, head_fp) \
+                or (row.fingerprint and row.fingerprint !=
+                    _point_fingerprint(
+                        key, ProgressPoint.PERSISTED,
+                        state.origin_agg_id, state.contiguous_bound,
+                        state.coverage)):
+            return None, None, ("verified_horizon_tampered",)
+        head = session.execute(
+            select(MarketEventBatchHead.fingerprint).where(
+                MarketEventBatchHead.venue == key.venue,
+                MarketEventBatchHead.market == key.market,
+                MarketEventBatchHead.symbol == key.symbol,
+                MarketEventBatchHead.batch_seq == seq)).scalar()
+        if head != head_fp:
+            return None, None, (f"verified_horizon_head_mismatch:{seq}",)
+        return seq, head_fp, ()
 
-        Rows stream column-only grouped by batch (never the whole
-        scope as ORM objects in memory) and the scan yields
-        cooperatively, so boot verification on a small CPU quota
-        cannot starve /live into a platform restart loop; the
-        verification itself is unchanged and complete."""
+    def _record_verified_horizon(self, session, key, seq, head_fp):
+        if seq is None or not head_fp:
+            return
+        row = self._rows(session, key).get(ProgressPoint.PERSISTED)
+        if row is None:
+            return
+        if row.verified_batch_seq is not None \
+                and row.verified_batch_seq > seq:
+            return  # never regress a further verified horizon
+        row.verified_batch_seq = seq
+        row.verified_head_fingerprint = head_fp
+        row.verified_fingerprint = _verified_fingerprint(
+            key, row, seq, head_fp)
+        session.flush()
+
+    def verify_chain_context(self, session: Session,
+                             key: CheckpointKey, *,
+                             page_size: int = 250
+                             ) -> VerifiedChainContext:
+        """Verify-before-use, bounded and incremental.
+
+        Batches at/below the recorded trusted horizon were verified
+        row by row before that horizon was recorded and are bound
+        to it by head fingerprint + anchor; only batches after it
+        verify here, heads in cursor pages of ``page_size`` and
+        events streamed column-only grouped by batch.  No stage
+        loads every head or scope, and the returned context is the
+        single verification later boot stages reuse.  A missing or
+        tampered horizon verifies in full once (or blocks named
+        when tampered) -- unprocessed/unproven batches are never
+        bypassed."""
         key = key.normalized()
-        heads = session.execute(
-            select(MarketEventBatchHead).where(
+        from capitalguard.application.services.event_log_shadow import (
+            tail_anchor_problems_bounded)
+        problems, _anchored = tail_anchor_problems_bounded(
+            session, key.scope)
+        problems = list(problems)
+        tail = session.execute(
+            select(MarketEventBatchHead.batch_seq,
+                   MarketEventBatchHead.fingerprint).where(
                 MarketEventBatchHead.venue == key.venue,
                 MarketEventBatchHead.market == key.market,
                 MarketEventBatchHead.symbol == key.symbol)
-            .order_by(MarketEventBatchHead.batch_seq)).scalars().all()
-        from capitalguard.application.services.event_log_shadow import (
-            tail_anchor_problems)
-        problems = list(tail_anchor_problems(session, key.scope, heads))
-        if not heads:
-            return tuple(problems)
+            .order_by(MarketEventBatchHead.batch_seq.desc())
+            .limit(1)).first()
+        if tail is None:
+            return VerifiedChainContext(
+                key, None, None, None, tuple(problems))
+        trusted_seq, trusted_fp, horizon_problems = \
+            self._trusted_horizon(session, key)
+        problems.extend(horizon_problems)
+        if horizon_problems:
+            return VerifiedChainContext(
+                key, tail.batch_seq, tail.fingerprint, None,
+                tuple(problems))
+        if trusted_seq is not None and trusted_seq > tail.batch_seq:
+            problems.append(
+                f"verified_horizon_beyond_tail:{trusted_seq}")
+            return VerifiedChainContext(
+                key, tail.batch_seq, tail.fingerprint, None,
+                tuple(problems))
+        if trusted_seq == tail.batch_seq:
+            # Anchor + horizon binding + tail head already checked
+            # above; no event-log or head-page query over settled
+            # history on a repeated boot.
+            return VerifiedChainContext(
+                key, tail.batch_seq, tail.fingerprint, trusted_seq,
+                tuple(problems))
         from capitalguard.domain.market_event import MarketEvent
+        event_stmt = select(
+            MarketEventLog.batch_seq, MarketEventLog.agg_id,
+            MarketEventLog.price, MarketEventLog.qty,
+            MarketEventLog.event_time_ms,
+            MarketEventLog.receive_time_ms,
+            MarketEventLog.sequence_state,
+            MarketEventLog.window_n, MarketEventLog.low,
+            MarketEventLog.high, MarketEventLog.event_time_end_ms,
+            MarketEventLog.legs_json, MarketEventLog.fingerprint).where(
+            MarketEventLog.venue == key.venue,
+            MarketEventLog.market == key.market,
+            MarketEventLog.symbol == key.symbol)
+        if trusted_seq is not None:
+            event_stmt = event_stmt.where(
+                MarketEventLog.batch_seq > trusted_seq)
         row_stream = iter(session.execute(
-            select(
-                MarketEventLog.batch_seq, MarketEventLog.agg_id,
-                MarketEventLog.price, MarketEventLog.qty,
-                MarketEventLog.event_time_ms,
-                MarketEventLog.receive_time_ms,
-                MarketEventLog.sequence_state,
-                MarketEventLog.window_n, MarketEventLog.low,
-                MarketEventLog.high, MarketEventLog.event_time_end_ms,
-                MarketEventLog.legs_json, MarketEventLog.fingerprint)
-            .where(
-                MarketEventLog.venue == key.venue,
-                MarketEventLog.market == key.market,
-                MarketEventLog.symbol == key.symbol)
-            .order_by(MarketEventLog.batch_seq,
-                      MarketEventLog.position)
+            event_stmt.order_by(MarketEventLog.batch_seq,
+                                MarketEventLog.position)
             .execution_options(stream_results=True, yield_per=1000)))
         pending = next(row_stream, None)
         seen_rows = 0
-        prev_fp = ""
-        expected_seq = None
-        for head in heads:
-            if expected_seq is not None and head.batch_seq != expected_seq:
-                problems.append(f"missing_batch_seq:{expected_seq}")
-            expected_seq = head.batch_seq + 1
-            if head.prev_fingerprint != prev_fp:
-                problems.append(f"prev_link_broken:{head.batch_seq}")
-            prev_fp = head.fingerprint
-            # Skip orphan rows whose batch has no head (ignored
-            # exactly as before), then collect this batch only.
-            while pending is not None and pending.batch_seq < head.batch_seq:
-                pending = next(row_stream, None)
-            rows = []
-            while pending is not None \
-                    and pending.batch_seq == head.batch_seq:
-                rows.append(pending)
-                seen_rows += 1
-                _cooperative_yield(seen_rows)
-                pending = next(row_stream, None)
-            if len(rows) != head.event_count:
-                problems.append(f"count_mismatch:{head.batch_seq}")
-                continue
-            for row in rows:
-                event = MarketEvent(
-                    venue=key.venue, market=key.market,
-                    symbol=key.symbol, agg_id=row.agg_id,
-                    price=row.price, qty=row.qty,
-                    event_time_ms=row.event_time_ms,
-                    receive_time_ms=row.receive_time_ms, source="live",
-                    sequence_state=row.sequence_state,
-                    window_n=row.window_n, low=row.low, high=row.high,
-                    event_time_end_ms=row.event_time_end_ms,
-                    legs_json=row.legs_json)
-                if event.fingerprint() != row.fingerprint:
+        prev_fp = trusted_fp or ""
+        expected_seq = trusted_seq + 1 if trusted_seq else None
+        cursor = trusted_seq or 0
+        page_size = max(1, int(page_size))
+        while True:
+            heads = session.execute(
+                select(MarketEventBatchHead).where(
+                    MarketEventBatchHead.venue == key.venue,
+                    MarketEventBatchHead.market == key.market,
+                    MarketEventBatchHead.symbol == key.symbol,
+                    MarketEventBatchHead.batch_seq > cursor)
+                .order_by(MarketEventBatchHead.batch_seq)
+                .limit(page_size)).scalars().all()
+            if not heads:
+                break
+            for head in heads:
+                cursor = head.batch_seq
+                if expected_seq is not None \
+                        and head.batch_seq != expected_seq:
+                    problems.append(f"missing_batch_seq:{expected_seq}")
+                expected_seq = head.batch_seq + 1
+                if head.prev_fingerprint != prev_fp:
                     problems.append(
-                        f"event_tampered:{head.batch_seq}:{row.agg_id}")
-                window = row.window_n if type(row.window_n) is int \
-                    and row.window_n > 1 else 1
-                row_start, row_end = row.agg_id - window + 1, row.agg_id
-                if row_start < head.id_min or row_end > head.id_max:
-                    problems.append(
-                        f"row_outside_head_range:{head.batch_seq}:"
-                        f"{row.agg_id}")
-            if batch_fingerprint(
-                    scope=key.scope, batch_seq=head.batch_seq,
-                    id_min=head.id_min, id_max=head.id_max,
-                    event_fingerprints=[r.fingerprint for r in rows],
-                    prev_fingerprint=head.prev_fingerprint) \
-                    != head.fingerprint:
-                problems.append(f"batch_tampered:{head.batch_seq}")
-        return tuple(problems)
+                        f"prev_link_broken:{head.batch_seq}")
+                prev_fp = head.fingerprint
+                while pending is not None \
+                        and pending.batch_seq < head.batch_seq:
+                    pending = next(row_stream, None)
+                rows = []
+                while pending is not None \
+                        and pending.batch_seq == head.batch_seq:
+                    rows.append(pending)
+                    seen_rows += 1
+                    _cooperative_yield(seen_rows)
+                    pending = next(row_stream, None)
+                if len(rows) != head.event_count:
+                    problems.append(f"count_mismatch:{head.batch_seq}")
+                    continue
+                for row in rows:
+                    event = MarketEvent(
+                        venue=key.venue, market=key.market,
+                        symbol=key.symbol, agg_id=row.agg_id,
+                        price=row.price, qty=row.qty,
+                        event_time_ms=row.event_time_ms,
+                        receive_time_ms=row.receive_time_ms,
+                        source="live",
+                        sequence_state=row.sequence_state,
+                        window_n=row.window_n, low=row.low,
+                        high=row.high,
+                        event_time_end_ms=row.event_time_end_ms,
+                        legs_json=row.legs_json)
+                    if event.fingerprint() != row.fingerprint:
+                        problems.append(
+                            f"event_tampered:{head.batch_seq}:"
+                            f"{row.agg_id}")
+                    window = row.window_n if type(row.window_n) is int \
+                        and row.window_n > 1 else 1
+                    row_start = row.agg_id - window + 1
+                    if row_start < head.id_min \
+                            or row.agg_id > head.id_max:
+                        problems.append(
+                            f"row_outside_head_range:"
+                            f"{head.batch_seq}:{row.agg_id}")
+                if batch_fingerprint(
+                        scope=key.scope, batch_seq=head.batch_seq,
+                        id_min=head.id_min, id_max=head.id_max,
+                        event_fingerprints=[r.fingerprint for r in rows],
+                        prev_fingerprint=head.prev_fingerprint) \
+                        != head.fingerprint:
+                    problems.append(f"batch_tampered:{head.batch_seq}")
+                if len(problems) > 100:
+                    problems = problems[:100] + ["chain_problems:+more"]
+                    return VerifiedChainContext(
+                        key, tail.batch_seq, tail.fingerprint,
+                        trusted_seq, tuple(problems))
+            if len(heads) < page_size:
+                break
+        return VerifiedChainContext(
+            key, tail.batch_seq, tail.fingerprint, trusted_seq,
+            tuple(problems))
+
+    def verify_chain_and_anchor(self, session: Session,
+                                key: CheckpointKey) -> tuple:
+        """Named chain/anchor problems; empty means consumable.
+        Bounded/incremental form: see ``verify_chain_context``."""
+        return self.verify_chain_context(session, key).problems
 
     def sync_persisted(self, session: Session, key: CheckpointKey, *,
-                       verified_through_batch_seq=None):
+                       verified_through_batch_seq=None,
+                       verified_context=None):
         """Fold verified event-log coverage into Persisted.
 
-        Without ``verified_through_batch_seq`` the whole chain and
-        anchor verify first and any problem blocks the advance
-        named (returns ``(state_or_None, problems)``).  With it, the
-        caller has just verified that segment inside this same
-        transaction (the checkpoint advance path) and only batches
-        up to it fold in; the anchor still checks.  Incremental by
-        ``last_batch_seq`` so a live flush never rescans the log."""
+        With ``verified_context`` (the boot path) the chain/anchor
+        verification already done in this transaction is reused --
+        no head reload, no anchor recheck, no reverification.
+        Without it, verification runs here once.  Incremental by
+        ``last_batch_seq`` and by the trusted horizon: settled
+        history is neither rescanned nor reloaded, heads page by
+        cursor, and folded intervals merge as they stream."""
         key = key.normalized()
-        heads = session.execute(
-            select(MarketEventBatchHead).where(
-                MarketEventBatchHead.venue == key.venue,
-                MarketEventBatchHead.market == key.market,
-                MarketEventBatchHead.symbol == key.symbol)
-            .order_by(MarketEventBatchHead.batch_seq)).scalars().all()
-        if not heads:
-            return None, ("awaiting_batch",)
-        if verified_through_batch_seq is None:
-            problems = self.verify_chain_and_anchor(session, key)
-            if problems:
-                return None, problems
-            through = heads[-1].batch_seq
+        if verified_context is not None:
+            if verified_context.key.scope != key.scope:
+                return None, ("verified_context_scope_mismatch",)
+            if verified_context.problems:
+                return None, verified_context.problems
+            through = verified_context.through_batch_seq
+            tail_fp = verified_context.tail_head_fingerprint
+            trusted_seq = verified_context.trusted_through_batch_seq
         else:
-            from capitalguard.application.services.event_log_shadow import (
-                tail_anchor_problems)
-            problems = tuple(tail_anchor_problems(
-                session, key.scope, heads))
-            if problems:
-                return None, problems
-            through = verified_through_batch_seq
+            context = self.verify_chain_context(session, key)
+            if context.problems:
+                return None, context.problems
+            through = context.through_batch_seq
+            if verified_through_batch_seq is not None:
+                through = min(through, verified_through_batch_seq) \
+                    if through is not None \
+                    else verified_through_batch_seq
+            tail_fp = context.tail_head_fingerprint \
+                if through == context.through_batch_seq else None
+            trusted_seq = context.trusted_through_batch_seq
+        if through is None:
+            return None, ("awaiting_batch",)
         rows_by_point = self._rows(session, key)
         persisted_row = rows_by_point.get(ProgressPoint.PERSISTED)
         last_synced = persisted_row.last_batch_seq \
             if persisted_row is not None else None
-        # Incremental folding trusts last_batch_seq only when the
-        # stored coverage actually covers the interval of every
-        # actual log row in the batches it claims folded.  A writer
-        # landing the first post-progress batch on a legacy scope
-        # sets last_batch_seq past batches whose coverage was never
-        # folded; trusting it would strand the persisted bound at
-        # origin-1 forever and no later sync could repair it, so a
-        # missing row interval refolds the whole verified horizon
-        # once.  Completeness is per actual row, never per head
-        # range: a permanent hole between rows inside one batch
-        # leaves the head's [id_min, id_max] uncovered forever, and
-        # checking the range made every repeated sync refold the
-        # entire log (reviewer HOLD 20132-20134).  The hole stays a
-        # named hole capping the bound; it is not missing coverage.
-        # Batches past last_batch_seq are the incremental fold set,
-        # not part of completeness -- counting them would likewise
-        # force a full refold on every sync that folds a new batch.
-        # Bounded: a head whose whole range is covered needs no row
-        # fetch (verify-before-use enforces every row interval lies
-        # inside its head range, so each such row is covered); only
-        # heads whose range is not fully covered fetch their actual
-        # rows (interval columns only) and check each row interval,
-        # with the row count matched to the head so a deleted row
-        # cannot pass as complete.
         coverage = _coverage_of(persisted_row) \
             if persisted_row is not None else []
-
         coverage_starts = [cov_start for cov_start, _ in coverage]
 
         def _covered(start, end):
             idx = bisect.bisect_right(coverage_starts, start) - 1
             return idx >= 0 and end <= coverage[idx][1]
 
+        # Completeness of the claimed fold: a trusted horizon at or
+        # past the claim proves it without touching settled rows.
+        # Otherwise (legacy claim) page the claimed heads and check
+        # each uncovered head's actual rows, count matched.
         coverage_complete = False
         if persisted_row is not None and last_synced is not None:
-            claimed_through = min(last_synced, through)
-            uncovered_heads = [
-                h for h in heads
-                if h.batch_seq <= claimed_through
-                and not _covered(h.id_min, h.id_max)]
-            if not uncovered_heads:
+            claimed = min(last_synced, through)
+            if trusted_seq is not None and trusted_seq >= claimed:
                 coverage_complete = True
             else:
-                actual_rows = session.execute(
-                    select(MarketEventLog.batch_seq,
-                           MarketEventLog.agg_id,
-                           MarketEventLog.window_n).where(
-                        MarketEventLog.venue == key.venue,
-                        MarketEventLog.market == key.market,
-                        MarketEventLog.symbol == key.symbol,
-                        MarketEventLog.batch_seq.in_(
-                            [h.batch_seq for h in uncovered_heads]))
-                ).all()
-                counts: dict = {}
-                for batch_seq, _agg_id, _window_n in actual_rows:
-                    counts[batch_seq] = counts.get(batch_seq, 0) + 1
-                coverage_complete = all(
-                    counts.get(h.batch_seq, 0) == h.event_count
-                    for h in uncovered_heads) and all(
-                    _covered(
-                        agg_id - (window_n if type(window_n) is int
-                                  and window_n > 1 else 1) + 1,
-                        agg_id)
-                    for _batch_seq, agg_id, window_n in actual_rows)
+                coverage_complete = True
+                cursor = 0
+                while coverage_complete:
+                    heads = session.execute(
+                        select(MarketEventBatchHead).where(
+                            MarketEventBatchHead.venue == key.venue,
+                            MarketEventBatchHead.market == key.market,
+                            MarketEventBatchHead.symbol == key.symbol,
+                            MarketEventBatchHead.batch_seq > cursor,
+                            MarketEventBatchHead.batch_seq <= claimed)
+                        .order_by(MarketEventBatchHead.batch_seq)
+                        .limit(250)).scalars().all()
+                    if not heads:
+                        break
+                    for head in heads:
+                        cursor = head.batch_seq
+                        if _covered(head.id_min, head.id_max):
+                            continue
+                        actual = session.execute(
+                            select(MarketEventLog.agg_id,
+                                   MarketEventLog.window_n).where(
+                                MarketEventLog.venue == key.venue,
+                                MarketEventLog.market == key.market,
+                                MarketEventLog.symbol == key.symbol,
+                                MarketEventLog.batch_seq
+                                == head.batch_seq)).all()
+                        if len(actual) != head.event_count or not all(
+                                _covered(
+                                    agg - (w if type(w) is int
+                                           and w > 1 else 1) + 1, agg)
+                                for agg, w in actual):
+                            coverage_complete = False
+                            break
+                    if len(heads) < 250:
+                        break
+        if persisted_row is not None and coverage_complete \
+                and last_synced is not None and last_synced >= through:
+            state = self._state(persisted_row, ProgressPoint.PERSISTED)
+            if tail_fp:
+                self._record_verified_horizon(
+                    session, key, through, tail_fp)
+            return state, ()
         stmt = select(
             MarketEventLog.agg_id, MarketEventLog.window_n).where(
             MarketEventLog.venue == key.venue,
@@ -801,33 +988,41 @@ class ProgressCheckpointStore:
             MarketEventLog.batch_seq <= through)
         if last_synced is not None and coverage_complete:
             stmt = stmt.where(MarketEventLog.batch_seq > last_synced)
-        intervals = []
-        for seen, (agg_id, window_n) in enumerate(
-                session.execute(stmt.execution_options(
-                    stream_results=True, yield_per=1000)), start=1):
+        # Stream in agg order and merge on the fly: memory follows
+        # holes, never the folded interval count.
+        intervals: list = []
+        for seen, (agg_id, window_n) in enumerate(session.execute(
+                stmt.order_by(MarketEventLog.agg_id)
+                .execution_options(stream_results=True,
+                                   yield_per=1000)), start=1):
             window = window_n if type(window_n) is int \
                 and window_n > 1 else 1
-            intervals.append((agg_id - window + 1, agg_id))
+            start_i, end_i = agg_id - window + 1, agg_id
+            if intervals and start_i <= intervals[-1][1] + 1:
+                if end_i > intervals[-1][1]:
+                    intervals[-1] = (intervals[-1][0], end_i)
+            else:
+                intervals.append((start_i, end_i))
             _cooperative_yield(seen)
+        folded_through = through if last_synced is None \
+            else max(last_synced, through)
         if not intervals and persisted_row is not None:
             if last_synced is None or last_synced < through:
-                # Coverage already covers the horizon; only the
-                # folded-through marker lags.  Advance it so later
-                # syncs stay incremental.
                 state = self._apply(
                     session, key, ProgressPoint.PERSISTED, [],
                     last_batch_seq=through)
-                return state, ()
-            return self._state(persisted_row, ProgressPoint.PERSISTED), ()
-        # A repair sync to an earlier horizon never regresses the
-        # folded-through marker past batches already claimed folded;
-        # their completeness is rechecked on the next sync whose
-        # horizon reaches them.
-        folded_through = through if last_synced is None \
-            else max(last_synced, through)
-        state = self._apply(
-            session, key, ProgressPoint.PERSISTED, intervals,
-            last_batch_seq=folded_through)
+            else:
+                state = self._state(
+                    persisted_row, ProgressPoint.PERSISTED)
+        else:
+            state = self._apply(
+                session, key, ProgressPoint.PERSISTED, intervals,
+                last_batch_seq=folded_through)
+        # Record the trusted horizon only over the verified tail
+        # actually folded here, in the same transaction.
+        if tail_fp and folded_through == through:
+            self._record_verified_horizon(
+                session, key, through, tail_fp)
         return state, ()
 
     def record_persisted_intervals(self, session: Session,
@@ -837,8 +1032,33 @@ class ProgressCheckpointStore:
         landing in this same transaction, so the intervals just
         written are persisted by construction.  Consumption still
         verifies chain+anchor before use at boot/resume."""
-        return self._apply(session, key, ProgressPoint.PERSISTED,
-                           intervals, last_batch_seq=batch_seq)
+        state = self._apply(session, key, ProgressPoint.PERSISTED,
+                            intervals, last_batch_seq=batch_seq)
+        # Extend the trusted horizon only contiguously: this batch
+        # was constructed and anchored in this transaction, and its
+        # prev link must name the previously verified head (or be
+        # the scope's first batch).  A gap leaves the horizon where
+        # it was; boot then verifies the unproven segment in full.
+        if type(batch_seq) is int:
+            head = session.execute(
+                select(MarketEventBatchHead.fingerprint,
+                       MarketEventBatchHead.prev_fingerprint).where(
+                    MarketEventBatchHead.venue == key.venue,
+                    MarketEventBatchHead.market == key.market,
+                    MarketEventBatchHead.symbol == key.symbol,
+                    MarketEventBatchHead.batch_seq
+                    == batch_seq)).first()
+            row = self._rows(session, key).get(
+                ProgressPoint.PERSISTED)
+            if head is not None and row is not None:
+                trusted = row.verified_batch_seq
+                if (trusted == batch_seq - 1 and head.prev_fingerprint
+                        == row.verified_head_fingerprint) or (
+                        trusted is None and batch_seq == 1
+                        and head.prev_fingerprint == ""):
+                    self._record_verified_horizon(
+                        session, key, batch_seq, head.fingerprint)
+        return state
 
     # -- Evaluated / Financially committed -----------------------------
     def _deposits_covering(self, session, key, start, end):
@@ -853,7 +1073,7 @@ class ProgressCheckpointStore:
                 EvaluationIntervalDeposit.interval_end_agg_id >= start,
                 EvaluationIntervalDeposit.interval_start_agg_id <= end)
             .order_by(EvaluationIntervalDeposit.interval_start_agg_id)
-        ).all()
+            .execution_options(stream_results=True, yield_per=250))
         cursor = start
         covering = []
         for deposit in deposits:
@@ -938,17 +1158,6 @@ class ProgressCheckpointStore:
         backfilled here: outbox proof is the resumer's explicit
         reconciliation, never assumed from a deposit alone."""
         key = key.normalized()
-        deposits = session.execute(
-            select(
-                EvaluationIntervalDeposit.interval_start_agg_id,
-                EvaluationIntervalDeposit.interval_end_agg_id).where(
-                EvaluationIntervalDeposit.venue == key.venue,
-                EvaluationIntervalDeposit.market == key.market,
-                EvaluationIntervalDeposit.symbol == key.symbol)
-            .order_by(EvaluationIntervalDeposit.interval_start_agg_id)
-        ).all()
-        if not deposits:
-            return None
         marker = session.execute(
             select(
                 EvaluationCheckpoint.last_evaluated_agg_id,
@@ -958,21 +1167,39 @@ class ProgressCheckpointStore:
                 EvaluationCheckpoint.symbol == key.symbol)
         ).first()
         if marker is None or marker.last_evaluated_agg_id is None:
-            # Deposits without the authoritative marker are an
-            # inconsistency snapshot names; evaluated coverage is
-            # never claimed from deposits alone.
             return None
-        # Only deposits the marker actually covers: a deposit past
-        # the marker must not push Evaluated beyond it.
-        covered = [d for d in deposits
-                   if d.interval_end_agg_id
-                   <= marker.last_evaluated_agg_id]
-        if not covered:
+        evaluated_row = self._rows(session, key).get(
+            ProgressPoint.EVALUATED)
+        bound = evaluated_row.contiguous_bound \
+            if evaluated_row is not None else None
+        if bound is not None and bound >= marker.last_evaluated_agg_id:
+            return None  # already folded; settled deposits not rescanned
+        stmt = select(
+            EvaluationIntervalDeposit.interval_start_agg_id,
+            EvaluationIntervalDeposit.interval_end_agg_id).where(
+            EvaluationIntervalDeposit.venue == key.venue,
+            EvaluationIntervalDeposit.market == key.market,
+            EvaluationIntervalDeposit.symbol == key.symbol,
+            EvaluationIntervalDeposit.interval_end_agg_id
+            <= marker.last_evaluated_agg_id)
+        if bound is not None:
+            stmt = stmt.where(
+                EvaluationIntervalDeposit.interval_end_agg_id > bound)
+        intervals = []
+        for start_i, end_i in session.execute(
+                stmt.order_by(
+                    EvaluationIntervalDeposit.interval_start_agg_id)
+                .execution_options(stream_results=True,
+                                   yield_per=1000)):
+            if intervals and start_i <= intervals[-1][1] + 1:
+                intervals[-1] = (intervals[-1][0],
+                                 max(intervals[-1][1], end_i))
+            else:
+                intervals.append((start_i, end_i))
+        if not intervals:
             return None
         return self._apply(
-            session, key, ProgressPoint.EVALUATED,
-            [(d.interval_start_agg_id, d.interval_end_agg_id)
-             for d in covered],
+            session, key, ProgressPoint.EVALUATED, intervals,
             generation=marker.generation)
 
     # -- Evidence complete ----------------------------------------------
@@ -1011,14 +1238,22 @@ class ProgressCheckpointStore:
         return manifest
 
     def _recompute_evidence(self, session, key) -> PointState | None:
-        committed = session.execute(
-            select(EvidenceManifest).where(
-                EvidenceManifest.venue == key.venue,
-                EvidenceManifest.market == key.market,
-                EvidenceManifest.symbol == key.symbol,
-                EvidenceManifest.status == "COMMITTED")).scalars().all()
-        intervals = [(m.interval_start_agg_id, m.interval_end_agg_id)
-                     for m in committed]
+        intervals = []
+        for start_i, end_i in session.execute(
+                select(EvidenceManifest.interval_start_agg_id,
+                       EvidenceManifest.interval_end_agg_id).where(
+                    EvidenceManifest.venue == key.venue,
+                    EvidenceManifest.market == key.market,
+                    EvidenceManifest.symbol == key.symbol,
+                    EvidenceManifest.status == "COMMITTED")
+                .order_by(EvidenceManifest.interval_start_agg_id)
+                .execution_options(stream_results=True,
+                                   yield_per=250)):
+            if intervals and start_i <= intervals[-1][1] + 1:
+                intervals[-1] = (intervals[-1][0],
+                                 max(intervals[-1][1], end_i))
+            else:
+                intervals.append((start_i, end_i))
         rows = self._rows(session, key)
         if not intervals and ProgressPoint.EVIDENCE_COMPLETE not in rows:
             return None
@@ -1088,23 +1323,36 @@ class ProgressCheckpointStore:
         key = key.normalized()
         now = now or datetime.now(timezone.utc)
         problems = []
-        manifests = session.execute(
-            select(EvidenceManifest).where(
-                EvidenceManifest.venue == key.venue,
-                EvidenceManifest.market == key.market,
-                EvidenceManifest.symbol == key.symbol)).scalars().all()
-        if not manifests:
+        def _manifest_pages():
+            cursor = 0
+            while True:
+                page = session.execute(
+                    select(EvidenceManifest).where(
+                        EvidenceManifest.venue == key.venue,
+                        EvidenceManifest.market == key.market,
+                        EvidenceManifest.symbol == key.symbol,
+                        EvidenceManifest.id > cursor)
+                    .order_by(EvidenceManifest.id)
+                    .limit(250)).scalars().all()
+                if not page:
+                    return
+                yield from page
+                cursor = page[-1].id
+                if len(page) < 250:
+                    return
+
+        manifests = _manifest_pages()
+        first = next(manifests, None)
+        if first is None:
             if object_probe is None:
-                # No manifests and no provider to verify evidence
-                # completeness with: named scope blocker, never a
-                # silent pass.
                 problems.append(
                     "evidence_manifest_probe_unavailable:scope:"
                     f"{key.venue}:{key.market}:{key.symbol}"
                     ":no_manifests")
             return tuple(problems)
         changed = False
-        for manifest in manifests:
+        import itertools as _itertools
+        for manifest in _itertools.chain([first], manifests):
             if manifest.status not in ("PENDING", "COMMITTED"):
                 continue
             if object_probe is None:
@@ -1164,6 +1412,8 @@ class ProgressCheckpointStore:
         if changed:
             session.flush()
             self._recompute_evidence(session, key)
+        if len(problems) > 100:
+            problems = problems[:100] + ["evidence_problems:+more"]
         return tuple(problems)
 
     # -- verify before use ----------------------------------------------

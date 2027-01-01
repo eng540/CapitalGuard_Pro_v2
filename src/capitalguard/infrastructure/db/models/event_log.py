@@ -1,8 +1,8 @@
 """Durable market event log tables (architecture phase 1, shadow writer)."""
 from datetime import datetime, timezone
 
-from sqlalchemy import (BigInteger, Column, DateTime, Integer, String,
-                        Text, UniqueConstraint)
+from sqlalchemy import (BigInteger, Column, DateTime, Index, Integer,
+                        String, Text, UniqueConstraint)
 
 from .base import Base
 
@@ -12,6 +12,11 @@ class MarketEventLog(Base):
     __table_args__ = (
         UniqueConstraint("venue", "market", "symbol", "agg_id",
                          name="uq_market_event_log_key"),
+        # Boot verification / recovery reads one batch in position
+        # order; without this composite the planner can only use a
+        # single-column index and sort/filter the growing log.
+        Index("ix_market_event_log_scope_batch_position",
+              "venue", "market", "symbol", "batch_seq", "position"),
     )
 
     id = Column(Integer, primary_key=True)

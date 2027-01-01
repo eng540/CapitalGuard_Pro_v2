@@ -63,6 +63,16 @@ class PathProgressCheckpoint(Base):
     # Persisted point only: last event-log batch_seq folded into
     # coverage, so sync is incremental instead of rescanning the log.
     last_batch_seq = Column(BigInteger, nullable=True)
+    # Persisted point only: highest batch whose rows, head link and
+    # anchor were verified before this horizon was recorded, plus
+    # that head's fingerprint.  Boot verifies only batches after
+    # this trusted horizon; ``verified_fingerprint`` binds it to the
+    # progress row's coverage/bound so a tampered horizon is named,
+    # never trusted.  NULL on pre-existing rows = verify in full
+    # once, then record the horizon.
+    verified_batch_seq = Column(BigInteger, nullable=True)
+    verified_head_fingerprint = Column(String(64), nullable=True)
+    verified_fingerprint = Column(String(64), nullable=True)
     # Fingerprint of (scope, point, origin, bound, coverage): a
     # tampered progress row does not recompute and blocks use.
     fingerprint = Column(String(64), nullable=False, default="",

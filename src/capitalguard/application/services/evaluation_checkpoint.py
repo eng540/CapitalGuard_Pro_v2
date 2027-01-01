@@ -181,6 +181,51 @@ def _row_event(row: MarketEventLog) -> MarketEvent:
         event_time_end_ms=row.event_time_end_ms, legs_json=row.legs_json)
 
 
+def _head_pages(session, key, *, after_seq=0, through_seq=None,
+                page_size=250):
+    """Batch heads after ``after_seq`` in cursor pages: memory is
+    one page however long the scope history grows."""
+    cursor = after_seq or 0
+    while True:
+        stmt = select(MarketEventBatchHead).where(
+            MarketEventBatchHead.venue == key.venue,
+            MarketEventBatchHead.market == key.market,
+            MarketEventBatchHead.symbol == key.symbol,
+            MarketEventBatchHead.batch_seq > cursor)
+        if through_seq is not None:
+            stmt = stmt.where(
+                MarketEventBatchHead.batch_seq <= through_seq)
+        heads = session.execute(
+            stmt.order_by(MarketEventBatchHead.batch_seq)
+            .limit(max(1, int(page_size)))).scalars().all()
+        if not heads:
+            return
+        yield from heads
+        cursor = heads[-1].batch_seq
+        if len(heads) < page_size:
+            return
+
+
+def _batch_rows(session, key, batch_seq):
+    """One batch's rows, column-only, in position order (the
+    composite scope/batch/position index serves this read)."""
+    return session.execute(
+        select(MarketEventLog.venue, MarketEventLog.market,
+               MarketEventLog.symbol, MarketEventLog.agg_id,
+               MarketEventLog.price, MarketEventLog.qty,
+               MarketEventLog.event_time_ms,
+               MarketEventLog.receive_time_ms,
+               MarketEventLog.sequence_state, MarketEventLog.window_n,
+               MarketEventLog.low, MarketEventLog.high,
+               MarketEventLog.event_time_end_ms,
+               MarketEventLog.legs_json, MarketEventLog.fingerprint)
+        .where(MarketEventLog.venue == key.venue,
+               MarketEventLog.market == key.market,
+               MarketEventLog.symbol == key.symbol,
+               MarketEventLog.batch_seq == batch_seq)
+        .order_by(MarketEventLog.position)).all()
+
+
 class EvaluationCheckpointStore:
     """Checkpoint reads/writes against a caller-owned session."""
 
@@ -305,13 +350,7 @@ class EvaluationCheckpointStore:
             )).scalar_one_or_none()
         if head is None or start < head.id_min or end > head.id_max:
             return None
-        rows = session.execute(
-            select(MarketEventLog).where(
-                MarketEventLog.venue == key.venue,
-                MarketEventLog.market == key.market,
-                MarketEventLog.symbol == key.symbol,
-                MarketEventLog.batch_seq == batch_seq,
-            ).order_by(MarketEventLog.position)).scalars().all()
+        rows = _batch_rows(session, key, batch_seq)
         if len(rows) != head.event_count:
             return None
         for row in rows:
@@ -354,28 +393,30 @@ class EvaluationCheckpointStore:
         likewise unverified -- the marker never advances over it."""
         if type(to_batch_seq) is not int or to_batch_seq <= 0:
             return False
-        heads = session.execute(
+        from capitalguard.application.services.event_log_shadow import (
+            tail_anchor_problems_bounded)
+        problems, _anchored = tail_anchor_problems_bounded(
+            session, key.scope)
+        if problems:
+            return False
+        start_seq = 1 if type(from_batch_seq) is not int \
+            else from_batch_seq + 1
+        # Only the segment verifies: the head before it (prev link)
+        # plus paged heads inside it; settled history never loads.
+        previous = session.execute(
             select(MarketEventBatchHead).where(
                 MarketEventBatchHead.venue == key.venue,
                 MarketEventBatchHead.market == key.market,
                 MarketEventBatchHead.symbol == key.symbol,
-            ).order_by(MarketEventBatchHead.batch_seq)).scalars().all()
-        by_seq = {head.batch_seq: head for head in heads}
-        if to_batch_seq not in by_seq:
-            return False
-        from capitalguard.application.services.event_log_shadow import (
-            tail_anchor_problems)
-        if tail_anchor_problems(session, key.scope, heads):
-            return False
-        start_seq = 1 if type(from_batch_seq) is not int \
-            else from_batch_seq + 1
-        previous = None
-        for head in heads:
-            if head.batch_seq < start_seq:
-                previous = head
-                continue
-            if head.batch_seq > to_batch_seq:
-                break
+                MarketEventBatchHead.batch_seq < start_seq)
+            .order_by(MarketEventBatchHead.batch_seq.desc())
+            .limit(1)).scalar_one_or_none()
+        seen_candidate = False
+        for head in _head_pages(
+                session, key, after_seq=start_seq - 1,
+                through_seq=to_batch_seq):
+            seen_candidate = seen_candidate \
+                or head.batch_seq == to_batch_seq
             seq = head.batch_seq
             # Prev-link: each head in the segment must name the
             # previous existing head's fingerprint (the first head
@@ -385,13 +426,7 @@ class EvaluationCheckpointStore:
             expected_prev = previous.fingerprint if previous else ""
             if head.prev_fingerprint != expected_prev:
                 return False
-            rows = session.execute(
-                select(MarketEventLog).where(
-                    MarketEventLog.venue == key.venue,
-                    MarketEventLog.market == key.market,
-                    MarketEventLog.symbol == key.symbol,
-                    MarketEventLog.batch_seq == seq,
-                ).order_by(MarketEventLog.position)).scalars().all()
+            rows = _batch_rows(session, key, seq)
             if len(rows) != head.event_count:
                 return False
             for row in rows:
@@ -405,7 +440,7 @@ class EvaluationCheckpointStore:
                     != head.fingerprint:
                 return False
             previous = head
-        return True
+        return seen_candidate
 
     def verified_recovery_plan(
             self, session: Session, key: CheckpointKey, *,
@@ -425,8 +460,10 @@ class EvaluationCheckpointStore:
         a restart replays only what was never durably evaluated --
         no loss, no skip, no repeat.
 
-        Single pass: heads and the tail anchor load once and each
-        candidate batch's rows verify exactly once.  The former
+        Single bounded pass: the anchor checks by aggregate, heads
+        after the recorded batch page by cursor (settled history
+        never loads), and each candidate batch's rows verify
+        exactly once.  The former
         per-head segment re-verification reloaded every head, the
         anchor and the batch rows several times per batch -- on a
         remote database that is thousands of round trips at boot,
@@ -441,38 +478,28 @@ class EvaluationCheckpointStore:
         row = self._row(session, key, lock=False)
         last = None if row is None else row.last_evaluated_agg_id
         recorded_batch = None if row is None else row.batch_seq
-        heads = session.execute(
-            select(MarketEventBatchHead).where(
-                MarketEventBatchHead.venue == key.venue,
-                MarketEventBatchHead.market == key.market,
-                MarketEventBatchHead.symbol == key.symbol,
-            ).order_by(MarketEventBatchHead.batch_seq)).scalars().all()
         from capitalguard.application.services.event_log_shadow import (
-            tail_anchor_problems)
-        from capitalguard.infrastructure.db.models.event_log import (
-            MarketEventLogAnchor)
-        anchor_row = session.execute(
-            select(MarketEventLogAnchor).where(
-                MarketEventLogAnchor.venue == key.venue,
-                MarketEventLogAnchor.market == key.market,
-                MarketEventLogAnchor.symbol == key.symbol,
-            )).scalar_one_or_none()
-        anchored = anchor_row is not None and all(
-            head.batch_seq <= anchor_row.anchored_batch_seq
-            for head in heads)
-        problems = tail_anchor_problems(session, key.scope, heads)
+            tail_anchor_problems_bounded)
+        problems, anchored = tail_anchor_problems_bounded(
+            session, key.scope)
         if problems:
             return RecoveryPlan(key, last, (), problems[0], anchored)
         intervals = []
         cursor = last
         blocked = None
         previous = None
+        if recorded_batch is not None:
+            previous = session.execute(
+                select(MarketEventBatchHead).where(
+                    MarketEventBatchHead.venue == key.venue,
+                    MarketEventBatchHead.market == key.market,
+                    MarketEventBatchHead.symbol == key.symbol,
+                    MarketEventBatchHead.batch_seq <= recorded_batch)
+                .order_by(MarketEventBatchHead.batch_seq.desc())
+                .limit(1)).scalar_one_or_none()
         seen_rows = 0
-        for head in heads:
-            if recorded_batch is not None \
-                    and head.batch_seq <= recorded_batch:
-                previous = head
-                continue
+        for head in _head_pages(
+                session, key, after_seq=recorded_batch or 0):
             if cursor is not None and head.id_max <= cursor:
                 blocked = f"late_refill_batch:{head.batch_seq}"
                 break
@@ -492,13 +519,7 @@ class EvaluationCheckpointStore:
             verified = head.prev_fingerprint == expected_prev
             rows = []
             if verified:
-                rows = session.execute(
-                    select(MarketEventLog).where(
-                        MarketEventLog.venue == key.venue,
-                        MarketEventLog.market == key.market,
-                        MarketEventLog.symbol == key.symbol,
-                        MarketEventLog.batch_seq == head.batch_seq,
-                    ).order_by(MarketEventLog.position)).scalars().all()
+                rows = _batch_rows(session, key, head.batch_seq)
                 verified = len(rows) == head.event_count
             if verified:
                 for log_row in rows:

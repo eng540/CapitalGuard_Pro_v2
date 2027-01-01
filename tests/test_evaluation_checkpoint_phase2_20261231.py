@@ -349,7 +349,7 @@ def test_model_registered_and_single_alembic_head():
                 if parent:
                     downs.add(parent)
     heads = set(revisions) - downs
-    assert heads == {"20261231_progress_checkpoints"}
+    assert heads == {"20270101_boot_resume_bounded"}
     assert revisions["20261231_evaluation_checkpoints"] == \
         "20261231_market_event_log"
 

@@ -154,3 +154,157 @@ def test_schema_revision_failure_logs_sqlstate_not_text(caplog):
             owner_controls._db_revision(_Session())
     assert "57014" in caplog.text
     assert "must never be logged" not in caplog.text
+
+
+def _seed_batches(factory, symbol="BTCUSDT", count=5):
+    from capitalguard.application.services.event_log_shadow import (
+        upsert_tail_anchor)
+    from capitalguard.domain.market_event import (
+        MarketEvent, batch_fingerprint)
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventLog, MarketEventLogAnchor)
+    from capitalguard.infrastructure.db.models.progress_checkpoint import (
+        EvidenceManifest, MarketEventReceipt)
+    engine = factory.kw["bind"] if hasattr(factory, "kw") else None
+    session = factory()
+    prev = ""
+    for seq in range(1, count + 1):
+        event = MarketEvent(
+            venue="binance", market="Futures", symbol=symbol,
+            agg_id=seq, price="100", qty="1", event_time_ms=1000,
+            receive_time_ms=1000, source="live")
+        session.add(MarketEventLog(
+            venue="binance", market="Futures", symbol=symbol,
+            agg_id=seq, price="100", qty="1", event_time_ms=1000,
+            receive_time_ms=1000, sources="live",
+            fingerprint=event.fingerprint(), batch_seq=seq,
+            position=0))
+        head_fp = batch_fingerprint(
+            scope=("binance", "Futures", symbol), batch_seq=seq,
+            id_min=seq, id_max=seq,
+            event_fingerprints=[event.fingerprint()],
+            prev_fingerprint=prev)
+        session.add(MarketEventBatchHead(
+            venue="binance", market="Futures", symbol=symbol,
+            batch_seq=seq, id_min=seq, id_max=seq, event_count=1,
+            fingerprint=head_fp, prev_fingerprint=prev))
+        session.flush()
+        upsert_tail_anchor(
+            session, ("binance", "Futures", symbol), batch_seq=seq,
+            head_fingerprint=head_fp, id_max=seq, event_count=1)
+        prev = head_fp
+    session.commit()
+    session.close()
+    return prev
+
+
+def _full_factory(tmp_path):
+    from capitalguard.infrastructure.db.models.base import Base
+    from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+        EvaluationCheckpoint, EvaluationIntervalDeposit,
+        EvaluationResult)
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventLog, MarketEventLogAnchor)
+    from capitalguard.infrastructure.db.models.path_lease import PathLease
+    from capitalguard.infrastructure.db.models.progress_checkpoint import (
+        EvidenceManifest, MarketEventReceipt)
+    engine = create_engine(f"sqlite:///{tmp_path}/full.db")
+    Base.metadata.create_all(engine, tables=[
+        EvaluationCheckpoint.__table__,
+        EvaluationIntervalDeposit.__table__,
+        EvaluationResult.__table__, MarketEventLog.__table__,
+        MarketEventBatchHead.__table__,
+        MarketEventLogAnchor.__table__,
+        PathProgressCheckpoint.__table__,
+        MarketEventReceipt.__table__, EvidenceManifest.__table__,
+        PathLease.__table__])
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def test_trusted_horizon_skips_settled_history_but_not_new(tmp_path):
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.progress_checkpoints import (
+        ProgressCheckpointStore)
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventLog)
+    engine, factory = _full_factory(tmp_path)
+    _seed_batches(factory, count=5)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+    store = ProgressCheckpointStore()
+    session = factory()
+    context = store.verify_chain_context(session, key, page_size=2)
+    assert context.problems == ()
+    assert context.trusted_through_batch_seq is None
+    store.reconcile_legacy_receipts(session, key)
+    _state, problems = store.sync_persisted(
+        session, key, verified_context=context)
+    assert problems == ()
+    session.commit()
+    # Tamper settled history: boot must not rescan it (background
+    # chain verification owns that audit), horizon binds the head.
+    row = session.query(MarketEventLog).filter_by(
+        batch_seq=1).one()
+    row.price = "999"
+    session.commit()
+    context2 = store.verify_chain_context(session, key, page_size=2)
+    assert context2.trusted_through_batch_seq == 5
+    assert context2.problems == ()
+    session.close()
+    # A new batch after the horizon verifies in full: tamper it.
+    _seed_batches(factory, symbol="ETHUSDT", count=1)
+    session = factory()
+    eth = CheckpointKey("binance", "Futures", "ETHUSDT")
+    row = session.query(MarketEventLog).filter_by(
+        symbol="ETHUSDT").one()
+    row.price = "999"
+    session.commit()
+    problems = store.verify_chain_and_anchor(session, eth)
+    assert any("event_tampered" in p for p in problems)
+    # Tampered horizon itself is named, never trusted.
+    progress = session.query(PathProgressCheckpoint).filter_by(
+        symbol="BTCUSDT", point="persisted").one()
+    progress.verified_head_fingerprint = "0" * 64
+    session.commit()
+    problems = store.verify_chain_and_anchor(session, key)
+    assert "verified_horizon_tampered" in problems
+    session.close()
+    engine.dispose()
+
+
+def test_per_scope_transient_retry_and_sanitized_blocker(tmp_path):
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.progress_resumer import (
+        ResumeReport)
+    engine, factory = _full_factory(tmp_path)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+
+    class Flaky:
+        calls = 0
+
+        def resume_scope(self, key, *, generation=None,
+                         frontier_agg_id=None):
+            Flaky.calls += 1
+            if Flaky.calls < 3:
+                raise _operational("08006")
+            return ResumeReport(key, generation, (), (), (), (), (), None)
+
+    reports = resume_scopes_with_lease(
+        factory, Flaky(), [key], retry_delays=(0, 0))
+    assert Flaky.calls == 3
+    assert reports[key.scope].blockers == ()
+
+    class Down:
+        def resume_scope(self, key, *, generation=None,
+                         frontier_agg_id=None):
+            raise _operational("57014")
+
+    reports = resume_scopes_with_lease(
+        factory, Down(), [key], retry_delays=(0,))
+    blocker = reports[key.scope].blockers[0]
+    assert blocker == "resume_failed:OperationalError:57014"
+    assert "must never be logged" not in blocker
+    engine.dispose()
