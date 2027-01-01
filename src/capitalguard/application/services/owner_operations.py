@@ -35,7 +35,11 @@ SUMMARY_INTERVAL_SECONDS = 86400.0
 ATTEMPT_LIMITS = {"CREATE": 5, "UPDATE": 8, "REPLY": 5, "CLOSE": 5,
                   "FOLLOWER_NOTICE": 5, "REPLACE": 5, "DELIVERY_ALERT": 5}
 _PUBLISH_OPS = {"CREATE", "REPLY", "CLOSE", "REPLACE", "FOLLOWER_NOTICE", "DELIVERY_ALERT"}
-_SUPERSEDED = {"SUPERSEDED", "EDIT_BOUND_REPLACED"}
+# The outbox writer stamps SUPERSEDED_BY_NEWER_EVENT (publication_outbox_service
+# SUPERSEDED); a superseded row is settled history replaced by a newer notice,
+# never a retryable failure and never an accumulated-projection alarm. The
+# bare "SUPERSEDED" spelling is kept for any legacy row.
+_SUPERSEDED = {"SUPERSEDED", "SUPERSEDED_BY_NEWER_EVENT", "EDIT_BOUND_REPLACED"}
 # Outbox terminal codes: Telegram may already hold the message; never
 # re-send, never advise resending (publication_outbox_service rules).
 _UNCONFIRMED_CODES = {
@@ -46,7 +50,14 @@ _UNCONFIRMED_CODES = {
 _TERMINAL_CODES = {
     "LIVE_LIFECYCLE_REPLY_ANCHOR_BLOCKED": "anchor_blocked",
     "ORDERED_SPOT_DESTINATION_CHANGED": "destination_changed",
-    "CARD_BUILD_FAILED": "card_build_failed"}
+    "CARD_BUILD_FAILED": "card_build_failed",
+    # Deliberate fail-before-send verdicts: nothing was sent, the row is
+    # terminal by policy and must not count retryable or alarm accumulated.
+    "SHADOW_NOT_ACTIVATED": "not_activated",
+    "STRUCTURED_PLAN_NEEDS_A_PLAN_AWARE_CARD": "plan_card_unavailable",
+    "NATIVE_SPOT_PAPER_ONLY": "paper_only",
+    # Stale PROCESSING card edit that reached its confirmed-failure limit.
+    "STALE_PROCESSING": "exhausted"}
 
 _KIND_AR = {
     "accumulated": "إسقاط متراكم تجاوز حد مساره",
@@ -60,6 +71,9 @@ _KIND_AR = {
     "anchor_blocked": "مرساة إشعار مفقودة",
     "destination_changed": "وجهة إشعار تغيّرت",
     "card_build_failed": "تعذّر بناء بطاقة",
+    "not_activated": "توصية لم تُفعّل فلم تُنشر",
+    "plan_card_unavailable": "بطاقة خطة غير متاحة لهذا الإشعار",
+    "paper_only": "توصية ورقية لا تُنشر",
 }
 _IMPACT_AR = {
     "accumulated": "بطاقة أو إشعار لم يصل وجهته داخل حده؛ السجل والبطاقة الأحدث هما الحاضر، والتسليم وحده متأخر.",
@@ -73,6 +87,9 @@ _IMPACT_AR = {
     "anchor_blocked": "أصل الإشعار المحكوم غير موجود فلا مرساة للرد؛ الصندوق أوقف هذا الصف نهائياً ووجّه الإصلاح منفصلاً، والسجل محفوظ.",
     "destination_changed": "وجهة الإشعار المرتب تغيّرت عن المحكومة؛ الصندوق أوقف الصف نهائياً حتى لا يصل وجهة خاطئة، والسجل محفوظ.",
     "card_build_failed": "تعذّر بناء البطاقة من السجل؛ الصندوق أوقف الصف نهائياً بدل إرسال ناقص، والسجل محفوظ.",
+    "not_activated": "لم يكتمل تفعيل التوصية فلم تُرسل بطاقتها؛ أُبلغ المحلل، والسجل محفوظ.",
+    "plan_card_unavailable": "هذا الإشعار يحتاج بطاقة خطة واعية غير متاحة له؛ لم يُرسل ناقصاً، والسجل محفوظ.",
+    "paper_only": "توصية ورقية بسياستها لا تُنشر في القنوات؛ لم يُرسل شيء، والسجل محفوظ.",
 }
 _ACTION_AR = {
     "accumulated": "راجع حالة إسقاط القناة من لوحة الإدارة؛ إن بقي متجاوزاً أعد الإرسال من مسار الحالة.",
@@ -86,6 +103,9 @@ _ACTION_AR = {
     "anchor_blocked": "راجع إصلاح المرساة الموثق في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
     "destination_changed": "راجع ربط القناة المحكوم في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
     "card_build_failed": "راجع سبب البناء في السجل الداخلي وأصلح مصدره؛ لا إعادة إرسال عامة لهذا الصف.",
+    "not_activated": "أنشئ التوصية من جديد إن لزم؛ لا إعادة إرسال عامة لهذا الصف.",
+    "plan_card_unavailable": "راجع ربط حدث الخطة في السجل الداخلي؛ لا إعادة إرسال عامة لهذا الصف.",
+    "paper_only": "لا إجراء؛ النشر ممنوع بسياسة التوصية الورقية.",
 }
 
 
@@ -212,7 +232,7 @@ def classify_delivery(row: Any, *, now: Optional[datetime] = None) -> Optional[I
     error_code = str(_get(row, "last_error") or "").upper()
     if error_code in _UNCONFIRMED_CODES:
         return Incident("unconfirmed", start, _where_ar(row), _key("unconfirmed"), drill=_is_drill_row(row))
-    if error_code in _TERMINAL_CODES:
+    if error_code in _TERMINAL_CODES and status == "FAILED":
         kind = _TERMINAL_CODES[error_code]
         return Incident(kind, start, _where_ar(row), _key(kind), drill=_is_drill_row(row))
     if _exhausted(row):
@@ -463,8 +483,11 @@ def channel_projection_rows(session, *, analyst_id: Optional[int] = None) -> lis
         query = query.filter(Channel.analyst_id == analyst_id)
     rows = []
     for channel in query.order_by(Channel.id).all():
+        from sqlalchemy import or_ as _or
         deliveries = (session.query(PublicationDelivery)
-                      .filter(PublicationDelivery.telegram_channel_id == channel.telegram_channel_id)
+                      .filter(PublicationDelivery.telegram_channel_id == channel.telegram_channel_id,
+                              _or(PublicationDelivery.last_error.is_(None),
+                                  PublicationDelivery.last_error.notin_(tuple(_SUPERSEDED))))
                       .all())
         deleted_predecessors = set()
         for d in deliveries:
@@ -1821,11 +1844,13 @@ def sweep(session, *, now: Optional[datetime] = None, admin_id: Optional[int] = 
     direct durable path are not alarmed a second time here."""
     from capitalguard.infrastructure.db.models import PublicationDelivery
     now = now or datetime.now(timezone.utc)
+    from sqlalchemy import or_ as _or
     rows = (session.query(PublicationDelivery)
             .filter(PublicationDelivery.status.in_(("PENDING", "RETRY", "PROCESSING", "FAILED")),
-                    PublicationDelivery.operation != "DELIVERY_ALERT")
+                    PublicationDelivery.operation != "DELIVERY_ALERT",
+                    _or(PublicationDelivery.last_error.is_(None),
+                        PublicationDelivery.last_error.notin_(tuple(_SUPERSEDED))))
             .order_by(PublicationDelivery.created_at).all())
-    rows = [r for r in rows if str(r.last_error or "").upper() not in _SUPERSEDED]
     # Expired acceptance-drill rows remove themselves: a forgotten drill
     # never lingers as a fake failure (its alarm record stays).
     live_rows = []

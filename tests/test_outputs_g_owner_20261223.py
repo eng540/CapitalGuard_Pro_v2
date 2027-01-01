@@ -155,7 +155,7 @@ def test_sweep_superseded_window_parallel_channels_no_recount_after_hour(db_sess
         _row(db_session, operation="REPLY", status="FAILED", age_seconds=10000 + i,
              attempts=5, key=f"g:superseded:{i}", payload={})
         db_session.query(PublicationDelivery).filter_by(
-            idempotency_key=f"g:superseded:{i}").update({"last_error": "SUPERSEDED"})
+            idempotency_key=f"g:superseded:{i}").update({"last_error": "SUPERSEDED_BY_NEWER_EVENT"})
     _row(db_session, operation="REPLY", status="PENDING", age_seconds=121, attempts=0,
          channel=-1001, key="g:stuck-a")
     _row(db_session, operation="REPLY", status="PENDING", age_seconds=121, attempts=0,
@@ -706,3 +706,33 @@ def test_idle_never_classified_while_index_work_is_unapplied():
         loop.call_soon_threadsafe(loop.stop)
         loop_thread.join(timeout=10)
         loop.close()
+
+
+def test_superseded_by_newer_event_is_settled_not_retryable_or_accumulated(db_session):
+    # Regression 2027-01-01: the outbox writer stamps
+    # SUPERSEDED_BY_NEWER_EVENT; owner classification knew only the bare
+    # "SUPERSEDED" spelling, so every replaced notice counted as a
+    # retryable failure and alarmed as accumulated projection backlog.
+    from capitalguard.infrastructure.db.models import Channel
+    db_session.add(Channel(analyst_id=1, telegram_channel_id=-1001,
+                           title="قناة", is_active=True))
+    db_session.flush()
+    for i in range(3):
+        _row(db_session, operation="REPLY", status="FAILED", age_seconds=10000,
+             attempts=0, channel=-1001, key=f"g:superseded-real:{i}")
+        db_session.query(PublicationDelivery).filter_by(
+            idempotency_key=f"g:superseded-real:{i}").update(
+            {"last_error": "SUPERSEDED_BY_NEWER_EVENT"})
+    _row(db_session, operation="CREATE", status="FAILED", age_seconds=10000,
+         attempts=0, channel=-1001, key="g:shadow")
+    db_session.query(PublicationDelivery).filter_by(
+        idempotency_key="g:shadow").update({"last_error": "SHADOW_NOT_ACTIVATED"})
+    db_session.flush()
+    rows = ops.channel_projection_rows(db_session)
+    assert rows[0]["failed_retryable"] == 0
+    assert rows[0]["failed"] == 1  # shadow verdict is terminal, named once
+    result = ops.sweep(db_session, now=NOW, admin_id=ADMIN)
+    assert "accumulated" not in result["incidents"]
+    # Nothing deleted, nothing re-sent: all four records stand.
+    assert db_session.query(PublicationDelivery).filter(
+        PublicationDelivery.operation != "DELIVERY_ALERT").count() == 4
