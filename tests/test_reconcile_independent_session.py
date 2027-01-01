@@ -8,11 +8,14 @@ None, and _commit_and_dispatch silently skipped notify_card_update: no UPDATE ou
 These tests use the REAL task-scoped registry, the REAL session_scope, the REAL reconcile, the REAL _to_entity and the
 REAL outbox service on the SQLite test DB. Nothing patches session_scope. Offline; this is not live-runtime proof."""
 import asyncio
+import threading
+import time
 from decimal import Decimal
 from unittest.mock import MagicMock
 
 import pytest
-from sqlalchemy import text
+from sqlalchemy import event, text
+from sqlalchemy.exc import IllegalStateChangeError
 from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionmaker
 try:  # SQLAlchemy's process-wide session registry (a WeakValueDictionary)
     from sqlalchemy.orm.session import _sessions as _all_sessions
@@ -30,6 +33,7 @@ from capitalguard.infrastructure.db.models import (
     Recommendation,
     RecommendationEvent,
     RecommendationStatusEnum,
+    User,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository, UserRepository
 
@@ -84,16 +88,33 @@ def _close_all_scopes(reg):
     window instead of the whole close pass; retry it if a mutation lands
     inside even that window. Sessions created after the snapshot are the
     next teardown's to close, exactly as a late creation escaped the old
-    iteration once it had passed."""
+    iteration once it had passed.
+
+    The snapshot is process-wide, so it also holds sessions owned by live
+    background threads from earlier tests (evaluation-checkpoints lease
+    renewal/flush, alertservice-bg, to_thread writes -- each creates its
+    own session and commits it). A Session is not thread-safe: closing
+    such a session from teardown while its owner is mid-commit raises
+    IllegalStateChangeError ("Method 'close()' can't be called here;
+    method '_prepare_impl()' is already in progress", CI on 995ef891,
+    attributed to two tests that create no committing thread). That error
+    is the signal of a live owner mid-operation, not of a leaked idle
+    session: wait for the operation to finish (a commit is finite), then
+    close the now-idle session so its connection still returns. A session
+    still mid-operation after the bounded wait belongs to an owner that
+    is still working and closes/returns its own connection; fighting it
+    from teardown is the failure itself, so it is left to its owner (and
+    to the next teardown's snapshot once idle)."""
+    deadline = time.monotonic() + 10
     if _all_sessions is None:  # pragma: no cover - registry moved
-        for _ in range(100):
+        while True:
             try:
                 close_all_sessions()
                 return
-            except RuntimeError:
-                continue
-        close_all_sessions()
-        return
+            except (RuntimeError, IllegalStateChangeError):
+                if time.monotonic() >= deadline:
+                    return
+                time.sleep(0.005)
     for _ in range(100):
         try:
             snapshot = list(_all_sessions.values())
@@ -102,8 +123,18 @@ def _close_all_scopes(reg):
             continue
     else:  # pragma: no cover - 100 mutations inside the snapshot window
         snapshot = list(_all_sessions.values())
-    for sess in snapshot:
-        sess.close()
+    pending = snapshot
+    while pending:
+        busy = []
+        for sess in pending:
+            try:
+                sess.close()
+            except IllegalStateChangeError:
+                busy.append(sess)  # live owner mid-operation: retry below
+        if not busy or time.monotonic() >= deadline:
+            return
+        pending = busy
+        time.sleep(0.005)
 
 
 def _make_rec(session, telegram_id):
@@ -337,3 +368,49 @@ async def test_close_all_scopes_survives_sessions_created_and_collected_concurre
         for t in threads:
             t.join(timeout=10)
         del keep
+
+
+async def test_close_all_scopes_waits_out_a_foreign_session_mid_commit(registry, db_engine):
+    """CI on 995ef891: teardown raised IllegalStateChangeError (close racing
+    commit) in tests that create no committing thread. The process-wide
+    snapshot also holds sessions owned by live background threads from
+    earlier tests (checkpoint/lease renewal commits its own session); a
+    Session is not thread-safe, so closing it mid-commit raises. Teardown
+    must wait out the owner's finite commit, let it land, then close the
+    idle session and return its connection -- never fight the owner."""
+    foreign = sessionmaker(bind=db_engine, expire_on_commit=False)()
+    foreign.add(User(telegram_user_id=7806, first_name="A"))
+    foreign.flush()  # connection checked out, row uncommitted
+    in_commit, release = threading.Event(), threading.Event()
+
+    @event.listens_for(foreign, "before_commit")
+    def _hold_commit(sess):
+        in_commit.set()
+        release.wait(timeout=10)  # commit in progress, held open
+
+    errors = []
+
+    def owner():
+        try:
+            foreign.commit()  # the owner never closes: leaked after commit
+        except BaseException as exc:  # noqa: BLE001 - asserted below
+            errors.append(exc)
+
+    baseline = db_engine.pool.checkedout()
+    thread = threading.Thread(target=owner, name="foreign-committer", daemon=True)
+    thread.start()
+    try:
+        assert in_commit.wait(timeout=10), "owner commit never started"
+        threading.Timer(0.3, release.set).start()
+        _close_all_scopes(registry)  # must not raise IllegalStateChangeError
+    finally:
+        release.set()
+        thread.join(timeout=10)
+    assert not thread.is_alive() and errors == []
+    assert db_engine.pool.checkedout() <= baseline - 1  # foreign connection returned by teardown
+    check = sessionmaker(bind=db_engine, expire_on_commit=False)()
+    try:
+        assert check.query(User).filter_by(telegram_user_id=7806).count() == 1, \
+            "the owner's commit must land, not be rolled back by teardown"
+    finally:
+        check.close()
