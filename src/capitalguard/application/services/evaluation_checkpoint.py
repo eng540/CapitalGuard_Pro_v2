@@ -629,21 +629,48 @@ class EvaluationCheckpointStore:
             # in under that verification, then Evaluated, then
             # Financially committed only on declared proof.
             from capitalguard.application.services.progress_checkpoints \
-                import ProgressCheckpointStore
+                import ProgressCheckpointStore, ProgressPoint
             progress = ProgressCheckpointStore()
-            progress.ensure_receipts_for_batch(
-                session, k, batch_seq=kwargs["batch_seq"])
+            # A scope evaluated before progress rows existed has
+            # its marker beyond received coverage; repairing its
+            # legacy receipts here (named, same transaction) keeps
+            # the live advance path working after upgrade instead
+            # of failing ordering on every flush until a boot
+            # resumer happens to run.
+            progress.ensure_receipts_for_advance(
+                session, k, batch_seq=kwargs["batch_seq"],
+                start=kwargs["interval_start_agg_id"],
+                end=kwargs["interval_end_agg_id"])
             _state, problems = progress.sync_persisted(
                 session, k,
                 verified_through_batch_seq=kwargs["batch_seq"])
             if problems:
                 raise ValueError(
                     "progress_persisted_blocked:" + ";".join(problems))
-            progress.mark_evaluated(
-                session, k,
-                start=kwargs["interval_start_agg_id"],
-                end=kwargs["interval_end_agg_id"],
-                generation=kwargs["generation"])
+            evaluated_bound = progress.snapshot(session, k).bound(
+                ProgressPoint.EVALUATED)
+            if evaluated_bound is None or evaluated_bound \
+                    < kwargs["interval_start_agg_id"] - 1:
+                # Pre-progress deposits left an evaluated hole
+                # below this interval: fold the committed deposits
+                # (this interval's deposit included) so the bound
+                # agrees with the marker instead of stranding at
+                # origin-1 with a permanent mismatch violation.
+                state = progress.backfill_evaluated_from_deposits(
+                    session, k)
+                if state is None or state.contiguous_bound is None \
+                        or state.contiguous_bound \
+                        < kwargs["interval_end_agg_id"]:
+                    raise ValueError(
+                        "progress_evaluated_blocked:"
+                        f"{kwargs['interval_start_agg_id']}-"
+                        f"{kwargs['interval_end_agg_id']}")
+            else:
+                progress.mark_evaluated(
+                    session, k,
+                    start=kwargs["interval_start_agg_id"],
+                    end=kwargs["interval_end_agg_id"],
+                    generation=kwargs["generation"])
             if financially_committed:
                 progress.mark_financially_committed(
                     session, k,

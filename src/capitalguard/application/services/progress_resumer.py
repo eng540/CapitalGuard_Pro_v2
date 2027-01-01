@@ -143,31 +143,50 @@ class BootProgressResumer:
                         tuple(reconciled), problems,
                         self._progress.snapshot(session, key))
             # (4) Reconcile ambiguous commitments, one transaction.
-            reconstructed = self._progress.reconcile_legacy_receipts(
-                session, key)
-            if reconstructed:
-                reconciled.append(
-                    f"legacy_receipts_reconstructed:{reconstructed}")
-            _state, problems = self._progress.sync_persisted(session, key)
-            if problems and problems != ("awaiting_batch",):
+            # An ordering/conflict refusal here is a named blocker
+            # for this scope, never an exception escaping resume:
+            # the transaction rolls back whole and nothing is
+            # consumed over the inconsistency.
+            try:
+                reconstructed = self._progress.reconcile_legacy_receipts(
+                    session, key)
+                if reconstructed:
+                    reconciled.append(
+                        f"legacy_receipts_reconstructed:{reconstructed}")
+                _state, problems = self._progress.sync_persisted(
+                    session, key)
+                if problems and problems != ("awaiting_batch",):
+                    session.rollback()
+                    return ResumeReport(
+                        key, generation, (), (), (), tuple(reconciled),
+                        problems, self._progress.snapshot(session, key))
+                if self._progress.backfill_evaluated_from_deposits(
+                        session, key) is not None:
+                    reconciled.append(
+                        "evaluated_backfilled_from_deposits")
+                manifest_problems = self._progress.reconcile_manifests(
+                    session, key, object_probe=self._object_probe,
+                    orphan_after_seconds=self._orphan_after_seconds)
+                reconciled.extend(manifest_problems)
+                financial_done = self._reconcile_financial(
+                    session, key, generation, reconciled, blockers)
+            except ValueError as exc:
                 session.rollback()
                 return ResumeReport(
                     key, generation, (), (), (), tuple(reconciled),
-                    problems, self._progress.snapshot(session, key))
-            if self._progress.backfill_evaluated_from_deposits(
-                    session, key) is not None:
-                reconciled.append("evaluated_backfilled_from_deposits")
-            manifest_problems = self._progress.reconcile_manifests(
-                session, key, object_probe=self._object_probe,
-                orphan_after_seconds=self._orphan_after_seconds)
-            reconciled.extend(manifest_problems)
-            financial_done = self._reconcile_financial(
-                session, key, generation, reconciled, blockers)
+                    (f"reconcile_blocked:{exc}",),
+                    self._progress.snapshot(session, key))
             violations = self._progress.snapshot(session, key).violations
             if violations:
                 session.rollback()
+                # The reconcile transaction rolled back whole: no
+                # financially-committed interval from it may be
+                # reported as done.
+                reconciled = [item for item in reconciled
+                              if not item.startswith(
+                                  "financial_reconciled:")]
                 return ResumeReport(
-                    key, generation, (), tuple(financial_done), (),
+                    key, generation, (), (), (),
                     tuple(reconciled), tuple(violations),
                     self._progress.snapshot(session, key))
             session.commit()
@@ -259,12 +278,17 @@ class BootProgressResumer:
         snapshot = self._progress.snapshot(session, key)
         financial_bound = snapshot.bound(
             ProgressPoint.FINANCIALLY_COMMITTED)
-        deposits = (session.query(EvaluationIntervalDeposit)
-                    .filter_by(venue=key.venue, market=key.market,
-                               symbol=key.symbol)
-                    .order_by(
-                        EvaluationIntervalDeposit.interval_start_agg_id)
-                    .all())
+        query = (session.query(EvaluationIntervalDeposit)
+                 .filter_by(venue=key.venue, market=key.market,
+                            symbol=key.symbol))
+        if financial_bound is not None:
+            # Only deposits past the committed bound can advance it;
+            # settled history is not rescanned every boot.
+            query = query.filter(
+                EvaluationIntervalDeposit.interval_end_agg_id
+                > financial_bound)
+        deposits = (query.order_by(
+            EvaluationIntervalDeposit.interval_start_agg_id).all())
         for deposit in deposits:
             start, end = (deposit.interval_start_agg_id,
                           deposit.interval_end_agg_id)
@@ -283,11 +307,19 @@ class BootProgressResumer:
                     f"financial_proof_pending:{start}-{end}")
                 break
             outbox_keys, no_transition = proof
-            self._progress.mark_financially_committed(
-                session, key, start=start, end=end,
-                generation=generation,
-                outbox_intent_keys=tuple(outbox_keys),
-                no_transition=bool(no_transition))
+            try:
+                self._progress.mark_financially_committed(
+                    session, key, start=start, end=end,
+                    generation=generation,
+                    outbox_intent_keys=tuple(outbox_keys),
+                    no_transition=bool(no_transition))
+            except ValueError as exc:
+                # Named hole, earlier reconciled intervals in this
+                # transaction still commit; newer evaluation is not
+                # blocked by financial lag.
+                blockers.append(
+                    f"financial_reconcile_blocked:{start}-{end}:{exc}")
+                break
             done.append((start, end))
             financial_bound = end
             reconciled.append(f"financial_reconciled:{start}-{end}")

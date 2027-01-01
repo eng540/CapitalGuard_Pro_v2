@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from sqlalchemy import func, select
+from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from capitalguard.application.services.evaluation_checkpoint import (
@@ -247,6 +247,12 @@ class ProgressCheckpointStore:
         points = {point: self._state(rows.get(point), point)
                   for point in ProgressPoint}
         violations = list(self._ordering_violations(points))
+        origins = {row.origin_agg_id for row in rows.values()
+                   if row.origin_agg_id is not None}
+        if len(origins) > 1:
+            violations.append(
+                "progress_origin_mismatch:"
+                + ",".join(str(o) for o in sorted(origins)))
         for point, row in rows.items():
             state = points[point]
             if row.fingerprint and row.fingerprint != _point_fingerprint(
@@ -356,22 +362,37 @@ class ProgressCheckpointStore:
     def record_received(self, session: Session, key: CheckpointKey,
                         receipts, *, origin_explicit=None) -> PointState:
         """Durable intake receipts before processing.  Idempotent per
-        agg_id; same id with a different fingerprint is a conflict."""
+        agg_id; same id with a different fingerprint is a conflict.
+        One bounded lookup for the whole call, never one query per
+        receipt on the live writer path."""
         key = key.normalized()
-        intervals = []
+        receipts = list(receipts)
+        by_agg_id: dict = {}
         for receipt in receipts:
-            existing = session.execute(
+            if receipt.agg_id < receipt.first_agg_id:
+                raise ValueError(
+                    "invalid_receipt_interval:"
+                    f"{receipt.first_agg_id}-{receipt.agg_id}")
+            prior = by_agg_id.get(receipt.agg_id)
+            if prior is not None and prior.fingerprint != receipt.fingerprint:
+                raise ProgressConflictError(
+                    f"receipt_conflict:{key.symbol}:{receipt.agg_id}")
+            by_agg_id.setdefault(receipt.agg_id, receipt)
+        existing = {}
+        if by_agg_id:
+            existing = {row.agg_id: row for row in session.execute(
                 select(MarketEventReceipt).where(
                     MarketEventReceipt.venue == key.venue,
                     MarketEventReceipt.market == key.market,
                     MarketEventReceipt.symbol == key.symbol,
-                    MarketEventReceipt.agg_id == receipt.agg_id)
-            ).scalar_one_or_none()
-            if existing is not None:
-                if existing.fingerprint != receipt.fingerprint:
+                    MarketEventReceipt.agg_id.in_(list(by_agg_id)))
+            ).scalars()}
+        for agg_id, receipt in by_agg_id.items():
+            row = existing.get(agg_id)
+            if row is not None:
+                if row.fingerprint != receipt.fingerprint:
                     raise ProgressConflictError(
-                        "receipt_conflict:"
-                        f"{key.symbol}:{receipt.agg_id}")
+                        f"receipt_conflict:{key.symbol}:{agg_id}")
             else:
                 session.add(MarketEventReceipt(
                     venue=key.venue, market=key.market, symbol=key.symbol,
@@ -380,44 +401,112 @@ class ProgressCheckpointStore:
                     fingerprint=receipt.fingerprint,
                     source=receipt.source,
                     receive_time_ms=receipt.receive_time_ms))
-            intervals.append((receipt.first_agg_id, receipt.agg_id))
         session.flush()
-        return self._apply(session, key, ProgressPoint.RECEIVED,
-                           intervals, origin_explicit=origin_explicit)
+        return self._apply(
+            session, key, ProgressPoint.RECEIVED,
+            [(r.first_agg_id, r.agg_id) for r in receipts],
+            origin_explicit=origin_explicit)
+
+    def _missing_receipt_log_rows(self, session, key, *,
+                                  through_batch_seq=None):
+        """Log rows with no receipt yet (outer join on the unique
+        receipt key), optionally only up to one batch.  This is the
+        legacy-repair set; scopes whose receipts are complete return
+        empty without scanning receipt history into Python."""
+        stmt = select(MarketEventLog).outerjoin(
+            MarketEventReceipt, and_(
+                MarketEventReceipt.venue == MarketEventLog.venue,
+                MarketEventReceipt.market == MarketEventLog.market,
+                MarketEventReceipt.symbol == MarketEventLog.symbol,
+                MarketEventReceipt.agg_id == MarketEventLog.agg_id)
+        ).where(
+            MarketEventLog.venue == key.venue,
+            MarketEventLog.market == key.market,
+            MarketEventLog.symbol == key.symbol,
+            MarketEventReceipt.id.is_(None))
+        if through_batch_seq is not None:
+            stmt = stmt.where(
+                MarketEventLog.batch_seq <= through_batch_seq)
+        return session.execute(
+            stmt.order_by(MarketEventLog.agg_id)).scalars().all()
+
+    @staticmethod
+    def _legacy_receipt(row) -> ReceiptInput:
+        window = row.window_n if type(row.window_n) is int \
+            and row.window_n > 1 else 1
+        return ReceiptInput(
+            first_agg_id=row.agg_id - window + 1, agg_id=row.agg_id,
+            fingerprint=row.fingerprint,
+            source="legacy_log_reconcile",
+            receive_time_ms=row.receive_time_ms)
 
     def reconcile_legacy_receipts(self, session: Session,
-                                  key: CheckpointKey) -> int:
+                                  key: CheckpointKey, *,
+                                  through_batch_seq=None) -> int:
         """Boot reconciliation for scopes persisted before receipts
-        existed: reconstruct each receipt from the log row's own
-        receive time, named ``legacy_log_reconcile``.  Returns how
-        many receipts were reconstructed; coverage then covers
-        exactly what the log proves was received."""
+        existed: reconstruct each missing receipt from the log row's
+        own receive time, named ``legacy_log_reconcile``.  Returns
+        how many receipts were reconstructed; coverage then covers
+        exactly what the log proves was received.  With
+        ``through_batch_seq`` only batches up to it reconcile (the
+        live advance path repairing a pre-progress scope in its own
+        transaction, once, instead of failing ordering forever)."""
         key = key.normalized()
-        rows = session.execute(
-            select(MarketEventLog).where(
-                MarketEventLog.venue == key.venue,
-                MarketEventLog.market == key.market,
-                MarketEventLog.symbol == key.symbol)
-            .order_by(MarketEventLog.agg_id)).scalars().all()
-        if not rows:
+        missing = self._missing_receipt_log_rows(
+            session, key, through_batch_seq=through_batch_seq)
+        rows = self._rows(session, key)
+        received_row = rows.get(ProgressPoint.RECEIVED)
+        if not missing and received_row is not None:
+            # Receipts complete and coverage row present: coverage
+            # was folded when each receipt landed.  Nothing to scan.
             return 0
-        have = {r.agg_id for r in session.execute(
-            select(MarketEventReceipt).where(
+        receipts = [self._legacy_receipt(row) for row in missing]
+        if received_row is None:
+            # Coverage row absent (pre-progress scope, or lost):
+            # fold the intervals of receipts that already exist too,
+            # bounded to the same batch horizon when one is named.
+            stmt = select(
+                MarketEventReceipt.first_agg_id,
+                MarketEventReceipt.agg_id).where(
                 MarketEventReceipt.venue == key.venue,
                 MarketEventReceipt.market == key.market,
-                MarketEventReceipt.symbol == key.symbol)).scalars()}
-        receipts = []
-        for row in rows:
-            window = row.window_n if type(row.window_n) is int \
-                and row.window_n > 1 else 1
-            receipts.append(ReceiptInput(
-                first_agg_id=row.agg_id - window + 1, agg_id=row.agg_id,
-                fingerprint=row.fingerprint,
-                source="legacy_log_reconcile"
-                if row.agg_id not in have else row.sources.split("+")[0],
-                receive_time_ms=row.receive_time_ms))
-        self.record_received(session, key, receipts)
-        return sum(1 for r in receipts if r.agg_id not in have)
+                MarketEventReceipt.symbol == key.symbol)
+            if through_batch_seq is not None:
+                horizon = session.execute(
+                    select(func.max(MarketEventBatchHead.id_max)).where(
+                        MarketEventBatchHead.venue == key.venue,
+                        MarketEventBatchHead.market == key.market,
+                        MarketEventBatchHead.symbol == key.symbol,
+                        MarketEventBatchHead.batch_seq
+                        <= through_batch_seq)).scalar()
+                if horizon is not None:
+                    stmt = stmt.where(
+                        MarketEventReceipt.first_agg_id <= horizon)
+            intervals = [(int(first), int(agg)) for first, agg
+                         in session.execute(stmt)]
+            intervals.extend(
+                (r.first_agg_id, r.agg_id) for r in receipts)
+            if not intervals:
+                return 0
+            # Insert the missing receipts, then fold every interval.
+            if receipts:
+                self._insert_receipts(session, key, receipts)
+            self._apply(session, key, ProgressPoint.RECEIVED, intervals)
+            return len(receipts)
+        if receipts:
+            self.record_received(session, key, receipts)
+        return len(receipts)
+
+    def _insert_receipts(self, session, key, receipts) -> None:
+        for receipt in receipts:
+            session.add(MarketEventReceipt(
+                venue=key.venue, market=key.market, symbol=key.symbol,
+                agg_id=receipt.agg_id,
+                first_agg_id=receipt.first_agg_id,
+                fingerprint=receipt.fingerprint,
+                source=receipt.source,
+                receive_time_ms=receipt.receive_time_ms))
+        session.flush()
 
     def ensure_receipts_for_batch(self, session: Session,
                                   key: CheckpointKey, *,
@@ -425,7 +514,8 @@ class ProgressCheckpointStore:
         """Receipts for one verified batch's rows, reconstructing
         named legacy receipts where intake predates receipts.  Used
         inside the checkpoint advance transaction so Received never
-        lags an interval being marked Evaluated."""
+        lags an interval being marked Evaluated.  The existing-
+        receipt lookup is bounded to this batch's agg_ids."""
         key = key.normalized()
         rows = session.execute(
             select(MarketEventLog).where(
@@ -435,22 +525,51 @@ class ProgressCheckpointStore:
                 MarketEventLog.batch_seq == batch_seq)).scalars().all()
         if not rows:
             return None
-        have = {r.agg_id for r in session.execute(
-            select(MarketEventReceipt).where(
+        have = {agg_id for agg_id in session.execute(
+            select(MarketEventReceipt.agg_id).where(
                 MarketEventReceipt.venue == key.venue,
                 MarketEventReceipt.market == key.market,
-                MarketEventReceipt.symbol == key.symbol)).scalars()}
+                MarketEventReceipt.symbol == key.symbol,
+                MarketEventReceipt.agg_id.in_(
+                    [row.agg_id for row in rows]))).scalars()}
         receipts = []
         for row in rows:
-            window = row.window_n if type(row.window_n) is int \
-                and row.window_n > 1 else 1
-            receipts.append(ReceiptInput(
-                first_agg_id=row.agg_id - window + 1, agg_id=row.agg_id,
-                fingerprint=row.fingerprint,
-                source=row.sources.split("+")[0]
-                if row.agg_id in have else "legacy_log_reconcile",
-                receive_time_ms=row.receive_time_ms))
+            if row.agg_id in have:
+                window = row.window_n if type(row.window_n) is int \
+                    and row.window_n > 1 else 1
+                receipts.append(ReceiptInput(
+                    first_agg_id=row.agg_id - window + 1,
+                    agg_id=row.agg_id, fingerprint=row.fingerprint,
+                    source=row.sources.split("+")[0],
+                    receive_time_ms=row.receive_time_ms))
+            else:
+                receipts.append(self._legacy_receipt(row))
         return self.record_received(session, key, receipts)
+
+    def ensure_receipts_for_advance(self, session: Session,
+                                    key: CheckpointKey, *,
+                                    batch_seq: int, start: int,
+                                    end: int) -> None:
+        """Received coverage must reach ``end`` before Persisted /
+        Evaluated fold the same interval, or ordering rejects the
+        whole advance.  A scope evaluated before progress rows
+        existed has a marker beyond its received coverage: repair
+        its legacy receipts up to this batch in this transaction
+        (named ``legacy_log_reconcile``) instead of erroring every
+        live flush.  The contiguous fast path touches one batch."""
+        key = key.normalized()
+        rows = self._rows(session, key)
+        received = self._state(rows.get(ProgressPoint.RECEIVED),
+                               ProgressPoint.RECEIVED)
+        bound = received.contiguous_bound
+        if bound is not None and bound >= end:
+            return
+        if bound is not None and bound >= start - 1:
+            self.ensure_receipts_for_batch(
+                session, key, batch_seq=batch_seq)
+            return
+        self.reconcile_legacy_receipts(
+            session, key, through_batch_seq=batch_seq)
 
     # -- Persisted ------------------------------------------------------
     def verify_chain_and_anchor(self, session: Session,
@@ -538,12 +657,28 @@ class ProgressCheckpointStore:
         persisted_row = rows_by_point.get(ProgressPoint.PERSISTED)
         last_synced = persisted_row.last_batch_seq \
             if persisted_row is not None else None
+        # Incremental folding trusts last_batch_seq only when the
+        # stored coverage actually covers every head up to it.  A
+        # writer landing the first post-progress batch on a legacy
+        # scope sets last_batch_seq past batches whose coverage was
+        # never folded; trusting it would strand the persisted
+        # bound at origin-1 forever and no later sync could repair
+        # it.  Detect that from the heads (already loaded) and
+        # refold the whole verified horizon once.
+        coverage = _coverage_of(persisted_row) \
+            if persisted_row is not None else []
+        def _covered(start, end):
+            return any(cov_start <= start and end <= cov_end
+                       for cov_start, cov_end in coverage)
+        horizon_heads = [h for h in heads if h.batch_seq <= through]
+        coverage_complete = persisted_row is not None and all(
+            _covered(h.id_min, h.id_max) for h in horizon_heads)
         stmt = select(MarketEventLog).where(
             MarketEventLog.venue == key.venue,
             MarketEventLog.market == key.market,
             MarketEventLog.symbol == key.symbol,
             MarketEventLog.batch_seq <= through)
-        if last_synced is not None:
+        if last_synced is not None and coverage_complete:
             stmt = stmt.where(MarketEventLog.batch_seq > last_synced)
         log_rows = session.execute(stmt).scalars().all()
         intervals = []
@@ -552,6 +687,14 @@ class ProgressCheckpointStore:
                 and row.window_n > 1 else 1
             intervals.append((row.agg_id - window + 1, row.agg_id))
         if not intervals and persisted_row is not None:
+            if last_synced is None or last_synced < through:
+                # Coverage already covers the horizon; only the
+                # folded-through marker lags.  Advance it so later
+                # syncs stay incremental.
+                state = self._apply(
+                    session, key, ProgressPoint.PERSISTED, [],
+                    last_batch_seq=through)
+                return state, ()
             return self._state(persisted_row, ProgressPoint.PERSISTED), ()
         state = self._apply(
             session, key, ProgressPoint.PERSISTED, intervals,
@@ -640,7 +783,8 @@ class ProgressCheckpointStore:
                     EvaluationResult.action == "evaluated",
                     EvaluationResult.agg_start <= start,
                     EvaluationResult.agg_end >= end)
-            ).scalar_one_or_none()
+                .order_by(EvaluationResult.id)
+            ).scalars().first()
             if evaluated_row is None:
                 raise ProgressOrderingError(
                     f"financial_no_transition_unproven:{start}-{end}")
@@ -675,12 +819,23 @@ class ProgressCheckpointStore:
                 EvaluationCheckpoint.market == key.market,
                 EvaluationCheckpoint.symbol == key.symbol)
         ).scalar_one_or_none()
-        generation = marker.generation if marker is not None else None
+        if marker is None or marker.last_evaluated_agg_id is None:
+            # Deposits without the authoritative marker are an
+            # inconsistency snapshot names; evaluated coverage is
+            # never claimed from deposits alone.
+            return None
+        # Only deposits the marker actually covers: a deposit past
+        # the marker must not push Evaluated beyond it.
+        covered = [d for d in deposits
+                   if d.interval_end_agg_id
+                   <= marker.last_evaluated_agg_id]
+        if not covered:
+            return None
         return self._apply(
             session, key, ProgressPoint.EVALUATED,
             [(d.interval_start_agg_id, d.interval_end_agg_id)
-             for d in deposits],
-            generation=generation)
+             for d in covered],
+            generation=marker.generation)
 
     # -- Evidence complete ----------------------------------------------
     def declare_archive_intent(self, session: Session,
@@ -697,7 +852,10 @@ class ProgressCheckpointStore:
                 EvidenceManifest.object_key == object_key)
         ).scalar_one_or_none()
         if existing is not None:
-            if existing.object_fingerprint != object_fingerprint \
+            if existing.venue != key.venue \
+                    or existing.market != key.market \
+                    or existing.symbol != key.symbol \
+                    or existing.object_fingerprint != object_fingerprint \
                     or existing.object_size != object_size \
                     or existing.interval_start_agg_id != start \
                     or existing.interval_end_agg_id != end:
@@ -747,6 +905,9 @@ class ProgressCheckpointStore:
         ).scalar_one_or_none()
         if manifest is None:
             return None, (f"evidence_manifest_missing:{object_key}",)
+        if manifest.venue != key.venue or manifest.market != key.market \
+                or manifest.symbol != key.symbol:
+            return None, (f"evidence_manifest_scope_mismatch:{object_key}",)
         if manifest.status == "COMMITTED":
             state = self._recompute_evidence(session, key)
             return state, ()

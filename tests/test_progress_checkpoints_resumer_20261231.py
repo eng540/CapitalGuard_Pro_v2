@@ -563,6 +563,144 @@ def test_evidence_beyond_received_rejected(db_path):
     engine.dispose()
 
 
+# -- upgrade from pre-progress production state --------------------------
+
+def _seed_legacy_evaluated(db_path, *, batches=((1, 10), (11, 20),
+                                                 (21, 30)),
+                           marker_end=20):
+    """Persisted batches + marker/deposits from before progress
+    rows existed: the production upgrade state."""
+    engine, factory = factory_for(db_path)
+    session = factory()
+    for seq, (start, end) in enumerate(batches, start=1):
+        ensure_batch(session, start, end, seq)
+    store = EvaluationCheckpointStore()
+    generation = store.acquire(session, KEY)
+    session.commit()
+    marker = session.query(EvaluationCheckpoint).one()
+    marker.last_evaluated_agg_id = marker_end
+    for seq, (start, end) in enumerate(batches, start=1):
+        if end <= marker_end:
+            marker.interval_start_agg_id = start
+            marker.batch_seq = seq
+            session.add(EvaluationIntervalDeposit(
+                venue=KEY.venue, market=KEY.market, symbol=KEY.symbol,
+                interval_start_agg_id=start, interval_end_agg_id=end,
+                batch_seq=seq, interval_fingerprint="x" * 64,
+                generation=generation, result_count=1,
+                result_fingerprint="y" * 64))
+    session.commit()
+    session.close()
+    engine.dispose()
+    return generation
+
+
+def test_live_advance_repairs_legacy_scope_instead_of_ordering_error(
+        db_path):
+    # Marker already at 20 with no progress rows: the next live
+    # advance must repair legacy receipts/deposit coverage in its
+    # own transaction, not fail ordering on every flush.
+    generation = _seed_legacy_evaluated(db_path)
+    engine, factory = factory_for(db_path)
+    session = factory()
+    store = EvaluationCheckpointStore()
+    fingerprint = store.verified_interval_fingerprint(
+        session, KEY, start=21, end=30, batch_seq=3)
+    result = store.advance_with_deposit(
+        session, KEY, interval_start_agg_id=21, interval_end_agg_id=30,
+        batch_seq=3, interval_fingerprint=fingerprint,
+        generation=generation,
+        result_writer=lambda sess: (1, "z" * 64))
+    session.commit()
+    assert result.outcome.value == "advanced"
+    snap = ProgressCheckpointStore().snapshot(session, KEY)
+    assert snap.bound(ProgressPoint.RECEIVED) == 30
+    assert snap.bound(ProgressPoint.PERSISTED) == 30
+    assert snap.bound(ProgressPoint.EVALUATED) == 30
+    assert snap.violations == ()
+    sources = {row.source for row in
+               session.query(MarketEventReceipt).all()}
+    assert sources == {"legacy_log_reconcile"}
+    session.close()
+    engine.dispose()
+
+
+def test_writer_first_batch_on_legacy_scope_persisted_repairs(db_path):
+    # Writer lands batch 3 on a legacy scope and sets
+    # last_batch_seq=3 with only batch-3 coverage; sync must detect
+    # the uncovered legacy heads and refold, not strand the bound.
+    _seed_legacy_evaluated(db_path, batches=((1, 10), (11, 20)),
+                           marker_end=20)
+    engine, factory = factory_for(db_path)
+    session = factory()
+    ensure_batch(session, 21, 30, 3)
+    progress = ProgressCheckpointStore()
+    progress.record_received(session, KEY, [ReceiptInput(
+        21, 30, "c" * 64, "live", 1000)])
+    progress.record_persisted_intervals(session, KEY, [(21, 30)],
+                                        batch_seq=3)
+    session.commit()
+    snap = progress.snapshot(session, KEY)
+    assert snap.bound(ProgressPoint.PERSISTED) == 0  # stranded pre-sync
+    reconstructed = progress.reconcile_legacy_receipts(session, KEY)
+    assert reconstructed == 2
+    state, problems = progress.sync_persisted(session, KEY)
+    session.commit()
+    assert problems == ()
+    assert state.contiguous_bound == 30
+    snap = progress.snapshot(session, KEY)
+    assert snap.bound(ProgressPoint.RECEIVED) == 30
+    assert snap.bound(ProgressPoint.PERSISTED) == 30
+    session.close()
+    engine.dispose()
+
+
+def test_manifest_object_key_scope_mismatch_named(db_path):
+    engine, factory = factory_for(db_path)
+    session = factory()
+    progress = ProgressCheckpointStore()
+    progress.record_received(session, KEY, [ReceiptInput(
+        1, 10, "a" * 64, "live", 1000)])
+    progress.declare_archive_intent(
+        session, KEY, start=1, end=10, object_key="evidence/shared",
+        object_fingerprint="e" * 64, object_size=10)
+    session.commit()
+    # Same object key under another scope is a conflict, and a
+    # commit addressed to the wrong scope advances nothing.
+    with pytest.raises(ProgressConflictError):
+        progress.declare_archive_intent(
+            session, KEY2, start=1, end=10,
+            object_key="evidence/shared",
+            object_fingerprint="e" * 64, object_size=10)
+    session.rollback()
+    state, problems = progress.commit_evidence_manifest(
+        session, KEY2, object_key="evidence/shared",
+        readback_fingerprint="e" * 64, readback_size=10)
+    assert state is None
+    assert problems == (
+        "evidence_manifest_scope_mismatch:evidence/shared",)
+    session.rollback()
+    session.close()
+    engine.dispose()
+
+
+def test_resume_inconsistent_marker_named_blocker_no_consume(db_path):
+    # Evaluated deposit coverage beyond persisted coverage (log gap
+    # the deposit claims over): resume names the blocker and
+    # consumes nothing instead of raising out of resume_scope.
+    _seed_legacy_evaluated(
+        db_path, batches=((1, 10), (21, 30)), marker_end=30)
+    engine, factory = factory_for(db_path)
+    evaluator = Evaluator()
+    report = BootProgressResumer(factory, evaluator).resume_scope(KEY)
+    assert evaluator.calls == []
+    assert any("evaluated_bound_marker_mismatch" in b
+               for b in report.blockers), report.blockers
+    assert report.evaluated_intervals == ()
+    assert report.financially_committed_intervals == ()
+    engine.dispose()
+
+
 # -- registration / migration ---------------------------------------------
 
 def test_models_registered_and_migration_chained():
