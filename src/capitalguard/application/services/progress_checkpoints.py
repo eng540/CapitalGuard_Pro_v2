@@ -1348,92 +1348,86 @@ class ProgressCheckpointStore:
         key = key.normalized()
         now = now or datetime.now(timezone.utc)
         problems = []
-        def _manifest_pages():
-            cursor = 0
-            while True:
-                page = session.execute(
-                    select(EvidenceManifest).where(
-                        EvidenceManifest.venue == key.venue,
-                        EvidenceManifest.market == key.market,
-                        EvidenceManifest.symbol == key.symbol,
-                        EvidenceManifest.id > cursor)
-                    .order_by(EvidenceManifest.id)
-                    .limit(250)).scalars().all()
-                if not page:
-                    return
-                yield from page
-                cursor = page[-1].id
-                if len(page) < 250:
-                    return
-
-        manifests = _manifest_pages()
-        first = next(manifests, None)
-        if first is None:
-            if object_probe is None:
-                problems.append(
-                    "evidence_manifest_probe_unavailable:scope:"
-                    f"{key.venue}:{key.market}:{key.symbol}"
-                    ":no_manifests")
-            return tuple(problems)
         changed = False
-        import itertools as _itertools
-        for manifest in _itertools.chain([first], manifests):
-            if manifest.status not in ("PENDING", "COMMITTED"):
-                continue
-            if object_probe is None:
-                # Provider absent != object absent: no ORPHAN
-                # conversion, no incident and no coverage change
-                # without evidence of loss; name the blocker
-                # instead, whatever the manifest's age or status.
-                problems.append(
-                    "evidence_manifest_probe_unavailable:"
-                    f"{manifest.object_key}")
-                continue
-            try:
-                probe = object_probe(manifest.object_key)
-            except Exception:
-                # A failed probe confirms nothing: no adoption, no
-                # orphan, no incident, no regression; name the
-                # unavailable provider.
-                problems.append(
-                    "evidence_manifest_probe_unavailable:"
-                    f"{manifest.object_key}")
-                continue
-            created = manifest.created_at
-            if created is not None and created.tzinfo is None:
-                created = created.replace(tzinfo=timezone.utc)
-            if manifest.status == "PENDING":
-                if created is None or now - created <= timedelta(
-                        seconds=orphan_after_seconds):
-                    # Still inside its deadline: the probe ran (so
-                    # the provider is available) but nothing is
-                    # adopted or orphaned before the deadline.
+        cursor = 0
+        seen_any = False
+        while True:
+            manifests = session.execute(
+                select(EvidenceManifest).where(
+                    EvidenceManifest.venue == key.venue,
+                    EvidenceManifest.market == key.market,
+                    EvidenceManifest.symbol == key.symbol,
+                    EvidenceManifest.id > cursor)
+                .order_by(EvidenceManifest.id)
+                .limit(250)).scalars().all()
+            if not manifests:
+                break
+            seen_any = True
+            for manifest in manifests:
+                if manifest.status not in ("PENDING", "COMMITTED"):
                     continue
-                if probe is not None and probe[0] == \
-                        manifest.object_fingerprint \
-                        and probe[1] == manifest.object_size:
-                    manifest.status = "COMMITTED"
-                    manifest.readback_fingerprint = probe[0]
-                    manifest.readback_size = probe[1]
-                    manifest.committed_at = now
+                if object_probe is None:
+                    # Provider absent != object absent: no ORPHAN
+                    # conversion, no incident and no coverage change
+                    # without evidence of loss; name the blocker
+                    # instead, whatever the manifest's age or status.
                     problems.append(
-                        f"evidence_orphan_adopted:{manifest.object_key}")
-                else:
-                    manifest.status = "ORPHAN"
+                        "evidence_manifest_probe_unavailable:"
+                        f"{manifest.object_key}")
+                    continue
+                try:
+                    probe = object_probe(manifest.object_key)
+                except Exception:
+                    # A failed probe confirms nothing: no adoption, no
+                    # orphan, no incident, no regression; name the
+                    # unavailable provider.
                     problems.append(
-                        f"evidence_manifest_orphan:{manifest.object_key}")
-                manifest.updated_at = now
-                changed = True
-            elif probe is None:  # COMMITTED, confirmed absence
-                manifest.status = "MISSING_INCIDENT"
-                manifest.updated_at = now
-                changed = True
-                problems.append(
-                    "evidence_object_missing:"
-                    f"{manifest.object_key}")
-                problems.append(
-                    "postgres_evidence_deletion_blocked:"
-                    f"{key.symbol}")
+                        "evidence_manifest_probe_unavailable:"
+                        f"{manifest.object_key}")
+                    continue
+                created = manifest.created_at
+                if created is not None and created.tzinfo is None:
+                    created = created.replace(tzinfo=timezone.utc)
+                if manifest.status == "PENDING":
+                    if created is None or now - created <= timedelta(
+                            seconds=orphan_after_seconds):
+                        # Still inside its deadline: the probe ran (so
+                        # the provider is available) but nothing is
+                        # adopted or orphaned before the deadline.
+                        continue
+                    if probe is not None and probe[0] == \
+                            manifest.object_fingerprint \
+                            and probe[1] == manifest.object_size:
+                        manifest.status = "COMMITTED"
+                        manifest.readback_fingerprint = probe[0]
+                        manifest.readback_size = probe[1]
+                        manifest.committed_at = now
+                        problems.append(
+                            f"evidence_orphan_adopted:{manifest.object_key}")
+                    else:
+                        manifest.status = "ORPHAN"
+                        problems.append(
+                            f"evidence_manifest_orphan:{manifest.object_key}")
+                    manifest.updated_at = now
+                    changed = True
+                elif probe is None:  # COMMITTED, confirmed absence
+                    manifest.status = "MISSING_INCIDENT"
+                    manifest.updated_at = now
+                    changed = True
+                    problems.append(
+                        "evidence_object_missing:"
+                        f"{manifest.object_key}")
+                    problems.append(
+                        "postgres_evidence_deletion_blocked:"
+                        f"{key.symbol}")
+            cursor = manifests[-1].id
+            if len(manifests) < 250:
+                break
+        if not seen_any and object_probe is None:
+            problems.append(
+                "evidence_manifest_probe_unavailable:scope:"
+                f"{key.venue}:{key.market}:{key.symbol}"
+                ":no_manifests")
         if changed:
             session.flush()
             self._recompute_evidence(session, key)
