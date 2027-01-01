@@ -48,6 +48,7 @@ def upgrade() -> None:
                   sa.Column('verified_fingerprint', sa.String(64),
                             nullable=True))
     if op.get_bind().dialect.name == 'postgresql':
+        op.execute("\nCREATE OR REPLACE FUNCTION cg_market_event_log_immutable()\nRETURNS trigger AS $$\nBEGIN\n    IF TG_OP = 'DELETE' THEN\n        RAISE EXCEPTION 'market_event_log_append_only'\n            USING ERRCODE = '55000';\n    END IF;\n    IF NEW.id IS DISTINCT FROM OLD.id\n       OR NEW.venue IS DISTINCT FROM OLD.venue\n       OR NEW.market IS DISTINCT FROM OLD.market\n       OR NEW.symbol IS DISTINCT FROM OLD.symbol\n       OR NEW.agg_id IS DISTINCT FROM OLD.agg_id\n       OR NEW.price IS DISTINCT FROM OLD.price\n       OR NEW.qty IS DISTINCT FROM OLD.qty\n       OR NEW.event_time_ms IS DISTINCT FROM OLD.event_time_ms\n       OR NEW.receive_time_ms IS DISTINCT FROM OLD.receive_time_ms\n       OR NEW.sequence_state IS DISTINCT FROM OLD.sequence_state\n       OR NEW.window_n IS DISTINCT FROM OLD.window_n\n       OR NEW.low IS DISTINCT FROM OLD.low\n       OR NEW.high IS DISTINCT FROM OLD.high\n       OR NEW.event_time_end_ms IS DISTINCT FROM OLD.event_time_end_ms\n       OR NEW.legs_json IS DISTINCT FROM OLD.legs_json\n       OR NEW.fingerprint IS DISTINCT FROM OLD.fingerprint\n       OR NEW.batch_seq IS DISTINCT FROM OLD.batch_seq\n       OR NEW.position IS DISTINCT FROM OLD.position THEN\n        RAISE EXCEPTION 'market_event_log_payload_immutable'\n            USING ERRCODE = '55000';\n    END IF;\n    RETURN NEW;\nEND;\n$$ LANGUAGE plpgsql;\nDROP TRIGGER IF EXISTS trg_market_event_log_immutable\n    ON market_event_log;\nCREATE TRIGGER trg_market_event_log_immutable\n    BEFORE UPDATE OR DELETE ON market_event_log\n    FOR EACH ROW EXECUTE FUNCTION cg_market_event_log_immutable();\n")
         with op.get_context().autocommit_block():
             for name, table, columns in INDEXES:
                 op.execute(f'DROP INDEX IF EXISTS {name}')
@@ -61,6 +62,12 @@ def upgrade() -> None:
 
 def downgrade() -> None:
     if op.get_bind().dialect.name == 'postgresql':
+        op.execute(
+            'DROP TRIGGER IF EXISTS trg_market_event_log_immutable '
+            'ON market_event_log')
+        op.execute(
+            'DROP FUNCTION IF EXISTS '
+            'cg_market_event_log_immutable()')
         with op.get_context().autocommit_block():
             for name, _table, _columns in reversed(INDEXES):
                 op.execute(f'DROP INDEX CONCURRENTLY IF EXISTS {name}')

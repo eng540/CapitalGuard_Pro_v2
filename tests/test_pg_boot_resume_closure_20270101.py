@@ -475,3 +475,31 @@ def test_pg_ambiguous_lease_acquire_recovers_generation(pg_factory):
         ProgressPoint.PERSISTED) == 10
     assert not any(b.startswith("lease_held")
                    for b in reports[BTC.scope].blockers)
+
+
+def test_pg_settled_payload_immutable_under_horizon(pg_factory):
+    engine, factory = pg_factory
+    _seed_large(engine, heads=10)
+    reports = run_boot_progress_resume(factory)
+    assert reports[BTC.scope].snapshot.bound(
+        ProgressPoint.PERSISTED) == 10
+    with engine.connect() as conn:
+        with pytest.raises(Exception) as caught:
+            conn.execute(text(
+                "UPDATE market_event_log SET price='999' "
+                "WHERE symbol='BTCUSDT' AND agg_id=1"))
+            conn.commit()
+        assert "market_event_log_payload_immutable" in str(caught.value)
+        conn.rollback()
+        with pytest.raises(Exception) as caught:
+            conn.execute(text(
+                "DELETE FROM market_event_log "
+                "WHERE symbol='BTCUSDT' AND agg_id=1"))
+            conn.commit()
+        assert "market_event_log_append_only" in str(caught.value)
+        conn.rollback()
+        # Duplicate-source merge remains the one allowed update.
+        conn.execute(text(
+            "UPDATE market_event_log SET sources='live+backfill' "
+            "WHERE symbol='BTCUSDT' AND agg_id=1"))
+        conn.commit()
