@@ -36,6 +36,24 @@ verified event-log batch is a named blocker
 (``verified_ready_not_persisted``), never evaluated on trust.
 No lifecycle or financial rule is read or changed here: the
 evaluator callback owns evaluation, this module owns progress.
+
+Live boot wiring (2027-01-01): Core startup calls
+``run_boot_progress_resume`` before the market observers start, so
+the generation this resumer acquires never fences a live tick and
+live evaluation resumes only over bounds reconciled here.  Scopes
+are discovered from the durable tables themselves (batch heads,
+progress rows, evaluation markers), never from in-memory state a
+restart has lost.  Production has no synchronous interval evaluator
+to inject yet -- the live evaluator is the alert tick path, owned
+outside this module -- so the boot call passes ``evaluator=None``:
+reconciliation (verify, receipts, persisted/evaluated bounds,
+manifests, named financial holes) commits for real, and every
+verified-but-unevaluated interval stops named
+``boot_evaluator_unavailable:...:owner=alert_evaluation`` instead of
+being deposited as evaluated on trust.  Nothing is skipped: the
+evaluated bound stays at the last contiguous proven interval, so
+the alert checkpoint flush (or a future injected evaluator) picks
+up exactly there, with no loss and no repeat.
 """
 
 from __future__ import annotations
@@ -47,9 +65,11 @@ from capitalguard.application.services.evaluation_checkpoint import (
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint)
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationIntervalDeposit)
+    EvaluationCheckpoint, EvaluationIntervalDeposit)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead)
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    PathProgressCheckpoint)
 
 
 @dataclass(frozen=True)
@@ -91,7 +111,7 @@ class ResumeReport:
 
 
 class BootProgressResumer:
-    def __init__(self, session_factory, evaluator, *,
+    def __init__(self, session_factory, evaluator=None, *,
                  verified_ready_provider=None,
                  financial_proof_provider=None,
                  object_probe=None,
@@ -233,6 +253,17 @@ class BootProgressResumer:
                     blockers.append(
                         "verified_ready_not_persisted:"
                         f"{start}-{candidate.end_agg_id}")
+                    break
+                if self._evaluator is None:
+                    # Reconciled bounds above already committed;
+                    # evaluating this verified interval belongs to
+                    # the alert evaluation owner.  Named and left
+                    # exactly at the proven bound -- never deposited
+                    # as evaluated without evaluation, never jumped.
+                    blockers.append(
+                        "boot_evaluator_unavailable:"
+                        f"{start}-{candidate.end_agg_id}"
+                        ":owner=alert_evaluation")
                     break
                 stopped = False
                 for seg_start, seg_end, batch_seq in segments:
@@ -424,3 +455,82 @@ class BootProgressResumer:
         if financially:
             financial_done.append((start, end))
         return None
+
+
+# -- live boot wiring ----------------------------------------------------
+def discover_progress_scopes(session_factory) -> tuple:
+    """Every scope with durable progress state, from the tables.
+
+    Union of batch heads (persisted evidence), progress rows and
+    evaluation markers: a scope known only to one of them (legacy
+    log before progress rows, marker before any batch) is still
+    resumed and reconciled, never silently dropped at boot.  One
+    distinct query per table, no log scan.  Raises on a database
+    failure -- the caller names it owner-visible and still starts
+    healthy symbols; a partial scope list must never pass as the
+    whole resume."""
+    session = session_factory()
+    try:
+        scopes = set()
+        for model in (MarketEventBatchHead, PathProgressCheckpoint,
+                      EvaluationCheckpoint):
+            rows = (session.query(model.venue, model.market,
+                                  model.symbol).distinct().all())
+            for venue, market, symbol in rows:
+                if venue and market and symbol:
+                    scopes.add(CheckpointKey(
+                        str(venue), str(market),
+                        str(symbol)).normalized().scope)
+        return tuple(CheckpointKey(*scope) for scope in sorted(scopes))
+    finally:
+        session.close()
+
+
+def run_boot_progress_resume(session_factory, evaluator=None, *,
+                             verified_ready_provider=None,
+                             financial_proof_provider=None,
+                             object_probe=None) -> dict:
+    """The Core-startup entry: discover scopes, resume each in
+    isolation, return ``{scope: ResumeReport}``.
+
+    Per-scope failures are named inside their report and never stop
+    the other scopes (``resume_all``).  Only scope discovery itself
+    may raise, so the startup caller can name that one failure and
+    continue starting -- healthy symbols are not held hostage to a
+    resume bookkeeping failure, and no result is invented either
+    way."""
+    keys = discover_progress_scopes(session_factory)
+    resumer = BootProgressResumer(
+        session_factory, evaluator,
+        verified_ready_provider=verified_ready_provider,
+        financial_proof_provider=financial_proof_provider,
+        object_probe=object_probe)
+    return resumer.resume_all(keys)
+
+
+def boot_resume_summary(reports) -> dict:
+    """Owner-visible, JSON-safe summary of one boot resume.
+
+    Bounds are the contiguous proven bound per point (``None`` =
+    unknown/absent, never zero); blockers keep their named form so
+    the owner sees exactly which scope stopped where and who owns
+    the next step.  Internal diagnostics only -- feed/evidence gaps
+    are owner-only and this summary is not a user surface."""
+    summary = {}
+    for scope, report in sorted(reports.items()):
+        bounds = {}
+        if report.snapshot is not None:
+            for point in ProgressPoint:
+                bounds[point.value] = report.snapshot.bound(point)
+        summary[":".join(scope)] = {
+            "generation": report.generation,
+            "bounds": bounds,
+            "evaluated": [list(i) for i in report.evaluated_intervals],
+            "financially_committed": [
+                list(i) for i in report.financially_committed_intervals],
+            "already_recorded": [
+                list(i) for i in report.already_recorded_intervals],
+            "reconciled": list(report.reconciled),
+            "blockers": list(report.blockers),
+        }
+    return summary
