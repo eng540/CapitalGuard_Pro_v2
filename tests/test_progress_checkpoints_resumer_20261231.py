@@ -772,8 +772,9 @@ def test_repeated_sync_permanent_hole_never_refolds_log(db_path):
         row = session.query(PathProgressCheckpoint).filter_by(
             point="persisted").one()
         assert row.last_batch_seq == 3
-        # A later batch folds incrementally: only its own row loads,
-        # the permanent hole still caps the bound and stays named.
+        # A later batch folds incrementally (column-only scan, so
+        # no ORM log row loads at all), the permanent hole still
+        # caps the bound and stays named.
         ensure_batch(session, 51, 60, 4)
         session.commit()
         loaded.clear()
@@ -782,7 +783,7 @@ def test_repeated_sync_permanent_hole_never_refolds_log(db_path):
             session, KEY, verified_through_batch_seq=4)
         session.commit()
         assert problems == ()
-        assert loaded == [60]
+        assert loaded == []
         assert state.contiguous_bound == 10
         assert [(h.start, h.end) for h in state.holes] == [(11, 20)]
         assert state.max_seen_agg_id == 60

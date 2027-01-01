@@ -55,6 +55,7 @@ from __future__ import annotations
 
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from datetime import datetime, timezone
 from enum import Enum
@@ -408,7 +409,7 @@ class EvaluationCheckpointStore:
 
     def verified_recovery_plan(
             self, session: Session, key: CheckpointKey, *,
-            frontier_agg_id=None) -> RecoveryPlan:
+            frontier_agg_id=None, max_intervals=None) -> RecoveryPlan:
         """Restart/recovery entry: the verified contiguous intervals
         still unevaluated after the checkpoint, in true event order.
 
@@ -422,7 +423,20 @@ class EvaluationCheckpointStore:
         truncated unanchored tail is never consumed as a shorter
         valid chain.  Already-recorded intervals are excluded, so
         a restart replays only what was never durably evaluated --
-        no loss, no skip, no repeat."""
+        no loss, no skip, no repeat.
+
+        Single pass: heads and the tail anchor load once and each
+        candidate batch's rows verify exactly once.  The former
+        per-head segment re-verification reloaded every head, the
+        anchor and the batch rows several times per batch -- on a
+        remote database that is thousands of round trips at boot,
+        which kept the resumer (and therefore ready) from ever
+        completing on the live scope set (2027-01-01).  Semantics
+        are unchanged: no interval is handed out unverified.
+        ``max_intervals`` bounds the walk for callers that stop at
+        the first interval anyway (boot with no evaluator): the
+        first interval still verifies in full before it is named.
+        """
         key = key.normalized()
         row = self._row(session, key, lock=False)
         last = None if row is None else row.last_evaluated_agg_id
@@ -443,10 +457,6 @@ class EvaluationCheckpointStore:
                 MarketEventLogAnchor.market == key.market,
                 MarketEventLogAnchor.symbol == key.symbol,
             )).scalar_one_or_none()
-        # Anchored only when the row names the actual tail: heads
-        # beyond it are unanchored, and no row over existing heads
-        # is the blocked legacy state -- neither is claimed
-        # anchored to the caller.
         anchored = anchor_row is not None and all(
             head.batch_seq <= anchor_row.anchored_batch_seq
             for head in heads)
@@ -456,9 +466,12 @@ class EvaluationCheckpointStore:
         intervals = []
         cursor = last
         blocked = None
+        previous = None
+        seen_rows = 0
         for head in heads:
             if recorded_batch is not None \
                     and head.batch_seq <= recorded_batch:
+                previous = head
                 continue
             if cursor is not None and head.id_max <= cursor:
                 blocked = f"late_refill_batch:{head.batch_seq}"
@@ -471,21 +484,64 @@ class EvaluationCheckpointStore:
             if head.id_min > start:
                 blocked = AdvanceOutcome.GAP.value
                 break
-            if not self._verified_chain_segment(
-                    session, key,
-                    from_batch_seq=(recorded_batch if not intervals
-                                    else intervals[-1].batch_seq),
-                    to_batch_seq=head.batch_seq):
-                blocked = AdvanceOutcome.UNVERIFIED_BATCH.value
-                break
-            if self._verified_interval_fingerprint(
-                    session, key, start=start, end=head.id_max,
-                    batch_seq=head.batch_seq) is None:
+            # Verify this batch once: prev link to the previous
+            # existing head (a deleted intermediate batch breaks
+            # it), row count, every row fingerprint, the head
+            # fingerprint, and coverage of [start, id_max].
+            expected_prev = previous.fingerprint if previous else ""
+            verified = head.prev_fingerprint == expected_prev
+            rows = []
+            if verified:
+                rows = session.execute(
+                    select(MarketEventLog).where(
+                        MarketEventLog.venue == key.venue,
+                        MarketEventLog.market == key.market,
+                        MarketEventLog.symbol == key.symbol,
+                        MarketEventLog.batch_seq == head.batch_seq,
+                    ).order_by(MarketEventLog.position)).scalars().all()
+                verified = len(rows) == head.event_count
+            if verified:
+                for log_row in rows:
+                    seen_rows += 1
+                    if seen_rows % 1000 == 0:
+                        # Cooperative yield beside the API loop.
+                        time.sleep(0.005)
+                    if _row_event(log_row).fingerprint() \
+                            != log_row.fingerprint:
+                        verified = False
+                        break
+            if verified and batch_fingerprint(
+                    scope=key.scope, batch_seq=head.batch_seq,
+                    id_min=head.id_min, id_max=head.id_max,
+                    event_fingerprints=[r.fingerprint for r in rows],
+                    prev_fingerprint=head.prev_fingerprint) \
+                    != head.fingerprint:
+                verified = False
+            if verified:
+                cover_cursor = start
+                for log_row in sorted(
+                        rows, key=lambda r: _row_interval(r)[0]):
+                    row_start, row_end = _row_interval(log_row)
+                    if row_end < start or row_start > head.id_max:
+                        continue
+                    if row_start > cover_cursor:
+                        verified = False
+                        break
+                    cover_cursor = max(cover_cursor, row_end + 1)
+                    if cover_cursor > head.id_max:
+                        break
+                if cover_cursor <= head.id_max:
+                    verified = False
+            if not verified:
                 blocked = AdvanceOutcome.UNVERIFIED_BATCH.value
                 break
             intervals.append(RecoveryInterval(
                 head.batch_seq, start, head.id_max))
             cursor = head.id_max
+            previous = head
+            if max_intervals is not None \
+                    and len(intervals) >= max_intervals:
+                break
         if blocked is None and not intervals:
             blocked = "awaiting_batch"
         return RecoveryPlan(key, last, tuple(intervals), blocked,

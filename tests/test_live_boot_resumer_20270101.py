@@ -433,3 +433,45 @@ def test_finish_boot_top_level_resume_failure_stays_not_ready(monkeypatch):
             "boot_resume_failed"
 
     asyncio.run(scenario())
+
+
+def test_boot_no_evaluator_verifies_first_interval_only(db_path):
+    """Live boot has no synchronous evaluator and stops named at
+    the first verified interval.  It must not verify every
+    unevaluated batch in the scope first (per-head remote round
+    trips kept fdd7b230 in ``starting`` until restart, 2027-01-01),
+    while whole-chain verify + persisted fold still complete."""
+    seed(db_path, [(BTC, i * 10 + 1, i * 10 + 10, i + 1)
+                   for i in range(30)])
+    progress = []
+    engine, factory = factory_for(db_path)
+    try:
+        reports = run_boot_progress_resume(
+            factory,
+            progress_callback=lambda done, total, scope:
+                progress.append((done, total, scope)))
+    finally:
+        engine.dispose()
+    btc = reports[BTC.scope]
+    assert bound(btc, ProgressPoint.PERSISTED) == 300
+    assert any(b.startswith("boot_evaluator_unavailable:1-10:")
+               for b in btc.blockers), btc.blockers
+    assert progress[0] == (0, 1, BTC.scope)
+    assert progress[-1] == (1, 1, None)
+
+    # The plan itself: bounded walk returns the first verified
+    # interval only; the unbounded walk still returns all.
+    engine, factory = factory_for(db_path)
+    session = factory()
+    try:
+        store = EvaluationCheckpointStore()
+        limited = store.verified_recovery_plan(
+            session, BTC, max_intervals=1)
+        assert [(i.start_agg_id, i.end_agg_id)
+                for i in limited.intervals] == [(1, 10)]
+        full = store.verified_recovery_plan(session, BTC)
+        assert len(full.intervals) == 30
+        assert full.intervals[-1].end_agg_id == 300
+    finally:
+        session.close()
+        engine.dispose()

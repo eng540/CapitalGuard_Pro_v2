@@ -51,7 +51,8 @@ def _acquire_boot_lease(session_factory, key, owner_id):
 def resume_scopes_with_lease(session_factory,
                              resumer: BootProgressResumer,
                              keys, *, lease_owner_id=None,
-                             frontier_agg_id=None) -> dict:
+                             frontier_agg_id=None,
+                             progress_callback=None) -> dict:
     """Resume each scope under its own acquired lease generation.
 
     Per-scope isolation: one scope's blocker or failure stops
@@ -62,7 +63,9 @@ def resume_scopes_with_lease(session_factory,
     owner_id = lease_owner_id or f"boot-resumer:{uuid.uuid4().hex}"
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
     reports = {}
-    for key in keys:
+    for index, key in enumerate(keys, start=1):
+        if progress_callback is not None:
+            progress_callback(index - 1, len(keys), key.scope)
         key = key.normalized()
         try:
             grant = _acquire_boot_lease(
@@ -115,13 +118,16 @@ def resume_scopes_with_lease(session_factory,
                             f"{type(exc).__name__}",))
             finally:
                 session.close()
+    if progress_callback is not None:
+        progress_callback(len(keys), len(keys), None)
     return reports
 
 def run_boot_progress_resume(session_factory, evaluator=None, *,
                              verified_ready_provider=None,
                              financial_proof_provider=None,
                              object_probe=None,
-                             lease_owner_id=None) -> dict:
+                             lease_owner_id=None,
+                             progress_callback=None) -> dict:
     """The Core-startup entry: discover scopes, resume each in
     isolation under its acquired lease generation, return
     ``{scope: ResumeReport}``.
@@ -144,4 +150,5 @@ def run_boot_progress_resume(session_factory, evaluator=None, *,
         object_probe=object_probe)
     return resume_scopes_with_lease(
         session_factory, resumer, keys,
-        lease_owner_id=lease_owner_id)
+        lease_owner_id=lease_owner_id,
+        progress_callback=progress_callback)

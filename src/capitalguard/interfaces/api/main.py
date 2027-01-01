@@ -132,13 +132,24 @@ def _run_boot_progress_resume() -> None:
     intervals belongs to the alert evaluation owner (no synchronous
     interval evaluator exists to inject), so those intervals stop
     named ``boot_evaluator_unavailable`` at the proven bound."""
+    app.state.boot_progress_resume = {"status": "running"}
     try:
         from capitalguard.application.services.boot_resume_wiring import (
             run_boot_progress_resume)
         from capitalguard.application.services.progress_resumer import (
             boot_resume_summary)
         from capitalguard.infrastructure.db.uow import _session_factory
-        reports = run_boot_progress_resume(_session_factory)
+        def _progress(done, total, scope):
+            app.state.boot_progress_resume = {
+                "status": "running", "scopes_done": done,
+                "scopes_total": total,
+                "current_scope": ":".join(scope) if scope else None}
+            log.info(
+                "Boot progress resume: %d/%d scope(s) done%s.",
+                done, total,
+                f", next {':'.join(scope)}" if scope else "")
+        reports = run_boot_progress_resume(
+            _session_factory, progress_callback=_progress)
         summary = boot_resume_summary(reports)
         app.state.boot_progress_resume = {
             "status": "completed", "scopes": summary}

@@ -265,14 +265,6 @@ class BootProgressResumer:
                     blockers.append(
                         f"gap:{expected}-{start - 1}")
                     break
-                segments = self._segments(
-                    session, key, start, candidate.end_agg_id,
-                    candidate.batch_seq)
-                if segments is None:
-                    blockers.append(
-                        "verified_ready_not_persisted:"
-                        f"{start}-{candidate.end_agg_id}")
-                    break
                 if self._evaluator is None:
                     # Reconciled bounds above already committed;
                     # evaluating this verified interval belongs to
@@ -283,6 +275,14 @@ class BootProgressResumer:
                         "boot_evaluator_unavailable:"
                         f"{start}-{candidate.end_agg_id}"
                         ":owner=alert_evaluation")
+                    break
+                segments = self._segments(
+                    session, key, start, candidate.end_agg_id,
+                    candidate.batch_seq)
+                if segments is None:
+                    blockers.append(
+                        "verified_ready_not_persisted:"
+                        f"{start}-{candidate.end_agg_id}")
                     break
                 stopped = False
                 for seg_start, seg_end, batch_seq in segments:
@@ -328,7 +328,9 @@ class BootProgressResumer:
         snapshot = self._progress.snapshot(session, key)
         financial_bound = snapshot.bound(
             ProgressPoint.FINANCIALLY_COMMITTED)
-        query = (session.query(EvaluationIntervalDeposit)
+        query = (session.query(
+                     EvaluationIntervalDeposit.interval_start_agg_id,
+                     EvaluationIntervalDeposit.interval_end_agg_id)
                  .filter_by(venue=key.venue, market=key.market,
                             symbol=key.symbol))
         if financial_bound is not None:
@@ -390,8 +392,15 @@ class BootProgressResumer:
                         batch_seq=getattr(item, "batch_seq", None),
                         state=getattr(item, "state", "VERIFIED_READY"),
                         gap_id=getattr(item, "gap_id", None)))
+        # With no evaluator the walk stops named at the first
+        # verified interval, so verifying every unevaluated batch
+        # in the scope first is pure boot latency (thousands of
+        # remote round trips live, 2027-01-01) with no consumer.
+        # The first interval still verifies in full; nothing is
+        # deposited or consumed past it either way.
         plan = self._checkpoints.verified_recovery_plan(
-            session, key, frontier_agg_id=frontier_agg_id)
+            session, key, frontier_agg_id=frontier_agg_id,
+            max_intervals=1 if self._evaluator is None else None)
         for interval in plan.intervals:
             candidates.append(VerifiedReadyInterval(
                 start_agg_id=interval.start_agg_id,
@@ -496,7 +505,10 @@ def existing_financial_proof_provider(session_factory):
         key = key.normalized()
         session = session_factory()
         try:
-            rows = (session.query(EvaluationResult)
+            rows = (session.query(
+                        EvaluationResult.action,
+                        EvaluationResult.agg_start,
+                        EvaluationResult.agg_end)
                     .filter_by(venue=key.venue, market=key.market,
                                symbol=key.symbol)
                     .filter(EvaluationResult.agg_start <= end,

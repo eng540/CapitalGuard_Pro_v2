@@ -39,8 +39,10 @@ skip, no repeat and no lost committed work.
 
 from __future__ import annotations
 
+import bisect
 import hashlib
 import json
+import time
 from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
@@ -57,6 +59,17 @@ from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog)
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
+
+
+def _cooperative_yield(counter: int) -> None:
+    """Boot verification runs in a thread beside the API loop on a
+    small CPU quota: a pure-Python fingerprint scan can starve
+    /live until the platform restarts the container, so the scan
+    periodically sleeps briefly and lets liveness answer.  This
+    changes scheduling only -- every row still verifies before
+    any bound is consumed (fail-closed unchanged)."""
+    if counter and counter % 1000 == 0:
+        time.sleep(0.005)
 
 
 class ProgressPoint(Enum):
@@ -420,7 +433,10 @@ class ProgressCheckpointStore:
         receipt key), optionally only up to one batch.  This is the
         legacy-repair set; scopes whose receipts are complete return
         empty without scanning receipt history into Python."""
-        stmt = select(MarketEventLog).outerjoin(
+        stmt = select(
+            MarketEventLog.agg_id, MarketEventLog.window_n,
+            MarketEventLog.fingerprint,
+            MarketEventLog.receive_time_ms).outerjoin(
             MarketEventReceipt, and_(
                 MarketEventReceipt.venue == MarketEventLog.venue,
                 MarketEventReceipt.market == MarketEventLog.market,
@@ -435,7 +451,7 @@ class ProgressCheckpointStore:
             stmt = stmt.where(
                 MarketEventLog.batch_seq <= through_batch_seq)
         return session.execute(
-            stmt.order_by(MarketEventLog.agg_id)).scalars().all()
+            stmt.order_by(MarketEventLog.agg_id)).all()
 
     @staticmethod
     def _legacy_receipt(row) -> ReceiptInput:
@@ -584,7 +600,13 @@ class ProgressCheckpointStore:
         """Verify-before-use over the whole scope chain: batch
         sequence, prev links, every head fingerprint recomputed
         from its rows, and the tail anchor.  Returns named problems;
-        empty means the persisted log may be consumed."""
+        empty means the persisted log may be consumed.
+
+        Rows stream column-only grouped by batch (never the whole
+        scope as ORM objects in memory) and the scan yields
+        cooperatively, so boot verification on a small CPU quota
+        cannot starve /live into a platform restart loop; the
+        verification itself is unchanged and complete."""
         key = key.normalized()
         heads = session.execute(
             select(MarketEventBatchHead).where(
@@ -595,19 +617,28 @@ class ProgressCheckpointStore:
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems)
         problems = list(tail_anchor_problems(session, key.scope, heads))
-        # One rows query for the whole scope, grouped in memory:
-        # a query per batch made boot verification O(batches)
-        # remote round-trips before the process could serve.
-        rows_by_batch: dict = {}
-        if heads:
-            for row in session.execute(
-                    select(MarketEventLog).where(
-                        MarketEventLog.venue == key.venue,
-                        MarketEventLog.market == key.market,
-                        MarketEventLog.symbol == key.symbol)
-                    .order_by(MarketEventLog.batch_seq,
-                              MarketEventLog.position)).scalars():
-                rows_by_batch.setdefault(row.batch_seq, []).append(row)
+        if not heads:
+            return tuple(problems)
+        from capitalguard.domain.market_event import MarketEvent
+        row_stream = iter(session.execute(
+            select(
+                MarketEventLog.batch_seq, MarketEventLog.agg_id,
+                MarketEventLog.price, MarketEventLog.qty,
+                MarketEventLog.event_time_ms,
+                MarketEventLog.receive_time_ms,
+                MarketEventLog.sequence_state,
+                MarketEventLog.window_n, MarketEventLog.low,
+                MarketEventLog.high, MarketEventLog.event_time_end_ms,
+                MarketEventLog.legs_json, MarketEventLog.fingerprint)
+            .where(
+                MarketEventLog.venue == key.venue,
+                MarketEventLog.market == key.market,
+                MarketEventLog.symbol == key.symbol)
+            .order_by(MarketEventLog.batch_seq,
+                      MarketEventLog.position)
+            .execution_options(stream_results=True, yield_per=1000)))
+        pending = next(row_stream, None)
+        seen_rows = 0
         prev_fp = ""
         expected_seq = None
         for head in heads:
@@ -617,19 +648,38 @@ class ProgressCheckpointStore:
             if head.prev_fingerprint != prev_fp:
                 problems.append(f"prev_link_broken:{head.batch_seq}")
             prev_fp = head.fingerprint
-            rows = rows_by_batch.get(head.batch_seq, [])
+            # Skip orphan rows whose batch has no head (ignored
+            # exactly as before), then collect this batch only.
+            while pending is not None and pending.batch_seq < head.batch_seq:
+                pending = next(row_stream, None)
+            rows = []
+            while pending is not None \
+                    and pending.batch_seq == head.batch_seq:
+                rows.append(pending)
+                seen_rows += 1
+                _cooperative_yield(seen_rows)
+                pending = next(row_stream, None)
             if len(rows) != head.event_count:
                 problems.append(f"count_mismatch:{head.batch_seq}")
                 continue
             for row in rows:
-                if _row_event(row).fingerprint() != row.fingerprint:
+                event = MarketEvent(
+                    venue=key.venue, market=key.market,
+                    symbol=key.symbol, agg_id=row.agg_id,
+                    price=row.price, qty=row.qty,
+                    event_time_ms=row.event_time_ms,
+                    receive_time_ms=row.receive_time_ms, source="live",
+                    sequence_state=row.sequence_state,
+                    window_n=row.window_n, low=row.low, high=row.high,
+                    event_time_end_ms=row.event_time_end_ms,
+                    legs_json=row.legs_json)
+                if event.fingerprint() != row.fingerprint:
                     problems.append(
                         f"event_tampered:{head.batch_seq}:{row.agg_id}")
-                row_start, row_end = _row_interval(row)
+                window = row.window_n if type(row.window_n) is int \
+                    and row.window_n > 1 else 1
+                row_start, row_end = row.agg_id - window + 1, row.agg_id
                 if row_start < head.id_min or row_end > head.id_max:
-                    # The head range must bound its actual rows:
-                    # sync completeness relies on it (a fully covered
-                    # head range covers every row interval inside).
                     problems.append(
                         f"row_outside_head_range:{head.batch_seq}:"
                         f"{row.agg_id}")
@@ -706,9 +756,11 @@ class ProgressCheckpointStore:
         coverage = _coverage_of(persisted_row) \
             if persisted_row is not None else []
 
+        coverage_starts = [cov_start for cov_start, _ in coverage]
+
         def _covered(start, end):
-            return any(cov_start <= start and end <= cov_end
-                       for cov_start, cov_end in coverage)
+            idx = bisect.bisect_right(coverage_starts, start) - 1
+            return idx >= 0 and end <= coverage[idx][1]
 
         coverage_complete = False
         if persisted_row is not None and last_synced is not None:
@@ -741,15 +793,22 @@ class ProgressCheckpointStore:
                                   and window_n > 1 else 1) + 1,
                         agg_id)
                     for _batch_seq, agg_id, window_n in actual_rows)
-        stmt = select(MarketEventLog).where(
+        stmt = select(
+            MarketEventLog.agg_id, MarketEventLog.window_n).where(
             MarketEventLog.venue == key.venue,
             MarketEventLog.market == key.market,
             MarketEventLog.symbol == key.symbol,
             MarketEventLog.batch_seq <= through)
         if last_synced is not None and coverage_complete:
             stmt = stmt.where(MarketEventLog.batch_seq > last_synced)
-        log_rows = session.execute(stmt).scalars().all()
-        intervals = [_row_interval(row) for row in log_rows]
+        intervals = []
+        for seen, (agg_id, window_n) in enumerate(
+                session.execute(stmt.execution_options(
+                    stream_results=True, yield_per=1000)), start=1):
+            window = window_n if type(window_n) is int \
+                and window_n > 1 else 1
+            intervals.append((agg_id - window + 1, agg_id))
+            _cooperative_yield(seen)
         if not intervals and persisted_row is not None:
             if last_synced is None or last_synced < through:
                 # Coverage already covers the horizon; only the
@@ -784,12 +843,17 @@ class ProgressCheckpointStore:
     # -- Evaluated / Financially committed -----------------------------
     def _deposits_covering(self, session, key, start, end):
         deposits = session.execute(
-            select(EvaluationIntervalDeposit).where(
+            select(
+                EvaluationIntervalDeposit.interval_start_agg_id,
+                EvaluationIntervalDeposit.interval_end_agg_id,
+                EvaluationIntervalDeposit.result_fingerprint).where(
                 EvaluationIntervalDeposit.venue == key.venue,
                 EvaluationIntervalDeposit.market == key.market,
-                EvaluationIntervalDeposit.symbol == key.symbol)
+                EvaluationIntervalDeposit.symbol == key.symbol,
+                EvaluationIntervalDeposit.interval_end_agg_id >= start,
+                EvaluationIntervalDeposit.interval_start_agg_id <= end)
             .order_by(EvaluationIntervalDeposit.interval_start_agg_id)
-        ).scalars().all()
+        ).all()
         cursor = start
         covering = []
         for deposit in deposits:
@@ -875,20 +939,24 @@ class ProgressCheckpointStore:
         reconciliation, never assumed from a deposit alone."""
         key = key.normalized()
         deposits = session.execute(
-            select(EvaluationIntervalDeposit).where(
+            select(
+                EvaluationIntervalDeposit.interval_start_agg_id,
+                EvaluationIntervalDeposit.interval_end_agg_id).where(
                 EvaluationIntervalDeposit.venue == key.venue,
                 EvaluationIntervalDeposit.market == key.market,
                 EvaluationIntervalDeposit.symbol == key.symbol)
             .order_by(EvaluationIntervalDeposit.interval_start_agg_id)
-        ).scalars().all()
+        ).all()
         if not deposits:
             return None
         marker = session.execute(
-            select(EvaluationCheckpoint).where(
+            select(
+                EvaluationCheckpoint.last_evaluated_agg_id,
+                EvaluationCheckpoint.generation).where(
                 EvaluationCheckpoint.venue == key.venue,
                 EvaluationCheckpoint.market == key.market,
                 EvaluationCheckpoint.symbol == key.symbol)
-        ).scalar_one_or_none()
+        ).first()
         if marker is None or marker.last_evaluated_agg_id is None:
             # Deposits without the authoritative marker are an
             # inconsistency snapshot names; evaluated coverage is
