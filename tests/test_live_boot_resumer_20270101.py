@@ -1,0 +1,316 @@
+"""Live boot wiring of the progress resumer (2027-01-01).
+
+Gap proven on main 60adcb87: ``BootProgressResumer`` had no
+production caller -- only its own module and tests referenced it, so
+a Core restart never reconciled the five progress points.  These
+tests pin the wired behaviour: startup discovers scopes from the
+durable tables, reconciles each to its last contiguous proven bound
+with no loss and no repeat across restarts, names every failure per
+scope without stopping healthy scopes or startup, and never
+deposits a verified-but-unevaluated interval as evaluated (that
+evaluation belongs to the alert owner; the blocker names it).
+"""
+import hashlib
+import json
+from pathlib import Path
+
+import pytest
+from sqlalchemy import create_engine
+from sqlalchemy.orm import sessionmaker
+
+from capitalguard.application.services.evaluation_checkpoint import (
+    CheckpointKey, EvaluationCheckpointStore, stage_result_rows)
+from capitalguard.application.services.event_log_shadow import (
+    upsert_tail_anchor)
+from capitalguard.application.services.progress_checkpoints import (
+    ProgressCheckpointStore, ProgressPoint)
+from capitalguard.application.services.boot_resume_wiring import (
+    run_boot_progress_resume)
+from capitalguard.application.services.progress_resumer import (
+    boot_resume_summary, discover_progress_scopes)
+from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
+from capitalguard.infrastructure.db.models.base import Base
+from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+    EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
+from capitalguard.infrastructure.db.models.event_log import (
+    MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.path_lease import PathLease
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
+
+BTC = CheckpointKey("binance", "Futures", "BTCUSDT")
+ETH = CheckpointKey("binance", "Futures", "ETHUSDT")
+TABLES = [EvaluationCheckpoint.__table__,
+          EvaluationIntervalDeposit.__table__,
+          EvaluationResult.__table__, MarketEventLog.__table__,
+          MarketEventBatchHead.__table__,
+          MarketEventLogAnchor.__table__,
+          PathProgressCheckpoint.__table__,
+          MarketEventReceipt.__table__, EvidenceManifest.__table__,
+          PathLease.__table__]
+
+
+@pytest.fixture()
+def db_path(tmp_path):
+    path = tmp_path / "boot.db"
+    engine = create_engine(f"sqlite:///{path}")
+    Base.metadata.create_all(engine, tables=TABLES)
+    engine.dispose()
+    return path
+
+
+def factory_for(db_path):
+    """Fresh engine+factory on the same file = a restarted process."""
+    engine = create_engine(
+        f"sqlite:///{db_path}", connect_args={"timeout": 30})
+    return engine, sessionmaker(bind=engine, expire_on_commit=False)
+
+
+def ensure_batch(session, key, start, end, batch_seq):
+    event = MarketEvent(
+        venue=key.venue, market=key.market, symbol=key.symbol,
+        agg_id=end, price="100", qty="1", event_time_ms=1000,
+        receive_time_ms=1000, source="live", sequence_state="window",
+        window_n=end - start + 1, low="99", high="101",
+        event_time_end_ms=1000, legs_json=None)
+    session.add(MarketEventLog(
+        venue=key.venue, market=key.market, symbol=key.symbol,
+        agg_id=end, price="100", qty="1", event_time_ms=1000,
+        receive_time_ms=1000, sources="live", sequence_state="window",
+        window_n=end - start + 1, low="99", high="101",
+        event_time_end_ms=1000, legs_json=None,
+        fingerprint=event.fingerprint(), batch_seq=batch_seq,
+        position=0))
+    previous = (session.query(MarketEventBatchHead)
+                .filter_by(venue=key.venue, market=key.market,
+                           symbol=key.symbol)
+                .filter(MarketEventBatchHead.batch_seq < batch_seq)
+                .order_by(MarketEventBatchHead.batch_seq.desc())
+                .first())
+    prev_fp = previous.fingerprint if previous is not None else ""
+    head_fp = batch_fingerprint(
+        scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
+        event_fingerprints=[event.fingerprint()],
+        prev_fingerprint=prev_fp)
+    session.add(MarketEventBatchHead(
+        venue=key.venue, market=key.market, symbol=key.symbol,
+        batch_seq=batch_seq, id_min=start, id_max=end, event_count=1,
+        fingerprint=head_fp, prev_fingerprint=prev_fp))
+    session.flush()
+    upsert_tail_anchor(session, key.scope, batch_seq=batch_seq,
+                       head_fingerprint=head_fp, id_max=end,
+                       event_count=1)
+    session.flush()
+
+
+def seed(db_path, batches):
+    engine, factory = factory_for(db_path)
+    session = factory()
+    for key, start, end, seq in batches:
+        ensure_batch(session, key, start, end, seq)
+    session.commit()
+    session.close()
+    engine.dispose()
+
+
+def boot(db_path):
+    """One Core boot: new engine, run the wired entry, dispose."""
+    engine, factory = factory_for(db_path)
+    try:
+        return run_boot_progress_resume(factory)
+    finally:
+        engine.dispose()
+
+
+def bound(report, point):
+    return report.snapshot.bound(point)
+
+
+def test_boot_discovers_scopes_and_reconciles_bounds_without_inventing_evaluation(db_path):
+    seed(db_path, [(BTC, 1, 10, 1), (BTC, 11, 20, 2), (ETH, 1, 5, 1)])
+    engine, factory = factory_for(db_path)
+    try:
+        assert discover_progress_scopes(factory) == (BTC, ETH)
+    finally:
+        engine.dispose()
+
+    reports = boot(db_path)
+    btc, eth = reports[BTC.scope], reports[ETH.scope]
+    # Received/Persisted reconciled from the verified log at boot.
+    assert bound(btc, ProgressPoint.RECEIVED) == 20
+    assert bound(btc, ProgressPoint.PERSISTED) == 20
+    assert bound(eth, ProgressPoint.PERSISTED) == 5
+    # Nothing was evaluated, so no evaluated bound is invented: the
+    # verified interval stops named for the alert evaluation owner.
+    assert bound(btc, ProgressPoint.EVALUATED) is None
+    assert any(b.startswith("boot_evaluator_unavailable:1-")
+               and b.endswith(":owner=alert_evaluation")
+               for b in btc.blockers), btc.blockers
+    assert btc.evaluated_intervals == ()
+
+    # Second boot (restart): same bounds, same named stop, and no
+    # duplicated receipts or deposits -- no loss, no repeat.
+    reports2 = boot(db_path)
+    btc2 = reports2[BTC.scope]
+    assert bound(btc2, ProgressPoint.RECEIVED) == 20
+    assert bound(btc2, ProgressPoint.PERSISTED) == 20
+    assert bound(btc2, ProgressPoint.EVALUATED) is None
+    engine, factory = factory_for(db_path)
+    session = factory()
+    try:
+        assert session.query(MarketEventReceipt).count() == 3
+        assert session.query(EvaluationIntervalDeposit).count() == 0
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_boot_resumes_after_committed_evaluation_and_proves_no_transition_financial(db_path):
+    seed(db_path, [(BTC, 1, 10, 1)])
+    # Pre-crash process: interval evaluated and deposited for real
+    # through the existing checkpoint contract.
+    engine, factory = factory_for(db_path)
+    session = factory()
+    store = EvaluationCheckpointStore()
+    generation = store.acquire(session, BTC)
+    session.commit()
+    fingerprint = store.verified_interval_fingerprint(
+        session, BTC, start=1, end=10, batch_seq=1)
+
+    def result_writer(sess):
+        rows = stage_result_rows(
+            sess, BTC, agg_start=1, agg_end=10,
+            transitions=[{"transition_key": "evaluated:1-10",
+                          "subject_type": "interval",
+                          "action": "evaluated"}],
+            generation=generation)
+        for row in rows:
+            row.checkpoint_batch_seq = 1
+        sess.flush()
+        return len(rows), hashlib.sha256(
+            ",".join(r.fingerprint for r in rows).encode()).hexdigest()
+
+    result = store.advance_with_deposit(
+        session, BTC, interval_start_agg_id=1, interval_end_agg_id=10,
+        batch_seq=1, interval_fingerprint=fingerprint,
+        generation=generation, result_writer=result_writer)
+    assert result.outcome.value == "advanced"
+    session.commit()
+    session.close()
+    engine.dispose()
+
+    reports = boot(db_path)
+    btc = reports[BTC.scope]
+    assert bound(btc, ProgressPoint.EVALUATED) == 10
+    # Financially committed is never assumed from the deposit: it
+    # advances here only because the existing evaluated action row
+    # proves no transition for the interval (integration provider).
+    assert bound(btc, ProgressPoint.FINANCIALLY_COMMITTED) == 10
+    assert not any(b.startswith("financial_proof_pending:")
+                   for b in btc.blockers), btc.blockers
+    assert not any(b.startswith("boot_evaluator_unavailable")
+                   for b in btc.blockers)
+
+    # Restart again: evaluated work is not repeated or lost.
+    reports2 = boot(db_path)
+    assert bound(reports2[BTC.scope], ProgressPoint.EVALUATED) == 10
+    engine, factory = factory_for(db_path)
+    session = factory()
+    try:
+        assert session.query(EvaluationIntervalDeposit).count() == 1
+    finally:
+        session.close()
+        engine.dispose()
+
+
+def test_one_broken_scope_does_not_stop_healthy_scope(db_path):
+    seed(db_path, [(BTC, 1, 10, 1), (ETH, 1, 5, 1)])
+    # Tamper BTC's tail: delete its anchor row.
+    engine, factory = factory_for(db_path)
+    session = factory()
+    session.query(MarketEventLogAnchor).filter_by(
+        symbol="BTCUSDT").delete()
+    session.commit()
+    session.close()
+    engine.dispose()
+
+    reports = boot(db_path)
+    assert reports[BTC.scope].blockers, "broken scope must stop named"
+    assert bound(reports[ETH.scope], ProgressPoint.PERSISTED) == 5
+
+    summary = boot_resume_summary(reports)
+    json.dumps(summary)  # owner summary is JSON-safe
+    eth = summary["binance:Futures:ETHUSDT"]
+    assert eth["bounds"]["persisted"] == 5
+    # Unknown is None, never zero.
+    assert eth["bounds"]["evidence_complete"] is None
+
+
+def test_startup_wiring_runs_resume_before_market_observers(db_path, monkeypatch):
+    seed(db_path, [(ETH, 1, 5, 1)])
+    from capitalguard.interfaces.api import main as api
+    from capitalguard.infrastructure.db import uow
+
+    engine, factory = factory_for(db_path)
+    monkeypatch.setattr(uow, "_session_factory", factory)
+    try:
+        api._run_boot_progress_resume()
+    finally:
+        engine.dispose()
+    state = api.app.state.boot_progress_resume
+    assert state["status"] == "completed"
+    assert state["scopes"]["binance:Futures:ETHUSDT"]["bounds"][
+        "persisted"] == 5
+
+    # A resume failure is named in owner state and never raises into
+    # startup: healthy symbols still start.
+    def broken_factory():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(uow, "_session_factory", broken_factory)
+    api._run_boot_progress_resume()
+    assert api.app.state.boot_progress_resume == {
+        "status": "failed", "error": "RuntimeError"}
+
+    # Ordering in the real startup sequence: resume is awaited
+    # before the market observers (alert evaluation) start, so the
+    # resumer generation never fences a live tick.
+    source = Path(api.__file__).read_text()
+    startup = source[source.index("async def on_startup"):]
+    assert startup.index("_run_boot_progress_resume") < startup.index(
+        "_start_market_observers")
+
+
+def test_boot_resume_on_postgresql(tmp_path):
+    """Real PostgreSQL: boot discovery + reconcile + named stop,
+    then a second boot with no repeat (generation fencing included)."""
+    pgserver = pytest.importorskip("pgserver")
+    server = pgserver.get_server(str(tmp_path / "pgdata"))
+    try:
+        engine = create_engine(server.get_uri())
+        Base.metadata.create_all(engine, tables=TABLES)
+        factory = sessionmaker(bind=engine, expire_on_commit=False)
+        session = factory()
+        ensure_batch(session, BTC, 1, 10, 1)
+        ensure_batch(session, ETH, 1, 5, 1)
+        session.commit()
+        session.close()
+
+        reports = run_boot_progress_resume(factory)
+        assert bound(reports[BTC.scope], ProgressPoint.PERSISTED) == 10
+        assert bound(reports[ETH.scope], ProgressPoint.PERSISTED) == 5
+        assert any(b.startswith("boot_evaluator_unavailable:1-")
+                   for b in reports[BTC.scope].blockers)
+
+        reports2 = run_boot_progress_resume(factory)
+        assert bound(reports2[BTC.scope], ProgressPoint.PERSISTED) == 10
+        session = factory()
+        try:
+            assert session.query(MarketEventReceipt).count() == 2
+            assert session.query(
+                EvaluationIntervalDeposit).count() == 0
+        finally:
+            session.close()
+        engine.dispose()
+    finally:
+        server.cleanup()

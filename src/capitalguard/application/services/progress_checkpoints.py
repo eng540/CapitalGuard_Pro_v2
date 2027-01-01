@@ -994,8 +994,15 @@ class ProgressCheckpointStore:
         MISSING_INCIDENT: Evidence complete regresses to the
         remaining committed coverage and PostgreSQL evidence
         deletion is blocked named.  ``object_probe(object_key)``
-        returns (fingerprint, size) or None; without a probe,
-        nothing is adopted or regressed on assumption."""
+        returns (fingerprint, size) or None (confirmed absence).
+        No probe wired -- or a probe that fails -- is NOT confirmed
+        absence: the manifest keeps its status, coverage is
+        untouched, and the missing provider is named as a blocker
+        (``evidence_manifest_probe_unavailable``) for every case
+        evidence completeness depends on: a PENDING manifest of any
+        age (not only past the orphan TTL), a COMMITTED manifest,
+        and a scope with no manifests at all.  Only a probe that
+        actually ran may adopt, orphan or regress."""
         key = key.normalized()
         now = now or datetime.now(timezone.utc)
         problems = []
@@ -1004,16 +1011,49 @@ class ProgressCheckpointStore:
                 EvidenceManifest.venue == key.venue,
                 EvidenceManifest.market == key.market,
                 EvidenceManifest.symbol == key.symbol)).scalars().all()
+        if not manifests:
+            if object_probe is None:
+                # No manifests and no provider to verify evidence
+                # completeness with: named scope blocker, never a
+                # silent pass.
+                problems.append(
+                    "evidence_manifest_probe_unavailable:scope:"
+                    f"{key.venue}:{key.market}:{key.symbol}"
+                    ":no_manifests")
+            return tuple(problems)
         changed = False
         for manifest in manifests:
+            if manifest.status not in ("PENDING", "COMMITTED"):
+                continue
+            if object_probe is None:
+                # Provider absent != object absent: no ORPHAN
+                # conversion, no incident and no coverage change
+                # without evidence of loss; name the blocker
+                # instead, whatever the manifest's age or status.
+                problems.append(
+                    "evidence_manifest_probe_unavailable:"
+                    f"{manifest.object_key}")
+                continue
+            try:
+                probe = object_probe(manifest.object_key)
+            except Exception:
+                # A failed probe confirms nothing: no adoption, no
+                # orphan, no incident, no regression; name the
+                # unavailable provider.
+                problems.append(
+                    "evidence_manifest_probe_unavailable:"
+                    f"{manifest.object_key}")
+                continue
             created = manifest.created_at
             if created is not None and created.tzinfo is None:
                 created = created.replace(tzinfo=timezone.utc)
-            if manifest.status == "PENDING" and created is not None \
-                    and now - created > timedelta(
+            if manifest.status == "PENDING":
+                if created is None or now - created <= timedelta(
                         seconds=orphan_after_seconds):
-                probe = object_probe(manifest.object_key) \
-                    if object_probe is not None else None
+                    # Still inside its deadline: the probe ran (so
+                    # the provider is available) but nothing is
+                    # adopted or orphaned before the deadline.
+                    continue
                 if probe is not None and probe[0] == \
                         manifest.object_fingerprint \
                         and probe[1] == manifest.object_size:
@@ -1029,19 +1069,16 @@ class ProgressCheckpointStore:
                         f"evidence_manifest_orphan:{manifest.object_key}")
                 manifest.updated_at = now
                 changed = True
-            elif manifest.status == "COMMITTED" \
-                    and object_probe is not None:
-                probe = object_probe(manifest.object_key)
-                if probe is None:
-                    manifest.status = "MISSING_INCIDENT"
-                    manifest.updated_at = now
-                    changed = True
-                    problems.append(
-                        "evidence_object_missing:"
-                        f"{manifest.object_key}")
-                    problems.append(
-                        "postgres_evidence_deletion_blocked:"
-                        f"{key.symbol}")
+            elif probe is None:  # COMMITTED, confirmed absence
+                manifest.status = "MISSING_INCIDENT"
+                manifest.updated_at = now
+                changed = True
+                problems.append(
+                    "evidence_object_missing:"
+                    f"{manifest.object_key}")
+                problems.append(
+                    "postgres_evidence_deletion_blocked:"
+                    f"{key.symbol}")
         if changed:
             session.flush()
             self._recompute_evidence(session, key)

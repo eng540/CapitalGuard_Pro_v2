@@ -143,6 +143,18 @@ class _Env:
                     await t
                 except (asyncio.CancelledError, Exception):
                     pass
+        # A wired tick may have started the checkpoint thread, which
+        # commits renew/flush steps on its own sessions: stop and join
+        # it before the registry fixture teardown closes every session,
+        # or its commit() races that close(). (Full svc.stop() is not
+        # usable here: real_scheduler points _bg_loop at the test loop,
+        # which stop() would stop.)
+        self.svc._stopping = True
+        wake = self.svc.__dict__.get("_evaluation_checkpoint_wake")
+        if wake is not None:
+            wake.set()
+        await asyncio.to_thread(
+            self.svc._join_evaluation_checkpoint_thread, 10.0)
 
     def events(self):
         self.s.expire_all()

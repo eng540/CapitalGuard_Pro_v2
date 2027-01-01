@@ -27,6 +27,8 @@ from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressConflictError,
     ProgressOrderingError, ProgressPoint, ReceiptInput,
     contiguous_state)
+from capitalguard.application.services.boot_resume_wiring import (
+    resume_scopes_with_lease)
 from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, EvaluationOutcome, VerifiedReadyInterval)
 from capitalguard.domain.market_event import (
@@ -36,6 +38,7 @@ from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.path_lease import PathLease
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
@@ -47,7 +50,8 @@ TABLES = [EvaluationCheckpoint.__table__,
           MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__,
           PathProgressCheckpoint.__table__,
-          MarketEventReceipt.__table__, EvidenceManifest.__table__]
+          MarketEventReceipt.__table__, EvidenceManifest.__table__,
+          PathLease.__table__]
 
 
 @pytest.fixture(scope="module")
@@ -496,7 +500,8 @@ def test_scope_isolation_one_blocked_other_resumes(db_path):
     session.commit()
     session.close()
     evaluator = Evaluator()
-    reports = BootProgressResumer(factory, evaluator).resume_all(
+    reports = resume_scopes_with_lease(
+        factory, BootProgressResumer(factory, evaluator),
         [KEY, KEY2])
     assert reports[KEY.scope].evaluated_intervals == ()
     assert reports[KEY2.scope].evaluated_intervals == ((1, 10), (11, 20))

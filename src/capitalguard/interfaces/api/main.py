@@ -91,6 +91,10 @@ app.state.background_tasks: set[asyncio.Task] = set()
 app.state.degraded_tasks: set[str] = set()
 app.state.ready = False
 app.state.runtime_status = "starting"
+# Owner-visible summary of the boot progress resume (internal
+# diagnostics only; feed/evidence gaps are owner-only, never a
+# user surface).  None until startup runs it.
+app.state.boot_progress_resume = None
 
 
 def _on_background_task_done(task: asyncio.Task) -> None:
@@ -111,6 +115,50 @@ def _register_background_task(task: asyncio.Task) -> None:
     """Track a long-lived task so shutdown cancels and awaits it cleanly."""
     app.state.background_tasks.add(task)
     task.add_done_callback(_on_background_task_done)
+
+
+def _run_boot_progress_resume() -> None:
+    """Resume the five progress checkpoints before live evaluation.
+
+    Runs off the event loop, before the market observers start, so
+    the generation the resumer acquires never fences a live tick
+    and live evaluation resumes only over the last contiguous
+    proven bounds reconciled here (verify chain/anchor, legacy
+    receipts, persisted/evaluated bounds, manifests, named
+    financial holes).  A scope that cannot resume stops named in
+    the owner summary; healthy scopes and startup itself continue
+    -- a resume failure never invents a result and never holds the
+    whole process hostage.  Evaluating verified-but-unevaluated
+    intervals belongs to the alert evaluation owner (no synchronous
+    interval evaluator exists to inject), so those intervals stop
+    named ``boot_evaluator_unavailable`` at the proven bound."""
+    try:
+        from capitalguard.application.services.boot_resume_wiring import (
+            run_boot_progress_resume)
+        from capitalguard.application.services.progress_resumer import (
+            boot_resume_summary)
+        from capitalguard.infrastructure.db.uow import _session_factory
+        reports = run_boot_progress_resume(_session_factory)
+        summary = boot_resume_summary(reports)
+        app.state.boot_progress_resume = {
+            "status": "completed", "scopes": summary}
+        blocked = {scope: entry["blockers"]
+                   for scope, entry in summary.items()
+                   if entry["blockers"]}
+        log.info(
+            "Boot progress resume completed: %d scope(s), "
+            "%d with named blockers.",
+            len(summary), len(blocked))
+        for scope, blockers in sorted(blocked.items()):
+            log.warning("Boot progress resume blocker %s: %s",
+                        scope, "; ".join(blockers))
+    except Exception as _exc:
+        app.state.boot_progress_resume = {
+            "status": "failed", "error": type(_exc).__name__}
+        log.error(
+            "Boot progress resume failed (%s); startup continues, "
+            "no progress bound was consumed on trust.",
+            type(_exc).__name__)
 
 
 async def _start_market_observers(alert_service, native_spot):
@@ -269,6 +317,13 @@ async def on_startup():
     except Exception as _exc:
         log.warning("Feed evidence start record unavailable (%s)",
                     type(_exc).__name__)
+
+    # Boot progress resume: reconcile the five progress checkpoints
+    # to the last contiguous proven bound per scope before any live
+    # evaluation (market observers start far below).  Off the event
+    # loop so /live answers while it verifies; a named failure here
+    # does not stop startup or healthy symbols.
+    await asyncio.to_thread(_run_boot_progress_resume)
 
     # Redis stays the backend while it answers; when it does not (or is
     # unset) PTB persistence runs on the existing PostgreSQL database.
@@ -437,9 +492,22 @@ async def on_shutdown():
     alert_service: AlertService | None = (
         app.state.services.get("alert_service") if app.state.services else None
     )
+    # Reviewer 20342: AlertService.stop() returns False on a
+    # declared degraded/incomplete stop (e.g. checkpoint thread
+    # alive past the bounded join, leases not released).  That
+    # must never be marked graceful or logged complete,
+    # and the graceful marker below is withheld while the
+    # stuck thread commit may still land.
+    alert_stop_complete = True
     if alert_service:
-        alert_service.stop()
-        log.info("AlertService stopped.")
+        alert_stop_complete = alert_service.stop() is not False
+        if alert_stop_complete:
+            log.info("AlertService stopped.")
+        else:
+            log.error(
+                "AlertService stop DEGRADED/incomplete: declared "
+                "in owner diagnostics (stop_degraded); shutdown "
+                "will not be marked graceful.")
     publication_outbox = app.state.services.get("publication_outbox_service") if app.state.services else None
     if publication_outbox:
         await publication_outbox.stop()
@@ -448,18 +516,29 @@ async def on_shutdown():
         await app.state.ptb_app.stop()
         await app.state.ptb_app.shutdown()
         log.info("Telegram app shut down.")
-    try:
-        from capitalguard.infrastructure.db.uow import session_scope as _gs
-        from capitalguard.infrastructure.observability.feed_evidence import (
-            mark_graceful_shutdown as _mark_graceful,
-        )
-        with _gs() as _graceful_session:
-            _mark_graceful(_graceful_session)
-    except Exception as _exc:
-        log.warning("Feed evidence graceful marker unavailable (%s)",
-                    type(_exc).__name__)
-    app.state.runtime_status = "stopped"
-    log.info("🔌 Application shutdown complete.")
+    if alert_stop_complete:
+        try:
+            from capitalguard.infrastructure.db.uow import session_scope as _gs
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                mark_graceful_shutdown as _mark_graceful,
+            )
+            with _gs() as _graceful_session:
+                _mark_graceful(_graceful_session)
+        except Exception as _exc:
+            log.warning("Feed evidence graceful marker unavailable (%s)",
+                        type(_exc).__name__)
+    else:
+        log.error(
+            "Graceful-shutdown marker withheld: AlertService "
+            "stop was degraded/incomplete.")
+    app.state.runtime_status = (
+        "stopped" if alert_stop_complete else "stopped_incomplete")
+    if alert_stop_complete:
+        log.info("🔌 Application shutdown complete.")
+    else:
+        log.error(
+            "🔌 Application shutdown DEGRADED/incomplete "
+            "(AlertService stop did not complete).")
 
 @app.get("/live", status_code=200, tags=["System"])
 def liveness_check():

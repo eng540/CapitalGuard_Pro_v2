@@ -78,6 +78,14 @@ if False:
     from .lifecycle_service import LifecycleService
     from .price_service import PriceService
 
+from capitalguard.application.services.evaluation_checkpoint import (
+    StaleGenerationError)
+from capitalguard.application.services.worker_lease import (
+    DEFAULT_LEASE_TTL_SECONDS, DEFAULT_RENEW_INTERVAL_SECONDS,
+    LeaseHeldError, LeaseRenewalFailed, StaleLeaseError,
+    WorkerLeaseStore)
+from capitalguard.application.services.selective_recovery_service import (
+    MarketGapRepository, SelectiveRecoveryService)
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.domain.scalar_crossing import ScalarCrossing
 from capitalguard.domain.crossed_level_index import CrossedLevelIndex, IndexedLevel
@@ -243,6 +251,65 @@ class _SymbolQueue(asyncio.Queue):
         self.trailing_check_in_progress = False
 
 
+class _SessionPerCallGapRepository(MarketGapRepository):
+    """Durable gap store for the live sink/scheduler threads.
+
+    ``MarketGapRepository`` works on a caller session; the gap sink
+    runs on feed threads and ``run_pending`` on its own thread, so
+    every operation here opens, commits and closes its own session
+    -- no session is ever shared across threads, and a recorded
+    gap is durable before the sink returns.
+    """
+
+    def __init__(self, session_factory):
+        super().__init__(None)
+        self._session_factory = session_factory
+        self._lock = threading.Lock()
+
+    def _run(self, operation):
+        with self._lock:
+            session = self._session_factory()
+            try:
+                self.session = session
+                result = operation()
+                session.commit()
+                return result
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                self.session = None
+                session.close()
+
+    def save(self, gap, proof_plan=None):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).save(gap, proof_plan))
+
+    def get(self, gap_id):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).get(gap_id))
+
+    def open_gaps(self, now_ms):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).open_gaps(now_ms))
+
+    def find_open_overlapping(self, venue, market, symbol,
+                              start_agg_id, end_agg_id_exclusive):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).find_open_overlapping(
+                venue, market, symbol, start_agg_id,
+                end_agg_id_exclusive))
+
+    def record_evidence(self, gap, **kwargs):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).record_evidence(
+                gap, **kwargs))
+
+
+class _SelectiveRecoveryProviderUnavailable(RuntimeError):
+    """A named provider boundary: held, never an invented result."""
+
+
 class AlertService:
     """
     AlertService v30 — Partitioned Processing.
@@ -404,6 +471,15 @@ class AlertService:
         self._stop_drain_timeout_seconds: float = 30.0
         self._stop_unsettled_hold_writes: list = []
         self._stop_drain_errors: list = []
+        # Declared stop outcome (reviewer 20342): a checkpoint
+        # thread still alive past the bounded join makes the stop
+        # degraded and incomplete -- never a false completion --
+        # and leases are not released under it.  _stop_complete
+        # is None until a stop() has actually run.
+        self._stop_degraded: bool = False
+        self._stop_complete: Optional[bool] = None
+        self._stop_lease_release_refused: bool = False
+        self._stop_checkpoint_thread_stuck: bool = False
         # Startup rebuild task and every future submitted through
         # _schedule_on_background_loop: tracked so stop() drains
         # them instead of leaving them pending on the loop
@@ -454,6 +530,28 @@ class AlertService:
         self._evaluation_result_buffer: Dict[str, list] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
+        # Serializes checkpoint-thread creation against stop()
+        # setting _stopping: without it two concurrent schedulers
+        # can each create a thread (one overwritten, unjoinable,
+        # committing leases forever) and a scheduler that passed
+        # its _stopping check can create one after stop() joined
+        # and returned -- its commit() then races the caller's
+        # session/engine teardown close().
+        self._evaluation_checkpoint_thread_lock = threading.Lock()
+        # Worker lease/fencing ownership (architecture audit 4.5),
+        # wired live: each symbol worker acquires its path lease
+        # before evaluating, the checkpoint thread renews held
+        # leases, fencing is verified inside the lifecycle result
+        # transaction and before every checkpoint advance, and
+        # stop() releases every lease.  The owner id is unique to
+        # this process instance, so a second process can never
+        # steal a live symbol and a paused old owner is fenced
+        # whole.  Grants are keyed by symbol key; a lease failure
+        # blocks only that symbol, never the others.
+        self._worker_lease_owner_id: str = f"alert:{self._instance_id}"
+        self._worker_lease_grants: Dict[str, Any] = {}
+        self._worker_lease_blocked_until: Dict[str, float] = {}
+        self._checkpoint_flushed_frontier: Dict[str, int] = {}
         # Architecture phase 4 live wiring: the crossed-level index
         # selects which triggers a live tick range touches; the
         # existing evaluation loop below remains the one decision
@@ -465,6 +563,19 @@ class AlertService:
         self._crossed_always: Dict[str, set] = {}
         self._crossed_known: set = set()
         self._crossed_last: Dict[str, Any] = {}
+        # Selective recovery (owner decision 2027-01-01): the gap
+        # sink is wired into the streamer before it starts and
+        # run_pending is scheduled single-flight with real
+        # providers below.  Evaluation stays behind
+        # SELECTIVE_RECOVERY_EVALUATION_ENABLED (default OFF): the
+        # sink records owner-only gaps, the freeze is not lifted
+        # by wiring, and run_pending fetches/evaluates nothing
+        # while the flag is off.
+        self._selective_recovery: Optional[SelectiveRecoveryService] = None
+        self._selective_recovery_lock = threading.Lock()
+        self._selective_recovery_running = False
+        self._selective_recovery_dirty = False
+        self._selective_recovery_last_reports: list = []
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -2188,6 +2299,345 @@ class AlertService:
             return pick(market)
         return getattr(streamer, "client", None)
 
+    # -- Selective recovery live wiring ------------------------------
+    # Gap sink -> durable owner-only gap -> scheduled run_pending
+    # (capture oldest first, final TRADE candles exclude only,
+    # aggTrades for ambiguous periods only through the existing
+    # budget-admitted client, verify, then the existing tick
+    # evaluation engine alone, in true agg_id order).  No parallel
+    # engine and no lifecycle rule lives here; every provider
+    # below is an existing path, and every unproven input is held
+    # named by the service instead of invented.
+
+    def _selective_recovery_service(self) -> SelectiveRecoveryService:
+        service = self.__dict__.get("_selective_recovery")
+        if service is None:
+            service = SelectiveRecoveryService(
+                repository=_SessionPerCallGapRepository(
+                    self._checkpoint_session_factory()))
+            self._selective_recovery = service
+        return service
+
+    def _selective_recovery_scheduler_loop(self) -> None:
+        """Schedule run_pending at start and on a slow cadence.
+
+        The sink itself only records the durable owner-only gap;
+        this loop is what runs capture/verify/evaluate over
+        pending gaps (including gaps recorded before a restart).
+        While SELECTIVE_RECOVERY_EVALUATION_ENABLED is off each
+        run refuses named with zero fetches -- the freeze stands.
+        Cadence is slow on purpose: retention is measured in
+        hours, and the aggTrades budget is shared with live
+        recovery."""
+        while not getattr(self, "_stopping", False):
+            self._schedule_selective_recovery()
+            for _ in range(60):
+                if getattr(self, "_stopping", False):
+                    return
+                time.sleep(1)
+
+    def _schedule_selective_recovery(self) -> None:
+        lock = self.__dict__.setdefault(
+            "_selective_recovery_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_selective_recovery_running"):
+                self._selective_recovery_dirty = True
+                return
+            self._selective_recovery_running = True
+        threading.Thread(
+            target=self._run_selective_recovery_pending,
+            name="selective-recovery", daemon=True).start()
+
+    def _run_selective_recovery_pending(self) -> None:
+        try:
+            while True:
+                service: SelectiveRecoveryService = \
+                    self._selective_recovery_service()
+                reports = service.run_pending(
+                    fetch_candles=self._selective_fetch_candles,
+                    snapshots_for=self._selective_snapshots_for,
+                    fetch_agg=self._selective_fetch_agg,
+                    engine_evaluate=self._selective_engine_evaluate,
+                    now_ms=int(time.time() * 1000))
+                self._selective_recovery_last_reports = reports
+                signature = tuple(
+                    (report["gap"].get("gap_id"),
+                     report.get("status"), report.get("reason"))
+                    for report in reports)
+                if signature != self.__dict__.get(
+                        "_selective_recovery_log_signature"):
+                    self._selective_recovery_log_signature = signature
+                    for report in reports:
+                        if report.get("status") != "closed":
+                            log.warning(
+                                "AlertService: selective recovery "
+                                "gap %s:%s %s held: %s",
+                                report["gap"].get("market"),
+                                report["gap"].get("symbol"),
+                                report["gap"].get("state"),
+                                report.get("reason"))
+                with self._selective_recovery_lock:
+                    if self.__dict__.get(
+                            "_selective_recovery_dirty"):
+                        self._selective_recovery_dirty = False
+                        continue
+                    self._selective_recovery_running = False
+                    return
+        except Exception as exc:
+            with self._selective_recovery_lock:
+                self._selective_recovery_running = False
+                self._selective_recovery_dirty = False
+            log.error(
+                "AlertService: selective recovery run failed (%s); "
+                "gaps stand owner-only, nothing invented.",
+                type(exc).__name__)
+
+    def _selective_fetch_candles(self, gap):
+        """Final 1m TRADE candles covering the gap, existing client.
+
+        Klines are last-trade (TRADE) candles; a candle is final
+        only when its close time is already past at fetch time --
+        the still-forming candle is returned non-final so the
+        proof plan treats it ambiguous, never excluded on trust.
+        Paged at the client's kline limit; a short page ends it.
+        """
+        from capitalguard.domain.selective_recovery import Candle
+        from capitalguard.infrastructure.market.binance_client import (
+            BinanceClient)
+        client = self.__dict__.get("_selective_candle_client")
+        if client is None:
+            client = self._selective_candle_client = BinanceClient()
+        start_ms = gap.start_time_ms - gap.start_time_ms % 60_000
+        end_ms = gap.end_time_ms_exclusive
+        now_ms = int(time.time() * 1000)
+        candles = []
+        cursor = start_ms
+        while cursor < end_ms:
+            rows = client.get_historical_ohlcv(
+                symbol=gap.symbol, interval="1m",
+                start=datetime.fromtimestamp(cursor / 1000,
+                                             tz=timezone.utc),
+                end=datetime.fromtimestamp((end_ms - 1) / 1000,
+                                           tz=timezone.utc),
+                market=gap.market.upper(), limit=1000)
+            if not rows:
+                break
+            for row in rows:
+                open_ms = int(row.open_time.timestamp() * 1000)
+                close_ms = row.close_time_ms \
+                    if type(row.close_time_ms) is int \
+                    else open_ms + 59_999
+                candles.append(Candle(
+                    venue=gap.venue, market=gap.market,
+                    symbol=gap.symbol, start_ms=open_ms,
+                    end_ms_exclusive=open_ms + 60_000,
+                    open=row.open, high=row.high, low=row.low,
+                    close=row.close, volume=row.volume,
+                    is_final=close_ms < now_ms, price_type="TRADE"))
+            last_open = int(rows[-1].open_time.timestamp() * 1000)
+            if len(rows) < 1000 or last_open + 60_000 <= cursor:
+                break
+            cursor = last_open + 60_000
+        return candles
+
+    def _selective_snapshots_for(self, gap):
+        """Influencing recommendations from the live trigger index.
+
+        Levels are the written entry/stop/targets in the index.
+        Start state, condition versioning and external events are
+        NOT proven by the index alone, so every flag stays False:
+        no candle is ever excluded on an unproven snapshot, the
+        ambiguous period is captured as aggTrades and judged by
+        the engine on prints.  An unbuilt index proves nothing
+        about absence -- that is a named provider boundary, not
+        an empty snapshot list."""
+        from capitalguard.domain.selective_recovery import (
+            Influencer, InfluencerKind, PathKind,
+            RecommendationSnapshot)
+        if getattr(self, "_index_built_at", None) is None:
+            raise _SelectiveRecoveryProviderUnavailable(
+                "trigger_index_not_built")
+        market = "Spot" if gap.market == "spot" else "Futures"
+        key = f"{gap.symbol}:{market}"
+        snapshots = []
+        for trigger in list(self.active_triggers.get(key, ())):
+            rec_id = str(trigger.get("id"))
+            side = str(trigger.get("side") or "LONG").upper()
+            if side not in ("LONG", "SHORT"):
+                side = "LONG"
+            influencers = []
+            entry = _decimal_or_none(trigger.get("entry"))
+            if entry is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.ENTRY_LIMIT, rec_id, entry,
+                    direction=side))
+            stop = _decimal_or_none(trigger.get("stop_loss"))
+            if stop is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.STOP, rec_id, stop,
+                    direction=side))
+            for target in trigger.get("targets") or ():
+                if isinstance(target, dict):
+                    price = _decimal_or_none(target.get("price"))
+                    if price is not None:
+                        influencers.append(Influencer(
+                            InfluencerKind.TARGET, rec_id, price,
+                            direction=side))
+            snapshots.append(RecommendationSnapshot(
+                recommendation_id=rec_id, path=PathKind.SCALAR,
+                influencers=tuple(influencers),
+                start_state_proven=False,
+                conditions_versioned_throughout=False,
+                external_events_resolved=False))
+        return snapshots
+
+    def _selective_fetch_agg(self, task, gap):
+        """Ambiguous-window aggTrades plus bracketing context.
+
+        Interior prints page through the existing budget-admitted
+        timed client (the one aggTrades budget of the venue, via
+        the recovery lane); the predecessor/successor context
+        prints are then read by agg id through the same client,
+        so continuity is proven arithmetically by verification --
+        never assumed from timestamps.  Runs on the recovery
+        thread; the client coroutines run on the alert loop.
+        """
+        from capitalguard.domain.selective_recovery import AggPrint
+        market = "Spot" if gap.market == "spot" else "Futures"
+        client = self._held_client(market)
+        loop = getattr(self, "_bg_loop", None)
+        if client is None or loop is None or not loop.is_running():
+            raise _SelectiveRecoveryProviderUnavailable(
+                "agg_client_unavailable")
+
+        async def fetch_all():
+            rows = []
+            window_start = task.start_ms
+            while window_start < task.end_ms_exclusive:
+                window_end = min(task.end_ms_exclusive - 1,
+                                 window_start + 3_599_998)
+                page_start = window_start
+                while True:
+                    page = await client.fetch_timed_agg_trades(
+                        gap.symbol, page_start, window_end, 1000)
+                    if not page:
+                        break
+                    for row in page:
+                        agg_id, stamp = row.get("a"), row.get("T")
+                        if type(agg_id) is not int \
+                                or type(stamp) is not int:
+                            raise _SelectiveRecoveryProviderUnavailable(
+                                "agg_row_malformed")
+                        if task.start_ms <= stamp \
+                                < task.end_ms_exclusive and (
+                                    not rows
+                                    or agg_id > rows[-1]["a"]):
+                            rows.append(row)
+                    if len(rows) > 200_000:
+                        raise _SelectiveRecoveryProviderUnavailable(
+                            "agg_window_too_large_for_one_capture")
+                    if len(page) < 1000:
+                        break
+                    last_ts = page[-1].get("T")
+                    if type(last_ts) is not int \
+                            or last_ts <= page_start:
+                        break
+                    page_start = last_ts
+                window_start = window_end + 1
+            context = []
+            if rows:
+                first_id, last_id = rows[0]["a"], rows[-1]["a"]
+                if first_id > 0:
+                    before = await client.fetch_agg_trades_from(
+                        gap.symbol, first_id - 1, 1)
+                    context.extend(
+                        r for r in before if r.get("a") == first_id - 1)
+                after = await client.fetch_agg_trades_from(
+                    gap.symbol, last_id + 1, 1)
+                context.extend(
+                    r for r in after if r.get("a") == last_id + 1)
+            else:
+                # No interior print: bracket by the first print at
+                # or after the window end and its predecessor.
+                after = await client.fetch_timed_agg_trades(
+                    gap.symbol, task.end_ms_exclusive,
+                    min(task.end_ms_exclusive + 3_599_998,
+                        int(time.time() * 1000)), 1)
+                if after and type(after[0].get("a")) is int:
+                    context.append(after[0])
+                    if after[0]["a"] > 0:
+                        before = await client.fetch_agg_trades_from(
+                            gap.symbol, after[0]["a"] - 1, 1)
+                        context.extend(
+                            r for r in before
+                            if r.get("a") == after[0]["a"] - 1)
+            return context + rows
+
+        future = asyncio.run_coroutine_threadsafe(fetch_all(), loop)
+        raw = future.result(timeout=600)
+        prints = []
+        for row in raw:
+            price = _decimal_or_none(row.get("p"))
+            if price is None or type(row.get("a")) is not int \
+                    or type(row.get("T")) is not int:
+                raise _SelectiveRecoveryProviderUnavailable(
+                    "agg_row_malformed")
+            prints.append(AggPrint(row["a"], price, row["T"]))
+        return prints
+
+    def _selective_engine_evaluate(self, gap, plan, evidence):
+        """Evaluate verified prints through the existing engine.
+
+        The prints enter the one tick router/worker path as replay
+        payloads for the symbol's current triggers (the held-replay
+        emission, page by page, waiting each page's disposition);
+        no second engine decides anything.  A plan period proven
+        by candle alone (CANDLE_PROVEN/STATE_FOLD) is not in the
+        agg evidence, so evaluating only the ambiguous prints
+        would skip a proven event -- that stays held named.
+        Returns the disposition only when every page's disposition
+        completed; otherwise None (held, nothing invented)."""
+        from capitalguard.domain.selective_recovery import PeriodClass
+        if any(period.classification in (
+                PeriodClass.CANDLE_PROVEN, PeriodClass.STATE_FOLD)
+                for period in plan.periods):
+            log.warning(
+                "AlertService: selective recovery %s:%s held: "
+                "candle_proven_period_not_in_agg_evidence",
+                gap.market, gap.symbol)
+            return None
+        market = "Spot" if gap.market == "spot" else "Futures"
+        key = f"{gap.symbol}:{market}"
+        records = [{"id": trigger.get("id")}
+                   for trigger in list(
+                       self.active_triggers.get(key, ()))]
+        rows = []
+        for item in evidence:
+            for print_ in item.prints:
+                rows.append({"a": print_.agg_id,
+                             "p": str(print_.price),
+                             "T": print_.event_time_ms})
+        rows.sort(key=lambda row: row["a"])
+        if not rows:
+            return "no_prints_in_verified_window"
+        if not records:
+            # The influencing recommendations are gone from the
+            # index; claiming evaluation would invent it.
+            return None
+        loop = getattr(self, "_bg_loop", None)
+        if loop is None or not loop.is_running() \
+                or self.price_queue is None:
+            return None
+
+        async def emit_all():
+            for offset in range(0, len(rows), 1000):
+                await self._emit_held_points(
+                    key, records, rows[offset:offset + 1000])
+
+        future = asyncio.run_coroutine_threadsafe(emit_all(), loop)
+        future.result(timeout=600)
+        return "evaluated_by_existing_engine_true_order"
+
     def _schedule_held_replay(self, records=None) -> None:
         records = list(records) if records is not None else \
             list(self._held_map().values())
@@ -3196,6 +3646,25 @@ class AlertService:
                     "_stop_unsettled_hold_writes", ())],
             "stop_drain_errors": list(
                 self.__dict__.get("_stop_drain_errors", ())),
+            # Owner-only declared stop outcome (reviewer 20342):
+            # a checkpoint thread alive past the bounded join is
+            # degraded/incomplete with lease release refused, so
+            # no face can read the stop as cleanly complete.
+            "stop_degraded": bool(
+                self.__dict__.get("_stop_degraded", False)),
+            "stop_complete": self.__dict__.get("_stop_complete"),
+            "stop_lease_release_refused": bool(self.__dict__.get(
+                "_stop_lease_release_refused", False)),
+            "checkpoint_thread_alive": bool(
+                (self.__dict__.get(
+                    "_evaluation_checkpoint_thread") is not None)
+                and self.__dict__[
+                    "_evaluation_checkpoint_thread"].is_alive()),
+            # Owner-only: True while a stop() checkpoint-thread join
+            # timed out and the thread may still commit -- stop was
+            # declared incomplete and leases were not released.
+            "stop_checkpoint_thread_stuck": bool(self.__dict__.get(
+                "_stop_checkpoint_thread_stuck")),
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
@@ -3222,6 +3691,18 @@ class AlertService:
             "evaluation_checkpoints": dict(sorted(
                 self.__dict__.get(
                     "_evaluation_checkpoint_outcomes", {}).items())),
+            # Owner-only: live lease ownership per symbol key --
+            # which generation this process holds, and which keys
+            # are lease-blocked (held by another live owner, renewal
+            # failed, or fenced stale) awaiting their retry.
+            "worker_leases": {
+                k: {"owner": grant.owner_id,
+                    "generation": grant.generation,
+                    "shard": grant.shard_key}
+                for k, grant in sorted(self.__dict__.get(
+                    "_worker_lease_grants", {}).items())},
+            "worker_lease_blocked": sorted(self.__dict__.get(
+                "_evaluation_checkpoint_blocked", ())),
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -3347,10 +3828,26 @@ class AlertService:
             blind_lock = self._feed_blind_lock = threading.Lock()
         with blind_lock:
             self._feed_blind_first_seen = {}
-        self._stopping = False
+        with self._checkpoint_thread_lock_get():
+            self._stopping = False
+            # A restart supersedes the previous stop outcome: a
+            # checkpoint thread that outlived a degraded stop
+            # resumes its steps under the new lifecycle instead
+            # of staying declared stopped-degraded while running.
+            self._stop_degraded = False
+            self._stop_complete = None
+            self._stop_lease_release_refused = False
+            self._stop_checkpoint_thread_stuck = False
         self._loop_heartbeat_mono = None
         self._guard_stopped_at = None
         self._heartbeat_task = None
+        # A restart retries lease acquisition immediately; no
+        # blocked/backoff state survives it (acquisition is a CAS,
+        # so a still-live owner simply refuses again by name).
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_blocked", set()).clear()
+        self.__dict__.setdefault(
+            "_worker_lease_blocked_until", {}).clear()
 
         def _bg_runner():
             try:
@@ -3390,6 +3887,16 @@ class AlertService:
                     self.streamer.set_evaluated_frontier_provider(
                         lambda sym, market: self._backpressure_frontier(
                             sym, market))
+                # Selective-recovery gap sink, wired BEFORE the
+                # streamer starts so no detected gap episode is
+                # missed: detection records the durable owner-only
+                # gap and schedules run_pending; evaluation itself
+                # stays behind SELECTIVE_RECOVERY_EVALUATION_ENABLED
+                # (default OFF, freeze not lifted by wiring).
+                service: SelectiveRecoveryService = \
+                    self._selective_recovery_service()
+                if hasattr(self.streamer, "set_gap_sink"):
+                    self.streamer.set_gap_sink(service.on_gap_detected)
 
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
@@ -3430,6 +3937,13 @@ class AlertService:
                         type(e).__name__,
                     )
                     raise
+                # run_pending scheduler: pending gaps (including
+                # pre-restart ones) are captured/verified/evaluated
+                # only under the default-off evaluation flag.
+                threading.Thread(
+                    target=self._selective_recovery_scheduler_loop,
+                    name="selective-recovery-scheduler",
+                    daemon=True).start()
 
                 # ── نقل triggers مُحمَّلة مسبقاً ──────────────────────────
                 if self.active_triggers:
@@ -4239,8 +4753,16 @@ class AlertService:
 
     # ── Durable evaluation checkpoints (architecture phase 2) ──────
 
+    def _checkpoint_thread_lock_get(self) -> threading.Lock:
+        # setdefault is atomic: concurrent bare-object callers all
+        # receive the one lock that won insertion.
+        return self.__dict__.setdefault(
+            "_evaluation_checkpoint_thread_lock", threading.Lock())
+
     def _schedule_evaluation_checkpoint_flush(self) -> None:
         """Wake the coalescing checkpoint thread; never blocks caller."""
+        if self.__dict__.get("_stopping"):
+            return  # stop() joins the thread; never start one past it
         if not self.__dict__.get("_evaluation_checkpoint_enabled"):
             return
         # Wired to phase 1: without the shadow event log there is no
@@ -4249,30 +4771,124 @@ class AlertService:
         # as the explicit wiring.
         if not self._evaluation_checkpoint_wired():
             return
-        wake = self.__dict__.setdefault(
-            "_evaluation_checkpoint_wake", threading.Event())
-        wake.set()
-        thread = self.__dict__.get("_evaluation_checkpoint_thread")
-        if thread is not None and thread.is_alive():
-            return
-        thread = threading.Thread(
-            target=self._evaluation_checkpoint_loop,
-            name="evaluation-checkpoints", daemon=True)
-        self.__dict__["_evaluation_checkpoint_thread"] = thread
-        thread.start()
+        # Creation is serialized against stop() setting _stopping
+        # (same lock) and against concurrent schedulers: exactly
+        # one thread is ever created, and none after stop() has
+        # begun -- a scheduler that passed the checks above while
+        # stop() ran re-checks _stopping inside the lock.  The
+        # loop's steps never take this lock, so starting the
+        # thread inside it cannot deadlock.
+        with self._checkpoint_thread_lock_get():
+            if self.__dict__.get("_stopping"):
+                return
+            wake = self.__dict__.setdefault(
+                "_evaluation_checkpoint_wake", threading.Event())
+            wake.set()
+            thread = self.__dict__.get(
+                "_evaluation_checkpoint_thread")
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._evaluation_checkpoint_loop,
+                name="evaluation-checkpoints", daemon=True)
+            self.__dict__["_evaluation_checkpoint_thread"] = thread
+            thread.start()
 
     def _evaluation_checkpoint_loop(self) -> None:
         wake = self.__dict__["_evaluation_checkpoint_wake"]
         while not self.__dict__.get("_stopping"):
-            wake.wait(timeout=5.0)
+            # Renew interval (5s) against the lease TTL (15s): a
+            # live worker's lease never lapses under it, and a
+            # renewal failure stops that symbol accepting new work
+            # at once.  Each step is isolated: a renewal failure
+            # never skips the flush, and neither skips releasing a
+            # retired symbol's lease.  _stopping is re-checked
+            # between steps (reviewer 20361): a step blocked past
+            # stop()'s bounded join must be the last one -- falling
+            # through to release-idle after stop has begun would
+            # release leases under a declared degraded/incomplete
+            # stop and invite the next owner in before a retry
+            # stop() joins this thread.
+            wake.wait(timeout=float(DEFAULT_RENEW_INTERVAL_SECONDS))
             wake.clear()
             if self.__dict__.get("_stopping"):
                 break
-            try:
-                self._flush_evaluation_checkpoints()
-            except Exception as _exc:
-                _log_swallowed(log, "alert_service:checkpoint_flush", _exc,
-                               level=logging.WARNING)
+            if not self._evaluation_checkpoint_wired():
+                if self.__dict__.get("_stopping"):
+                    break
+                # Kill switch off after the thread started: release
+                # every lease so a wired owner can take over, and
+                # write nothing else (mirrors the flush gate).
+                try:
+                    self._release_all_worker_leases()
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:lease_release_unwired",
+                        _exc, level=logging.WARNING)
+                continue
+            for step, name in (
+                    (self._renew_worker_leases, "lease_renew"),
+                    (self._flush_evaluation_checkpoints,
+                     "checkpoint_flush"),
+                    (self._release_idle_worker_leases, "lease_release")):
+                if self.__dict__.get("_stopping"):
+                    break
+                try:
+                    step()
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, f"alert_service:{name}", _exc,
+                        level=logging.WARNING)
+
+    def _join_evaluation_checkpoint_thread(self, timeout) -> bool:
+        """Bounded join of the checkpoint thread during stop().
+
+        The loop renews/flushes/releases leases on its own sessions
+        and commits them; returning from stop() while it is still
+        mid-step lets the caller close sessions/engine under an
+        in-flight commit (the teardown close()/commit() race).
+        stop() sets _stopping and wakes the loop first, so an idle
+        thread exits at once and a busy one exits after its current
+        step; a thread still alive past the bound is named, never
+        waited on forever.  False is a declared degradation, not a
+        completed stop: the stuck thread may still commit after
+        stop() returns, so stop() must not release leases (inviting
+        the next owner under a possibly-committing predecessor) and
+        must not claim completion.  The stuck state stays named in
+        owner diagnostics until a later stop() joins the thread."""
+        # Read under the creation lock: stop() set _stopping under
+        # the same lock, so the thread seen here is the only one
+        # that can exist -- no scheduler can create another after.
+        with self._checkpoint_thread_lock_get():
+            thread = self.__dict__.get(
+                "_evaluation_checkpoint_thread")
+        if thread is None or not thread.is_alive() \
+                or thread is threading.current_thread():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = False
+            return True
+        thread.join(timeout=max(0.05, float(timeout)))
+        if thread.is_alive():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = True
+            errors = self.__dict__.setdefault("_stop_drain_errors", [])
+            named = "stop_checkpoint_thread_join_timeout"
+            if named not in errors:
+                errors.append(named)
+            # Declared degradation, not a silent pass (reviewer
+            # 20342): the stop is incomplete while this thread
+            # can still commit renew/flush/release steps, and
+            # stop() must not release leases under it or report
+            # a clean completion.
+            self.__dict__["_stop_degraded"] = True
+            self.__dict__["_stop_complete"] = False
+            log.error(
+                "AlertService: %s -- checkpoint thread did not exit "
+                "inside the bounded join; stop is declared "
+                "degraded/incomplete, leases are not released "
+                "under the stuck thread (they expire by TTL), "
+                "and its in-flight commit may still land.", named)
+            return False
+        self.__dict__["_stop_checkpoint_thread_stuck"] = False
+        return True
 
     def _evaluation_checkpoint_wired(self) -> bool:
         """True when result staging/checkpointing is actually wired:
@@ -4312,54 +4928,394 @@ class AlertService:
             factory = _session_factory
         return factory
 
+    # -- Worker lease ownership (audit 4.5, wired live) ------------
+
+    def _lease_owner_id(self) -> str:
+        owner = self.__dict__.get("_worker_lease_owner_id")
+        if not owner:
+            owner = f"alert:{self.__dict__.setdefault('_instance_id', uuid.uuid4().hex)}"
+            self.__dict__["_worker_lease_owner_id"] = owner
+        return owner
+
+    def _lease_grants(self) -> Dict[str, Any]:
+        return self.__dict__.setdefault("_worker_lease_grants", {})
+
+    @staticmethod
+    def _checkpoint_key_for(key: str):
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey)
+        symbol, _, market = key.partition(":")
+        return CheckpointKey("binance", market or "Futures", symbol)
+
+    def _note_lease_blocked(self, key: str, outcome: str) -> None:
+        """Name a lease failure owner-visible, block only this
+        symbol, and throttle re-acquisition to the renew interval:
+        a held/expired/fenced symbol retries on that cadence (the
+        owner may release or expire), never per tick, and never by
+        stealing or by requesting catch-up for a path another live
+        owner is evaluating."""
+        outcomes = self.__dict__.setdefault(
+            "_evaluation_checkpoint_outcomes", {})
+        outcomes[key] = outcome
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_blocked", set()).add(key)
+        self.__dict__.setdefault(
+            "_worker_lease_blocked_until", {})[key] = (
+                time.monotonic()
+                + float(DEFAULT_RENEW_INTERVAL_SECONDS))
+
+    def _drop_lease_grant(self, key: str) -> None:
+        self._lease_grants().pop(key, None)
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_generations", {}).pop(key, None)
+
+    def _adopt_own_lease(self, key, ck, factory):
+        """Adopt a lease already held by THIS process instance.
+
+        Acquisition commit outcome can be ambiguous (landed but
+        reported failed): the lease row then names our unique
+        owner id while no grant is remembered, and a plain
+        re-acquire is refused as held -- by ourselves.  Adoption
+        is sound only because the owner id is unique to this
+        instance and ``verify_fencing`` proves owner+generation+
+        active+unexpired in the database clock before the grant
+        is remembered.  Returns the generation or None."""
+        from capitalguard.application.services.worker_lease import (
+            LeaseGrant, shard_key_for)
+        session = factory()
+        try:
+            row = WorkerLeaseStore().get(session, ck)
+            if row is None or row.owner_id != self._lease_owner_id() \
+                    or row.state != "active":
+                session.rollback()
+                return None
+            generation = WorkerLeaseStore().verify_fencing(
+                session, ck, self._lease_owner_id(), row.generation)
+            grant = LeaseGrant(
+                ck, self._lease_owner_id(), generation,
+                row.assignment_epoch, shard_key_for(ck))
+            session.rollback()
+        except Exception:
+            try:
+                session.rollback()
+            except Exception as _rb_exc:
+                _log_swallowed(
+                    log, "alert_service:lease_adopt_rollback",
+                    _rb_exc, level=logging.WARNING)
+            return None
+        finally:
+            session.close()
+        self._lease_grants()[key] = grant
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_generations", {})[key] = generation
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_blocked", set()).discard(key)
+        self.__dict__.setdefault(
+            "_worker_lease_blocked_until", {}).pop(key, None)
+        return generation
+
     def _ensure_checkpoint_generation(self, key, ck,
                                       session_factory=None) -> int:
-        """This process's ownership generation for ``key``, acquired
-        exactly once and shared by lifecycle staging and the flush
-        thread (the lock is held across check+acquire+remember, so
-        the two paths can never acquire two generations and fence
-        each other).  Only a committed acquisition is remembered: a
-        failed commit leaves no phantom generation.  Raises on
-        failure -- staging fails closed rather than saving a result
-        under no generation."""
-        from capitalguard.application.services.evaluation_checkpoint import (
-            EvaluationCheckpointStore)
+        """This process's lease generation for ``key``, acquired
+        exactly once and shared by the symbol worker, lifecycle
+        staging and the flush thread (the lock is held across
+        check+acquire+remember, so the paths can never acquire two
+        generations and fence each other).
+
+        Acquisition is the lease CAS, never the old unconditional
+        checkpoint raise: it succeeds only when the path is
+        absent, expired by the database clock, or evacuated, and
+        only the winner raises the one fencing generation.  A live
+        owner is never stolen from -- ``LeaseHeldError`` names the
+        holder, blocks only this symbol, and raises so the caller
+        does not evaluate/write under no ownership.  Only a
+        committed acquisition (or a verified adoption of our own
+        lease after an ambiguous commit) is remembered."""
         generations = self.__dict__.setdefault(
             "_evaluation_checkpoint_generations", {})
+        grants = self._lease_grants()
         lock = self.__dict__.setdefault(
             "_evaluation_checkpoint_generation_lock", threading.Lock())
         with lock:
+            grant = grants.get(key)
+            if grant is not None:
+                return grant.generation
             generation = generations.get(key)
             if generation is not None:
+                # A generation remembered without a grant (seeded
+                # state): the fence check in the write transaction
+                # decides; acquiring here would mint a new
+                # generation over a possibly-live owner.
                 return generation
+            if self.__dict__.get("_stopping"):
+                raise LeaseHeldError(ck, None, None, "stopping")
+            blocked_until = self.__dict__.get(
+                "_worker_lease_blocked_until", {}).get(key)
+            if blocked_until is not None \
+                    and time.monotonic() < blocked_until:
+                raise LeaseHeldError(ck, None, None, "retry_backoff")
             factory = self._checkpoint_session_factory(session_factory)
             session = factory()
             try:
-                generation = EvaluationCheckpointStore().acquire(
-                    session, ck)
+                grant = WorkerLeaseStore().acquire(
+                    session, ck, self._lease_owner_id(),
+                    ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
                 session.commit()
+            except LeaseHeldError as exc:
+                try:
+                    session.rollback()
+                except Exception as _rb_exc:
+                    _log_swallowed(
+                        log, "alert_service:lease_acquire_rollback",
+                        _rb_exc, level=logging.WARNING)
+                session.close()
+                adopted = self._adopt_own_lease(key, ck, factory)
+                if adopted is not None:
+                    return adopted
+                holder_owner_id = exc.owner_id
+                holder_generation = exc.generation
+                holder_state = exc.state
+                self._note_lease_blocked(
+                    key,
+                    f"lease_held:owner={holder_owner_id}"
+                    f":generation={holder_generation}"
+                    f":state={holder_state}")
+                log.error(
+                    "AlertService: %s lease held by %s at generation "
+                    "%s (%s); this symbol does not evaluate here, "
+                    "other symbols continue.",
+                    key, holder_owner_id, holder_generation,
+                    holder_state)
+                raise
             except Exception:
                 try:
                     session.rollback()
                 except Exception as _rb_exc:
                     _log_swallowed(
-                        log, "alert_service:checkpoint_acquire_rollback",
+                        log, "alert_service:lease_acquire_rollback",
                         _rb_exc, level=logging.WARNING)
                 raise
             finally:
                 session.close()
-            generations[key] = generation
-            return generation
+            grants[key] = grant
+            generations[key] = grant.generation
+            self.__dict__.setdefault(
+                "_evaluation_checkpoint_blocked", set()).discard(key)
+            self.__dict__.setdefault(
+                "_worker_lease_blocked_until", {}).pop(key, None)
+            generation = grant.generation
+        # Renewal/flush thread running is part of holding the
+        # lease: without it the lease would lapse under a live
+        # worker after the TTL.
+        self._schedule_evaluation_checkpoint_flush()
+        return generation
 
-    def _tick_checkpoint_key(self, obj):
+    def _renew_worker_leases(self, session_factory=None) -> Dict[str, str]:
+        """Renew every held lease (database-clock CAS on
+        owner+generation).  Per-symbol isolation: one symbol's
+        renewal failure -- a lost CAS or a transient DB error
+        alike -- drops only its grant, names it, and stops it
+        accepting new work until it re-acquires (adopting its own
+        lease if the error was only in reporting); every other
+        symbol renews and keeps evaluating.  Keeping the grant
+        after an unproven renewal would let the symbol accept new
+        work under ownership nobody verified."""
+        outcomes: Dict[str, str] = {}
+        factory = self._checkpoint_session_factory(session_factory)
+        for key, grant in list(self._lease_grants().items()):
+            session = None
+            try:
+                session = factory()
+                WorkerLeaseStore().renew(
+                    session, grant.key, grant.owner_id,
+                    grant.generation,
+                    ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
+                session.commit()
+                outcomes[key] = "lease_renewed"
+                # Proven ownership lifts any earlier block on this
+                # symbol; acceptance resumes under the same grant.
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_blocked", set()).discard(key)
+                self.__dict__.setdefault(
+                    "_worker_lease_blocked_until", {}).pop(key, None)
+            except LeaseRenewalFailed:
+                if session is not None:
+                    try:
+                        session.rollback()
+                    except Exception as _rb_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_rollback",
+                            _rb_exc, level=logging.WARNING)
+                self._drop_lease_grant(key)
+                self._note_lease_blocked(key, "lease_renewal_failed")
+                outcomes[key] = "lease_renewal_failed"
+                log.error(
+                    "AlertService: %s lease renewal failed at "
+                    "generation %s; symbol stops accepting new "
+                    "work here, other symbols continue.",
+                    key, grant.generation)
+            except Exception as _exc:
+                if session is not None:
+                    try:
+                        session.rollback()
+                    except Exception as _rb_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_rollback",
+                            _rb_exc, level=logging.WARNING)
+                outcomes[key] = f"lease_renew_error:{type(_exc).__name__}"
+                self._drop_lease_grant(key)
+                self._note_lease_blocked(key, outcomes[key])
+                _log_swallowed(
+                    log, "alert_service:lease_renew", _exc,
+                    level=logging.WARNING)
+            finally:
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception as _close_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_close",
+                            _close_exc, level=logging.WARNING)
+        return outcomes
+
+    def _release_worker_lease(self, key: str,
+                              session_factory=None) -> bool:
+        """Release this symbol's lease (retired worker / stopping
+        process) so the next owner acquires at once at a higher
+        generation.  Best-effort and named: a DB failure leaves
+        the lease to expire by TTL, never blocks shutdown, and
+        the grant is dropped either way so this process accepts
+        no new work for the symbol."""
+        grant = self._lease_grants().get(key)
+        if grant is None:
+            return False
+        factory = self._checkpoint_session_factory(session_factory)
+        released = False
+        session = factory()
+        try:
+            released = WorkerLeaseStore().release(
+                session, grant.key, grant.owner_id, grant.generation)
+            session.commit()
+        except Exception as _exc:
+            try:
+                session.rollback()
+            except Exception as _rb_exc:
+                _log_swallowed(
+                    log, "alert_service:lease_release_rollback",
+                    _rb_exc, level=logging.WARNING)
+            self.__dict__.setdefault(
+                "_evaluation_checkpoint_outcomes", {})[key] = (
+                    f"lease_release_error:{type(_exc).__name__}")
+            _log_swallowed(
+                log, "alert_service:lease_release", _exc,
+                level=logging.WARNING)
+        finally:
+            session.close()
+        self._drop_lease_grant(key)
+        if released:
+            self.__dict__.setdefault(
+                "_evaluation_checkpoint_outcomes", {})[key] = (
+                    "lease_released")
+        return released
+
+    def _release_idle_worker_leases(self, session_factory=None) -> list:
+        """Release leases of retired symbol workers whose evaluated
+        frontier is already flushed: an idle symbol must not block
+        the next owner indefinitely through renewal, and releasing
+        before the flush would strand the marker.  A symbol with a
+        live worker, buffered results, or an unflushed frontier
+        keeps (and renews) its lease."""
+        workers = self.__dict__.get("_symbol_workers")
+        if workers is None:
+            return []
+        released = []
+        buffer = self.__dict__.get("_evaluation_result_buffer", {})
+        flushed = self.__dict__.get("_checkpoint_flushed_frontier", {})
+        with self._evaluated_lock_get():
+            frontiers = {
+                k: entry[0] for k, entry in
+                self.__dict__.get("_evaluated_state", {}).items()
+                if entry and type(entry[0]) is int}
+        for key in list(self._lease_grants()):
+            if key in workers or buffer.get(key):
+                continue
+            if frontiers.get(key, -1) > flushed.get(key, -1):
+                continue
+            if self._release_worker_lease(key, session_factory):
+                released.append(key)
+        return released
+
+    def _release_all_worker_leases(self, session_factory=None) -> Dict[str, bool]:
+        """Release every held lease in ONE transaction: shutdown
+        makes a single bounded DB attempt however many symbols are
+        held, never one connection wait per symbol.  Each release
+        is its own owner+generation CAS; a DB failure rolls the
+        batch back and every lease is left to expire by TTL, named
+        per symbol.  Grants are dropped either way."""
+        grants = dict(self._lease_grants())
+        if not grants:
+            return {}
+        factory = self._checkpoint_session_factory(session_factory)
+        released: Dict[str, bool] = {}
+        session = factory()
+        try:
+            for key, grant in grants.items():
+                released[key] = WorkerLeaseStore().release(
+                    session, grant.key, grant.owner_id,
+                    grant.generation)
+            session.commit()
+        except Exception as _exc:
+            try:
+                session.rollback()
+            except Exception as _rb_exc:
+                _log_swallowed(
+                    log, "alert_service:lease_release_rollback",
+                    _rb_exc, level=logging.WARNING)
+            released = {key: False for key in grants}
+            for key in grants:
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_outcomes", {})[key] = (
+                        f"lease_release_error:{type(_exc).__name__}")
+            _log_swallowed(
+                log, "alert_service:lease_release_all", _exc,
+                level=logging.WARNING)
+        finally:
+            session.close()
+        for key, done in released.items():
+            self._drop_lease_grant(key)
+            if done:
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_outcomes", {})[key] = (
+                        "lease_released")
+        return released
+
+    def _held_lease_generation(self, key: str):
+        """This process's remembered lease generation for ``key``
+        (grant first, then a seeded generation), or None."""
+        grant = self._lease_grants().get(key)
+        if grant is not None:
+            return grant.generation
+        return self.__dict__.get(
+            "_evaluation_checkpoint_generations", {}).get(key)
+
+    def _note_fence_unwired(self, key: str, generation) -> None:
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_outcomes", {})[key] = (
+                f"lease_fence_unwired:checkpoint_disabled"
+                f":generation={generation}")
+
+    def _tick_checkpoint_key(self, obj, *, require_wired=True):
         """(key, CheckpointKey, ctx) when this commit belongs to the
         current worker tick's path and checkpointing is wired, else
-        None (outside a tick, another path, or not wired)."""
+        None (outside a tick, another path, or not wired).  With
+        ``require_wired=False`` the tick's path is identified even
+        unwired, so the fence can refuse a stale grant holder
+        instead of waving it through.  The agg interval is NOT
+        required here: fencing covers every tick write, including
+        plan-candle and unsequenced ticks; only result-row staging
+        needs the interval."""
         ctx = _TICK_CONTEXT.get()
         if ctx is None:
-            return None
-        if type(ctx.get("agg_start")) is not int \
-                or type(ctx.get("agg_end")) is not int:
             return None
         asset = str(getattr(getattr(obj, "asset", None), "value",
                             getattr(obj, "asset", ""))).upper()
@@ -4367,72 +5323,109 @@ class AlertService:
         key = f"{asset}:{market}"
         if ctx.get("key") != key:
             return None
-        if not self._evaluation_checkpoint_wired():
+        if require_wired and not self._evaluation_checkpoint_wired():
             return None
-        from capitalguard.application.services.evaluation_checkpoint import (
-            CheckpointKey)
-        return key, CheckpointKey("binance", market, asset), ctx
+        return key, self._checkpoint_key_for(key), ctx
 
     def verify_tick_generation(self, session, obj):
-        """Generation fence inside the lifecycle result transaction
-        (blueprint 3.3): locks the checkpoint row in ``session`` and
-        verifies this worker's generation under that lock, held
-        until the lifecycle commit, so an ownership transfer cannot
-        slip between the check and the commit.  Called by the
-        lifecycle before it flushes its events and again by staging.
-        A stale generation records the owner-visible rejection, blocks
-        the key (never steals ownership back) and raises, rejecting
-        the whole transaction with no partial effect.  Returns the
-        verified generation, or None when not wired/not this tick."""
-        found = self._tick_checkpoint_key(obj)
+        """Lease fence inside the lifecycle result transaction:
+        locks the lease row in ``session``, requires exact
+        owner+generation, active and unexpired by the database
+        clock, then verifies the checkpoint generation under its
+        row lock -- both held until the lifecycle commit, so an
+        ownership transfer cannot slip between check and commit.
+        Called by the lifecycle before it flushes its events and
+        again by staging.  A stale owner records the owner-visible
+        rejection, drops its grant (never steals ownership back),
+        blocks only this symbol and raises, rejecting the whole
+        transaction with no partial effect.  Returns the verified
+        generation, or None when not this tick, or unwired with no
+        grant held (the legacy shadow-off path).  Unwired WITH a
+        grant held -- the shadow flag turned off under a live
+        holder -- raises: the stale holder's write must not slip
+        past a fence that merely stopped being checked."""
+        found = self._tick_checkpoint_key(obj, require_wired=False)
         if found is None:
             return None
         key, ck, _ctx = found
+        if not self._evaluation_checkpoint_wired():
+            generation = self._held_lease_generation(key)
+            if generation is None:
+                return None
+            self._note_fence_unwired(key, generation)
+            log.error(
+                "AlertService: %s write fenced whole at generation "
+                "%s: checkpointing unwired (shadow flag off) under "
+                "a held lease; no financial effect committed.",
+                key, generation)
+            raise StaleLeaseError(
+                ck, self._lease_owner_id(), generation,
+                None, None, "checkpoint_unwired")
         from capitalguard.application.services.evaluation_checkpoint import (
-            EvaluationCheckpointStore, StaleGenerationError)
+            StaleGenerationError)
         generation = self._ensure_checkpoint_generation(key, ck)
         try:
-            return EvaluationCheckpointStore().verify_generation(
-                session, ck, generation)
-        except StaleGenerationError as exc:
-            worker_generation = exc.worker_generation
-            current_generation = exc.current_generation
-            outcomes = self.__dict__.setdefault(
-                "_evaluation_checkpoint_outcomes", {})
-            outcomes[key] = (
-                f"stale_generation_rejected"
-                f":worker={worker_generation}"
-                f":current={current_generation}")
-            self.__dict__.setdefault(
-                "_evaluation_checkpoint_blocked", set()).add(key)
+            return WorkerLeaseStore().verify_fencing(
+                session, ck, self._lease_owner_id(), generation)
+        except (StaleLeaseError, StaleGenerationError) as exc:
+            current = getattr(exc, "current_generation", None)
+            self._drop_lease_grant(key)
+            self._note_lease_blocked(
+                key,
+                f"stale_lease_rejected:worker={generation}"
+                f":current={current}")
             log.error(
                 "AlertService: stale worker result rejected whole "
                 "for %s (worker generation %s, current %s); no "
                 "financial effect committed.",
-                key, worker_generation, current_generation)
+                key, generation, current)
             raise
 
-    async def _ensure_tick_generation(self, key) -> None:
-        """Acquire this process's generation for ``key`` before tick
-        evaluation opens any lifecycle transaction (once per key;
-        later ticks are a dict hit).  Acquiring later, inside an
-        open lifecycle transaction, would need a second connection
-        writing beside it -- row-lock fine on PostgreSQL but a
-        writer-lock stall on SQLite -- and the fence check itself
-        must never be the thing that blocks the tick.  A failure
-        raises: the tick stays unevaluated and resync replays it,
-        rather than evaluating under no generation."""
-        if key in self.__dict__.get(
-                "_evaluation_checkpoint_generations", {}):
-            return
+    async def _ensure_tick_generation(self, key) -> bool:
+        """Acquire this symbol's lease before tick evaluation opens
+        any lifecycle transaction (once per key; later ticks are a
+        dict hit).  Acquiring later, inside an open lifecycle
+        transaction, would need a second connection writing beside
+        it -- row-lock fine on PostgreSQL but a writer-lock stall
+        on SQLite -- and the fence check itself must never be the
+        thing that blocks the tick.
+
+        Returns True when this worker may evaluate (lease held
+        under wired checkpointing, or checkpointing never wired
+        for this symbol so behaviour is unchanged), False when
+        another live owner holds the symbol, the service is
+        stopping, or the shadow flag was turned off under a held
+        grant -- a stale holder never passes before the fence
+        check merely because the flag went off; its grant stays
+        remembered so the checkpoint loop releases the lease for
+        the next owner.  The tick is not evaluated here, no
+        catch-up is requested for a path the live owner is
+        evaluating, and other symbols continue.  A DB failure
+        raises: the tick stays unevaluated rather than evaluating
+        under no ownership."""
+        if self.__dict__.get("_stopping"):
+            return False
+        generation = self._held_lease_generation(key)
         if not self._evaluation_checkpoint_wired():
-            return
-        from capitalguard.application.services.evaluation_checkpoint import (
-            CheckpointKey)
-        symbol, _, market = key.partition(":")
-        ck = CheckpointKey("binance", market or "Futures", symbol)
-        await asyncio.to_thread(
-            self._ensure_checkpoint_generation, key, ck)
+            if generation is None:
+                return True
+            self._note_fence_unwired(key, generation)
+            return False
+        if generation is not None:
+            return key not in self.__dict__.get(
+                "_evaluation_checkpoint_blocked", set())
+        blocked_until = self.__dict__.get(
+            "_worker_lease_blocked_until", {}).get(key)
+        if blocked_until is not None \
+                and time.monotonic() < blocked_until:
+            return False
+        try:
+            await asyncio.to_thread(
+                self._ensure_checkpoint_generation,
+                key, self._checkpoint_key_for(key))
+        except LeaseHeldError:
+            return False
+        return True
 
     def defer_tick_commit(self, session, obj) -> bool:
         """True when an early notice commit inside this tick must be
@@ -4444,11 +5437,13 @@ class AlertService:
         result rows together.  Without this, a notice helper
         committing mid-transaction would land the financial event
         before the fence -- the exact partial effect blueprint 3.3
-        forbids.  False outside a wired tick (behaviour unchanged)."""
-        if self._tick_checkpoint_key(obj) is None:
+        forbids.  False outside a wired tick (behaviour unchanged);
+        a stale grant holder under a turned-off shadow flag raises
+        from the fence instead of committing early."""
+        if self._tick_checkpoint_key(obj, require_wired=False) is None:
             return False
         self.verify_tick_generation(session, obj)
-        return True
+        return self._evaluation_checkpoint_wired()
 
     def stage_tick_results(self, session, obj, transitions) -> int:
         """Stage this tick's per-transition result rows in the
@@ -4467,11 +5462,21 @@ class AlertService:
         without its row."""
         if not transitions:
             return 0
-        found = self._tick_checkpoint_key(obj)
+        found = self._tick_checkpoint_key(obj, require_wired=False)
         if found is None:
             return 0
         _key, ck, ctx = found
+        # Fencing covers every tick write; result rows additionally
+        # need the agg interval they name.  An unsequenced tick is
+        # fenced above and stages nothing.  Unwired with a grant
+        # held raises from the fence; unwired without one stages
+        # nothing (legacy shadow-off behaviour).
         generation = self.verify_tick_generation(session, obj)
+        if generation is None:
+            return 0
+        if type(ctx.get("agg_start")) is not int \
+                or type(ctx.get("agg_end")) is not int:
+            return 0
         from capitalguard.application.services.evaluation_checkpoint import (
             stage_result_rows)
         rows = stage_result_rows(
@@ -4590,13 +5595,16 @@ class AlertService:
     def _flush_evaluation_checkpoints(self, session_factory=None) -> Dict[str, str]:
         """Advance durable checkpoints to the evaluated frontier.
 
-        Per key: acquire ownership once for this process, then walk
-        phase-1 batch heads in order, advancing only over batches fully
-        inside the evaluated frontier and contiguous with the marker.
-        A missing/unverified batch stops that key at its last proven
-        marker (named in owner diagnostics); a stale generation blocks
-        the key rather than stealing ownership back.  Returns the
-        per-key outcome names.
+        Per key: acquire the path lease once for this process, then
+        walk phase-1 batch heads in order, advancing only over
+        batches fully inside the evaluated frontier and contiguous
+        with the marker.  The lease fence is verified inside each
+        advance transaction, so an expired/transferred lease cannot
+        move the marker.  A missing/unverified batch, a lease held
+        by another live owner, or a stale generation stops that key
+        at its last proven marker (named in owner diagnostics) --
+        never steals ownership back, never blocks other keys.
+        Returns the per-key outcome names.
         """
         # Kill switch: checkpointing switched on but not wired
         # (shadow log disabled, no injected factory) writes
@@ -4631,15 +5639,34 @@ class AlertService:
                 if entry and type(entry[0]) is int}
         for key, frontier in sorted(frontiers.items()):
             if key in blocked:
+                blocked_until = self.__dict__.get(
+                    "_worker_lease_blocked_until", {}).get(key)
+                if blocked_until is not None \
+                        and time.monotonic() < blocked_until:
+                    continue
+                # Retry cadence reached: the owner may have
+                # released or expired; re-acquisition is a CAS, so
+                # a still-live owner simply refuses again by name.
+                blocked.discard(key)
+            workers = self.__dict__.get("_symbol_workers")
+            if workers is not None and key not in workers \
+                    and key not in self._lease_grants() \
+                    and not self.__dict__.get(
+                        "_evaluation_result_buffer", {}).get(key) \
+                    and frontier <= self.__dict__.get(
+                        "_checkpoint_flushed_frontier", {}).get(key, -1):
+                # Retired symbol, frontier already flushed, lease
+                # released: do not re-acquire (generation churn)
+                # for work that is already durable.
                 continue
             symbol, _, market = key.partition(":")
             ck = CheckpointKey("binance", market or "Futures", symbol)
             session = session_factory()
             try:
-                # Shared single acquisition with lifecycle staging:
-                # only a committed acquisition is remembered, so a
-                # failed commit leaves no phantom generation that
-                # makes every later advance NOT_ACQUIRED.
+                # Shared single lease acquisition with the symbol
+                # worker and lifecycle staging: only a committed
+                # acquisition (or verified adoption of our own
+                # lease) is remembered.
                 generation = self._ensure_checkpoint_generation(
                     key, ck, session_factory)
                 row = store.get(session, ck)
@@ -4655,6 +5682,9 @@ class AlertService:
                         AdvanceOutcome.ALREADY_RECORDED.value
                         if not unproven
                         else f"missing_result_rows:{unproven}")
+                    if not unproven:
+                        self.__dict__.setdefault(
+                            "_checkpoint_flushed_frontier", {})[key] = last
                     continue
                 # Verify-before-use at the recovery entry: chain
                 # segment + tail anchor verify before any batch is
@@ -4724,6 +5754,13 @@ class AlertService:
                     if last is not None and head.id_min <= last:
                         overlap = (f"overlap_batch:{head.batch_seq}:"
                                    f"{head.id_min}-{last}")
+                    # Lease fence inside the advance transaction,
+                    # before the marker/deposit/result linkage is
+                    # staged: an expired or transferred lease
+                    # rejects this key's advance whole (caught
+                    # below, named, other keys continue).
+                    WorkerLeaseStore().verify_fencing(
+                        session, ck, self._lease_owner_id(), generation)
                     result = store.advance_with_deposit(
                         session, ck, interval_start_agg_id=start,
                         interval_end_agg_id=head.id_max,
@@ -4746,25 +5783,57 @@ class AlertService:
                             key, result.last_evaluated_agg_id)
                         recorded_batch = head.batch_seq
                         last = result.last_evaluated_agg_id
+                        if last is not None:
+                            self.__dict__.setdefault(
+                                "_checkpoint_flushed_frontier",
+                                {})[key] = last
                         continue
                     session.rollback()
                     if result.outcome is AdvanceOutcome.STALE_GENERATION:
-                        blocked.add(key)
+                        self._drop_lease_grant(key)
+                        self._note_lease_blocked(
+                            key, AdvanceOutcome.STALE_GENERATION.value)
                     if result.outcome is AdvanceOutcome.NOT_ACQUIRED:
                         # Re-acquire next flush instead of sticking.
-                        generations.pop(key, None)
+                        self._drop_lease_grant(key)
                     break
                 outcomes[key] = outcome
+            except LeaseHeldError:
+                # Named by _ensure_checkpoint_generation
+                # (lease_held:owner=...); this key only.
+                try:
+                    session.rollback()
+                except Exception as _rb_exc:
+                    _log_swallowed(log, "alert_service:checkpoint_rollback",
+                                   _rb_exc, level=logging.WARNING)
+            except StaleLeaseError as _exc:
+                try:
+                    session.rollback()
+                except Exception as _rb_exc:
+                    _log_swallowed(log, "alert_service:checkpoint_rollback",
+                                   _rb_exc, level=logging.WARNING)
+                self._drop_lease_grant(key)
+                worker_generation = _exc.generation
+                current_generation = _exc.current_generation
+                self._note_lease_blocked(
+                    key,
+                    f"stale_lease_rejected:worker={worker_generation}"
+                    f":current={current_generation}")
+                log.error(
+                    "AlertService: %s checkpoint advance fenced "
+                    "stale (worker generation %s, current %s); "
+                    "marker unmoved, other symbols continue.",
+                    key, worker_generation, current_generation)
             except Exception as _exc:
                 try:
                     session.rollback()
                 except Exception as _rb_exc:
                     _log_swallowed(log, "alert_service:checkpoint_rollback",
                                    _rb_exc, level=logging.WARNING)
-                # A failed deposit/acquire leaves no phantom state:
-                # forget the generation so the next flush re-acquires
-                # and retries instead of sticking NOT_ACQUIRED forever.
-                generations.pop(key, None)
+                # Keep the grant/generation: the advance is
+                # idempotent, so the next flush retries under the
+                # same lease.  Dropping it would make re-acquisition
+                # refuse against our own live lease until expiry.
                 outcomes[key] = f"error:{type(_exc).__name__}"
                 _log_swallowed(log, "alert_service:checkpoint_flush_key",
                                _exc, level=logging.WARNING)
@@ -6177,6 +7246,11 @@ class AlertService:
                         if key.endswith(':Spot') and spot_feed_enabled():
                             cutoff, now = scalar_spot_cutover_utc(), datetime.now(timezone.utc)
                             plans = [plan for plan in plans if not self._spot_cutover_held(plan, cutoff, now)]
+                        if plans and not await self._ensure_tick_generation(key):
+                            # Another live owner holds this symbol:
+                            # do not evaluate here, request no
+                            # catch-up, other symbols continue.
+                            plans = []
                         for plan in plans:
                             await self._evaluate_core_triggers(plan, Decimal(0), Decimal(0))
                         await self._refresh_index_if_mutated(key)
@@ -6473,10 +7547,15 @@ class AlertService:
                     "agg_start": _tick_interval[0] if _tick_interval else None,
                     "agg_end": _tick_interval[1] if _tick_interval else None,
                     "transitions": []})
-                if _tick_interval is not None:
-                    # Ownership generation in hand before any
-                    # lifecycle transaction opens (fencing, 3.3).
-                    await self._ensure_tick_generation(key)
+                # Lease ownership in hand before any lifecycle
+                # transaction opens (fencing, 3.3), for every tick
+                # shape.  Not owned here (another live owner holds
+                # the symbol, or stopping): skip unevaluated, no
+                # catch-up requested for a path the live owner is
+                # evaluating, other symbols continue.
+                if not await self._ensure_tick_generation(key):
+                    done(complete=False)
+                    continue
                 # ── Evaluation ────────────────────────────────────────
                 strategy_actions = await self._evaluate_strategy_actions(key, triggers_for_key, tick)
                 trailing_states = {a.rec_id: self.strategy_engine.snapshot_item(a.rec_id) for a in strategy_actions
@@ -6538,12 +7617,25 @@ class AlertService:
                         # (standing hold / trailing pause), so they
                         # do not start a second recovery here.
                         _interval_complete[0] = False
-                        if not replaying and not (
-                                isinstance(payload, dict)
-                                and payload.get("_held_replay_ids")
-                                is not None):
-                            self._note_core_eval_failure(key, payload)
-                        log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
+                        if isinstance(_e, (StaleLeaseError, StaleGenerationError,
+                                          LeaseHeldError)):
+                            # Fenced whole: this process no longer
+                            # owns the symbol.  The live owner is
+                            # evaluating it, so no evaluation
+                            # failure is recorded and no catch-up
+                            # is requested; the grant is already
+                            # dropped and named owner-visible.
+                            log.error(
+                                "core_evaluate fenced stale id=%s "
+                                "key=%s; no catch-up requested",
+                                trig.get("id"), key)
+                        else:
+                            if not replaying and not (
+                                    isinstance(payload, dict)
+                                    and payload.get("_held_replay_ids")
+                                    is not None):
+                                self._note_core_eval_failure(key, payload)
+                            log.error("core_evaluate failed id=%s (%s)", trig.get("id"), type(_e).__name__)
                 if not _crossed_bypass:
                     self._crossed_note_evaluated(key, core_triggers)
 
@@ -8447,11 +9539,30 @@ class AlertService:
                 return (t.get("user_id") or "present") if _present_only else t.get("user_id")
         return None
 
-    def stop(self) -> None:
-        self._stopping = True
-        wake = self.__dict__.get("_evaluation_checkpoint_wake")
-        if wake is not None:
-            wake.set()
+    def stop(self) -> bool:
+        """Stop the service; True only on a complete stop.
+
+        A checkpoint thread still alive past the bounded join
+        (reviewer 20342) makes this return False with the stop
+        declared degraded/incomplete in owner diagnostics and
+        leases deliberately NOT released under the live thread
+        (they expire by TTL, or a later stop() releases them
+        once the thread has exited).  Callers must not mark a
+        graceful/complete shutdown on False.
+        """
+        errors_before = len(
+            self.__dict__.get("_stop_drain_errors", ()))
+        # _stopping under the checkpoint-thread lock: a scheduler
+        # either created its thread before this point (the join
+        # below then waits for it) or re-checks inside the lock
+        # and creates none after stop() has begun; the existing
+        # thread is joined below, or the stop is declared
+        # degraded/incomplete on join timeout.
+        with self._checkpoint_thread_lock_get():
+            self._stopping = True
+            wake = self.__dict__.get("_evaluation_checkpoint_wake")
+            if wake is not None:
+                wake.set()
         self._guard_stopped_at = time.monotonic()
         self._loop_heartbeat_mono = None
         # Bounded drain budget (see __init__): 3x the persist
@@ -8743,5 +9854,74 @@ class AlertService:
             self._loop_heartbeat_mono = None
         except Exception as _e:
             log.error("Error stopping AlertService. (%s)", type(_e).__name__)
+        # The checkpoint thread commits renew/flush/release steps on
+        # its own sessions: join it (bounded by the drain budget)
+        # before releasing leases, so no commit of its can land
+        # after stop() returns and race the caller's session/engine
+        # teardown close().
+        joined = self._join_evaluation_checkpoint_thread(drain_budget)
+        if not joined:
+            # Reviewer 20342: explicit declared degradation and
+            # refusal of a false completion.  The thread may
+            # still renew/flush/release on its own sessions, so
+            # releasing leases here would hand ownership to the
+            # next owner while the old thread can still commit
+            # beside it -- and doing so silently would read as a
+            # clean stop.  Leases stay held (grants retained):
+            # they expire by TTL if the process exits, and a
+            # later stop() releases them once the thread exits.
+            errors = self.__dict__.setdefault(
+                "_stop_drain_errors", [])
+            for named in (
+                    "stop_degraded_checkpoint_thread_alive",
+                    "stop_lease_release_refused_"
+                    "checkpoint_thread_alive"):
+                if named not in errors:
+                    errors.append(named)
+            self.__dict__["_stop_degraded"] = True
+            self.__dict__["_stop_complete"] = False
+            self.__dict__["_stop_lease_release_refused"] = True
+            log.error(
+                "AlertService: stop_degraded_checkpoint_thread_"
+                "alive -- checkpoint thread still alive after "
+                "the bounded join; stop is incomplete, worker "
+                "leases were NOT released and stay held until "
+                "TTL expiry or a later stop() after the thread "
+                "exits. Do not mark this shutdown graceful.")
+            return False
+        self.__dict__["_stop_lease_release_refused"] = False
+        # Release every held lease so the next owner acquires at
+        # once at a higher generation instead of waiting out the
+        # TTL.  Per-symbol isolated and best-effort: a release
+        # failure leaves that lease to expire, named in owner
+        # diagnostics, and never blocks shutdown -- but it is
+        # not a complete stop either.
+        release_incomplete = False
+        try:
+            released = self._release_all_worker_leases()
+            if released and not all(released.values()):
+                release_incomplete = True
+        except Exception as _e:
+            release_incomplete = True
+            log.error(
+                "Error releasing worker leases on stop. (%s)",
+                type(_e).__name__)
+        if release_incomplete:
+            errors = self.__dict__.setdefault(
+                "_stop_drain_errors", [])
+            named = "stop_lease_release_incomplete"
+            if named not in errors:
+                errors.append(named)
+            log.error(
+                "AlertService: %s -- some worker leases were not "
+                "released on stop and are left to expire by TTL; "
+                "stop is declared degraded/incomplete.", named)
+        new_errors = len(
+            self.__dict__.get("_stop_drain_errors", ())) \
+            > errors_before
+        complete = not (release_incomplete or new_errors)
+        self.__dict__["_stop_degraded"] = not complete
+        self.__dict__["_stop_complete"] = complete
+        return complete
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

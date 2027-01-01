@@ -2,9 +2,12 @@
 
 اعتماد عبدالمجيد 2027-01-01 09:28 عدن. الأساس: `main` الحي
 `60adcb8724c42db3c0617ca45aed1bb753b43bc8`.
-الملف: `tests/test_live_acceptance_decisive_20270101.py`
-(ملف اختبار قبول جديد وهذه الوثيقة فقط؛ لا كود إنتاجي ولا تعديل
-اختبارات قائمة).
+الملف: `tests/test_live_acceptance_decisive_20270101.py`.
+أضيف إلى رأس التكامل الحي 2027-01-01 مع توصيل المستأنف عبر
+حلقة ملكية خارج وحدة المستأنف
+(`boot_resume_wiring.resume_scopes_with_lease`: اقتناء لكل نطاق
+ثم `resume_scope(key, generation=grant.generation)` ثم إطلاق)
+حتى تمر بواباته مع التوصيل لا بضعفها.
 
 ## ماذا يقرر هذا الاختبار
 
@@ -66,39 +69,30 @@ Binance حية ولا عملية حية ولا تسليم Telegram. «القتل
 السلسلة والملكية والفجوة ممررة بمعاملين: SQLite دائماً،
 وPostgreSQL عند ضبط بيئته (أدناه).
 
-## النتيجة الآن على main الحي — حرفياً
+## النتيجة على رأس التكامل الحي — حرفياً
 
-التشغيل 2027-01-01 09:59 عدن بعد تقوية بوابة الجيل:
-
-```
-3 failed, 61 passed, 3 skipped in 24.78s
-```
-
-الفاشل هو بوابات التوصيل الثلاث فقط، وهذا **دليل الفجوة**
-المقصود لا عيب في الاختبار:
+التشغيل 2027-01-01 على رأس التكامل (بعد إضافة هذا العقد
+وتوصيل حلقة ملكية المستأنف خارج وحدته):
 
 ```
-AssertionError: startup resumer is not wired into the live path with an acquired generation (reachability alone can resume with generation=None, bypassing lease ownership):
-  BootProgressResumer.resume_scope unreachable from production entry points (startup/build_services/AlertService.start/PriceStreamer). Library-only code is not live wiring.
-  no reachable production caller passes generation= derived from WorkerLeaseStore.acquire(...) for the same scope to BootProgressResumer.resume_scope; reachability with generation=None is not live wiring
-AssertionError: worker lease/fencing is not wired into the live path: WorkerLeaseStore.acquire, WorkerLeaseStore.renew, WorkerLeaseStore.verify_fencing unreachable from production entry points (startup/build_services/AlertService.start/PriceStreamer). Library-only code is not live wiring.
-AssertionError: selective recovery is not wired into the live path: SelectiveRecoveryService.plan, SelectiveRecoveryService.capture, SelectiveRecoveryService.verify, SelectiveRecoveryService.evaluate unreachable from production entry points (startup/build_services/AlertService.start/PriceStreamer). Library-only code is not live wiring.
+64 passed, 3 skipped in 14.54s
 ```
 
-الناجح: حالات محلل بوابة الجيل (57) والسلسلة الكاملة وانتقال
-الملكية وعزل الفاشل والفجوة الانتقائية على SQLite (4)،
-المجموع 61. المتخطى: معامل PostgreSQL للثلاثة (3) لعدم توفر
-PostgreSQL محلي في بيئة التشغيل هذه — لم يُدَّعَ نجاحه.
+بوابات التوصيل الثلاث ناجحة: المستأنف يصل من الإقلاع وكل
+متصل إنتاجي قابل للوصول يمرر `generation=` مشتقاً من
+`WorkerLeaseStore.acquire` لنفس النطاق (حلقة
+`boot_resume_wiring` لكل نطاق: اقتناء ثم commit ثم
+`resume_scope(key, generation=grant.generation)` ثم إطلاق،
+والمحتجَز باسم `lease_held_by_live_owner` بلا تسييج مالك حي)،
+والملكية/التسييج والاسترداد الانتقائي قابلان للوصول في
+المسار الحي. المتخطى: معامل PostgreSQL للثلاثة (3) لعدم ضبط
+بيئته في هذا التشغيل — لم يُدَّعَ نجاحه، ويبقى تشغيله بوضع
+الاشتراط مطلوباً في بيئة عنقود قابل للتصرف.
 
-تحقق إضافي خارج الشجرة على نسخة من `src` الحقيقي (وحدة توصيل
-مؤقتة: حلقة لكل نطاق تقتني بـ`WorkerLeaseStore.acquire` ثم
-commit ثم `resume_scope(key, generation=grant.generation)`):
-البوابة أثبتت الاستدعاء حرفياً
-`capitalguard.wiring_sim:14: resume_scope generation= proven from WorkerLeaseStore.acquire for the resumed scope`
-بلا انتهاكات، بينما صيغة `resume_all(keys)` وحدها في النسخة
-نفسها فشلت حرفياً بأنها لا تمرر جيلاً مكتسباً وستستأنف
-بـ`generation=None`. فالفشل الحالي فجوة توصيل لا استحالة في
-الاختبار، ونجاح الوصول وحده لم يعد ممكناً.
+على `main` الحي `60adcb87` قبل التوصيل كانت النتيجة
+`3 failed, 61 passed, 3 skipped` والفاشل بوابات التوصيل
+الثلاث فقط — ذلك كان دليل الفجوة المقصود، وقد أغلقه التوصيل
+لا تعديل الاختبار.
 
 ## التشغيل
 
@@ -151,12 +145,13 @@ python -m pytest tests/test_live_acceptance_decisive_20270101.py -q
   (`verify_fencing`/`stage_result_rows`) حتى ترفض كتابة المالك
   القديم كاملة.
 
-## ما يلزم بعد دمج رؤوس التوصيل الثلاثة
+## ما يلزم بعد هذا الرأس
 
-1. إعادة تشغيل هذا الملف على رأس الدمج: المتوقع 64 ناجحة
-   و3 متخطاة بلا PostgreSQL، و67 ناجحة معه بوضع الاشتراط.
-   أي بوابة ما تزال فاشلة تعني أن رأسها لم يوصّل فعلاً،
-   وبوابة المستأنف تسمي كل استدعاء لا يمرر جيلاً مكتسباً.
+1. إعادة تشغيل هذا الملف على رأس الدمج النهائي: المتوقع
+   64 ناجحة و3 متخطاة بلا PostgreSQL، و67 ناجحة معه بوضع
+   الاشتراط. أي بوابة تعود فاشلة تعني أن رأسها لم يوصّل
+   فعلاً، وبوابة المستأنف تسمي كل استدعاء لا يمرر جيلاً
+   مكتسباً.
 2. تشغيل PostgreSQL بوضع الاشتراط في بيئة عنقود قابل للتصرف
    (وظيفة CI ذات PostgreSQL أو ما يعادلها) وتسجيل النتيجة.
 3. القبول الحي بعده لا يستبدل بهذا الملف: نشر، `/ready`

@@ -36,6 +36,38 @@ verified event-log batch is a named blocker
 (``verified_ready_not_persisted``), never evaluated on trust.
 No lifecycle or financial rule is read or changed here: the
 evaluator callback owns evaluation, this module owns progress.
+
+Live boot wiring (2027-01-01): Core startup calls
+``boot_resume_wiring.run_boot_progress_resume`` before the
+market observers start.  Ownership is the worker lease, held by
+that wiring loop outside this module: it CAS-acquires the path
+lease per scope, passes that grant's generation explicitly into
+``resume_scope`` for the same scope (never a bare checkpoint
+raise past the CAS), and releases at once so the live alert
+worker acquires next at a higher generation; a scope held by a
+live owner stops named ``lease_held_by_live_owner`` and is
+never fenced by boot.  Scopes are
+discovered from the durable tables themselves (batch heads,
+progress rows, evaluation markers), never from in-memory state a
+restart has lost.  Production has no synchronous interval evaluator
+to inject -- the live evaluator is the alert tick path, which
+writes its own lifecycle transactions and checkpoint deposits, so
+injecting it here would double-advance; that boundary stays named
+``boot_evaluator_unavailable:...:owner=alert_evaluation`` instead
+of depositing a verified-but-unevaluated interval as evaluated on
+trust.  Financial proof is supplied from existing rows only where
+they prove it (evaluated action row + no transition row =
+no-transition); transition intervals have no durable
+interval-to-outbox-intent link and stay ``financial_proof_pending``.
+No archive object probe is wired in production yet: evidence
+completeness then stops named
+``evidence_manifest_probe_unavailable`` as a report blocker for a
+PENDING manifest of any age, a COMMITTED manifest, and a scope
+with no manifests at all, with status and coverage untouched --
+provider absence is never read as object absence.  Nothing is
+skipped: bounds stay at the last contiguous proven interval, so
+the alert checkpoint flush
+picks up exactly there, with no loss and no repeat.
 """
 
 from __future__ import annotations
@@ -47,9 +79,11 @@ from capitalguard.application.services.evaluation_checkpoint import (
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint)
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
-    EvaluationIntervalDeposit)
+    EvaluationCheckpoint, EvaluationIntervalDeposit)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead)
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    PathProgressCheckpoint)
 
 
 @dataclass(frozen=True)
@@ -91,12 +125,16 @@ class ResumeReport:
 
 
 class BootProgressResumer:
-    def __init__(self, session_factory, evaluator, *,
+    def __init__(self, session_factory, evaluator=None, *,
                  verified_ready_provider=None,
                  financial_proof_provider=None,
                  object_probe=None,
                  orphan_after_seconds: int = 3600):
         self._session_factory = session_factory
+        # Boot ownership is the worker lease, acquired by the
+        # wiring loop (boot_resume_wiring) which passes the
+        # grant's generation into resume_scope; this class never
+        # acquires ownership itself on the live path.
         self._evaluator = evaluator
         self._verified_ready_provider = verified_ready_provider
         self._financial_proof_provider = financial_proof_provider
@@ -104,20 +142,6 @@ class BootProgressResumer:
         self._orphan_after_seconds = orphan_after_seconds
         self._progress = ProgressCheckpointStore()
         self._checkpoints = EvaluationCheckpointStore()
-
-    def resume_all(self, keys, *, frontier_agg_id=None) -> dict:
-        """Per-scope isolation: one scope's blocker or failure stops
-        that scope named, never the others (section 8.6)."""
-        reports = {}
-        for key in keys:
-            try:
-                reports[key.normalized().scope] = self.resume_scope(
-                    key, frontier_agg_id=frontier_agg_id)
-            except Exception as exc:  # named per scope, others continue
-                reports[key.normalized().scope] = ResumeReport(
-                    key.normalized(), None, (), (), (), (),
-                    (f"resume_failed:{type(exc).__name__}:{exc}",), None)
-        return reports
 
     def resume_scope(self, key: CheckpointKey, *, generation=None,
                      frontier_agg_id=None) -> ResumeReport:
@@ -167,7 +191,16 @@ class BootProgressResumer:
                 manifest_problems = self._progress.reconcile_manifests(
                     session, key, object_probe=self._object_probe,
                     orphan_after_seconds=self._orphan_after_seconds)
-                reconciled.extend(manifest_problems)
+                for problem in manifest_problems:
+                    # Adoption is a reconciliation; every other
+                    # manifest outcome (probe unavailable, orphan,
+                    # missing object, deletion blocked) is a named
+                    # blocker in the report, never buried as
+                    # reconciled.
+                    if problem.startswith("evidence_orphan_adopted:"):
+                        reconciled.append(problem)
+                    else:
+                        blockers.append(problem)
                 financial_done = self._reconcile_financial(
                     session, key, generation, reconciled, blockers)
             except ValueError as exc:
@@ -233,6 +266,17 @@ class BootProgressResumer:
                     blockers.append(
                         "verified_ready_not_persisted:"
                         f"{start}-{candidate.end_agg_id}")
+                    break
+                if self._evaluator is None:
+                    # Reconciled bounds above already committed;
+                    # evaluating this verified interval belongs to
+                    # the alert evaluation owner.  Named and left
+                    # exactly at the proven bound -- never deposited
+                    # as evaluated without evaluation, never jumped.
+                    blockers.append(
+                        "boot_evaluator_unavailable:"
+                        f"{start}-{candidate.end_agg_id}"
+                        ":owner=alert_evaluation")
                     break
                 stopped = False
                 for seg_start, seg_end, batch_seq in segments:
@@ -424,3 +468,100 @@ class BootProgressResumer:
         if financially:
             financial_done.append((start, end))
         return None
+
+
+# -- live boot wiring ----------------------------------------------------
+def existing_financial_proof_provider(session_factory):
+    """Financial proof from the existing evaluation-result rows.
+
+    An interval whose evaluated action row covers it and which no
+    transition row overlaps is proven no-transition from durable
+    rows alone (``mark_financially_committed`` revalidates the
+    evaluated row in its own transaction).  An interval with
+    transition rows returns None: no durable link from an interval
+    to its publication-outbox intent keys exists in the schema, so
+    that proof stays a named ``financial_proof_pending`` hole --
+    never assumed from a deposit or an outbox row's mere presence.
+    """
+    from capitalguard.infrastructure.db.models.evaluation_checkpoint \
+        import EvaluationResult
+
+    def proof(key, start, end):
+        key = key.normalized()
+        session = session_factory()
+        try:
+            rows = (session.query(EvaluationResult)
+                    .filter_by(venue=key.venue, market=key.market,
+                               symbol=key.symbol)
+                    .filter(EvaluationResult.agg_start <= end,
+                            EvaluationResult.agg_end >= start)
+                    .all())
+            evaluated = any(
+                row.action == "evaluated"
+                and row.agg_start <= start and row.agg_end >= end
+                for row in rows)
+            transitions = [row for row in rows
+                           if row.action != "evaluated"]
+            if evaluated and not transitions:
+                return ((), True)
+            return None
+        finally:
+            session.close()
+
+    return proof
+
+
+def discover_progress_scopes(session_factory) -> tuple:
+    """Every scope with durable progress state, from the tables.
+
+    Union of batch heads (persisted evidence), progress rows and
+    evaluation markers: a scope known only to one of them (legacy
+    log before progress rows, marker before any batch) is still
+    resumed and reconciled, never silently dropped at boot.  One
+    distinct query per table, no log scan.  Raises on a database
+    failure -- the caller names it owner-visible and still starts
+    healthy symbols; a partial scope list must never pass as the
+    whole resume."""
+    session = session_factory()
+    try:
+        scopes = set()
+        for model in (MarketEventBatchHead, PathProgressCheckpoint,
+                      EvaluationCheckpoint):
+            rows = (session.query(model.venue, model.market,
+                                  model.symbol).distinct().all())
+            for venue, market, symbol in rows:
+                if venue and market and symbol:
+                    scopes.add(CheckpointKey(
+                        str(venue), str(market),
+                        str(symbol)).normalized().scope)
+        return tuple(CheckpointKey(*scope) for scope in sorted(scopes))
+    finally:
+        session.close()
+
+
+def boot_resume_summary(reports) -> dict:
+    """Owner-visible, JSON-safe summary of one boot resume.
+
+    Bounds are the contiguous proven bound per point (``None`` =
+    unknown/absent, never zero); blockers keep their named form so
+    the owner sees exactly which scope stopped where and who owns
+    the next step.  Internal diagnostics only -- feed/evidence gaps
+    are owner-only and this summary is not a user surface."""
+    summary = {}
+    for scope, report in sorted(reports.items()):
+        bounds = {}
+        if report.snapshot is not None:
+            for point in ProgressPoint:
+                bounds[point.value] = report.snapshot.bound(point)
+        summary[":".join(scope)] = {
+            "generation": report.generation,
+            "bounds": bounds,
+            "evaluated": [list(i) for i in report.evaluated_intervals],
+            "financially_committed": [
+                list(i) for i in report.financially_committed_intervals],
+            "already_recorded": [
+                list(i) for i in report.already_recorded_intervals],
+            "reconciled": list(report.reconciled),
+            "blockers": list(report.blockers),
+        }
+    return summary
