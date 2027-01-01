@@ -113,7 +113,11 @@ def resume_scopes_with_lease(session_factory,
                     grant = lease_store.acquire(
                         _session, key, owner_id)
                 except LeaseHeldError as held:
-                    _session.rollback()
+                    try:
+                        _session.rollback()
+                    except BaseException:
+                        _session.close()
+                        raise
                     if held.owner_id != owner_id:
                         _session.close()
                         raise
