@@ -375,6 +375,44 @@ async def test_feed_without_sink_and_sink_failure_leave_feed_unchanged():
         [p.get("control") or p["agg_id"] for p in plain_seen]
 
 
+def test_gap_sink_transient_failure_renotifies_once_without_duplicate():
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    client = BinanceWSClient()
+    client._last_agg_id["BTCUSDT"] = 1000
+    client._observed_head["BTCUSDT"] = 1003
+    client._gap_time_hint["BTCUSDT"] = (T0, T0 + 3000)
+    service = SelectiveRecoveryService()  # disabled: record only
+    attempts = []
+    delivered = []
+
+    def flaky_sink(payload):
+        attempts.append(payload)
+        if len(attempts) == 1:
+            raise RuntimeError("transient sink failure")
+        delivered.append(payload)
+        return service.on_gap_detected(payload)
+
+    client.set_gap_sink(flaky_sink)
+    client._notify_gap("BTCUSDT", "id_jump")  # fails: nothing recorded
+    assert delivered == []
+    assert service._known_gaps == []
+    assert "BTCUSDT" not in client._gap_notified  # no dedupe on failure
+
+    client._notify_gap("BTCUSDT", "id_jump")  # re-notified, now succeeds
+    assert len(attempts) == 2
+    assert len(delivered) == 1  # exactly one actual arrival
+    assert delivered[0]["owner_only"] is True
+    assert len(service._known_gaps) == 1
+    gap = service._known_gaps[0]
+    assert (gap.start_agg_id, gap.end_agg_id_exclusive) == (1001, 1003)
+    assert (gap.start_time_ms, gap.end_time_ms_exclusive) == (T0, T0 + 3000)
+
+    client._notify_gap("BTCUSDT", "id_jump")  # recorded: deduped, quiet
+    assert len(attempts) == 2
+    assert len(delivered) == 1
+    assert len(service._known_gaps) == 1
+
+
 def test_price_streamer_forwards_gap_sink_to_both_clients():
     from types import SimpleNamespace
 

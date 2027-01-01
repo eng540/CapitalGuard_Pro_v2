@@ -1660,7 +1660,11 @@ class BinanceWSClient:
         newly extended gap episode.  Unset (default) changes nothing:
         degraded/backfill behaviour is identical with or without it,
         and a sink failure is logged by type and swallowed -- gap
-        recording must never break the live feed.
+        recording must never break the live feed.  The dedupe key is
+        retained only after the sink succeeds (it is cleared on
+        failure), so a transient sink failure leaves the episode
+        unrecorded and the next detection re-notifies it instead of
+        losing the gap record silently.
         """
         self._gap_sink = sink
 
@@ -1678,6 +1682,9 @@ class BinanceWSClient:
         key = (start_id, end_id, start_ms, end_ms, cause)
         if self._gap_notified.get(symbol) == key:
             return  # same episode already recorded; retries stay quiet
+        # Mark before the sink runs so a re-entrant detection of the
+        # same episode cannot double-notify; cleared below if the
+        # sink fails, so dedupe is retained only on success.
         self._gap_notified[symbol] = key
         payload = {
             "owner_only": True,
@@ -1694,16 +1701,18 @@ class BinanceWSClient:
         try:
             sink(payload)
         except Exception as exc:  # recording never breaks the feed
-            # The dedupe marker was set before the sink ran; a
-            # transient sink failure must not swallow this episode
-            # forever -- clear the marker (only if it is still this
-            # episode's) so the next detection retries the notice.
+            # No dedupe key retained on failure: clear the marker
+            # (only if it is still this episode's) so the next
+            # detection of this same episode re-notifies, or one
+            # transient sink failure would silence the gap record
+            # permanently.
             if self._gap_notified.get(symbol) == key:
                 self._gap_notified.pop(symbol, None)
             log.warning(
                 "BinanceWSClient: gap sink failed for %s (%s); "
-                "feed state unchanged, notice will retry.",
-                symbol, type(exc).__name__)
+                "feed state unchanged, gap left unrecorded for "
+                "re-notification.", symbol, type(exc).__name__)
+            return
 
     async def _await_evaluation_headroom(self, symbol: str,
                                          agg_id: int,
