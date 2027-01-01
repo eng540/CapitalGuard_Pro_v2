@@ -314,11 +314,11 @@ def test_no_approve_button_while_order_conflict_stands():
     assert tsh.preview_blockers(preview)
     buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
                for b in row]
-    assert not any("اعتماد واختيار القنوات" in t for t in buttons)
+    assert not any("اعتماد ومراجعة النشر" in t for t in buttons)
     clean = _preview()
     buttons = [b.text for row in tsh.preview_keyboard(clean).inline_keyboard
                for b in row]
-    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+    assert any("اعتماد ومراجعة النشر" in t for t in buttons)
 
 
 def test_replacement_card_strips_old_card_buttons():
@@ -379,7 +379,7 @@ def test_chosen_limit_settles_market_multi_level_blocker():
     assert tsh.preview_blockers(edited) == []
     buttons = [b.text for row in tsh.preview_keyboard(edited).inline_keyboard
                for b in row]
-    assert any("اعتماد واختيار القنوات" in t for t in buttons)
+    assert any("اعتماد ومراجعة النشر" in t for t in buttons)
     still_market = tsh.apply_preview_value_fields(
         preview, {"order_type": "MARKET"})
     assert any("MARKET مع أكثر من مستوى" in b
@@ -393,7 +393,7 @@ def test_chosen_limit_settles_market_multi_level_blocker():
 def _approve_shown(preview):
     buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard
                for b in row]
-    return any("اعتماد واختيار القنوات" in t for t in buttons)
+    return any("اعتماد ومراجعة النشر" in t for t in buttons)
 
 
 @pytest.mark.parametrize("reading_order", ["LIMIT", None, "MARKET"])

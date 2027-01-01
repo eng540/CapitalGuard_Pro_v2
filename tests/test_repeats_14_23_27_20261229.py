@@ -56,6 +56,8 @@ def test_23_shares_choice_syncs_duplicate_tracked_card():
     # re-check); new_preview_state leaves order_type unset by design.
     preview["order_type"] = "LIMIT"
     preview["card_message_id"] = 99  # tracked duplicate, pressed is 2
+    tsh.record_displayed_version(preview, 99)
+    tsh.record_displayed_version(preview, 2, main=False)
     ctx = SimpleNamespace(
         user_data={tsh.PREVIEW_KEY: preview},
         bot=SimpleNamespace(edit_message_text=AsyncMock()))
