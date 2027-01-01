@@ -520,3 +520,59 @@ def test_pg_event_log_truncate_and_sources_monotonic(pg_factory):
             conn.commit()
         assert "sources_not_monotonic" in str(caught.value)
         conn.rollback()
+
+
+def test_pg_intermediate_head_and_anchor_immutable(pg_factory):
+    engine, factory = pg_factory
+    _seed_large(engine, heads=10)
+    run_boot_progress_resume(factory)
+    with engine.connect() as conn:
+        for stmt in (
+                "UPDATE market_event_batch_head SET event_count=99 "
+                "WHERE symbol='BTCUSDT' AND batch_seq=5",
+                "DELETE FROM market_event_batch_head "
+                "WHERE symbol='BTCUSDT' AND batch_seq=5",
+                "TRUNCATE market_event_batch_head",
+                "DELETE FROM market_event_log_anchor "
+                "WHERE symbol='BTCUSDT'",
+                "UPDATE market_event_log_anchor "
+                "SET anchored_event_total=0 WHERE symbol='BTCUSDT'"):
+            with pytest.raises(Exception):
+                conn.execute(text(stmt))
+                conn.commit()
+            conn.rollback()
+
+
+def test_pg_lease_commit_then_response_lost_recovers(pg_factory):
+    """Commit actually lands, then the client raises as if the
+    response was lost; retry recovers the same generation."""
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.progress_resumer import (
+        BootProgressResumer)
+    engine, factory = pg_factory
+    _seed_large(engine, heads=10)
+    state = {"raised": False}
+
+    def flaky_factory():
+        session = factory()
+        if not state["raised"]:
+            real_commit = session.commit
+
+            def commit_then_raise():
+                real_commit()
+                state["raised"] = True
+                raise OperationalError(
+                    "commit", None, Exception("response lost"))
+
+            session.commit = commit_then_raise
+        return session
+
+    reports = resume_scopes_with_lease(
+        flaky_factory, BootProgressResumer(factory), [BTC],
+        lease_owner_id="boot-owner-commit-lost", retry_delays=(0, 0))
+    assert state["raised"]
+    assert reports[BTC.scope].snapshot.bound(
+        ProgressPoint.PERSISTED) == 10
+    assert not any(b.startswith("lease_held")
+                   for b in reports[BTC.scope].blockers)

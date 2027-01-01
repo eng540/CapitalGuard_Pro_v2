@@ -237,3 +237,29 @@ def test_legacy_open_user_trade_is_not_silently_closed(cfg):
     with eng.connect() as conn:
         assert conn.execute(text("select status::text from user_trades")).scalar() != "CLOSED"
 
+
+
+def test_migrated_schema_event_log_append_only(cfg):
+    """Trigger behavior on the Alembic-migrated schema itself,
+    not only create_all/after_create."""
+    from alembic import command
+    c, eng = cfg
+    command.upgrade(c, "head")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO market_event_log (venue, market, symbol, "
+            "agg_id, price, qty, event_time_ms, receive_time_ms, "
+            "sources, sequence_state, window_n, fingerprint, "
+            "batch_seq, position) VALUES ('binance','Futures',"
+            "'BTCUSDT',1,'100','1',1000,1000,'live','point',1,"
+            ":fp,1,0)"), {"fp": "a" * 64})
+    with eng.connect() as conn:
+        try:
+            conn.execute(text(
+                "UPDATE market_event_log SET price='999' "
+                "WHERE agg_id=1"))
+            conn.commit()
+            raise AssertionError("payload update must be blocked")
+        except Exception as exc:
+            assert "market_event_log_payload_immutable" in str(exc)
+            conn.rollback()
