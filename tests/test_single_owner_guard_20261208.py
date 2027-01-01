@@ -88,6 +88,7 @@ STATUS_WRITES = {
     "application/services/publication_outbox_service.py": 13,  # outputs-C: delivery-row state machine only (supersede/recovery/alarm); all 13 write PublicationDelivery.status, no trade or recommendation status write. 13th (review11): a channel notice saved after a later event already stands yields as FAILED/SUPERSEDED on its own delivery row.
     "interfaces/telegram/commands.py": 2,  # outputs-D: analyst-upgrade request decision (approved/rejected) on its own row; no trade or recommendation status write.
     "application/services/channel_audit_service.py": 3,  # PARTIAL resume job state machine (SCHEDULED/DONE/EXHAUSTED); no trade or recommendation status write.
+    "application/services/progress_checkpoints.py": 5,  # EvidenceManifest archive state machine only (QUARANTINED, COMMITTED x2, ORPHAN, MISSING_INCIDENT; receiver and values guarded by model below); no trade or recommendation status write.
     REPLAY: 12,   # 86489571: the ENTRY_EXPIRED termination branch (one COMPLETED write) removed with automatic expiry
     LIFE: 23,  # outputs-E: +2 stuck-settlement writes in the lifecycle owner; +2 analyst-validity expiry transitions in the lifecycle owner (locked sweep + activation guard)
     #           +2, settle_retro_user_trade (ruling 85437728: a rejected retry settles the row CLOSED at the end price with realized
@@ -168,6 +169,97 @@ def test_the_model_scanner_names_a_trade_status_write(tmp_path):
     assert _status_write_models(tmp_path / "a.py") == [
         ("UserTrade", "UserTradeStatusEnum.CLOSED"),
         ("PublicationDelivery", "PublicationDeliveryStatus.SENT.value")]
+
+
+EVIDENCE_MANIFEST_STATUS_WRITES = "application/services/progress_checkpoints.py"
+
+
+def _evidence_manifest_status_writes(path: Path) -> list:
+    """(provenance, assigned status) per .status write, in source order.
+
+    Provenance is "EvidenceManifest" only when the receiver is bound,
+    in the same function, to a select(EvidenceManifest) query -- directly
+    or as the loop variable over its scalars. Any other receiver is
+    None, so a write the guard cannot prove is an EvidenceManifest
+    fails by name instead of passing on the file/count baseline.
+    """
+    tree = ast.parse(path.read_text(encoding="utf-8"))
+    writes = []
+    for func in (x for x in ast.walk(tree)
+                 if isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))):
+        # ast.walk descends into nested functions; drop their nodes so a
+        # nested write is judged once, in its own scope.
+        all_nodes = list(ast.walk(func))
+        nested = {id(y) for x in all_nodes if x is not func
+                  and isinstance(x, (ast.FunctionDef, ast.AsyncFunctionDef))
+                  for y in ast.walk(x)}
+        nodes = [x for x in all_nodes if id(x) not in nested]
+        singles, collections = set(), set()
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AnnAssign)):
+                value = ast.unparse(node.value) if node.value else ""
+                if "select(EvidenceManifest)" in value:
+                    targets = node.targets if isinstance(node, ast.Assign) \
+                        else [node.target]
+                    bound = collections if ".scalars()" in value else singles
+                    bound.update(t.id for t in targets
+                                 if isinstance(t, ast.Name))
+            if isinstance(node, (ast.For, ast.AsyncFor)) \
+                    and isinstance(node.iter, ast.Name) \
+                    and node.iter.id in collections \
+                    and isinstance(node.target, ast.Name):
+                singles.add(node.target.id)
+        for node in nodes:
+            if isinstance(node, (ast.Assign, ast.AugAssign, ast.AnnAssign)):
+                targets = node.targets if isinstance(node, ast.Assign) \
+                    else [node.target]
+                for target in targets:
+                    if isinstance(target, ast.Attribute) \
+                            and target.attr == "status":
+                        receiver = target.value.id if isinstance(
+                            target.value, ast.Name) else None
+                        assigned = node.value.value if isinstance(
+                            node.value, ast.Constant) else (
+                            ast.unparse(node.value) if node.value else None)
+                        writes.append((node.lineno,
+                                       "EvidenceManifest"
+                                       if receiver in singles else None,
+                                       assigned))
+    return [(provenance, assigned)
+            for _lineno, provenance, assigned in sorted(writes)]
+
+
+def test_progress_checkpoints_status_writes_are_evidence_manifest_only():
+    # The five baseline writes above, named: the archive manifest's own
+    # state machine (quarantine on read-back mismatch, commit after
+    # verified read-back, orphan adoption/expiry at boot reconcile,
+    # missing-object incident). A sixth write, or one on any other
+    # model, fails here and in the count baseline.
+    assert _evidence_manifest_status_writes(
+        SRC / EVIDENCE_MANIFEST_STATUS_WRITES) == [
+        ("EvidenceManifest", "QUARANTINED"),
+        ("EvidenceManifest", "COMMITTED"),
+        ("EvidenceManifest", "COMMITTED"),
+        ("EvidenceManifest", "ORPHAN"),
+        ("EvidenceManifest", "MISSING_INCIDENT")]
+
+
+def test_the_evidence_manifest_scanner_names_an_unproven_receiver(tmp_path):
+    (tmp_path / "a.py").write_text(
+        "def commit(session):\n"
+        "    manifest = session.execute(\n"
+        "        select(EvidenceManifest)).scalar_one_or_none()\n"
+        "    manifest.status = 'COMMITTED'\n"
+        "def reconcile(session, trade):\n"
+        "    manifests = session.execute(\n"
+        "        select(EvidenceManifest)).scalars().all()\n"
+        "    for manifest in manifests:\n"
+        "        manifest.status = 'ORPHAN'\n"
+        "    trade.status = 'CLOSED'\n")
+    assert _evidence_manifest_status_writes(tmp_path / "a.py") == [
+        ("EvidenceManifest", "COMMITTED"),
+        ("EvidenceManifest", "ORPHAN"),
+        (None, "CLOSED")]
 
 
 def test_the_definition_scanner_sees_a_second_definition(tmp_path):

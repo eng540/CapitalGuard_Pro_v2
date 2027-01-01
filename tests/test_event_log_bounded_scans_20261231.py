@@ -11,8 +11,12 @@ from capitalguard.application.services.event_log_shadow import (
     EventLogShadowWriter)
 from capitalguard.domain.market_event import event_from_payload
 from capitalguard.infrastructure.db.models.base import Base
+from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+    EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
 SCOPE = ("binance", "Futures", "BTCUSDT")
 KEY = "binance:Futures:BTCUSDT"
@@ -21,10 +25,19 @@ KEY = "binance:Futures:BTCUSDT"
 @pytest.fixture()
 def writer(tmp_path):
     engine = create_engine(f"sqlite:///{tmp_path / 'eventlog.sqlite'}")
+    # The writer records Received/Persisted progress in the batch
+    # transaction (five progress points), so its tables exist here
+    # exactly as in production; bounded scans are still what is judged.
     Base.metadata.create_all(
-        engine, tables=[MarketEventLog.__table__,
+        engine, tables=[EvaluationCheckpoint.__table__,
+                        EvaluationIntervalDeposit.__table__,
+                        EvaluationResult.__table__,
+                        MarketEventLog.__table__,
                         MarketEventBatchHead.__table__,
-                        MarketEventLogAnchor.__table__])
+                        MarketEventLogAnchor.__table__,
+                        PathProgressCheckpoint.__table__,
+                        MarketEventReceipt.__table__,
+                        EvidenceManifest.__table__])
     factory = sessionmaker(bind=engine, expire_on_commit=False)
     return EventLogShadowWriter(factory, enabled=True, batch_size=500)
 

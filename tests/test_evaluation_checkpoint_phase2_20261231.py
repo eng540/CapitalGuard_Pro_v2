@@ -30,13 +30,17 @@ from capitalguard.infrastructure.db.models.event_log import (
     MarketEventLog,
     MarketEventLogAnchor,
 )
+from capitalguard.infrastructure.db.models.progress_checkpoint import (
+    EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
 KEY = CheckpointKey("binance", "Futures", "BTCUSDT")
 TABLES = [EvaluationCheckpoint.__table__,
           EvaluationIntervalDeposit.__table__,
           EvaluationResult.__table__, MarketEventLog.__table__,
           MarketEventBatchHead.__table__,
-          MarketEventLogAnchor.__table__]
+          MarketEventLogAnchor.__table__,
+          PathProgressCheckpoint.__table__,
+          MarketEventReceipt.__table__, EvidenceManifest.__table__]
 
 
 @pytest.fixture(autouse=True)
@@ -341,7 +345,7 @@ def test_model_registered_and_single_alembic_head():
                 if parent:
                     downs.add(parent)
     heads = set(revisions) - downs
-    assert heads == {"20261231_market_gaps"}
+    assert heads == {"20261231_progress_checkpoints"}
     assert revisions["20261231_evaluation_checkpoints"] == \
         "20261231_market_event_log"
 
