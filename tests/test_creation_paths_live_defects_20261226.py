@@ -93,7 +93,7 @@ def test_pasted_weighted_levels_become_entry_terms():
         {"price": Decimal("48650"), "weight": Decimal("25")}]
     assert tsh.preview_blockers(preview) == []
     buttons = [b.text for row in tsh.preview_keyboard(preview).inline_keyboard for b in row]
-    assert "✅ اعتماد واختيار القنوات" in buttons
+    assert "✅ اعتماد ومراجعة النشر" in buttons
 
 
 def test_pasted_weighted_seed_draft_carries_plan_terms():

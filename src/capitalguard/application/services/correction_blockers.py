@@ -51,7 +51,7 @@ def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Dec
     A % sign on a target line with no readable number returns [] (written but
     unreadable) so it can never pass as absent. Absence is never inferred from
     pct_observed: the raw text is the evidence."""
-    raw = str(preview.get("raw_text") or "")
+    raw = str(preview.get("raw_text") or "").translate(_AR_DIGITS).replace("٫", ".")
     if not raw or not prices:
         return None
     each = re.search(r"(?<![\w.+\-])([0-9]+(?:\.[0-9]+)?)\s*[%٪]\s*(?:each|per\s+target|لكل\s+هدف|لكل)",
@@ -63,12 +63,21 @@ def _written_target_shares(preview: Dict[str, Any], prices) -> Optional[List[Dec
     for price in prices:
         share = None
         for line in raw.splitlines():
-            # The price as printed may carry thousands separators; match its plain form too.
-            plain = format(price.normalize(), "f")
-            hit = re.search(r"(?<![0-9.])" + re.escape(plain) + r"(?![0-9.])", line.replace(",", ""))
+            # Match the price numerically, never by its normalized string:
+            # a written 60.10 / 61000.0 / 61,000.00 is the same price the
+            # reading resolved, and its trailing zero must not make the
+            # written share beside it "unread" (2026-12-31).
+            hit = None
+            for token in re.finditer(r"(?<![0-9.])[0-9][0-9,]*(?:\.[0-9]+)?(?![0-9.])", line):
+                # The token shape is regex-guaranteed digits/commas/one
+                # decimal point, so Decimal() cannot fail here; no silent
+                # handler (CI b2, reviewer 19957).
+                if Decimal(token.group(0).replace(",", "")) == price:
+                    hit = token
+                    break
             if not hit:
                 continue
-            rest = line.replace(",", "")[hit.end():]
+            rest = line[hit.end():]
             # The @N form is this system's share syntax and wins over any
             # other percent on the row (a gain percent beside it is not
             # the share); a bare N% counts only when no @ share is written.

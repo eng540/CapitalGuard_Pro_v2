@@ -323,7 +323,9 @@ def test_callback_ignores_foreign_or_stale_pid():
     ctx = _ctx({tsh.PREVIEW_KEY: _preview()})
     upd, q = _cb_upd("txtrec:ot:LIMIT:deadbeef0000")
     asyncio.run(_unwrap(tsh.text_signal_callback)(upd, ctx))
-    assert q.answer.await_count == 1 and q.edit_message_text.await_count == 0
+    # Approval integrity 2026-12-31: the stale card is shown expired (its
+    # buttons never stay live-looking); the current preview is untouched.
+    assert q.answer.await_count == 1 and q.edit_message_text.await_count == 1
     assert ctx.user_data[tsh.PREVIEW_KEY]["order_type"] is None
 
 
