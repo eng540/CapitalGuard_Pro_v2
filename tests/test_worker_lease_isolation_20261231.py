@@ -251,6 +251,13 @@ def test_virtual_shards_hot_symbol_and_assignment_epoch(db_path):
     s.commit()
     assert moved_shards(first, second)  # rebalance has real moves
     assert STORE.assignment_map(s) == second
+    # Removing the hot scope at a newer epoch drops its dedicated
+    # shard row: the audited map must never name a worker the
+    # current epoch did not assign.
+    third = STORE.assign_shards(s, ["worker-a"], epoch=3)
+    s.commit()
+    assert STORE.assignment_map(s) == third
+    assert STORE.assigned_worker(s, KEY, hot_scopes=hot) is None
     s.close()
     engine.dispose()
 

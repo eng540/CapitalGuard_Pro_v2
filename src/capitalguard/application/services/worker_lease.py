@@ -50,7 +50,7 @@ from __future__ import annotations
 import hashlib
 from dataclasses import dataclass
 
-from sqlalchemy import func, select, text, update
+from sqlalchemy import delete, func, select, text, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session
 
@@ -432,6 +432,15 @@ class WorkerLeaseStore:
                 # A concurrent coordinator wrote this shard at an
                 # epoch >= ours: refuse the whole assignment.
                 raise StaleAssignmentEpoch(epoch, current)
+        # Drop rows the new map no longer names (a hot scope removed,
+        # a shard count changed): a stale row left behind would make
+        # assignment_map/assigned_worker name a worker the current
+        # epoch never assigned.  Only older-epoch rows are dropped,
+        # so a concurrent newer coordinator's rows are never deleted.
+        session.execute(
+            delete(ShardAssignment)
+            .where(ShardAssignment.shard_key.notin_(list(mapping)),
+                   ShardAssignment.epoch < epoch))
         session.flush()
         return mapping
 
