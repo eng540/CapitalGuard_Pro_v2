@@ -32,11 +32,13 @@ from capitalguard.application.services.resource_priority import (
 from capitalguard.infrastructure.db.models import (
     OrderTypeEnum,
     PublicationDelivery,
+    PublicationDeliveryOperation,
     PublicationDeliveryStatus,
     PublishedMessage,
     Recommendation,
     RecommendationEvent,
     RecommendationStatusEnum,
+    User,
 )
 from capitalguard.infrastructure.db.repository import RecommendationRepository
 
@@ -48,9 +50,9 @@ def _scope(session):
     yield session
 
 
-def _recommendation(session):
+def _recommendation(session, analyst_id=1):
     rec = Recommendation(
-        analyst_id=1, asset="ETHUSDT", side="LONG", entry=Decimal("2000"),
+        analyst_id=analyst_id, asset="ETHUSDT", side="LONG", entry=Decimal("2000"),
         stop_loss=Decimal("1950"),
         targets=[{"price": "2100", "close_percent": 100.0}],
         status=RecommendationStatusEnum.ACTIVE,
@@ -63,7 +65,21 @@ def _recommendation(session):
 
 def _crashed_after_send(session, monkeypatch):
     """Send accepted by Telegram, process died before recording it."""
-    rec = _recommendation(session)
+    # Sealing an unconfirmed send enqueues the analyst/owner alarm
+    # (DELIVERY_ALERT) beside the sealed row.  Name the analyst and
+    # pin the admin recipient off, so that second row is a declared
+    # expectation of this fixture -- never a function of whatever
+    # user/settings state an earlier test left in the shared DB
+    # (CI run 53085715884: a recipient existed, the alarm row landed,
+    # and an unscoped .one() below raised MultipleResultsFound in
+    # all six tests using this helper).
+    analyst = User(telegram_user_id=9876543210)
+    session.add(analyst)
+    session.flush()
+    monkeypatch.setattr(
+        "capitalguard.application.services.publication_outbox_service"
+        ".settings.TELEGRAM_ADMIN_CHAT_ID", None)
+    rec = _recommendation(session, analyst_id=analyst.id)
     session.add(RecommendationEvent(
         recommendation_id=rec.id, event_type="TARGET_HIT",
         event_data={"result_percent": 5.0}))
@@ -90,7 +106,17 @@ def _crashed_after_send(session, monkeypatch):
         lambda: _scope(session))
     assert service.recover_stale_processing() == 1
     session.expire_all()
-    return rec, service, notifier, session.query(PublicationDelivery).one()
+    sealed = session.query(PublicationDelivery).filter_by(id=row.id).one()
+    # Exactly the declared rows for this recommendation: the sealed
+    # CREATE and its one unconfirmed-send alarm to the analyst.
+    alarms = session.query(PublicationDelivery).filter_by(
+        recommendation_id=rec.id,
+        operation=PublicationDeliveryOperation.DELIVERY_ALERT.value).all()
+    assert len(alarms) == 1
+    assert alarms[0].telegram_channel_id == analyst.telegram_user_id
+    assert alarms[0].status == PublicationDeliveryStatus.PENDING.value
+    assert alarms[0].payload_json["alarm_for_delivery_id"] == row.id
+    return rec, service, notifier, sealed
 
 
 @pytest.mark.asyncio
@@ -108,7 +134,8 @@ async def test_crash_after_send_before_record_seals_and_never_resends(
     # neither rolls it back nor duplicates it.
     assert db_session.query(RecommendationEvent).filter_by(
         recommendation_id=rec.id).count() == 1
-    assert [d["delivery_id"] for d in uncertain_deliveries(db_session)] == [row.id]
+    assert [d["delivery_id"] for d in uncertain_deliveries(db_session)
+            if d["recommendation_id"] == rec.id] == [row.id]
 
 
 def test_reconciliation_found_records_sent_without_resend(db_session, monkeypatch):
@@ -125,7 +152,8 @@ def test_reconciliation_found_records_sent_without_resend(db_session, monkeypatc
     assert db_session.query(PublishedMessage).filter_by(
         recommendation_id=rec.id).one().telegram_message_id == 777
     notifier.post_to_channel.assert_not_called()
-    assert uncertain_deliveries(db_session) == []
+    assert [d for d in uncertain_deliveries(db_session)
+            if d["recommendation_id"] == rec.id] == []
 
 
 @pytest.mark.asyncio
@@ -189,14 +217,18 @@ def test_event_and_outbox_row_one_transaction(db_session):
         recommendation_id=rec.id, event_type="STOP_HIT", event_data={}))
     service.enqueue_create_deliveries(db_session, rec.id, [-1001])
     db_session.rollback()
-    assert db_session.query(RecommendationEvent).count() == 0
-    assert db_session.query(PublicationDelivery).count() == 0
+    assert db_session.query(RecommendationEvent).filter_by(
+        recommendation_id=rec.id).count() == 0
+    assert db_session.query(PublicationDelivery).filter_by(
+        recommendation_id=rec.id).count() == 0
     db_session.add(RecommendationEvent(
         recommendation_id=rec.id, event_type="STOP_HIT", event_data={}))
     service.enqueue_create_deliveries(db_session, rec.id, [-1001])
     db_session.commit()
-    assert db_session.query(RecommendationEvent).count() == 1
-    assert db_session.query(PublicationDelivery).count() == 1
+    assert db_session.query(RecommendationEvent).filter_by(
+        recommendation_id=rec.id).count() == 1
+    assert db_session.query(PublicationDelivery).filter_by(
+        recommendation_id=rec.id).count() == 1
 
 
 def test_resource_lanes_priorities_and_live_degradation():
