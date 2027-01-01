@@ -21,7 +21,12 @@ from tests.test_trailing_startup_product_20261218 import pg_server, pg_target  #
 def child(url, phase):
     checked = make_url(url)
     assert not checked.host and checked.database.startswith('cg_test_restart_')
-    assert Path(checked.query['host']).is_relative_to('/tmp')
+    # Same disposable-cluster proof as the trailing harness (shared
+    # pg_server fixture): socket dir name, not a fixed /tmp prefix,
+    # so an in-tree basetemp is not rejected by every child.
+    socket_dir = Path(checked.query['host'])
+    assert (socket_dir.name.startswith('product-trailing-pg')
+            and socket_dir.name.removeprefix('product-trailing-pg').isdigit())
     os.environ.update(DATABASE_URL=url, ENV='test', TELEGRAM_BOT_TOKEN='123:fake_token')
     from capitalguard.application.services.alert_service import AlertService
     from capitalguard.application.services.lifecycle_service import LifecycleService
