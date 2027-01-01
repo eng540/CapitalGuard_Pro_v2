@@ -122,12 +122,16 @@ def upsert_tail_anchor(session, scope: tuple, *, batch_seq: int,
         # event in every head up to the anchored tail, legacy
         # heads included.
         heads = (session.query(MarketEventBatchHead.batch_seq,
-                               MarketEventBatchHead.event_count)
+                               MarketEventBatchHead.event_count,
+                               MarketEventBatchHead.id_max)
                  .filter_by(venue=scope[0], market=scope[1],
                             symbol=scope[2])
                  .filter(MarketEventBatchHead.batch_seq <= batch_seq)
                  .all())
         event_total = sum(int(head.event_count) for head in heads)
+        if heads:
+            id_max = max(int(id_max),
+                         max(int(head.id_max) for head in heads))
         if all(head.batch_seq != batch_seq for head in heads):
             event_total += int(event_count)
     # anchored_id_max is the cumulative running maximum: a
