@@ -273,15 +273,16 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
         conn.execute(text(
             "INSERT INTO market_event_batch_head (venue, market,"
             " symbol, batch_seq, id_min, id_max, event_count,"
-            " fingerprint, prev_fingerprint) VALUES ('binance',"
-            "'Futures','BTCUSDT',1,1,1,1,:fp,'')"),
+            " fingerprint, prev_fingerprint, created_at) VALUES "
+            "('binance','Futures','BTCUSDT',1,1,1,1,:fp,'',now())"),
             {"fp": "a" * 64})
         conn.execute(text(
             "INSERT INTO market_event_log_anchor (venue, market,"
             " symbol, anchored_batch_seq, anchored_head_fingerprint,"
             " anchored_id_max, anchored_event_total,"
-            " anchor_fingerprint, prev_anchor_fingerprint) VALUES "
-            "('binance','Futures','BTCUSDT',1,:fp,1,1,:afp,'')"),
+            " anchor_fingerprint, prev_anchor_fingerprint, updated_at)"
+            " VALUES ('binance','Futures','BTCUSDT',1,:fp,1,1,"
+            ":afp,'',now())"),
             {"fp": "a" * 64, "afp": "b" * 64})
     with eng.connect() as conn:
         for stmt in (
@@ -295,6 +296,35 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
                 raise AssertionError(f"must block: {stmt}")
             except Exception:
                 conn.rollback()
+    # Insert guard on the migrated schema: sealed batch rejects,
+    # same-transaction head+event lands.
+    with eng.connect() as conn:
+        try:
+            conn.execute(text(
+                "INSERT INTO market_event_log (venue, market, symbol,"
+                " agg_id, price, qty, event_time_ms, receive_time_ms,"
+                " sources, sequence_state, window_n, fingerprint,"
+                " batch_seq, position) VALUES ('binance','Futures',"
+                "'BTCUSDT',9,'1','1',1,1,'live','point',1,:fp,1,9)"),
+                {"fp": "d" * 64})
+            conn.commit()
+            raise AssertionError("sealed insert must block")
+        except Exception:
+            conn.rollback()
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO market_event_batch_head (venue, market,"
+            " symbol, batch_seq, id_min, id_max, event_count,"
+            " fingerprint, prev_fingerprint, created_at) VALUES "
+            "('binance','Futures','BTCUSDT',2,2,2,1,:fp,:pfp,now())"),
+            {"fp": "e" * 64, "pfp": "a" * 64})
+        conn.execute(text(
+            "INSERT INTO market_event_log (venue, market, symbol,"
+            " agg_id, price, qty, event_time_ms, receive_time_ms,"
+            " sources, sequence_state, window_n, fingerprint,"
+            " batch_seq, position) VALUES ('binance','Futures',"
+            "'BTCUSDT',2,'1','1',1,1,'live','point',1,:fp,2,0)"),
+            {"fp": "f" * 64})
     command.downgrade(c, "-1")
     command.upgrade(c, "head")
     with eng.connect() as conn:
@@ -314,15 +344,17 @@ def test_migration_repairs_deficient_anchor_id_max(cfg):
             conn.execute(text(
                 "INSERT INTO market_event_batch_head (venue, market,"
                 " symbol, batch_seq, id_min, id_max, event_count,"
-                " fingerprint, prev_fingerprint) VALUES ('binance',"
-                "'Futures','BTCUSDT',:seq,:id,:id,1,:fp,'')"),
+                " fingerprint, prev_fingerprint, created_at) VALUES "
+                "('binance','Futures','BTCUSDT',:seq,:id,:id,1,"
+                ":fp,'',now())"),
                 {"seq": seq, "id": id_max, "fp": str(seq) * 64})
         conn.execute(text(
             "INSERT INTO market_event_log_anchor (venue, market,"
             " symbol, anchored_batch_seq, anchored_head_fingerprint,"
             " anchored_id_max, anchored_event_total,"
-            " anchor_fingerprint, prev_anchor_fingerprint) VALUES "
-            "('binance','Futures','BTCUSDT',3,:fp,4,3,:afp,'')"),
+            " anchor_fingerprint, prev_anchor_fingerprint, updated_at)"
+            " VALUES ('binance','Futures','BTCUSDT',3,:fp,4,3,"
+            ":afp,'',now())"),
             {"fp": "3" * 64, "afp": "0" * 64})
     command.upgrade(c, "head")
     import hashlib
