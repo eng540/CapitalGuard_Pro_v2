@@ -529,22 +529,59 @@ def existing_financial_proof_provider(session_factory):
     return proof
 
 
+def _batch_head_scopes(session) -> set:
+    """Scopes present in the batch-head table, by index skip-scan.
+
+    The head table grows one row per persisted batch without bound,
+    so a ``SELECT DISTINCT venue, market, symbol`` over it scans
+    every head ever written at each boot -- under restart-storm load
+    that scan is exactly what a 30s statement timeout kills first
+    (2027-01-01 boot incident).  The unique index on
+    ``(venue, market, symbol, batch_seq)`` already orders scopes, so
+    one ``LIMIT 1`` seek per scope (plus the final empty probe)
+    enumerates the same set in scope-count index probes, legacy
+    scopes without an anchor row included.  Semantics are
+    unchanged; only the read cost stops growing with history.
+    """
+    from sqlalchemy import tuple_
+
+    columns = (MarketEventBatchHead.venue, MarketEventBatchHead.market,
+               MarketEventBatchHead.symbol)
+    scopes = set()
+    last = None
+    while True:
+        query = (session.query(*columns)
+                 .order_by(*columns).limit(1))
+        if last is not None:
+            query = query.filter(tuple_(*columns) > last)
+        row = query.first()
+        if row is None:
+            return scopes
+        last = (row[0], row[1], row[2])
+        venue, market, symbol = last
+        if venue and market and symbol:
+            scopes.add(CheckpointKey(
+                str(venue), str(market),
+                str(symbol)).normalized().scope)
+
+
 def discover_progress_scopes(session_factory) -> tuple:
     """Every scope with durable progress state, from the tables.
 
     Union of batch heads (persisted evidence), progress rows and
     evaluation markers: a scope known only to one of them (legacy
     log before progress rows, marker before any batch) is still
-    resumed and reconciled, never silently dropped at boot.  One
-    distinct query per table, no log scan.  Raises on a database
-    failure -- the caller names it owner-visible and still starts
-    healthy symbols; a partial scope list must never pass as the
-    whole resume."""
+    resumed and reconciled, never silently dropped at boot.  Batch
+    heads are enumerated by index skip-scan (see
+    ``_batch_head_scopes``); the progress and marker tables hold a
+    bounded row count per scope, so one distinct query each stays
+    cheap.  Raises on a database failure -- the caller names it
+    owner-visible and retries bounded; a partial scope list must
+    never pass as the whole resume."""
     session = session_factory()
     try:
-        scopes = set()
-        for model in (MarketEventBatchHead, PathProgressCheckpoint,
-                      EvaluationCheckpoint):
+        scopes = _batch_head_scopes(session)
+        for model in (PathProgressCheckpoint, EvaluationCheckpoint):
             rows = (session.query(model.venue, model.market,
                                   model.symbol).distinct().all())
             for venue, market, symbol in rows:

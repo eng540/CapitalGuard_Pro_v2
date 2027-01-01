@@ -16,8 +16,41 @@ per site. No traceback is attached (it would re-render the raw string).
 from __future__ import annotations
 
 import logging
+import re
 
 from .metrics import SWALLOWED_EXCEPTIONS_TOTAL
+
+_SQLSTATE_RE = re.compile(r"^[0-9A-Z]{5}$")
+
+
+def sqlstate_of(exc: BaseException) -> str | None:
+    """The PostgreSQL SQLSTATE of a database failure, or None.
+
+    Incident 2027-01-01: boot resume failed with a bare
+    ``OperationalError`` type name and the schema gate wrapped every
+    read failure as "unreadable", so the logs could not distinguish
+    statement timeout (57014) from lock wait (55P03) from a pooler
+    connection failure (08xxx) -- the layer stayed unprovable.  The
+    five-character SQLSTATE names that layer without carrying any
+    exception text, host, or credential, so it is safe under the
+    type-only leak policy above.  Walks the SQLAlchemy ``orig``
+    wrapper and the cause/context chain; anything that is not a
+    well-formed SQLSTATE is reported as absent, never guessed.
+    """
+    seen: set[int] = set()
+    current: BaseException | None = exc
+    while current is not None and id(current) not in seen:
+        seen.add(id(current))
+        for attr in ("pgcode", "sqlstate"):
+            code = getattr(current, attr, None)
+            if isinstance(code, str) and _SQLSTATE_RE.match(code):
+                return code
+        orig = getattr(current, "orig", None)
+        if isinstance(orig, BaseException) and id(orig) not in seen:
+            current = orig
+            continue
+        current = current.__cause__ or current.__context__
+    return None
 
 
 def log_swallowed(

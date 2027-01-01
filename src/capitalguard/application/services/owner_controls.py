@@ -53,7 +53,8 @@ from __future__ import annotations
 import logging
 from datetime import datetime, timezone
 
-from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.infrastructure.observability.swallow import (
+    log_swallowed as _log_swallowed, sqlstate_of as _sqlstate_of)
 
 log = logging.getLogger(__name__)
 
@@ -497,6 +498,13 @@ def _db_revision(session):
                            rollback_exc, level=logging.WARNING)
         if _is_missing_table(exc):
             return None
+        # Name the failure layer before wrapping it away: type and
+        # SQLSTATE only (never exception text, which can carry the
+        # database URL).  Without this the 2027-01-01 boot incident
+        # could not be told apart from a lock wait or a dead pooler.
+        log.error(
+            "schema revision read failed: %s sqlstate=%s",
+            type(exc).__name__, _sqlstate_of(exc) or "unknown")
         raise SchemaRevisionUnreadable("schema revision unreadable") from None
     if not rows:
         return None

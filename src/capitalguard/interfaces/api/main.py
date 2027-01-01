@@ -15,7 +15,8 @@ from decimal import Decimal
 from pathlib import Path
 import hmac
 import time
-from capitalguard.infrastructure.observability.swallow import log_swallowed as _log_swallowed
+from capitalguard.infrastructure.observability.swallow import (
+    log_swallowed as _log_swallowed, sqlstate_of as _sqlstate_of)
 from capitalguard.infrastructure.observability.build_identity import declared_build_identity
 import traceback
 import uuid
@@ -117,6 +118,19 @@ def _register_background_task(task: asyncio.Task) -> None:
     task.add_done_callback(_on_background_task_done)
 
 
+# Bounded retry for a top-level boot-resume failure (scope
+# discovery / database unreachable).  Incident 2027-01-01: one
+# transient database failure during a restart storm turned into a
+# permanent boot_resume_failed -- the finisher never retries and
+# the only recovery was another restart, whose own entrypoint
+# database gates could fail the same way.  Retrying discovery in
+# this thread keeps every rule intact: observers still start only
+# after a completed resume, no bound is consumed on trust, and a
+# database that stays down still ends named boot_resume_failed
+# after the last delay instead of looping forever.
+BOOT_RESUME_RETRY_DELAYS_SECONDS = (5, 15, 30, 60, 120, 240)
+
+
 def _run_boot_progress_resume() -> None:
     """Resume the five progress checkpoints before live evaluation.
 
@@ -128,48 +142,78 @@ def _run_boot_progress_resume() -> None:
     financial holes).  A scope that cannot resume stops named in
     the owner summary; healthy scopes and startup itself continue
     -- a resume failure never invents a result and never holds the
-    whole process hostage.  Evaluating verified-but-unevaluated
-    intervals belongs to the alert evaluation owner (no synchronous
-    interval evaluator exists to inject), so those intervals stop
-    named ``boot_evaluator_unavailable`` at the proven bound."""
-    app.state.boot_progress_resume = {"status": "running"}
-    try:
-        from capitalguard.application.services.boot_resume_wiring import (
-            run_boot_progress_resume)
-        from capitalguard.application.services.progress_resumer import (
-            boot_resume_summary)
-        from capitalguard.infrastructure.db.uow import _session_factory
-        def _progress(done, total, scope):
-            app.state.boot_progress_resume = {
-                "status": "running", "scopes_done": done,
-                "scopes_total": total,
-                "current_scope": ":".join(scope) if scope else None}
-            log.info(
-                "Boot progress resume: %d/%d scope(s) done%s.",
-                done, total,
-                f", next {':'.join(scope)}" if scope else "")
-        reports = run_boot_progress_resume(
-            _session_factory, progress_callback=_progress)
-        summary = boot_resume_summary(reports)
+    whole process hostage.  A top-level failure (discovery/database)
+    retries bounded with backoff before it may declare the boot
+    failed.  Evaluating verified-but-unevaluated intervals belongs
+    to the alert evaluation owner (no synchronous interval evaluator
+    exists to inject), so those intervals stop named
+    ``boot_evaluator_unavailable`` at the proven bound."""
+    from capitalguard.application.services.boot_resume_wiring import (
+        run_boot_progress_resume)
+    from capitalguard.application.services.progress_resumer import (
+        boot_resume_summary)
+    from capitalguard.infrastructure.db.uow import _session_factory
+
+    def _progress(done, total, scope):
         app.state.boot_progress_resume = {
-            "status": "completed", "scopes": summary}
-        blocked = {scope: entry["blockers"]
-                   for scope, entry in summary.items()
-                   if entry["blockers"]}
+            "status": "running", "scopes_done": done,
+            "scopes_total": total,
+            "current_scope": ":".join(scope) if scope else None}
         log.info(
-            "Boot progress resume completed: %d scope(s), "
-            "%d with named blockers.",
-            len(summary), len(blocked))
-        for scope, blockers in sorted(blocked.items()):
-            log.warning("Boot progress resume blocker %s: %s",
-                        scope, "; ".join(blockers))
-    except Exception as _exc:
+            "Boot progress resume: %d/%d scope(s) done%s.",
+            done, total,
+            f", next {':'.join(scope)}" if scope else "")
+
+    delays = tuple(BOOT_RESUME_RETRY_DELAYS_SECONDS)
+    attempt = 0
+    while True:
+        attempt += 1
         app.state.boot_progress_resume = {
-            "status": "failed", "error": type(_exc).__name__}
-        log.error(
-            "Boot progress resume failed (%s); startup continues, "
-            "no progress bound was consumed on trust.",
-            type(_exc).__name__)
+            "status": "running", "attempt": attempt}
+        try:
+            reports = run_boot_progress_resume(
+                _session_factory, progress_callback=_progress)
+            break
+        except Exception as _exc:
+            sqlstate = _sqlstate_of(_exc)
+            if attempt > len(delays):
+                app.state.boot_progress_resume = {
+                    "status": "failed", "error": type(_exc).__name__,
+                    "sqlstate": sqlstate, "attempts": attempt}
+                log.error(
+                    "Boot progress resume failed (%s sqlstate=%s) "
+                    "after %d attempt(s); startup continues, no "
+                    "progress bound was consumed on trust.",
+                    type(_exc).__name__, sqlstate or "unknown",
+                    attempt)
+                return
+            delay = delays[attempt - 1]
+            app.state.boot_progress_resume = {
+                "status": "running", "attempt": attempt,
+                "last_error": type(_exc).__name__,
+                "last_sqlstate": sqlstate,
+                "retry_in_seconds": delay}
+            log.error(
+                "Boot progress resume attempt %d failed (%s "
+                "sqlstate=%s); retrying in %ds, observers not "
+                "started and no bound consumed on trust.",
+                attempt, type(_exc).__name__,
+                sqlstate or "unknown", delay)
+            time.sleep(delay)
+    summary = boot_resume_summary(reports)
+    app.state.boot_progress_resume = {
+        "status": "completed", "scopes": summary,
+        "attempts": attempt}
+    blocked = {scope: entry["blockers"]
+               for scope, entry in summary.items()
+               if entry["blockers"]}
+    log.info(
+        "Boot progress resume completed: %d scope(s), "
+        "%d with named blockers.",
+        len(summary), len(blocked))
+    for scope, blockers in sorted(blocked.items()):
+        log.warning("Boot progress resume blocker %s: %s",
+                    scope, "; ".join(blockers))
 
 
 async def _start_market_observers(alert_service, native_spot):

@@ -5,6 +5,7 @@ from logging.config import fileConfig
 
 from sqlalchemy import engine_from_config
 from sqlalchemy import pool
+from sqlalchemy import text
 
 from alembic import context
 
@@ -44,17 +45,51 @@ def run_migrations_offline() -> None:
     with context.begin_transaction():
         context.run_migrations()
 
+def _connect_args(url: str) -> dict:
+    """The application engine's bounded connection waits
+    (infrastructure/db/base.py), mirrored here because importing
+    that module would instantiate the app engine inside the
+    migration process.  Without them this entrypoint step -- run
+    synchronously before the supervisor on every boot -- could wait
+    unbounded on a dead or saturated database endpoint while every
+    other boot path fails in seconds (2027-01-01 boot incident).
+    No statement timeout: legitimate DDL may run long; the lock
+    wait below is the bounded part."""
+    if url.startswith("sqlite"):
+        return {"check_same_thread": False}
+    args = {
+        "connect_timeout": 5,
+        "keepalives": 1,
+        "keepalives_idle": 10,
+        "keepalives_interval": 5,
+        "keepalives_count": 3,
+    }
+    if url.startswith("postgresql+psycopg"):
+        # Transaction poolers reject server-side prepared statements.
+        args["prepare_threshold"] = None
+    return args
+
+
 def run_migrations_online() -> None:
     connectable = engine_from_config(
         config.get_section(config.config_ini_section),
         prefix="sqlalchemy.",
         poolclass=pool.NullPool,
+        connect_args=_connect_args(
+            db_url or config.get_main_option("sqlalchemy.url") or ""),
     )
     with connectable.connect() as connection:
         context.configure(
             connection=connection, target_metadata=target_metadata
         )
         with context.begin_transaction():
+            if connection.dialect.name == "postgresql":
+                # A migration blocked behind another session's lock
+                # fails named in 10s instead of holding the whole
+                # boot hostage; SET LOCAL never leaks to a pooled
+                # client.
+                connection.execute(
+                    text("SET LOCAL lock_timeout = '10s'"))
             context.run_migrations()
 
 if context.is_offline_mode():
