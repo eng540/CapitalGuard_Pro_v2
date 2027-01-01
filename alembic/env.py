@@ -53,8 +53,9 @@ def _connect_args(url: str) -> dict:
     synchronously before the supervisor on every boot -- could wait
     unbounded on a dead or saturated database endpoint while every
     other boot path fails in seconds (2027-01-01 boot incident).
-    No statement timeout: legitimate DDL may run long; the lock
-    wait below is the bounded part."""
+    The lock/statement waits themselves are bounded declared in
+    run_migrations_online below, not left to the database
+    provider's silent defaults."""
     if url.startswith("sqlite"):
         return {"check_same_thread": False}
     args = {
@@ -70,7 +71,29 @@ def _connect_args(url: str) -> dict:
     return args
 
 
+def _timeout_seconds(name: str, default: int) -> int:
+    try:
+        return max(1, int(os.environ.get(name, "") or default))
+    except ValueError:
+        return default
+
+
 def run_migrations_online() -> None:
+    # Declared bounds (2027-01-01 deploy #0ac2c7dc crash loop):
+    # a migration blocked behind the still-live old deployment's
+    # lock fails named in lock_timeout seconds, retries a bounded
+    # number of times with backoff (migration_retry), and only
+    # then fails the boot -- never an unbounded/silent wait, and
+    # never the provider's undeclared statement_timeout default
+    # (the ~minutes QueryCanceled that alternated with
+    # LockNotAvailable in that deploy's log).  statement_timeout
+    # stays generous because legitimate DDL (concurrent index
+    # builds) may run long; it bounds the waits lock_timeout
+    # cannot (CREATE INDEX CONCURRENTLY snapshot waits).
+    lock_timeout = _timeout_seconds(
+        "CG_MIGRATION_LOCK_TIMEOUT_SECONDS", 10)
+    statement_timeout = _timeout_seconds(
+        "CG_MIGRATION_STATEMENT_TIMEOUT_SECONDS", 240)
     connectable = engine_from_config(
         config.get_section(config.config_ini_section),
         prefix="sqlalchemy.",
@@ -78,19 +101,37 @@ def run_migrations_online() -> None:
         connect_args=_connect_args(
             db_url or config.get_main_option("sqlalchemy.url") or ""),
     )
-    with connectable.connect() as connection:
-        context.configure(
-            connection=connection, target_metadata=target_metadata
-        )
-        with context.begin_transaction():
-            if connection.dialect.name == "postgresql":
-                # A migration blocked behind another session's lock
-                # fails named in 10s instead of holding the whole
-                # boot hostage; SET LOCAL never leaks to a pooled
-                # client.
-                connection.execute(
-                    text("SET LOCAL lock_timeout = '10s'"))
-            context.run_migrations()
+
+    def _attempt() -> None:
+        # Fresh connection per attempt: the failed attempt's
+        # transaction (and its SET LOCAL bounds) rolled back with
+        # its connection, so a retry never inherits a poisoned
+        # session.
+        with connectable.connect() as connection:
+            context.configure(
+                connection=connection,
+                target_metadata=target_metadata)
+            with context.begin_transaction():
+                if connection.dialect.name == "postgresql":
+                    # SET LOCAL never leaks to a pooled client.
+                    # Note it dies at any commit inside the run
+                    # (autocommit_block concurrent-index builds),
+                    # so migrations that follow such a block
+                    # re-apply it themselves (see
+                    # 20270101_boot_resume_bounded).
+                    connection.execute(text(
+                        "SELECT set_config('lock_timeout', "
+                        ":lock_ms, true), "
+                        "set_config('statement_timeout', "
+                        ":statement_ms, true)"),
+                        {"lock_ms": str(lock_timeout * 1000),
+                         "statement_ms": str(
+                             statement_timeout * 1000)})
+                context.run_migrations()
+
+    from capitalguard.infrastructure.db.migration_retry import (
+        run_migration_with_lock_retry)
+    run_migration_with_lock_retry(_attempt)
 
 if context.is_offline_mode():
     run_migrations_offline()

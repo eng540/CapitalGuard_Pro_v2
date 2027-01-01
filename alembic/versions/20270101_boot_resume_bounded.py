@@ -36,19 +36,59 @@ INDEXES = (
 )
 
 
+def _add_column_if_missing(table, column) -> None:
+    """Idempotent ADD COLUMN: this migration's autocommit_block
+    (concurrent indexes below) commits the column adds before the
+    revision is stamped, so a lock/statement-timeout failure in
+    the index phase -- retried bounded by alembic/env.py -- would
+    otherwise re-run into DuplicateColumn and never converge.
+    Semantics unchanged: same column, type and nullability."""
+    bind = op.get_bind()
+    existing = {c['name'] for c in
+                sa.inspect(bind).get_columns(table)}
+    if column.name not in existing:
+        op.add_column(table, column)
+
+
+def _drop_column_if_present(table, name) -> None:
+    bind = op.get_bind()
+    existing = {c['name'] for c in
+                sa.inspect(bind).get_columns(table)}
+    if name in existing:
+        op.drop_column(table, name)
+
+
 def upgrade() -> None:
-    op.add_column('path_progress_checkpoints',
-                  sa.Column('verified_batch_seq', sa.BigInteger(),
-                            nullable=True))
-    op.add_column('path_progress_checkpoints',
-                  sa.Column('verified_event_total', sa.BigInteger(),
-                            nullable=True))
-    op.add_column('path_progress_checkpoints',
-                  sa.Column('verified_head_fingerprint',
-                            sa.String(64), nullable=True))
-    op.add_column('path_progress_checkpoints',
-                  sa.Column('verified_fingerprint', sa.String(64),
-                            nullable=True))
+    if op.get_bind().dialect.name == 'postgresql':
+        # env.py's SET LOCAL lock bound dies at any commit inside
+        # the migration run (an earlier revision's autocommit_block
+        # concurrent-index build), which is how a lock wait here
+        # could fall through to the provider's statement_timeout
+        # instead of failing named in seconds (deploy #0ac2c7dc).
+        # Re-apply the declared bound for this transaction.
+        import os
+        try:
+            _lock_s = max(1, int(os.environ.get(
+                'CG_MIGRATION_LOCK_TIMEOUT_SECONDS', '') or 10))
+        except ValueError:
+            _lock_s = 10
+        op.execute(f"SET LOCAL lock_timeout = '{_lock_s}s'")
+    _add_column_if_missing(
+        'path_progress_checkpoints',
+        sa.Column('verified_batch_seq', sa.BigInteger(),
+                  nullable=True))
+    _add_column_if_missing(
+        'path_progress_checkpoints',
+        sa.Column('verified_event_total', sa.BigInteger(),
+                  nullable=True))
+    _add_column_if_missing(
+        'path_progress_checkpoints',
+        sa.Column('verified_head_fingerprint',
+                  sa.String(64), nullable=True))
+    _add_column_if_missing(
+        'path_progress_checkpoints',
+        sa.Column('verified_fingerprint', sa.String(64),
+                  nullable=True))
     # anchored_id_max becomes the cumulative running maximum; an
     # anchor written by older code after a late refill may hold
     # only that batch's local max.  Repair from heads (and rebind
@@ -139,9 +179,11 @@ def downgrade() -> None:
     else:
         for name, table, _columns in reversed(INDEXES):
             op.drop_index(name, table_name=table)
-    op.drop_column('path_progress_checkpoints', 'verified_fingerprint')
-    op.drop_column('path_progress_checkpoints',
-                   'verified_head_fingerprint')
-    op.drop_column('path_progress_checkpoints',
-                   'verified_event_total')
-    op.drop_column('path_progress_checkpoints', 'verified_batch_seq')
+    _drop_column_if_present('path_progress_checkpoints',
+                            'verified_fingerprint')
+    _drop_column_if_present('path_progress_checkpoints',
+                            'verified_head_fingerprint')
+    _drop_column_if_present('path_progress_checkpoints',
+                            'verified_event_total')
+    _drop_column_if_present('path_progress_checkpoints',
+                            'verified_batch_seq')
