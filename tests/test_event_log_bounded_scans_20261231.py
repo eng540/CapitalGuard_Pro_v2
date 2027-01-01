@@ -307,14 +307,16 @@ def test_chunk_event_bound_strict_across_oversized_head(
 
 
 def test_duty_sleep_holds_ratio_for_long_chunks(writer, monkeypatch):
-    # Reviewer 19944: sleep capped at 30s broke the declared ~20%
-    # duty for chunks over 7.5s.  A 10s chunk now sleeps 40s.
+    # Reviewer 19944: sleep capped at 30s broke the declared duty
+    # for long chunks.  Duty is ~5% of one core since 2027-01-01
+    # (20% was two-thirds of the compact CPU quota): a 10s chunk
+    # sleeps 190s, uncapped.
     from capitalguard.application.services import event_log_shadow
     sleep = EventLogShadowWriter._chain_verify_duty_sleep
-    assert sleep(10.0) == 40.0
-    assert 10.0 / (10.0 + sleep(10.0)) <= 0.20
-    assert sleep(7.5) == 30.0
-    assert sleep(0.1) == 1.0  # floor only lowers the duty
+    assert sleep(10.0) == 190.0
+    assert 10.0 / (10.0 + sleep(10.0)) <= 0.05
+    assert sleep(7.5) == 142.5
+    assert sleep(0.01) == 1.0  # floor only lowers the duty
     # And the worker actually wires that sleep in.
     sleeps = []
     clock = iter([0.0, 10.0, 10.0, 10.0])
@@ -326,7 +328,7 @@ def test_duty_sleep_holds_ratio_for_long_chunks(writer, monkeypatch):
     monkeypatch.setattr(writer, "_verify_chain_chunk",
                         lambda scope: next(outcomes))
     writer._chain_verification_worker([SCOPE])
-    assert sleeps == [40.0]
+    assert sleeps == [190.0]
 
 
 def test_report_snapshot_coherent_during_concurrent_verification(

@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import threading
 from secrets import token_hex
 import time
 
@@ -36,6 +37,12 @@ _WORKER_RESTART_MAX_SECONDS = 30.0
 _WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
 _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS = 180
+# /ready must never wait on the acceptance-order DB aggregation: it is
+# an informational diagnostic, refreshed in the background at most this
+# often (live 2027-01-01: the uncached query made every /ready pay
+# 100-750ms server-side, and under pool contention its wait reached the
+# 10s pool timeout behind a 502). Failure still reads False.
+_ACCEPTANCE_ORDER_CACHE_SECONDS = 30.0
 _WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
 _ACCEPTANCE_DISCOVERY_SECONDS = 2.0
@@ -114,6 +121,9 @@ class LiveSpotEvidenceOwner:
         self._acceptance_work = asyncio.Event()
         self._acceptance_executor = None
         self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery', 'acceptance-bind', 'acceptance-discovery'), 0)
+        self._acceptance_order_cache = (False, None)
+        self._acceptance_order_refreshing = False
+        self._acceptance_order_lock = threading.Lock()
         self._stream_retry_not_before = 0.0
 
     def close_admission(self):
@@ -149,18 +159,47 @@ class LiveSpotEvidenceOwner:
         # boundary. Even a healthy probe cannot authorize a recommendation cut.
         return None
 
+    def _refresh_acceptance_order(self, reader):
+        try:
+            value = bool(reader())
+        except Exception:
+            value = False
+        with self._acceptance_order_lock:
+            self._acceptance_order_cache = (value, time.monotonic())
+            self._acceptance_order_refreshing = False
+
+    def _acceptance_order_verified(self):
+        """Last known acceptance-order verdict; never blocks the caller.
+
+        A stale (or never-filled) cache starts one background refresh
+        and returns the previous value meanwhile -- False until the
+        first refresh lands, and False after any read failure, exactly
+        as the former synchronous read behaved on failure.
+        """
+        dispatch = getattr(self, '_on_verified_page', None)
+        reader = getattr(dispatch, 'acceptance_order_verified_any', None)
+        if reader is None:
+            return False
+        if not hasattr(self, '_acceptance_order_lock'):
+            self._acceptance_order_cache = (False, None)
+            self._acceptance_order_refreshing = False
+            self._acceptance_order_lock = threading.Lock()
+        with self._acceptance_order_lock:
+            value, at = self._acceptance_order_cache
+            stale = at is None or \
+                time.monotonic() - at > _ACCEPTANCE_ORDER_CACHE_SECONDS
+            if stale and not self._acceptance_order_refreshing:
+                self._acceptance_order_refreshing = True
+                threading.Thread(
+                    target=self._refresh_acceptance_order, args=(reader,),
+                    name='acceptance-order-diagnostics', daemon=True).start()
+            return value
+
     def diagnostics(self):
         attempts, successes, ok, last_success = self._checks
         # Aggregated from durable per-case markers committed by the fenced recovery writer
         # (never a provider-witness claim and never a constant). Any read failure stays False.
-        acceptance_order = False
-        dispatch = self._on_verified_page
-        reader = getattr(dispatch, 'acceptance_order_verified_any', None)
-        if reader is not None:
-            try:
-                acceptance_order = bool(reader())
-            except Exception:
-                acceptance_order = False
+        acceptance_order = self._acceptance_order_verified()
         return {
             'native_spot_source': 'binance-spot-individual-trade',
             'native_spot_probe_attempts': attempts,

@@ -344,7 +344,13 @@ async def test_committed_private_web_breakout_reaches_existing_sequence_writer_w
     assert observed_stages[1] == {'stage': 'CUT_BOUND', 'fence': 11, 'first': 12, 'bound': 14}
     assert proof()['activation_sequence'] == 14
     assert [(ev['revision'], ev['sequence']) for ev in effects] == [(revision, 14)]
-    assert owner.diagnostics()['native_spot_acceptance_order_verified'] is True
+    # Diagnostics never blocks on the DB aggregation: the verdict is
+    # background-refreshed, so poll for it to land.
+    import time as _time
+    _deadline = _time.monotonic() + 10
+    while owner.diagnostics()['native_spot_acceptance_order_verified'] is not True:
+        assert _time.monotonic() < _deadline
+        _time.sleep(0.05)
     with factory() as session:
         record = session.get(Recommendation, rid)
         assert record.native_entry_progress['sequence_fence']['point']['sequence'] == 11
@@ -468,7 +474,13 @@ async def test_verified_unconfirmed_probe_releases_only_settled_gate_and_next_cy
     assert stages[1] == {'stage': 'CUT_BOUND', 'fence': 21, 'first': 22, 'bound': 24}
     assert stages[2]['stage'] == 'ACTIVATION_PROVED' and stages[2]['activation_sequence'] == 24
     assert [event['sequence'] for event in _events(factory, new_id)[2]] == [24]
-    assert owner.diagnostics()['native_spot_acceptance_order_verified'] is True
+    # Diagnostics never blocks on the DB aggregation: the verdict is
+    # background-refreshed, so poll for it to land.
+    import time as _time
+    _deadline = _time.monotonic() + 10
+    while owner.diagnostics()['native_spot_acceptance_order_verified'] is not True:
+        assert _time.monotonic() < _deadline
+        _time.sleep(0.05)
 
 
 @pytest.mark.asyncio
