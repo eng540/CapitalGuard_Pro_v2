@@ -368,10 +368,10 @@ def test_safe_blocker_allowlist_rejects_credential_shape():
         "ordering:evaluated>persisted:5>3"
 
 
-def test_ambiguous_lease_acquire_recovers_same_generation(tmp_path):
+def test_ambiguous_lease_acquire_recovers_fresh_generation(tmp_path):
     """Acquire commit landed, response lost: retry with the same
-    boot owner recovers the exact generation instead of reporting
-    its own lease as a foreign live owner."""
+    boot owner releases its own lease and re-acquires a fresh
+    generation instead of reporting its own lease as foreign."""
     from capitalguard.application.services.boot_resume_wiring import (
         resume_scopes_with_lease)
     from capitalguard.application.services.evaluation_checkpoint import (
@@ -397,6 +397,6 @@ def test_ambiguous_lease_acquire_recovers_same_generation(tmp_path):
     reports = resume_scopes_with_lease(
         factory, Fake(), [key], lease_owner_id="boot-owner-1",
         retry_delays=(0,))
-    assert seen["generation"] == grant.generation
+    assert seen["generation"] > grant.generation
     assert reports[key.scope].blockers == ()
     engine.dispose()

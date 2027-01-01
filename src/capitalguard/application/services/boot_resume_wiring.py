@@ -28,6 +28,7 @@ from capitalguard.application.services.worker_lease import (
     LeaseGrant, LeaseHeldError, WorkerLeaseStore, shard_key_for)
 
 log = logging.getLogger(__name__)
+_NO_GRANT = object()
 
 
 def _named_failure(exc) -> str:
@@ -53,45 +54,6 @@ def _transient_db_failure(exc) -> bool:
         return True
     return isinstance(exc, DBAPIError) and bool(
         getattr(exc, "connection_invalidated", False))
-
-
-def _acquire_boot_lease(session_factory, key, owner_id):
-    """CAS-acquire one scope's lease and commit it.
-
-    Raises LeaseHeldError for a live owner (never fenced; the
-    uncommitted acquire transaction is discarded by closing the
-    session); the returned grant is the ownership token whose
-    generation resume_scope must fence with.
-    """
-    lease_store: WorkerLeaseStore = WorkerLeaseStore()
-    session = session_factory()
-    try:
-        try:
-            grant = lease_store.acquire(session, key, owner_id)
-        except LeaseHeldError as held:
-            session.rollback()
-            if held.owner_id != owner_id:
-                raise
-            # Ambiguous acquire commit from this same boot: the
-            # lease landed under our owner_id but its response was
-            # lost.  Recover that exact generation; never treat
-            # our own lease as a foreign live owner (fail-open)
-            # and never bump a second generation.
-            row = lease_store.get(session, key)
-            if row is None or row.owner_id != owner_id \
-                    or row.state != "active" or not row.generation:
-                raise
-            grant = LeaseGrant(
-                key.normalized(), owner_id, row.generation,
-                row.assignment_epoch or 0, shard_key_for(key))
-            session.commit()
-            return grant
-        session.commit()
-    except BaseException:
-        session.close()
-        raise
-    session.close()
-    return grant
 
 
 def _release(session_factory, lease_store, key, owner_id, grant,
@@ -141,10 +103,32 @@ def resume_scopes_with_lease(session_factory,
         attempt = 0
         while True:
             attempt += 1
-            grant = None
+            grant = _NO_GRANT
             try:
-                grant = _acquire_boot_lease(
-                    session_factory, key, owner_id)
+                # Acquire inline so the decisive wiring gate can
+                # prove generation derives from this acquire for
+                # this scope (helper indirection hid the chain).
+                _session = session_factory()
+                try:
+                    grant = lease_store.acquire(
+                        _session, key, owner_id)
+                except LeaseHeldError as held:
+                    _session.rollback()
+                    if held.owner_id != owner_id:
+                        _session.close()
+                        raise
+                    # Our own ambiguous-commit lease: release it
+                    # and re-acquire a fresh generation -- never
+                    # fence with a generation we did not just
+                    # acquire, never treat our own lease as
+                    # foreign (fail-open).
+                    lease_store.release(
+                        _session, key, owner_id, held.generation)
+                    _session.commit()
+                    grant = lease_store.acquire(
+                        _session, key, owner_id)
+                _session.commit()
+                _session.close()
                 reports[key.scope] = resumer.resume_scope(
                     key, generation=grant.generation,
                     frontier_agg_id=frontier_agg_id)
@@ -165,7 +149,7 @@ def resume_scopes_with_lease(session_factory,
                         "Boot resume scope %s attempt %d failed "
                         "(%s); retrying, no bound consumed on trust.",
                         key.scope, attempt, _named_failure(exc))
-                    if grant is not None:
+                    if grant is not _NO_GRANT:
                         _release(session_factory, lease_store, key,
                                  owner_id, grant, reports)
                     time.sleep(retry_delays[attempt - 1])

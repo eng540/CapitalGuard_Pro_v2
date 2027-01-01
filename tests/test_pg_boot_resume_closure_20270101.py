@@ -545,7 +545,8 @@ def test_pg_intermediate_head_and_anchor_immutable(pg_factory):
 
 def test_pg_lease_commit_then_response_lost_recovers(pg_factory):
     """Commit actually lands, then the client raises as if the
-    response was lost; retry recovers the same generation."""
+    response was lost; retry releases own lease and
+    re-acquires a fresh generation."""
     from capitalguard.application.services.boot_resume_wiring import (
         resume_scopes_with_lease)
     from capitalguard.application.services.progress_resumer import (
