@@ -23,8 +23,14 @@ from sqlalchemy.sql.dml import Insert, Update, Delete
 def child(path, phase, stamp, gate=None):
     if path.startswith('postgresql+psycopg://'):
         url = make_url(path)
+        # Disposable-cluster proof is the fixture's own socket dir
+        # (product-trailing-pg<N> under the pytest basetemp), not a
+        # fixed /tmp prefix: basetemp may live inside the work tree
+        # (TMPDIR in-tree), where a /tmp literal rejects every child.
+        socket_dir = Path(url.query['host'])
         assert (not url.host and url.database.startswith('cg_test_restart_')
-                and Path(url.query['host']).is_relative_to('/tmp'))
+                and socket_dir.name.startswith('product-trailing-pg')
+                and socket_dir.name.removeprefix('product-trailing-pg').isdigit())
     else:
         path = f'sqlite:///{path}'
     os.environ.update(ENV='test', TELEGRAM_BOT_TOKEN='123:fake_token', DATABASE_URL=path)
@@ -785,6 +791,23 @@ def child(path, phase, stamp, gate=None):
     elif phase == 'target-boundary':
         assert status == 'ACTIVE' and stop == D(101) and not closes and notices == 0
         print('TARGET_BOUNDARY_FALLBACK', flush=True)
+    elif gate is not None and str(
+            alert.__dict__.get('_evaluation_checkpoint_outcomes', {})
+            .get(key, '')).startswith('lease_held:'):
+        # Two-worker race loser: fenced by the winner's lease before
+        # evaluating, so it wrote nothing and cannot promise the
+        # winner has committed yet at its own final read (the exact
+        # CI exit-1: lease held, then CLOSED/notices assertion while
+        # the winner was still committing).  Prove the fence itself
+        # -- blocked, no grant, seed moves only, and either the
+        # pre-close or the winner's one-close state, never a second
+        # close -- and let verify-race prove the final one close.
+        assert key in alert._evaluation_checkpoint_blocked
+        assert key not in alert._lease_grants()
+        assert stop == px(101) and len(moves) == 2
+        assert (status, len(closes), notices) in (
+            ('ACTIVE', 0, 0), ('CLOSED', 1, 1)), (status, closes, notices)
+        print('LEASE_HELD_FENCED', flush=True)
     else:
         assert status == 'CLOSED' and stop == px(101) and len(closes) == notices == 1
         crossing = closes[0]['venue_crossing']
@@ -819,7 +842,36 @@ def child_args(target, phase, stamp, gate=None):
 ENV = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': 'src:.'}
 
 
+def expire_lease_before_restart(target):
+    """Simulate the crashed incarnation's lease TTL passing in the
+    database clock before the restart incarnation starts.
+
+    The seed child exits via os._exit (crash, no stop/release), so
+    its path lease stays active: a restart must not steal it from
+    a possibly-live owner, and takeover is lawful only after
+    expiry/release (worker-lease contract, same DB-clock expiry
+    the checkpoint crash-replay suite uses).  Expiring here is
+    the passage of that TTL, not a weakening of any assertion:
+    every phase assertion below is unchanged."""
+    from sqlalchemy import create_engine, inspect, text
+    url = target if target.startswith('postgresql') else f'sqlite:///{target}'
+    engine = create_engine(url)
+    try:
+        if not inspect(engine).has_table('path_leases'):
+            return
+        past = ("CURRENT_TIMESTAMP - interval '1 second'"
+                if engine.dialect.name == 'postgresql'
+                else "datetime('now', '-1 second')")
+        with engine.begin() as conn:
+            conn.execute(text(
+                f'UPDATE path_leases SET expires_at = {past}'))
+    finally:
+        engine.dispose()
+
+
 def run(target, phase, stamp):
+    if not phase.startswith(('seed', 'bench', 'followers', 'verify')):
+        expire_lease_before_restart(target)
     proc = subprocess.run(child_args(target, phase, stamp), env=ENV, text=True, capture_output=True, timeout=30)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     return proc.stdout, proc.stderr
@@ -884,6 +936,10 @@ def test_pg_source_target_edit_persists_nested_decimal_for_both_followers(pg_tar
 def test_pg_workers_race_on_existing_writer(pg_target, tmp_path, phase):
     stamp = int(time.time() * 1000) + 30000
     run(pg_target, 'seed', stamp)
+    # Restart takeover is lawful only after the crashed seed
+    # incarnation's lease expires in the database clock; the two
+    # racers then race the CAS acquisition itself.
+    expire_lease_before_restart(pg_target)
     gate = tmp_path / 'release'
     processes = []
     try:
@@ -897,7 +953,18 @@ def test_pg_workers_race_on_existing_writer(pg_target, tmp_path, phase):
         gate.touch()
         outputs = [p.communicate(timeout=30) for p in processes]
         assert [p.returncode for p in processes] == [0, 0], outputs
-        assert any('TERMS_VERSION_CHANGED' in err or 'SCOPE_VERSION_CHANGED' in err for _, err in outputs)
+        # Exactly one racer owns the path: the loser is fenced by
+        # name (lease held / stale terms), never a second writer;
+        # verify-race below proves one close and two moves total.
+        # The lease-held loser is a first-class race result (it
+        # proves its own fence in-child), not a failed close.
+        markers = [out.strip() for out, _ in outputs]
+        assert all(marker.startswith('ONE_CLOSE_')
+                   or marker == 'LEASE_HELD_FENCED'
+                   for marker in markers), outputs
+        assert any(marker.startswith('ONE_CLOSE_') for marker in markers), outputs
+        assert any('TERMS_VERSION_CHANGED' in err or 'SCOPE_VERSION_CHANGED' in err
+                   or 'lease held by' in err for _, err in outputs)
         run(pg_target, 'verify-race', stamp)
     finally:
         for p in processes:

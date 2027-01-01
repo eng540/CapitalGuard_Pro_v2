@@ -40,13 +40,18 @@ before a measured threshold, no lifecycle rule change):
 Transaction ownership matches the checkpoint store: this service
 only flushes; the caller commits acquisition/renewal/evacuation/
 release, and rolls back whole on any raised refusal.  Wired live
-into ``alert_service`` symbol workers: a worker acquires before it
-evaluates a tick, the checkpoint thread renews every held lease
-(and releases a retired symbol's lease once its frontier is
-flushed), ``verify_fencing`` runs inside the lifecycle result
-transaction and before every checkpoint advance, and ``stop()``
-releases every lease so the next owner acquires at once instead
-of waiting out the TTL.  No Kafka/NATS/Redis is introduced.
+into ``alert_service`` symbol workers, independent of
+EVENT_LOG_SHADOW_ENABLED (the shadow switch gates checkpoint
+staging/advance only, never ownership): a worker acquires before
+it evaluates a tick, the renewal thread renews every held lease
+(and releases a retired symbol's lease), any renewal failure --
+CAS refusal or transient DB error -- revokes that symbol's grant
+at once with no evaluation under the unrenewed generation,
+``verify_fencing`` runs inside the lifecycle result transaction
+(once per transaction; both row locks are then held to commit)
+and before every checkpoint advance, and ``stop()`` releases
+every lease so the next owner acquires at once instead of
+waiting out the TTL.  No Kafka/NATS/Redis is introduced.
 """
 
 from __future__ import annotations
@@ -404,14 +409,18 @@ class WorkerLeaseStore:
         against this commit.  A stale owner raises
         ``StaleLeaseError`` and its whole transaction is rejected."""
         key = key.normalized()
-        stmt = select(PathLease).where(*self._scope_where(key))
+        # One statement, not two: the lease row (locked FOR UPDATE
+        # on PostgreSQL) and its database-clock liveness travel
+        # together, so the tick path pays a single lease query
+        # beside the checkpoint generation lock.
+        stmt = select(
+            PathLease, self._unexpired(session).label("lease_live")
+        ).where(*self._scope_where(key))
         if self._dialect(session) == "postgresql":
             stmt = stmt.with_for_update()
-        row = session.execute(stmt).scalar_one_or_none()
-        live = row is not None and session.execute(
-            select(PathLease.id).where(
-                *self._scope_where(key), self._unexpired(session))
-        ).scalar_one_or_none() is not None
+        found = session.execute(stmt).first()
+        row = None if found is None else found[0]
+        live = found is not None and bool(found[1])
         if row is None or row.owner_id != owner_id \
                 or type(generation) is not int \
                 or row.generation != generation \

@@ -1094,9 +1094,12 @@ async def test_stale_worker_real_tick_transition_rejected_whole(
 
 def test_shadow_disabled_writer_is_not_wired(db_path):
     """The phase-1 writer exists beside the live path even with its
-    kill switch off (enabled is a bool property): checkpointing must
-    stay unwired then, or result rows stage while the shadow is off
-    (the DML-count regression). Enabled, it wires."""
+    kill switch off (enabled is a bool property): checkpoint
+    staging/advance must stay unwired then, or result rows stage
+    while the shadow is off (the DML-count regression) -- but
+    worker ownership/fencing is wired regardless of the shadow
+    switch, or a second process steals a live symbol whenever
+    EVENT_LOG_SHADOW_ENABLED is off (its default)."""
     from types import SimpleNamespace
     service, _factory, fengine = _real_service(db_path)
     service.__dict__["_evaluation_checkpoint_enabled"] = True
@@ -1104,26 +1107,41 @@ def test_shadow_disabled_writer_is_not_wired(db_path):
     service.__dict__["streamer"] = SimpleNamespace(
         event_log_shadow=SimpleNamespace(enabled=False))
     assert service._evaluation_checkpoint_wired() is False
+    # A hand-assigned streamer alone is not live wiring; start()'s
+    # runner setting the live flag is (shadow switch irrelevant).
+    assert service._worker_lease_wired() is False
+    service.__dict__["_worker_lease_live_started"] = True
+    assert service._worker_lease_wired() is True
     service.__dict__["streamer"] = SimpleNamespace(
         event_log_shadow=SimpleNamespace(enabled=True))
     assert service._evaluation_checkpoint_wired() is True
+    assert service._worker_lease_wired() is True
     fengine.dispose()
 
 
-def test_postgresql_shadow_disabled_zero_checkpoint_writes(tmp_path):
+def test_postgresql_shadow_disabled_fencing_without_checkpoint_writes(
+        tmp_path, monkeypatch):
     """Real PostgreSQL, shadow kill switch off: even with a verified
     phase-1 batch present and an evaluated frontier, checkpointing
-    writes NOTHING -- no ownership row, no deposit, no result row --
-    and generation verification/staging stay unwired (None/0)."""
+    writes NOTHING -- no deposit, no result row, marker unmoved,
+    staging 0 -- while ownership/fencing runs independently: the
+    tick write verifies under the lease+checkpoint row locks and
+    a rival process cannot steal the symbol."""
+    import asyncio
     from types import SimpleNamespace
     from capitalguard.application.services import alert_service as mod
     from capitalguard.application.services.alert_service import AlertService
+    from capitalguard.infrastructure.db import uow
     pgserver = pytest.importorskip("pgserver")
     server = pgserver.get_server(str(tmp_path / "pgdata"))
+    service = None
     try:
         engine = create_engine(server.get_uri())
         Base.metadata.create_all(engine, tables=TABLES)
         factory = sessionmaker(bind=engine, expire_on_commit=False)
+        # Production wiring: no injected factory, the live default
+        # factory is this database, streamer present, shadow off.
+        monkeypatch.setattr(uow, "_session_factory", factory)
         session = factory()
         ensure_batch(session, 100, 199, batch_seq=1)
         session.commit(); session.close()
@@ -1139,10 +1157,14 @@ def test_postgresql_shadow_disabled_zero_checkpoint_writes(tmp_path):
             "_evaluation_checkpoint_result_writers": {},
             "_evaluation_result_buffer": {},
             "_stopping": False,
+            # start()'s live runner built the streamer (production
+            # wiring, shadow off); hand-assignment alone is not.
+            "_worker_lease_live_started": True,
             "streamer": SimpleNamespace(
                 event_log_shadow=SimpleNamespace(enabled=False)),
         })
         assert service._evaluation_checkpoint_wired() is False
+        assert service._worker_lease_wired() is True
         service._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
         assert service._flush_evaluation_checkpoints(factory) == {}
         mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures",
@@ -1150,20 +1172,55 @@ def test_postgresql_shadow_disabled_zero_checkpoint_writes(tmp_path):
                                "transitions": []})
         obj = SimpleNamespace(asset="BTCUSDT", market="Futures")
         session = factory()
-        assert service.verify_tick_generation(session, obj) is None
+        # Fenced shadow-off (acquires the lease, generation 1);
+        # result staging stays shadow-gated at 0.
+        assert service.verify_tick_generation(session, obj) == 1
         assert service.stage_tick_results(session, obj, [{
             "transition_key": "recommendation_event:11",
             "subject_type": "recommendation", "subject_id": 7,
             "event_id": 11, "action": "ACTIVATED",
             "result_status": "ACTIVE", "payload": {}}]) == 0
         session.commit()
-        assert session.query(EvaluationCheckpoint).count() == 0
+        mod._TICK_CONTEXT.set(None)
+        # No checkpoint advance/deposit/result; the checkpoint row
+        # carries only the fencing generation, marker unmoved.
+        assert EvaluationCheckpointStore().resume_after(
+            session, KEY) is None
         assert session.query(EvaluationIntervalDeposit).count() == 0
         assert session.query(EvaluationResult).count() == 0
-        # Lease wiring follows the same gate: no lease row either.
-        assert session.query(PathLease).count() == 0
-        session.close(); engine.dispose()
+        leases = session.query(PathLease).all()
+        assert [(row.owner_id, row.generation, row.state)
+                for row in leases] == [
+                    (service._lease_owner_id(), 1, "active")]
+        session.close()
+        # A rival process cannot steal BTC while the shadow is off.
+        rival = AlertService.__new__(AlertService)
+        rival.__dict__.update({
+            "_evaluated_state": {},
+            "_evaluated_lock": threading.Lock(),
+            "_evaluation_checkpoint_enabled": True,
+            "_evaluation_checkpoint_session_factory": None,
+            "_evaluation_checkpoint_generations": {},
+            "_evaluation_checkpoint_outcomes": {},
+            "_evaluation_checkpoint_blocked": set(),
+            "_evaluation_checkpoint_result_writers": {},
+            "_evaluation_result_buffer": {},
+            "_stopping": False,
+            # start()'s live runner built the streamer (production
+            # wiring, shadow off); hand-assignment alone is not.
+            "_worker_lease_live_started": True,
+            "streamer": SimpleNamespace(
+                event_log_shadow=SimpleNamespace(enabled=False)),
+        })
+        assert asyncio.run(
+            rival._ensure_tick_generation("BTCUSDT:Futures")) is False
+        engine.dispose()
     finally:
+        if service is not None:
+            service.__dict__["_stopping"] = True
+            wake = service.__dict__.get("_evaluation_checkpoint_wake")
+            if wake is not None:
+                wake.set()
         server.cleanup()
 
 

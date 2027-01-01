@@ -551,6 +551,32 @@ class AlertService:
         self._worker_lease_owner_id: str = f"alert:{self._instance_id}"
         self._worker_lease_grants: Dict[str, Any] = {}
         self._worker_lease_blocked_until: Dict[str, float] = {}
+        # Set only by start()'s live runner, before the streamer it
+        # built starts: ownership wiring is a fact of the live
+        # process, never inferred from a streamer object a caller
+        # assigned by hand (unit stubs carrying a real PriceStreamer
+        # must not reach for the default database or be fenced by a
+        # lease another test/process holds).
+        self._worker_lease_live_started: bool = False
+        # Last acquisition/renewal monotonic per key: the flush
+        # thread wakes per evaluated interval, but renewal is due
+        # only on the renew interval -- never one lease write and
+        # commit per tick.
+        self._worker_lease_renewed_mono: Dict[str, float] = {}
+        # Sequenced ticks dropped while another owner held the
+        # lease (or this grant was revoked): key -> [earliest,
+        # latest] agg interval.  Acquisition after the drop gates
+        # live ticks and requests resync from the earliest dropped
+        # id, so the interval is re-simulated in order instead of
+        # being silently lost behind the next live price.
+        self._worker_lease_dropped: Dict[str, list] = {}
+        self._worker_lease_resync_pending: Dict[str, list] = {}
+        # Generations whose renewal failed (CAS refusal or a
+        # transient DB error): revoked at once and never adopted
+        # back, so no tick evaluates or writes under a generation
+        # whose renewal did not land.  Only a fresh acquisition at
+        # a higher generation (after expiry/release) clears it.
+        self._worker_lease_revoked_generations: Dict[str, int] = {}
         self._checkpoint_flushed_frontier: Dict[str, int] = {}
         # Architecture phase 4 live wiring: the crossed-level index
         # selects which triggers a live tick range touches; the
@@ -3703,6 +3729,15 @@ class AlertService:
                     "_worker_lease_grants", {}).items())},
             "worker_lease_blocked": sorted(self.__dict__.get(
                 "_evaluation_checkpoint_blocked", ())),
+            # Sequenced intervals dropped lease-blocked and owed
+            # re-simulation, and those whose post-takeover resync
+            # still owes frontier proof (owner-only, as above).
+            "worker_lease_dropped": {
+                k: list(v) for k, v in sorted(self.__dict__.get(
+                    "_worker_lease_dropped", {}).items())},
+            "worker_lease_resync_pending": {
+                k: list(v) for k, v in sorted(self.__dict__.get(
+                    "_worker_lease_resync_pending", {}).items())},
             "stop_edit_history": self._stop_history_snapshot(),
             "feed_blind": blind,
             "feed_blind_state": blind_state,
@@ -3877,6 +3912,10 @@ class AlertService:
                 self._restore_held_and_history()
                 # ── PriceStreamer ──────────────────────────────────────────
                 self.streamer = self._build_price_streamer()
+                # Live ownership wiring begins here, before the
+                # router/streamer can deliver a tick and regardless
+                # of the shadow kill switch (see _worker_lease_wired).
+                self._worker_lease_live_started = True
 
                 # ✅ P1-FIX: نُمرِّر مرجع active_triggers للـ PriceStreamer
                 # يُستخدم في Safety Sweep لمعرفة الرموز النشطة بدون DB
@@ -4760,16 +4799,19 @@ class AlertService:
             "_evaluation_checkpoint_thread_lock", threading.Lock())
 
     def _schedule_evaluation_checkpoint_flush(self) -> None:
-        """Wake the coalescing checkpoint thread; never blocks caller."""
+        """Wake the coalescing checkpoint/lease thread; never blocks
+        caller.  The thread renews held leases even when the shadow
+        log is off (ownership is independent of it), and flushes
+        checkpoints only when checkpointing itself is wired."""
         if self.__dict__.get("_stopping"):
             return  # stop() joins the thread; never start one past it
         if not self.__dict__.get("_evaluation_checkpoint_enabled"):
             return
-        # Wired to phase 1: without the shadow event log there is no
-        # verified batch to advance over, and its kill switch stops
-        # checkpoints too.  An injected session factory (tests) counts
-        # as the explicit wiring.
-        if not self._evaluation_checkpoint_wired():
+        checkpoint_wired = self._evaluation_checkpoint_wired()
+        if not checkpoint_wired and not self._lease_grants() \
+                and not self.__dict__.get("_worker_lease_dropped"):
+            # Nothing to flush (shadow off), no lease to renew and
+            # no lease-blocked drop awaiting re-acquisition.
             return
         # Creation is serialized against stop() setting _stopping
         # (same lock) and against concurrent schedulers: exactly
@@ -4783,11 +4825,18 @@ class AlertService:
                 return
             wake = self.__dict__.setdefault(
                 "_evaluation_checkpoint_wake", threading.Event())
-            wake.set()
             thread = self.__dict__.get(
                 "_evaluation_checkpoint_thread")
             if thread is not None and thread.is_alive():
+                # Shadow off: renewal/retry run on the loop's own
+                # timer.  Waking it per evaluated interval only
+                # churned the thread (and, before due-only
+                # renewal, wrote a lease renewal + commit per
+                # tick).
+                if checkpoint_wired:
+                    wake.set()
                 return
+            wake.set()
             thread = threading.Thread(
                 target=self._evaluation_checkpoint_loop,
                 name="evaluation-checkpoints", daemon=True)
@@ -4809,16 +4858,35 @@ class AlertService:
             # release leases under a declared degraded/incomplete
             # stop and invite the next owner in before a retry
             # stop() joins this thread.
-            wake.wait(timeout=float(DEFAULT_RENEW_INTERVAL_SECONDS))
+            # Wake at the next due renewal/retry, not a full
+            # interval after it: a blocked drop's retry cadence
+            # and a grant's renewal stamp bound the wait.
+            _interval = float(DEFAULT_RENEW_INTERVAL_SECONDS)
+            _timeout = _interval
+            _now = time.monotonic()
+            for _stamped in (self.__dict__.get(
+                    "_worker_lease_renewed_mono") or {}).values():
+                _timeout = min(_timeout, max(
+                    0.05, _stamped + _interval - _now))
+            for _key in (self.__dict__.get(
+                    "_worker_lease_dropped") or {}):
+                _until = (self.__dict__.get(
+                    "_worker_lease_blocked_until") or {}).get(_key)
+                if _until is not None:
+                    _timeout = min(_timeout, max(0.05, _until - _now))
+            wake.wait(timeout=_timeout)
             wake.clear()
             if self.__dict__.get("_stopping"):
                 break
-            if not self._evaluation_checkpoint_wired():
+            if not self._worker_lease_wired():
                 if self.__dict__.get("_stopping"):
                     break
-                # Kill switch off after the thread started: release
-                # every lease so a wired owner can take over, and
-                # write nothing else (mirrors the flush gate).
+                # Ownership switch off / wiring removed after the
+                # thread started: release every lease so a wired
+                # owner can take over, and write nothing else.  The
+                # shadow kill switch alone never lands here: lease
+                # renewal continues with the shadow off, and only
+                # the checkpoint flush step self-gates on it.
                 try:
                     self._release_all_worker_leases()
                 except Exception as _exc:
@@ -4827,10 +4895,14 @@ class AlertService:
                         _exc, level=logging.WARNING)
                 continue
             for step, name in (
-                    (self._renew_worker_leases, "lease_renew"),
+                    (lambda: self._renew_worker_leases(
+                        only_due=True), "lease_renew"),
                     (self._flush_evaluation_checkpoints,
                      "checkpoint_flush"),
-                    (self._release_idle_worker_leases, "lease_release")):
+                    (self._release_idle_worker_leases,
+                     "lease_release"),
+                    (self._retry_blocked_worker_leases,
+                     "lease_retry")):
                 if self.__dict__.get("_stopping"):
                     break
                 try:
@@ -4890,12 +4962,37 @@ class AlertService:
         self.__dict__["_stop_checkpoint_thread_stuck"] = False
         return True
 
+    def _worker_lease_wired(self) -> bool:
+        """True when worker ownership/fencing is wired live,
+        INDEPENDENT of EVENT_LOG_SHADOW_ENABLED: the ownership
+        switch is on (hardcoded on in production; no env flag) and
+        either a session factory is injected (tests) or start()'s
+        live runner built the streamer (it sets
+        ``_worker_lease_live_started`` before the streamer starts,
+        whatever the shadow switch says), so turning the shadow
+        off stops checkpoint staging/advance only, never lease
+        acquisition, renewal or fencing, and a second process
+        still cannot steal a live symbol.  A bare service with
+        neither -- including a unit stub that merely assigned a
+        real PriceStreamer by hand -- keeps the pre-lease
+        behaviour instead of reaching for a database it was never
+        wired to or being fenced by another process's lease."""
+        if not self.__dict__.get("_evaluation_checkpoint_enabled"):
+            return False
+        if self.__dict__.get(
+                "_evaluation_checkpoint_session_factory") is not None:
+            return True
+        return bool(self.__dict__.get(
+            "_worker_lease_live_started"))
+
     def _evaluation_checkpoint_wired(self) -> bool:
-        """True when result staging/checkpointing is actually wired:
+        """True when result staging/checkpoint advance is wired:
         the checkpoint switch is on and either a session factory is
-        injected or the phase-1 shadow log is enabled.  With the
-        shadow kill switch off, lifecycle commits stage nothing and
-        behave exactly as before phase 2."""
+        injected or the phase-1 shadow log is enabled (verified
+        batches exist to advance over).  With the shadow kill
+        switch off, lifecycle commits stage no result rows and the
+        marker does not move -- but ownership/fencing above stays
+        wired and every tick write is still fenced."""
         if not self.__dict__.get("_evaluation_checkpoint_enabled"):
             return False
         if self.__dict__.get(
@@ -4968,6 +5065,35 @@ class AlertService:
         self._lease_grants().pop(key, None)
         self.__dict__.setdefault(
             "_evaluation_checkpoint_generations", {}).pop(key, None)
+        self.__dict__.setdefault(
+            "_worker_lease_renewed_mono", {}).pop(key, None)
+
+    def _stamp_lease_renewed(self, key: str) -> None:
+        self.__dict__.setdefault(
+            "_worker_lease_renewed_mono", {})[key] = time.monotonic()
+
+    def _revoked_generation(self, key: str):
+        return self.__dict__.get(
+            "_worker_lease_revoked_generations", {}).get(key)
+
+    def _revoke_lease_grant(self, key: str, generation) -> None:
+        """Renewal failed: stop this symbol at once.  The grant is
+        dropped and its generation revoked, so neither the tick
+        fast path, nor adoption of our own still-unexpired lease
+        row, nor an in-flight write verification can evaluate or
+        commit under the unrenewed generation.  Work resumes only
+        under a fresh acquisition at a higher generation."""
+        if type(generation) is int:
+            self.__dict__.setdefault(
+                "_worker_lease_revoked_generations", {})[key] = generation
+        self._drop_lease_grant(key)
+
+    def _clear_revoked_if_newer(self, key: str, generation) -> None:
+        revoked = self._revoked_generation(key)
+        if revoked is not None and type(generation) is int \
+                and generation > revoked:
+            self.__dict__.get(
+                "_worker_lease_revoked_generations", {}).pop(key, None)
 
     def _adopt_own_lease(self, key, ck, factory):
         """Adopt a lease already held by THIS process instance.
@@ -4979,14 +5105,18 @@ class AlertService:
         is sound only because the owner id is unique to this
         instance and ``verify_fencing`` proves owner+generation+
         active+unexpired in the database clock before the grant
-        is remembered.  Returns the generation or None."""
+        is remembered.  A generation revoked by a renewal failure
+        is never adopted back, however unexpired its row still is:
+        renewal did not land, so that generation evaluates nothing
+        more.  Returns the generation or None."""
         from capitalguard.application.services.worker_lease import (
             LeaseGrant, shard_key_for)
         session = factory()
         try:
             row = WorkerLeaseStore().get(session, ck)
             if row is None or row.owner_id != self._lease_owner_id() \
-                    or row.state != "active":
+                    or row.state != "active" \
+                    or row.generation == self._revoked_generation(key):
                 session.rollback()
                 return None
             generation = WorkerLeaseStore().verify_fencing(
@@ -5008,6 +5138,8 @@ class AlertService:
         self._lease_grants()[key] = grant
         self.__dict__.setdefault(
             "_evaluation_checkpoint_generations", {})[key] = generation
+        self._stamp_lease_renewed(key)
+        self._clear_revoked_if_newer(key, generation)
         self.__dict__.setdefault(
             "_evaluation_checkpoint_blocked", set()).discard(key)
         self.__dict__.setdefault(
@@ -5039,9 +5171,26 @@ class AlertService:
         with lock:
             grant = grants.get(key)
             if grant is not None:
+                if grant.generation == self._revoked_generation(key):
+                    # Renewal failed after this grant was remembered
+                    # (or it was re-seeded): the unrenewed
+                    # generation evaluates/writes nothing more.
+                    self._drop_lease_grant(key)
+                    self._note_lease_blocked(
+                        key, "lease_renewal_failed")
+                    raise LeaseHeldError(
+                        ck, self._lease_owner_id(), grant.generation,
+                        "renewal_revoked")
                 return grant.generation
             generation = generations.get(key)
             if generation is not None:
+                if generation == self._revoked_generation(key):
+                    self._drop_lease_grant(key)
+                    self._note_lease_blocked(
+                        key, "lease_renewal_failed")
+                    raise LeaseHeldError(
+                        ck, self._lease_owner_id(), generation,
+                        "renewal_revoked")
                 # A generation remembered without a grant (seeded
                 # state): the fence check in the write transaction
                 # decides; acquiring here would mint a new
@@ -5071,21 +5220,27 @@ class AlertService:
                 session.close()
                 adopted = self._adopt_own_lease(key, ck, factory)
                 if adopted is not None:
+                    # Renewal thread is part of holding the lease,
+                    # adopted grants included.
+                    self._schedule_evaluation_checkpoint_flush()
                     return adopted
-                holder_owner_id = exc.owner_id
-                holder_generation = exc.generation
-                holder_state = exc.state
+                # Typed lease fields only, extracted before the log
+                # call: the raw exception never reaches a log record
+                # (typed-logging guard), its owner/generation/state
+                # are the owner-visible diagnosis.
+                held_owner = exc.owner_id
+                held_generation = exc.generation
+                held_state = exc.state
                 self._note_lease_blocked(
                     key,
-                    f"lease_held:owner={holder_owner_id}"
-                    f":generation={holder_generation}"
-                    f":state={holder_state}")
+                    f"lease_held:owner={held_owner}"
+                    f":generation={held_generation}"
+                    f":state={held_state}")
                 log.error(
                     "AlertService: %s lease held by %s at generation "
                     "%s (%s); this symbol does not evaluate here, "
                     "other symbols continue.",
-                    key, holder_owner_id, holder_generation,
-                    holder_state)
+                    key, held_owner, held_generation, held_state)
                 raise
             except Exception:
                 try:
@@ -5099,6 +5254,8 @@ class AlertService:
                 session.close()
             grants[key] = grant
             generations[key] = grant.generation
+            self._stamp_lease_renewed(key)
+            self._clear_revoked_if_newer(key, grant.generation)
             self.__dict__.setdefault(
                 "_evaluation_checkpoint_blocked", set()).discard(key)
             self.__dict__.setdefault(
@@ -5110,19 +5267,35 @@ class AlertService:
         self._schedule_evaluation_checkpoint_flush()
         return generation
 
-    def _renew_worker_leases(self, session_factory=None) -> Dict[str, str]:
+    def _renew_worker_leases(self, session_factory=None,
+                             only_due: bool = False) -> Dict[str, str]:
         """Renew every held lease (database-clock CAS on
-        owner+generation).  Per-symbol isolation: one symbol's
-        renewal failure -- a lost CAS or a transient DB error
-        alike -- drops only its grant, names it, and stops it
-        accepting new work until it re-acquires (adopting its own
-        lease if the error was only in reporting); every other
-        symbol renews and keeps evaluating.  Keeping the grant
-        after an unproven renewal would let the symbol accept new
-        work under ownership nobody verified."""
+        owner+generation).  Per-symbol isolation: ANY renewal
+        failure -- CAS refusal or a transient DB error, including
+        an ambiguous commit -- revokes only that symbol's grant at
+        once, names it, and stops it accepting new work; it never
+        keeps evaluating under the unrenewed generation until the
+        TTL, and that generation is never adopted back.  Every
+        other symbol renews and keeps evaluating.  Work for the
+        revoked symbol resumes only under a fresh acquisition at
+        a higher generation after the lease row expires or is
+        released.  A session-close failure is likewise isolated
+        to its symbol (logged, never escaping the loop): it does
+        not change the already-decided outcome -- a committed
+        renewal stands -- and never skips the remaining symbols."""
         outcomes: Dict[str, str] = {}
         factory = self._checkpoint_session_factory(session_factory)
         for key, grant in list(self._lease_grants().items()):
+            if only_due:
+                # The flush thread wakes per evaluated interval;
+                # renewal is due only on the renew interval since
+                # acquisition/last renewal, never per tick.  A
+                # grant with no stamp (seeded state) is due now.
+                stamped = self.__dict__.get(
+                    "_worker_lease_renewed_mono", {}).get(key)
+                if stamped is not None and time.monotonic() - stamped \
+                        < float(DEFAULT_RENEW_INTERVAL_SECONDS):
+                    continue
             session = None
             try:
                 session = factory()
@@ -5131,6 +5304,7 @@ class AlertService:
                     grant.generation,
                     ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
                 session.commit()
+                self._stamp_lease_renewed(key)
                 outcomes[key] = "lease_renewed"
                 # Proven ownership lifts any earlier block on this
                 # symbol; acceptance resumes under the same grant.
@@ -5146,9 +5320,13 @@ class AlertService:
                         _log_swallowed(
                             log, "alert_service:lease_renew_rollback",
                             _rb_exc, level=logging.WARNING)
-                self._drop_lease_grant(key)
-                self._note_lease_blocked(key, "lease_renewal_failed")
                 outcomes[key] = "lease_renewal_failed"
+                current = self._lease_grants().get(key)
+                if current is not None and \
+                        current.generation == grant.generation:
+                    self._revoke_lease_grant(key, grant.generation)
+                    self._note_lease_blocked(
+                        key, "lease_renewal_failed")
                 log.error(
                     "AlertService: %s lease renewal failed at "
                     "generation %s; symbol stops accepting new "
@@ -5163,11 +5341,21 @@ class AlertService:
                             log, "alert_service:lease_renew_rollback",
                             _rb_exc, level=logging.WARNING)
                 outcomes[key] = f"lease_renew_error:{type(_exc).__name__}"
-                self._drop_lease_grant(key)
-                self._note_lease_blocked(key, outcomes[key])
-                _log_swallowed(
-                    log, "alert_service:lease_renew", _exc,
-                    level=logging.WARNING)
+                current = self._lease_grants().get(key)
+                if current is not None and \
+                        current.generation == grant.generation:
+                    # Transient DB error: renewal did not provably
+                    # land, so the grant is revoked immediately --
+                    # not kept until TTL (worker_lease contract:
+                    # renewal failure stops new work at once).
+                    self._revoke_lease_grant(key, grant.generation)
+                    self._note_lease_blocked(key, outcomes[key])
+                log.error(
+                    "AlertService: %s lease renewal error %s at "
+                    "generation %s; grant revoked, symbol stops "
+                    "accepting new work here, other symbols "
+                    "continue.", key, type(_exc).__name__,
+                    grant.generation)
             finally:
                 if session is not None:
                     try:
@@ -5224,11 +5412,16 @@ class AlertService:
         the next owner indefinitely through renewal, and releasing
         before the flush would strand the marker.  A symbol with a
         live worker, buffered results, or an unflushed frontier
-        keeps (and renews) its lease."""
+        keeps (and renews) its lease -- while checkpointing is
+        wired.  With the shadow off there is no marker to strand
+        and the frontier will never flush, so a retired symbol's
+        lease releases on retirement alone (buffer/frontier stay
+        in memory; a later flush re-acquires before advancing)."""
         workers = self.__dict__.get("_symbol_workers")
         if workers is None:
             return []
         released = []
+        checkpoint_wired = self._evaluation_checkpoint_wired()
         buffer = self.__dict__.get("_evaluation_result_buffer", {})
         flushed = self.__dict__.get("_checkpoint_flushed_frontier", {})
         with self._evaluated_lock_get():
@@ -5237,9 +5430,19 @@ class AlertService:
                 self.__dict__.get("_evaluated_state", {}).items()
                 if entry and type(entry[0]) is int}
         for key in list(self._lease_grants()):
-            if key in workers or buffer.get(key):
+            if key in workers:
                 continue
-            if frontiers.get(key, -1) > flushed.get(key, -1):
+            if key in (self.__dict__.get(
+                    "_worker_lease_dropped") or {}) \
+                    or self._lease_resync_outstanding(key):
+                # A lease-blocked drop still owes re-simulation
+                # under this ownership; releasing now would strand
+                # it behind the next owner's live price.
+                continue
+            if checkpoint_wired and buffer.get(key):
+                continue
+            if checkpoint_wired and \
+                    frontiers.get(key, -1) > flushed.get(key, -1):
                 continue
             if self._release_worker_lease(key, session_factory):
                 released.append(key)
@@ -5306,10 +5509,13 @@ class AlertService:
 
     def _tick_checkpoint_key(self, obj, *, require_wired=True):
         """(key, CheckpointKey, ctx) when this commit belongs to the
-        current worker tick's path and checkpointing is wired, else
-        None (outside a tick, another path, or not wired).  With
-        ``require_wired=False`` the tick's path is identified even
-        unwired, so the fence can refuse a stale grant holder
+        current worker tick's path and ownership/fencing is wired,
+        else None (outside a tick, another path, or not wired).
+        Fencing is independent of the shadow log: shadow-off tick
+        writes are fenced exactly like shadow-on ones; only
+        result-row staging additionally needs checkpoint wiring.
+        With ``require_wired=False`` the tick's path is identified
+        even unwired, so the fence can refuse a stale grant holder
         instead of waving it through.  The agg interval is NOT
         required here: fencing covers every tick write, including
         plan-candle and unsequenced ticks; only result-row staging
@@ -5323,9 +5529,24 @@ class AlertService:
         key = f"{asset}:{market}"
         if ctx.get("key") != key:
             return None
-        if require_wired and not self._evaluation_checkpoint_wired():
+        if require_wired and not self._worker_lease_wired() \
+                and not self._evaluation_checkpoint_wired():
             return None
         return key, self._checkpoint_key_for(key), ctx
+
+    @staticmethod
+    def _tick_fence_transaction(session):
+        """(info, transaction) for the per-transaction fence cache,
+        or (None, None) when the session cannot prove transaction
+        identity (stub sessions verify on every call, as before)."""
+        info = getattr(session, "info", None)
+        get_transaction = getattr(session, "get_transaction", None)
+        if not isinstance(info, dict) or not callable(get_transaction):
+            return None, None
+        try:
+            return info, get_transaction()
+        except Exception:
+            return None, None
 
     def verify_tick_generation(self, session, obj):
         """Lease fence inside the lifecycle result transaction:
@@ -5335,7 +5556,13 @@ class AlertService:
         row lock -- both held until the lifecycle commit, so an
         ownership transfer cannot slip between check and commit.
         Called by the lifecycle before it flushes its events and
-        again by staging.  A stale owner records the owner-visible
+        again by staging: repeat calls inside the SAME transaction
+        reuse the first verification (both row locks are already
+        held by this transaction until commit, so re-locking and
+        re-querying buys no safety), keyed by transaction identity
+        so a commit/rollback -- a new transaction -- always
+        re-verifies, and a revoked/replaced/dropped grant never
+        hits the cache.  A stale owner records the owner-visible
         rejection, drops its grant (never steals ownership back),
         blocks only this symbol and raises, rejecting the whole
         transaction with no partial effect.  Returns the verified
@@ -5348,7 +5575,13 @@ class AlertService:
         if found is None:
             return None
         key, ck, _ctx = found
-        if not self._evaluation_checkpoint_wired():
+        if not self._worker_lease_wired() \
+                and not self._evaluation_checkpoint_wired():
+            # Neither ownership nor checkpointing is wired: a
+            # holder with no grant keeps the legacy unwired path,
+            # but a stale grant holder must not slip past a fence
+            # that merely stopped being checked (shadow flag off
+            # under a held lease, no live ownership wiring).
             generation = self._held_lease_generation(key)
             if generation is None:
                 return None
@@ -5361,11 +5594,23 @@ class AlertService:
             raise StaleLeaseError(
                 ck, self._lease_owner_id(), generation,
                 None, None, "checkpoint_unwired")
+        info, transaction = self._tick_fence_transaction(session)
+        if info is not None and transaction is not None:
+            cached = info.get("cg_tick_fence", {}).get(key)
+            grant = self._lease_grants().get(key)
+            remembered = grant.generation if grant is not None else \
+                self.__dict__.get(
+                    "_evaluation_checkpoint_generations", {}).get(key)
+            if cached is not None and cached[0] is transaction \
+                    and cached[1] == self._lease_owner_id() \
+                    and cached[2] == remembered \
+                    and cached[2] != self._revoked_generation(key):
+                return cached[2]
         from capitalguard.application.services.evaluation_checkpoint import (
             StaleGenerationError)
         generation = self._ensure_checkpoint_generation(key, ck)
         try:
-            return WorkerLeaseStore().verify_fencing(
+            verified = WorkerLeaseStore().verify_fencing(
                 session, ck, self._lease_owner_id(), generation)
         except (StaleLeaseError, StaleGenerationError) as exc:
             current = getattr(exc, "current_generation", None)
@@ -5380,8 +5625,144 @@ class AlertService:
                 "financial effect committed.",
                 key, generation, current)
             raise
+        info, transaction = self._tick_fence_transaction(session)
+        if info is not None and transaction is not None:
+            info.setdefault("cg_tick_fence", {})[key] = (
+                transaction, self._lease_owner_id(), verified)
+        return verified
 
-    async def _ensure_tick_generation(self, key) -> bool:
+
+    def _note_lease_dropped_tick(self, key: str, payload) -> None:
+        """Record a sequenced tick dropped because this process did
+        not own the symbol (live rival, revoked grant, or the
+        post-acquisition resync gate).  The interval is owed a
+        re-simulation in order once ownership lands here: without
+        this record the next live price would judge the symbol
+        past an unevaluated interval and the frontier would stick
+        below it with no resync ever requested.  Unsequenced ticks
+        carry no agg interval to re-fetch; the next tick evaluates
+        the then-current index as before."""
+        interval = self._payload_agg_interval(payload)
+        if interval is None:
+            return
+        dropped = self.__dict__.setdefault(
+            "_worker_lease_dropped", {})
+        prior = dropped.get(key)
+        dropped[key] = [
+            interval[0] if prior is None
+            else min(prior[0], interval[0]),
+            interval[1] if prior is None
+            else max(prior[1], interval[1])]
+        # The lease thread retries acquisition on the renew
+        # cadence even if no further tick arrives (quiet symbol,
+        # dead previous owner): recovery must not wait for a tick
+        # that may never come.
+        self._schedule_evaluation_checkpoint_flush()
+
+    def _begin_lease_resync(self, key: str) -> bool:
+        """Ownership landed after lease-blocked drops: gate live
+        ticks for this key and request resync re-simulation from
+        the earliest dropped agg id through the existing
+        saturation machinery (explicit acceptance, pending debt
+        and timer retry on refusal).  Replay ticks still evaluate
+        -- they are the covering evidence -- and the gate lifts
+        only when a resync_done finds the evaluated frontier past
+        the dropped interval.  Returns True when a resync was
+        begun.  Safe to call from the lease thread: the request
+        itself is scheduled on the background loop, where the
+        stream client lives."""
+        dropped = self.__dict__.setdefault(
+            "_worker_lease_dropped", {})
+        interval = dropped.pop(key, None)
+        if interval is None:
+            return False
+        pending = self.__dict__.setdefault(
+            "_worker_lease_resync_pending", {})
+        prior = pending.get(key)
+        pending[key] = [
+            interval[0] if prior is None
+            else min(prior[0], interval[0]),
+            interval[1] if prior is None
+            else max(prior[1], interval[1])]
+        scope = self._scope_of_key(key)
+        self.__dict__.setdefault(
+            "_worker_degraded", set()).add(key)
+        self.__dict__.setdefault(
+            "_degraded_symbols", set()).add(scope)
+        earliest = pending[key][0]
+        log.error(
+            "AlertService: %s lease acquired after blocked drops; "
+            "live ticks gated and resync requested from agg %s "
+            "for re-simulation in order.", key, earliest)
+        def _request():
+            self._request_saturation_resync(key, scope, earliest)
+        try:
+            asyncio.get_running_loop()
+        except RuntimeError:
+            loop = self.__dict__.get("_bg_loop")
+            if loop is not None and loop.is_running():
+                loop.call_soon_threadsafe(_request)
+            else:
+                _request()
+        else:
+            _request()
+        return True
+
+    def _lease_resync_outstanding(self, key: str) -> bool:
+        """True while a post-acquisition resync still owes proof
+        past the dropped interval; coverage prunes the record."""
+        pending = self.__dict__.get(
+            "_worker_lease_resync_pending") or {}
+        interval = pending.get(key)
+        if interval is None:
+            return False
+        frontier = self._evaluated_frontier(key)
+        if frontier is not None and frontier >= interval[1]:
+            pending.pop(key, None)
+            return False
+        return True
+
+    def _retry_blocked_worker_leases(self) -> Dict[str, str]:
+        """Lease-thread step: re-acquire symbols whose ticks were
+        dropped lease-blocked, on the blocked-until cadence (the
+        owner may have released or expired).  Acquisition is the
+        same CAS -- a still-live owner refuses by name and nothing
+        is stolen -- and a win begins the resync re-simulation of
+        the dropped interval at once, without waiting for the
+        next tick.  Per-symbol isolated."""
+        outcomes: Dict[str, str] = {}
+        if self.__dict__.get("_stopping"):
+            return outcomes
+        dropped = self.__dict__.get("_worker_lease_dropped") or {}
+        for key in list(dropped):
+            if key in self._lease_grants():
+                self._begin_lease_resync(key)
+                outcomes[key] = "lease_resync_begun"
+                continue
+            blocked_until = self.__dict__.get(
+                "_worker_lease_blocked_until", {}).get(key)
+            if blocked_until is not None \
+                    and time.monotonic() < blocked_until:
+                continue
+            try:
+                self._ensure_checkpoint_generation(
+                    key, self._checkpoint_key_for(key))
+            except LeaseHeldError:
+                outcomes[key] = "lease_still_held"
+            except Exception as _exc:
+                outcomes[key] = (
+                    f"lease_acquire_error:{type(_exc).__name__}")
+                self._note_lease_blocked(key, outcomes[key])
+                _log_swallowed(
+                    log, "alert_service:lease_retry", _exc,
+                    level=logging.WARNING)
+            else:
+                self._begin_lease_resync(key)
+                outcomes[key] = "lease_acquired_resync_begun"
+        return outcomes
+
+    async def _ensure_tick_generation(
+            self, key, replay: bool = False) -> bool:
         """Acquire this symbol's lease before tick evaluation opens
         any lifecycle transaction (once per key; later ticks are a
         dict hit).  Acquiring later, inside an open lifecycle
@@ -5390,30 +5771,48 @@ class AlertService:
         on SQLite -- and the fence check itself must never be the
         thing that blocks the tick.
 
-        Returns True when this worker may evaluate (lease held
-        under wired checkpointing, or checkpointing never wired
-        for this symbol so behaviour is unchanged), False when
-        another live owner holds the symbol, the service is
-        stopping, or the shadow flag was turned off under a held
-        grant -- a stale holder never passes before the fence
-        check merely because the flag went off; its grant stays
-        remembered so the checkpoint loop releases the lease for
-        the next owner.  The tick is not evaluated here, no
-        catch-up is requested for a path the live owner is
-        evaluating, and other symbols continue.  A DB failure
-        raises: the tick stays unevaluated rather than evaluating
-        under no ownership."""
+        Returns True when this worker may evaluate (lease held, or
+        ownership not wired so behaviour is unchanged -- the shadow
+        log being off is NOT unwired), False when another live
+        owner holds the symbol, this symbol's renewal failed and
+        its generation was revoked, the service is stopping, a
+        stale grant holder's wiring was turned off under it (the
+        grant stays remembered so the checkpoint loop releases
+        the lease for the next owner), or a post-acquisition
+        resync still owes re-simulation of lease-blocked drops
+        (live ticks only; ``replay`` ticks are the covering
+        evidence and evaluate).  A dropped sequenced tick is
+        recorded by the caller and re-simulated in order once
+        ownership lands here; while a live rival holds the symbol
+        no catch-up is requested from it.  Other symbols continue.
+        A DB failure raises: the tick stays unevaluated rather
+        than evaluating under no ownership."""
+        grant = self._lease_grants().get(key)
+        remembered = grant.generation if grant is not None else \
+            self.__dict__.get(
+                "_evaluation_checkpoint_generations", {}).get(key)
+        if remembered is not None:
+            if remembered == self._revoked_generation(key):
+                return False
+            if self.__dict__.get("_stopping"):
+                return False
+            if not self._worker_lease_wired() \
+                    and not self._evaluation_checkpoint_wired():
+                self._note_fence_unwired(key, remembered)
+                return False
+            if key in (self.__dict__.get(
+                    "_worker_lease_dropped") or {}):
+                self._begin_lease_resync(key)
+            if not replay and self._lease_resync_outstanding(key):
+                return False
+            if key in self.__dict__.get(
+                    "_evaluation_checkpoint_blocked", set()):
+                return False
+            return True
         if self.__dict__.get("_stopping"):
             return False
-        generation = self._held_lease_generation(key)
-        if not self._evaluation_checkpoint_wired():
-            if generation is None:
-                return True
-            self._note_fence_unwired(key, generation)
-            return False
-        if generation is not None:
-            return key not in self.__dict__.get(
-                "_evaluation_checkpoint_blocked", set())
+        if not self._worker_lease_wired():
+            return True
         blocked_until = self.__dict__.get(
             "_worker_lease_blocked_until", {}).get(key)
         if blocked_until is not None \
@@ -5425,6 +5824,15 @@ class AlertService:
                 key, self._checkpoint_key_for(key))
         except LeaseHeldError:
             return False
+        if key in (self.__dict__.get(
+                "_worker_lease_dropped") or {}):
+            self._begin_lease_resync(key)
+            # The tick that won ownership is live evidence past
+            # the dropped interval: it waits behind the resync
+            # replay like every other live tick, never judges the
+            # symbol before the dropped interval is re-simulated.
+            if not replay:
+                return False
         return True
 
     def defer_tick_commit(self, session, obj) -> bool:
@@ -5439,11 +5847,14 @@ class AlertService:
         before the fence -- the exact partial effect blueprint 3.3
         forbids.  False outside a wired tick (behaviour unchanged);
         a stale grant holder under a turned-off shadow flag raises
-        from the fence instead of committing early."""
+        from the fence instead of committing early.  Fencing is
+        independent of the shadow log, so a fenced shadow-off tick
+        defers exactly like a shadow-on one: only the legacy
+        unwired path (no generation verified) commits early."""
         if self._tick_checkpoint_key(obj, require_wired=False) is None:
             return False
-        self.verify_tick_generation(session, obj)
-        return self._evaluation_checkpoint_wired()
+        generation = self.verify_tick_generation(session, obj)
+        return generation is not None
 
     def stage_tick_results(self, session, obj, transitions) -> int:
         """Stage this tick's per-transition result rows in the
@@ -5451,15 +5862,17 @@ class AlertService:
         right before its commit, so result rows commit or roll back
         with the financial events they name).  One row per
         transition, never merged.  Returns rows staged; 0 outside a
-        worker tick, for another path's commit, or when checkpointing
-        is not wired.  The generation is verified under the
-        checkpoint row lock in this same transaction before any
-        result row is staged (blueprint 3.3): a stale worker's whole
-        transaction is rejected here, not fenced later at the marker
-        after its result already committed.  A staging failure raises
-        into the lifecycle transaction: the tick stays unevaluated
-        and resync replays it, rather than a result committing
-        without its row."""
+        worker tick or for another path's commit.  The generation
+        is verified under the checkpoint row lock in this same
+        transaction before any result row is staged (blueprint
+        3.3): a stale worker's whole transaction is rejected here,
+        not fenced later at the marker after its result already
+        committed.  Fencing runs whether or not the shadow log is
+        on; only the result rows themselves are checkpoint work,
+        so with the shadow off the write is fenced and stages 0.
+        A staging failure raises into the lifecycle transaction:
+        the tick stays unevaluated and resync replays it, rather
+        than a result committing without its row."""
         if not transitions:
             return 0
         found = self._tick_checkpoint_key(obj, require_wired=False)
@@ -5467,12 +5880,14 @@ class AlertService:
             return 0
         _key, ck, ctx = found
         # Fencing covers every tick write; result rows additionally
-        # need the agg interval they name.  An unsequenced tick is
-        # fenced above and stages nothing.  Unwired with a grant
-        # held raises from the fence; unwired without one stages
-        # nothing (legacy shadow-off behaviour).
+        # need checkpoint wiring and the agg interval they name.
+        # An unsequenced or shadow-off tick is fenced above and
+        # stages nothing.  Unwired with a grant held raises from
+        # the fence; unwired without one stages nothing (legacy
+        # shadow-off behaviour).
         generation = self.verify_tick_generation(session, obj)
-        if generation is None:
+        if generation is None \
+                or not self._evaluation_checkpoint_wired():
             return 0
         if type(ctx.get("agg_start")) is not int \
                 or type(ctx.get("agg_end")) is not int:
@@ -5606,12 +6021,14 @@ class AlertService:
         never steals ownership back, never blocks other keys.
         Returns the per-key outcome names.
         """
-        # Kill switch: checkpointing switched on but not wired
-        # (shadow log disabled, no injected factory) writes
-        # NOTHING -- not even the ownership acquisition row -- so
-        # turning the shadow off after the flush thread started
-        # stops checkpoint writes entirely.  A directly driven
-        # flush with the switch off (tests/manual) is unchanged.
+        # Shadow kill switch: checkpointing switched on but not
+        # wired (shadow log disabled, no injected factory) advances
+        # NO marker and deposits nothing -- there is no verified
+        # batch to advance over.  Ownership is not checkpoint
+        # work: lease acquisition/renewal/fencing continue in the
+        # tick path and renewal thread with the shadow off.  A
+        # directly driven flush with the switch off (tests/manual)
+        # is unchanged.
         if self.__dict__.get("_evaluation_checkpoint_enabled") \
                 and not self._evaluation_checkpoint_wired():
             return {}
@@ -5812,18 +6229,22 @@ class AlertService:
                 except Exception as _rb_exc:
                     _log_swallowed(log, "alert_service:checkpoint_rollback",
                                    _rb_exc, level=logging.WARNING)
+                # Typed generations only (typed-logging guard):
+                # the raw exception never reaches a log record.
+                stale_worker = _exc.generation
+                stale_current = _exc.current_generation
                 self._drop_lease_grant(key)
                 worker_generation = _exc.generation
                 current_generation = _exc.current_generation
                 self._note_lease_blocked(
                     key,
-                    f"stale_lease_rejected:worker={worker_generation}"
-                    f":current={current_generation}")
+                    f"stale_lease_rejected:worker={stale_worker}"
+                    f":current={stale_current}")
                 log.error(
                     "AlertService: %s checkpoint advance fenced "
                     "stale (worker generation %s, current %s); "
                     "marker unmoved, other symbols continue.",
-                    key, worker_generation, current_generation)
+                    key, stale_worker, stale_current)
             except Exception as _exc:
                 try:
                     session.rollback()
@@ -6961,6 +7382,8 @@ class AlertService:
             handoff = check_live = False
             from_legs = False
             waiting_without_fence = False
+            _payload_done = [False]
+            _payload_queue_done = [None]
             try:
                 pause = queue.trailing_db_pause if isinstance(queue, _SymbolQueue) else None
                 if pause is not None:
@@ -7094,6 +7517,7 @@ class AlertService:
                 _queue_done = None if replaying or (
                     from_legs and not payload.get("_window_last_leg")) \
                     else queue.task_done
+                _payload_queue_done[0] = _queue_done
                 _done_payload, _done_replaying = payload, replaying
                 _done_tape_leg = bool(
                     from_legs and pause_tape_legs[0]
@@ -7108,6 +7532,7 @@ class AlertService:
                 _interval_complete = [True]
 
                 def done(complete: bool = True):
+                    _payload_done[0] = True
                     # Page-end disposition always wakes the held
                     # emitter; an incomplete interval notes failed
                     # so the page aborts promptly instead of the
@@ -7202,12 +7627,26 @@ class AlertService:
                         # the gate while the durable hold write has
                         # not succeeded -- the gate lifts only after
                         # the write lands and replay completes.
+                        if ctrl in ("unsubscribed",
+                                    "resync_gap_unrecovered"):
+                            # Sequence ended / gap declared and
+                            # held: the lease-drop interval is
+                            # settled by that disposition, never
+                            # by a frontier that cannot cover it.
+                            self.__dict__.setdefault(
+                                "_worker_lease_resync_pending",
+                                {}).pop(key, None)
+                            self.__dict__.setdefault(
+                                "_worker_lease_dropped",
+                                {}).pop(key, None)
                         if sym not in self._saturation_pending() \
                                 and sym not in self.__dict__.get(
                                     "_hold_persist_blocked_symbols", ()) \
                                 and sym not in self.__dict__.get(
                                     "_legacy_gap_scopes", {}) \
                                 and not self._eval_failure_outstanding(
+                                    key) \
+                                and not self._lease_resync_outstanding(
                                     key):
                             self._worker_degraded.discard(key)
                         self.__dict__.get("_no_horizon_warned", set()).discard(key)
@@ -7230,7 +7669,10 @@ class AlertService:
                                             "_hold_persist_blocked_symbols", ()) \
                                         and not \
                                         self._eval_failure_outstanding_scope(
-                                            sym):
+                                            sym) \
+                                        and not \
+                                        self._lease_resync_outstanding(
+                                            key):
                                     self._degraded_symbols.discard(sym)
                     elif ctrl == "plan_candle_ready":
                         _TICK_COMMITS.set(set())
@@ -7550,10 +7992,18 @@ class AlertService:
                 # Lease ownership in hand before any lifecycle
                 # transaction opens (fencing, 3.3), for every tick
                 # shape.  Not owned here (another live owner holds
-                # the symbol, or stopping): skip unevaluated, no
-                # catch-up requested for a path the live owner is
-                # evaluating, other symbols continue.
-                if not await self._ensure_tick_generation(key):
+                # the symbol, or stopping), or a post-acquisition
+                # resync still owes the dropped interval: skip
+                # unevaluated and record the sequenced drop, so
+                # ownership landing here re-simulates it in order
+                # instead of the next live price judging past it.
+                # While a live rival holds the symbol no catch-up
+                # is requested from it; other symbols continue.
+                if not await self._ensure_tick_generation(
+                        key, replay=bool(
+                            is_replay or replaying or handoff)):
+                    if not self.__dict__.get("_stopping"):
+                        self._note_lease_dropped_tick(key, payload)
                     done(complete=False)
                     continue
                 # ── Evaluation ────────────────────────────────────────
@@ -7620,14 +8070,19 @@ class AlertService:
                         if isinstance(_e, (StaleLeaseError, StaleGenerationError,
                                           LeaseHeldError)):
                             # Fenced whole: this process no longer
-                            # owns the symbol.  The live owner is
-                            # evaluating it, so no evaluation
+                            # owns the symbol, so no evaluation
                             # failure is recorded and no catch-up
-                            # is requested; the grant is already
-                            # dropped and named owner-visible.
+                            # is requested from the live owner; the
+                            # grant is already dropped and named
+                            # owner-visible.  The sequenced drop is
+                            # recorded: ownership landing here
+                            # re-simulates it in order.
+                            self._note_lease_dropped_tick(
+                                key, payload)
                             log.error(
                                 "core_evaluate fenced stale id=%s "
-                                "key=%s; no catch-up requested",
+                                "key=%s; drop recorded for "
+                                "re-simulation on ownership",
                                 trig.get("id"), key)
                         else:
                             if not replaying and not (
@@ -7726,6 +8181,23 @@ class AlertService:
                 # in the 120s page wait.
                 self._note_held_replay_complete(
                     locals().get("payload"), failed=True)
+                if isinstance(_e, (StaleLeaseError,
+                                   StaleGenerationError,
+                                   LeaseHeldError)) \
+                        and not self.__dict__.get("_stopping"):
+                    # Fenced whole at dispatch/staging: record the
+                    # sequenced drop for re-simulation once
+                    # ownership lands here, as at the tick gate.
+                    self._note_lease_dropped_tick(
+                        key, locals().get("payload"))
+                if not replaying and not handoff \
+                        and _payload_queue_done[0] is not None \
+                        and not _payload_done[0]:
+                    # The queue item is settled incomplete, never
+                    # left unfinished: a lease DB failure at the
+                    # tick gate must not park queue.join() (and
+                    # every drain behind it) forever.
+                    done(complete=False)
                 if replaying or handoff:
                     unresolved = [payload, *cold] if replaying else ()
                     cold.clear()
@@ -9906,6 +10378,8 @@ class AlertService:
             log.error(
                 "Error releasing worker leases on stop. (%s)",
                 type(_e).__name__)
+        finally:
+            self.__dict__["_worker_lease_live_started"] = False
         if release_incomplete:
             errors = self.__dict__.setdefault(
                 "_stop_drain_errors", [])
