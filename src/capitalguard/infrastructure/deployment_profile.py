@@ -16,29 +16,73 @@ Constraint taxonomy, kept distinct everywhere:
 - financial constraints: what the owner chooses to spend;
 - operational constraints: backpressure, idempotency, fencing and
   proof rules; correct at every scale.
+
+DECLARED-ONLY BOUNDARY (read this before citing scale/distributed):
+the ``scale`` and ``distributed`` presets, ``WORKER_ROLES``, the
+backend names below and the ``*Port`` protocols are declarations of
+the intended deployment shape and interfaces.  They are NOT runtime
+activation and this module ships NO adapters:
+
+- selecting ``scale``/``distributed`` only applies the preset's
+  numeric sizing values to existing settings (effective only where a
+  setting already has a consumer) and records the declared backend
+  names; it does not connect to NATS/Redpanda/Kafka/Redis/S3, start
+  extra processes/hosts, or shard anything;
+- ``WORKER_ROLES`` is parsed and validated only; no startup path
+  reads it to start or suppress a role, so every process still runs
+  exactly what it ran before this declaration existed;
+- ``EVENT_BUS_BACKEND`` / ``COORDINATION_BACKEND`` /
+  ``OBJECT_STORE_BACKEND`` are validated names only; no code selects
+  an implementation from them (existing PostgreSQL coordination is
+  unaffected and is not chosen by ``COORDINATION_BACKEND``);
+- the ``*Port`` protocols declare interfaces for a future adapter;
+  nothing in this codebase implements or instantiates them.
+
+Runtime adapters, role-gated startup and multi-host operation each
+require their own implementation and live acceptance before they may
+be described as operating.  See docs/DEPLOYMENT_PROFILES.md.
 """
 from __future__ import annotations
 
 from typing import Protocol, runtime_checkable
 
-# Worker roles are one codebase run as one process, several processes
-# on one host, or many hosts.  A profile selects which roles a process
-# runs; ownership/lease/fencing contracts are identical in every shape.
+# Declared worker-role vocabulary for the intended one-codebase shape
+# (one process, several processes on one host, or many hosts, with
+# identical ownership/lease/fencing contracts).  DECLARED ONLY: no
+# startup path consumes this set to start or suppress a role yet.
 WORKER_ROLES = frozenset({
     "api", "feed", "evaluator", "recovery", "audit", "outbox",
 })
 
-# Optional infrastructure is reached only through these ports, so an
-# event bus, coordination service or object store can be added when a
-# measured need appears -- and is never forced on small environments.
+# Declared backend-name vocabulary.  Optional infrastructure, when a
+# measured need appears, is to be reached only through the ports
+# below and never forced on small environments.  DECLARED ONLY: these
+# names validate configuration; no adapter is selected or connected.
 EVENT_BUS_BACKENDS = frozenset({"none", "postgres", "nats", "redpanda", "kafka"})
 COORDINATION_BACKENDS = frozenset({"postgres", "redis", "nats"})
 OBJECT_STORE_BACKENDS = frozenset({"none", "filesystem", "s3"})
 
+# Machine-readable form of the declared-only boundary above, so tests
+# and reviewers cannot mistake a declaration for runtime operation.
+# Flip an entry only in the same change that ships and live-verifies
+# the corresponding adapter/wiring.
+DECLARED_ONLY_PROFILES = frozenset({"scale", "distributed"})
+RUNTIME_ACTIVATION: dict[str, bool] = {
+    "worker_role_gated_startup": False,
+    "event_bus_adapter": False,
+    "coordination_adapter_selection": False,
+    "object_store_adapter": False,
+    "multi_host_sharding": False,
+}
+
 
 @runtime_checkable
 class EventBusPort(Protocol):
-    """At-least-once event transport; PostgreSQL stays decision truth."""
+    """Declared interface only -- no adapter implements this yet.
+
+    Intended contract: at-least-once event transport; PostgreSQL
+    stays decision truth.
+    """
 
     async def publish(self, topic: str, payload: bytes) -> None: ...
     async def subscribe(self, topic: str, group: str): ...
@@ -46,7 +90,11 @@ class EventBusPort(Protocol):
 
 @runtime_checkable
 class CoordinationPort(Protocol):
-    """Lease/fencing coordination; generation checks stay in the DB."""
+    """Declared interface only -- no adapter implements this yet.
+
+    Intended contract: lease/fencing coordination; generation
+    checks stay in the DB.
+    """
 
     async def acquire(self, key: str, owner: str, ttl_seconds: float): ...
     async def renew(self, key: str, owner: str, generation: int) -> bool: ...
@@ -55,7 +103,11 @@ class CoordinationPort(Protocol):
 
 @runtime_checkable
 class ObjectStorePort(Protocol):
-    """Evidence archive storage; manifest/fingerprint live in PostgreSQL."""
+    """Declared interface only -- no adapter implements this yet.
+
+    Intended contract: evidence archive storage;
+    manifest/fingerprint live in PostgreSQL.
+    """
 
     async def put(self, key: str, data: bytes) -> str: ...
     async def get(self, key: str) -> bytes: ...
@@ -63,11 +115,16 @@ class ObjectStorePort(Protocol):
 
 # Presets size the operating layer only.  Values are starting points an
 # operator tunes from measured resource requirements; hosting tests
-# determine required resources, never a capability ceiling.
+# determine required resources, never a capability ceiling.  For
+# scale/distributed the numeric values are sizing declarations applied
+# to existing settings, while their backend entries are declared names
+# only -- selecting the preset activates no adapter or extra host
+# (see DECLARED-ONLY BOUNDARY in the module docstring).
 DEPLOYMENT_PROFILES: dict[str, dict[str, object]] = {
     # One process, limited resources: every role embedded.
     "compact": {},
-    # Several processes on one host: roles split, same contracts.
+    # Declared shape: several processes on one host, roles split,
+    # same contracts.  Numeric sizing only; no role gating yet.
     "standard": {
         "ROUTER_QUEUE_SIZE": 20_000,
         "SYMBOL_QUEUE_SIZE": 5_000,
@@ -83,7 +140,8 @@ DEPLOYMENT_PROFILES: dict[str, dict[str, object]] = {
         "PATH_PARTITIONS_MAX_QUEUE_PER_PATH": 10_000,
         "PATH_PARTITIONS_MAX_TOTAL_BYTES": 512 * 1024 * 1024,
     },
-    # Multiple hosts: evaluators/recovery sharded by symbol ownership.
+    # DECLARED ONLY: intended multiple-host shape (evaluators/recovery
+    # sharded by symbol ownership).  No sharding/adapter runs today.
     "scale": {
         "ROUTER_QUEUE_SIZE": 200_000,
         "SYMBOL_QUEUE_SIZE": 50_000,
@@ -105,7 +163,8 @@ DEPLOYMENT_PROFILES: dict[str, dict[str, object]] = {
         "EVENT_BUS_BACKEND": "nats",
         "OBJECT_STORE_BACKEND": "s3",
     },
-    # Distributed cloud: same logic, infrastructure added behind ports.
+    # DECLARED ONLY: intended distributed-cloud shape (same logic,
+    # infrastructure behind ports).  No adapter/host is added today.
     "distributed": {
         "ROUTER_QUEUE_SIZE": 1_000_000,
         "SYMBOL_QUEUE_SIZE": 200_000,

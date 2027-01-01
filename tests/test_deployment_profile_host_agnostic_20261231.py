@@ -3,6 +3,10 @@
 The system is built complete and host-agnostic: current small-host
 numbers are profile defaults an operator raises by configuration, not
 architectural ceilings.  Venue-official limits stay binding.
+
+Declared-only boundary: scale/distributed presets, WORKER_ROLES, the
+backend names and the *Port protocols declare the intended shape and
+interfaces; they activate no adapter, role gating or extra host.
 """
 import pytest
 
@@ -84,7 +88,7 @@ def test_explicit_setting_always_overrides_profile_preset():
     assert s.EVENT_BUS_BACKEND == "none"
 
 
-def test_worker_roles_one_process_or_many_hosts_same_contract():
+def test_worker_roles_declared_vocabulary_is_validated_only():
     assert Settings().worker_roles == frozenset(
         {"api", "feed", "evaluator", "recovery", "audit", "outbox"})
     assert Settings(WORKER_ROLES="evaluator").worker_roles == {"evaluator"}
@@ -104,3 +108,41 @@ def test_spot_profile_pace_is_actually_used(monkeypatch):
     spot = budget._default_budgets()["SPOT"]
     assert spot.calls_per_minute == 77.0
     assert spot.burst_calls == 9
+
+
+def test_scale_distributed_backends_and_roles_are_declared_only():
+    """Selecting scale/distributed records declared names; it must not
+    be readable as runtime activation of adapters or role gating."""
+    from capitalguard.infrastructure import deployment_profile as dp
+    assert dp.DECLARED_ONLY_PROFILES == frozenset({"scale", "distributed"})
+    assert dp.RUNTIME_ACTIVATION and not any(dp.RUNTIME_ACTIVATION.values())
+    assert "DECLARED-ONLY BOUNDARY" in dp.__doc__
+    assert "no adapters" in dp.__doc__.lower()
+    for profile in ("scale", "distributed"):
+        s = Settings(DEPLOYMENT_PROFILE=profile)
+        # Declared names are recorded/validated, nothing more.
+        assert s.EVENT_BUS_BACKEND == "nats"
+        assert s.OBJECT_STORE_BACKEND == "s3"
+    # Ports are interface declarations with no implementation shipped.
+    for port in (dp.EventBusPort, dp.CoordinationPort, dp.ObjectStorePort):
+        assert "Declared interface only" in port.__doc__
+
+
+def test_declared_settings_have_no_runtime_consumer_yet():
+    """WORKER_ROLES/backend settings are parsed in config and declared
+    in deployment_profile only; no other module may read them until an
+    adapter/wiring change flips RUNTIME_ACTIVATION with live proof."""
+    import pathlib
+    src = pathlib.Path(__file__).resolve().parents[1] / "src" / "capitalguard"
+    allowed = {"config.py", "deployment_profile.py"}
+    needles = ("WORKER_ROLES", "EVENT_BUS_BACKEND",
+               "COORDINATION_BACKEND", "OBJECT_STORE_BACKEND",
+               "EventBusPort", "CoordinationPort", "ObjectStorePort")
+    offenders = []
+    for path in src.rglob("*.py"):
+        if path.name in allowed:
+            continue
+        text = path.read_text(encoding="utf-8")
+        if any(n in text for n in needles):
+            offenders.append(str(path.relative_to(src)))
+    assert offenders == []

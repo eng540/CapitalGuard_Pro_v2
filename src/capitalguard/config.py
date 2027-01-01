@@ -155,10 +155,16 @@ class Settings(BaseSettings):
     # lanes remain backpressure/safety controls, and venue-official
     # limits remain binding regardless of profile.
     DEPLOYMENT_PROFILE: str = "compact"
-    # Roles this process runs (one codebase: one process, several
-    # processes, or many hosts).  Default embeds every role.
+    # DECLARED ONLY (see infrastructure/deployment_profile.py and
+    # docs/DEPLOYMENT_PROFILES.md): the intended role split for one
+    # codebase across one process / several processes / many hosts.
+    # Parsed and validated, but no startup path reads it yet, so it
+    # neither starts nor suppresses any role in this process.
     WORKER_ROLES: str = "api,feed,evaluator,recovery,audit,outbox"
-    # Optional infrastructure behind ports; never forced on a profile.
+    # DECLARED ONLY: validated backend names for the future ports;
+    # no adapter is selected or connected from these values, and
+    # scale/distributed presets recording e.g. "nats"/"s3" here do
+    # not activate a broker or object store.
     EVENT_BUS_BACKEND: str = "none"
     COORDINATION_BACKEND: str = "postgres"
     OBJECT_STORE_BACKEND: str = "none"
@@ -184,8 +190,10 @@ class Settings(BaseSettings):
         """Size the operating layer from the profile preset.
 
         Explicit settings (environment or constructor) always win over
-        preset values; upgrading profile changes no logic, only the
-        resources and optional backends of the environment.
+        preset values; upgrading profile changes no logic.  Numeric
+        preset values size existing settings; the scale/distributed
+        backend names and WORKER_ROLES are declarations only and
+        activate no adapter, role gating or extra host.
         """
         from capitalguard.infrastructure.deployment_profile import (
             COORDINATION_BACKENDS, EVENT_BUS_BACKENDS,
