@@ -482,6 +482,58 @@ def test_alert_service_renewal_failure_isolated_per_symbol(db_path):
         engine.dispose()
 
 
+def test_renewal_session_close_failure_isolated_per_symbol(db_path):
+    """Reviewer blocker 20295: session.close() in the renewal
+    loop's finally was unguarded, so a close failure escaped
+    _renew_worker_leases and skipped every remaining symbol.
+    Inject a close failure on the first symbol's session (after
+    its renewal committed): the outcome stands, the grant is
+    kept, and the next symbol still renews."""
+    import asyncio
+    service, factory, engine = _alert_service(db_path)
+    try:
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
+        assert asyncio.run(
+            service._ensure_tick_generation("ETHUSDT:Futures")) is True
+
+        class _CloseFailingSession:
+            """Real session, only close() fails (injected)."""
+
+            def __init__(self, real):
+                self._real = real
+
+            def __getattr__(self, name):
+                return getattr(self._real, name)
+
+            def close(self):
+                raise RuntimeError("injected close failure")
+
+        calls = []
+
+        def flaky_factory():
+            session = factory()
+            calls.append(session)
+            if len(calls) == 1:
+                return _CloseFailingSession(session)
+            return session
+
+        outcomes = service._renew_worker_leases(flaky_factory)
+        # Both symbols processed: the close failure neither escaped
+        # nor skipped ETH, and BTC's committed renewal stands.
+        assert outcomes == {
+            "BTCUSDT:Futures": "lease_renewed",
+            "ETHUSDT:Futures": "lease_renewed",
+        }
+        assert len(calls) == 2
+        assert "BTCUSDT:Futures" in service._worker_lease_grants
+        assert "ETHUSDT:Futures" in service._worker_lease_grants
+        for session in calls:
+            session.close()
+    finally:
+        engine.dispose()
+
+
 def test_alert_service_stop_releases_leases_for_next_owner(db_path):
     import asyncio
     service, factory, engine = _alert_service(db_path)

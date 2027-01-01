@@ -4647,7 +4647,10 @@ class AlertService:
         other symbol renews and keeps evaluating.  Work for the
         revoked symbol resumes only under a fresh acquisition at
         a higher generation after the lease row expires or is
-        released."""
+        released.  A session-close failure is likewise isolated
+        to its symbol (logged, never escaping the loop): it does
+        not change the already-decided outcome -- a committed
+        renewal stands -- and never skips the remaining symbols."""
         outcomes: Dict[str, str] = {}
         factory = self._checkpoint_session_factory(session_factory)
         for key, grant in list(self._lease_grants().items()):
@@ -4706,7 +4709,12 @@ class AlertService:
                     grant.generation)
             finally:
                 if session is not None:
-                    session.close()
+                    try:
+                        session.close()
+                    except Exception as _close_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_close",
+                            _close_exc, level=logging.WARNING)
         return outcomes
 
     def _release_worker_lease(self, key: str,
