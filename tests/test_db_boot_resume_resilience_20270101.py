@@ -400,3 +400,31 @@ def test_ambiguous_lease_acquire_recovers_fresh_generation(tmp_path):
     assert seen["generation"] > grant.generation
     assert reports[key.scope].blockers == ()
     engine.dispose()
+
+
+def test_foreign_lease_owner_report_not_polluted(tmp_path):
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.worker_lease import (
+        WorkerLeaseStore)
+    engine, factory = _full_factory(tmp_path)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+    session = factory()
+    WorkerLeaseStore().acquire(session, key, "foreign-owner")
+    session.commit()
+    session.close()
+
+    class Fake:
+        def resume_scope(self, *a, **k):
+            raise AssertionError("must not resume foreign lease")
+
+    reports = resume_scopes_with_lease(
+        factory, Fake(), [key], lease_owner_id="boot-owner-2",
+        retry_delays=(0,))
+    blockers = reports[key.scope].blockers
+    assert len(blockers) == 1
+    assert blockers[0].startswith("lease_held_by_live_owner:")
+    assert "foreign-owner" not in blockers[0]
+    engine.dispose()

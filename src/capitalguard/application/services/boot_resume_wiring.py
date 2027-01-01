@@ -125,9 +125,22 @@ def resume_scopes_with_lease(session_factory,
                     lease_store.release(
                         _session, key, owner_id, held.generation)
                     _session.commit()
-                    grant = lease_store.acquire(
-                        _session, key, owner_id)
-                _session.commit()
+                    try:
+                        grant = lease_store.acquire(
+                            _session, key, owner_id)
+                    except BaseException:
+                        _session.close()
+                        raise
+                except LeaseHeldError:
+                    raise
+                except BaseException:
+                    _session.close()
+                    raise
+                try:
+                    _session.commit()
+                except BaseException:
+                    _session.close()
+                    raise
                 _session.close()
                 reports[key.scope] = resumer.resume_scope(
                     key, generation=grant.generation,
@@ -156,12 +169,12 @@ def resume_scopes_with_lease(session_factory,
                     continue
                 reports[key.scope] = ResumeReport(
                     key,
-                    grant.generation if grant is not None else None,
+                    grant.generation if grant is not _NO_GRANT else None,
                     (), (), (), (),
                     (f"resume_failed:{_named_failure(exc)}",), None)
                 break
             finally:
-                if grant is not None and key.scope in reports:
+                if grant is not _NO_GRANT and key.scope in reports:
                     _release(session_factory, lease_store, key,
                              owner_id, grant, reports)
         done += 1
