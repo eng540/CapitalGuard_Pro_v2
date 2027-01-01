@@ -4802,12 +4802,20 @@ class AlertService:
             # renewal failure stops that symbol accepting new work
             # at once.  Each step is isolated: a renewal failure
             # never skips the flush, and neither skips releasing a
-            # retired symbol's lease.
+            # retired symbol's lease.  _stopping is re-checked
+            # between steps (reviewer 20361): a step blocked past
+            # stop()'s bounded join must be the last one -- falling
+            # through to release-idle after stop has begun would
+            # release leases under a declared degraded/incomplete
+            # stop and invite the next owner in before a retry
+            # stop() joins this thread.
             wake.wait(timeout=float(DEFAULT_RENEW_INTERVAL_SECONDS))
             wake.clear()
             if self.__dict__.get("_stopping"):
                 break
             if not self._evaluation_checkpoint_wired():
+                if self.__dict__.get("_stopping"):
+                    break
                 # Kill switch off after the thread started: release
                 # every lease so a wired owner can take over, and
                 # write nothing else (mirrors the flush gate).
@@ -4823,6 +4831,8 @@ class AlertService:
                     (self._flush_evaluation_checkpoints,
                      "checkpoint_flush"),
                     (self._release_idle_worker_leases, "lease_release")):
+                if self.__dict__.get("_stopping"):
+                    break
                 try:
                     step()
                 except Exception as _exc:

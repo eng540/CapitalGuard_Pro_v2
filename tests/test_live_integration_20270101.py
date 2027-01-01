@@ -787,6 +787,78 @@ def test_stop_busy_checkpoint_join_timeout_refuses_false_completion(
         session.close()
 
 
+def test_idle_lease_not_released_after_stop_began_mid_flush(
+        factory, monkeypatch):
+    # Reviewer 20361: the checkpoint loop ran renew -> flush ->
+    # release-idle with no _stopping re-check between steps.  For
+    # an idle symbol (no live worker, nothing buffered, frontier
+    # flushed) a flush blocked past stop()'s bounded join would,
+    # once unblocked, fall through to release-idle and release
+    # the DB lease even though stop had already begun and been
+    # declared degraded/incomplete -- inviting the next owner in
+    # before any retry stop() joined the thread.  The loop must
+    # re-check _stopping between steps: after the flush unblocks
+    # and the thread exits, the lease is still active in the DB
+    # until the retry stop() releases it.
+    alert = _wired_alert(factory)
+    alert.__dict__.update({
+        "_stop_drain_timeout_seconds": 0.2,
+        "_bg_loop": None,
+        "_bg_thread": None,
+        "streamer": None,
+        "_symbol_workers": {},  # idle: release-idle would take it
+    })
+    session = factory()
+    grant = WorkerLeaseStore().acquire(
+        session, KEY, alert._lease_owner_id())
+    session.commit()
+    session.close()
+    alert._worker_lease_grants["BTCUSDT:Futures"] = grant
+
+    entered = threading.Event()
+    release_flush = threading.Event()
+
+    def busy_flush(*_args, **_kwargs):
+        entered.set()
+        assert release_flush.wait(timeout=10)
+        return {}
+
+    monkeypatch.setattr(
+        alert, "_flush_evaluation_checkpoints", busy_flush)
+    alert._schedule_evaluation_checkpoint_flush()
+    thread = alert.__dict__["_evaluation_checkpoint_thread"]
+    assert entered.wait(timeout=5)
+    try:
+        assert alert.stop() is False  # join timeout, degraded
+        assert thread.is_alive()  # still stuck inside the flush
+    finally:
+        release_flush.set()
+    thread.join(timeout=5)
+    assert not thread.is_alive()
+    # Before any retry stop(): the thread exited without running
+    # release-idle past the begun stop -- grant retained and the
+    # durable lease still active under the same owner/generation.
+    assert alert._worker_lease_grants["BTCUSDT:Futures"] is grant
+    assert alert._evaluation_checkpoint_outcomes.get(
+        "BTCUSDT:Futures") != "lease_released"
+    session = factory()
+    try:
+        lease = WorkerLeaseStore().get(session, KEY)
+        assert lease.state == "active"
+        assert lease.owner_id == grant.owner_id
+        assert lease.generation == grant.generation
+    finally:
+        session.close()
+    # The retry stop() is what releases it, and completes.
+    assert alert.stop() is True
+    assert "BTCUSDT:Futures" not in alert._worker_lease_grants
+    session = factory()
+    try:
+        assert session.query(PathLease).one().state == "evacuated"
+    finally:
+        session.close()
+
+
 def test_owner_face_names_stuck_checkpoint_thread_stop():
     from capitalguard.application.services.owner_operations import (
         feed_diagnosis_lines)
