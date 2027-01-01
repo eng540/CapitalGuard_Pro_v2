@@ -23,10 +23,30 @@ Order of operations is structural, not conventional:
                      engine.  A held/None disposition returns the gap
                      to VERIFIED_READY with a named reason; no result
                      is invented here.
+
+Live wiring (evaluation only, owner decision 2027-01-01): feed gap
+detection reports to ``on_gap_detected`` through an injected sink
+(``BinanceWSClient.set_gap_sink`` / ``PriceStreamer.set_gap_sink``);
+the gap is recorded/merged owner-only, then ``run_pending`` captures
+oldest-retention-first across gaps -- final candles first (exclusion
+only), aggTrades for ambiguous periods only -- verifies, and only
+then evaluates through the injected existing engine, in true order.
+This module never emits a user-facing gap notice and never runs the
+old full catch-up: a gap without proven time bounds is held named,
+not fetched whole.
+
+Activation boundary (the catch-up freeze is NOT lifted here):
+evaluation runs only when ``SELECTIVE_RECOVERY_EVALUATION_ENABLED``
+is truthy in the environment (re-read on every run, default OFF) or
+an explicit ``enabled=True`` is injected, AND a caller wires the sink
+plus the candle/snapshot/agg/engine providers.  With the flag off,
+intake still records the owner-only gap (retention clock preserved)
+but no fetch and no evaluation happen.
 """
 from __future__ import annotations
 
 import json
+import os
 from dataclasses import dataclass
 from typing import Callable, Iterable, Optional, Sequence
 
@@ -118,6 +138,29 @@ class MarketGapRepository:
                 .all())
         return order_gaps([gap_from_row(r) for r in rows], now_ms)
 
+    def find_open_overlapping(self, venue: str, market: str, symbol: str,
+                              start_agg_id, end_agg_id_exclusive
+                              ) -> Optional[MarketGap]:
+        """The non-terminal gap of this scope overlapping the interval.
+
+        Unknown bounds overlap conservatively (merge-safe, mirroring
+        ``MarketGap.overlaps``): a re-detection of the same episode
+        extends the one durable gap instead of duplicating it.
+        """
+        from capitalguard.infrastructure.db.models.market_gap import (
+            MarketGapRow)
+        rows = (self.session.query(MarketGapRow)
+                .filter_by(venue=venue, market=market, symbol=symbol)
+                .all())
+        probe = MarketGap(venue, market, symbol, GapCause.ID_JUMP,
+                          start_agg_id=start_agg_id,
+                          end_agg_id_exclusive=end_agg_id_exclusive)
+        for row in rows:
+            gap = gap_from_row(row)
+            if not gap.is_terminal and gap.overlaps(probe):
+                return gap
+        return None
+
     def record_evidence(self, gap: MarketGap, *, kind: str, start_ms: int,
                         end_ms_exclusive: int, fingerprint: str,
                         item_count: int, verified: bool,
@@ -151,11 +194,38 @@ class MarketGapRepository:
 @dataclass
 class CapturedEvidence:
     task: CaptureTask
-    prints: tuple = ()        # AggPrint, for kind="agg"
+    prints: tuple = ()        # AggPrint interior, true agg_id order
     candles: tuple = ()       # Candle, for kind="candle"
     fingerprint: str = ""
     verified: bool = False
     reasons: tuple = ()
+    # Predecessor/successor context prints bracketing the ambiguous
+    # window: continuity proof only, never evaluated as gap prints.
+    context_prints: tuple = ()
+
+
+class ProvenAbsence(Exception):
+    """A provider's proven-absence claim, carrying its evidence.
+
+    Only this -- validated by ``AbsenceEvidence.validate`` -- may
+    close a gap UNPROVABLE from the pipeline.  Transport failures,
+    budget refusals and slowness raise ordinary exceptions and hold
+    the gap named; they never close it.
+    """
+
+    def __init__(self, absence: AbsenceEvidence):
+        super().__init__("proven_absence_claimed")
+        self.absence = absence
+
+
+#: Environment switch for live selective-recovery evaluation.
+#: Default OFF: wiring the sink alone lifts nothing (freeze stands).
+EVALUATION_ENABLED_ENV = "SELECTIVE_RECOVERY_EVALUATION_ENABLED"
+
+
+def evaluation_enabled_from_env() -> bool:
+    return os.environ.get(EVALUATION_ENABLED_ENV, "").strip().lower() \
+        in ("1", "true", "yes", "on")
 
 
 # Fetcher contracts (injected; transport lives outside this module):
@@ -168,8 +238,20 @@ class CapturedEvidence:
 
 
 class SelectiveRecoveryService:
-    def __init__(self, repository: Optional[MarketGapRepository] = None):
+    def __init__(self, repository: Optional[MarketGapRepository] = None,
+                 *, enabled: Optional[bool] = None):
         self.repository = repository
+        # None = read the environment on every run (default OFF).
+        self._enabled_override = enabled
+        # In-memory registry only when no durable repository is wired;
+        # production wiring injects MarketGapRepository.
+        self._known_gaps: list = []
+
+    @property
+    def evaluation_enabled(self) -> bool:
+        if self._enabled_override is not None:
+            return bool(self._enabled_override)
+        return evaluation_enabled_from_env()
 
     def _persist(self, gap, plan=None):
         if self.repository is not None:
@@ -223,6 +305,8 @@ class SelectiveRecoveryService:
                 self._persist(gap)
             try:
                 prints = tuple(fetch_agg(task, gap))
+            except ProvenAbsence:
+                raise  # proven-absence claim: judged by the pipeline
             except Exception as exc:  # transport: retryable, never closing
                 failures.setdefault(id(gap), []).append(
                     f"transport_failure:{type(exc).__name__}")
@@ -377,3 +461,326 @@ class SelectiveRecoveryService:
             if reason:
                 out.append((gap, reason))
         return out
+
+    # ------------------------------------------------------ live wiring
+    # Gap intake -> capture oldest first -> candles exclude, agg only
+    # for ambiguous -> verify -> existing engine in true order.
+    # Owner-only throughout: nothing here is a user-facing surface.
+
+    def on_gap_detected(self, payload: Optional[dict] = None, **kw
+                        ) -> MarketGap:
+        """Record/merge one feed-detected gap, owner-only.
+
+        Accepts the sink payload dict (venue/market/symbol/cause/
+        start_agg_id/end_agg_id_exclusive/start_time_ms/
+        end_time_ms_exclusive/detected_at_ms) or the same as kwargs.
+        A re-detection of an overlapping open episode extends the one
+        durable gap (never shrinks, never duplicates); a proven end
+        confirms SUSPECTED -> OPEN.  Recording happens even with
+        evaluation disabled -- the retention clock must not be lost --
+        but recording alone fetches and evaluates nothing.
+        """
+        data = dict(payload or {})
+        data.update(kw)
+        venue = str(data.get("venue") or "binance").lower()
+        market = str(data.get("market") or "").lower()
+        symbol = str(data.get("symbol") or "").upper()
+        if not market or not symbol:
+            raise RecoveryError("gap intake requires market and symbol")
+        try:
+            cause = GapCause(str(data.get("cause") or "id_jump"))
+        except ValueError:
+            raise RecoveryError(
+                f"gap intake unknown cause: {data.get('cause')!r}")
+        start_id = data.get("start_agg_id")
+        end_id = data.get("end_agg_id_exclusive")
+        start_ms = data.get("start_time_ms")
+        end_ms = data.get("end_time_ms_exclusive")
+        for name, value in (("start_agg_id", start_id),
+                            ("end_agg_id_exclusive", end_id),
+                            ("start_time_ms", start_ms),
+                            ("end_time_ms_exclusive", end_ms)):
+            if value is not None and type(value) is not int:
+                raise RecoveryError(f"gap intake {name} must be int/None")
+        if start_id is not None and end_id is not None \
+                and end_id <= start_id:
+            raise RecoveryError("gap intake empty agg interval refused")
+        if start_ms is not None and end_ms is not None \
+                and end_ms <= start_ms:
+            # Time hints from two ticks can share a millisecond; the
+            # agg interval is the proven bound, time stays unknown
+            # rather than inventing a span.
+            start_ms = end_ms = None
+
+        gap = None
+        if self.repository is not None:
+            gap = self.repository.find_open_overlapping(
+                venue, market, symbol, start_id, end_id)
+        else:
+            probe = MarketGap(venue, market, symbol, cause,
+                              start_agg_id=start_id,
+                              end_agg_id_exclusive=end_id)
+            for known in self._known_gaps:
+                if not known.is_terminal and known.overlaps(probe):
+                    gap = known
+                    break
+        if gap is None:
+            gap = MarketGap(
+                venue, market, symbol, cause, start_agg_id=start_id,
+                end_agg_id_exclusive=end_id, start_time_ms=start_ms,
+                end_time_ms_exclusive=end_ms,
+                financial_decisiveness=int(
+                    data.get("financial_decisiveness") or 0))
+            if self.repository is None:
+                self._known_gaps.append(gap)
+        else:
+            # Extend-only merge of the re-detection; an earlier start
+            # is adopted only while the gap is still SUSPECTED (no
+            # evidence captured against the old bound yet).
+            if gap.state is GapState.SUSPECTED:
+                if start_id is not None and (gap.start_agg_id is None
+                                             or start_id < gap.start_agg_id):
+                    gap.start_agg_id = start_id
+                if start_ms is not None and (gap.start_time_ms is None
+                                             or start_ms < gap.start_time_ms):
+                    gap.start_time_ms = start_ms
+                    if gap.retention_deadline_ms is None:
+                        gap.retention_deadline_ms = (
+                            start_ms + 24 * 60 * 60 * 1000)
+            elif start_id is not None and gap.start_agg_id is not None \
+                    and start_id < gap.start_agg_id:
+                gap.held_reason = "gap_redetected_earlier_start_held"
+            # Extend-only: a stale smaller re-detection is ignored,
+            # never an error on the feed path and never a shrink.
+            gap.extend(
+                end_agg_id_exclusive=(
+                    end_id if end_id is not None and (
+                        gap.end_agg_id_exclusive is None
+                        or end_id > gap.end_agg_id_exclusive) else None),
+                end_time_ms_exclusive=(
+                    end_ms if end_ms is not None and (
+                        gap.end_time_ms_exclusive is None
+                        or end_ms > gap.end_time_ms_exclusive) else None))
+        if gap.state is GapState.SUSPECTED and gap.end_known:
+            gap.transition(GapState.OPEN,
+                           at_ms=data.get("detected_at_ms"))
+        self._persist(gap)
+        return gap
+
+    @staticmethod
+    def owner_gap_view(gap: MarketGap) -> dict:
+        """Owner-only gap record.  The ONLY view this module offers."""
+        return {
+            "owner_only": True,
+            "gap_id": gap.gap_id, "venue": gap.venue,
+            "market": gap.market, "symbol": gap.symbol,
+            "cause": gap.cause.value, "state": gap.state.value,
+            "start_agg_id": gap.start_agg_id,
+            "end_agg_id_exclusive": gap.end_agg_id_exclusive,
+            "start_time_ms": gap.start_time_ms,
+            "end_time_ms_exclusive": gap.end_time_ms_exclusive,
+            "retention_deadline_ms": gap.retention_deadline_ms,
+            "held_reason": gap.held_reason,
+            "disposition": gap.disposition,
+            "unprovable_reason": (gap.unprovable_reason.value
+                                  if gap.unprovable_reason else None),
+        }
+
+    @staticmethod
+    def user_visible_gap_view(gap: MarketGap):
+        """Gaps are owner-only (owner decision 2026-12-30): users,
+        analysts and followers never see feed/evidence gaps."""
+        return None
+
+    @staticmethod
+    def _split_context(evidence: Sequence[CapturedEvidence]) -> dict:
+        """Derive proven agg id ranges from context prints.
+
+        The fetcher returns the ambiguous window's prints plus one
+        predecessor (last print before the window) and one successor
+        (first print at/after its end).  Continuity is then proven
+        arithmetically: interior ids must be exactly
+        predecessor+1 .. successor-1.  Without a bracket on both
+        sides no range is derived and verification refuses by name
+        (``agg_id_range_unproven``) -- continuity is never assumed
+        from timestamps.
+        """
+        ranges = {}
+        for item in evidence:
+            prints = sorted(item.prints, key=lambda p: p.agg_id)
+            before = [p for p in prints
+                      if p.event_time_ms < item.task.start_ms]
+            after = [p for p in prints
+                     if p.event_time_ms >= item.task.end_ms_exclusive]
+            interior = [p for p in prints
+                        if item.task.start_ms <= p.event_time_ms
+                        < item.task.end_ms_exclusive]
+            if before and after:
+                predecessor = max(before, key=lambda p: p.agg_id)
+                successor = min(after, key=lambda p: p.agg_id)
+                item.context_prints = (predecessor, successor)
+                item.prints = tuple(interior)
+                ranges[(item.task.start_ms,
+                        item.task.end_ms_exclusive)] = (
+                    predecessor.agg_id + 1, successor.agg_id,
+                    predecessor.agg_id, successor.agg_id)
+            else:
+                item.prints = tuple(interior) if (before or after) \
+                    else tuple(prints)
+        return ranges
+
+    def _prepare(self, gap: MarketGap, *, fetch_candles: Callable,
+                 snapshots_for: Callable, fetch_agg: Callable,
+                 expected_agg_ranges_for: Optional[Callable],
+                 now_ms: int) -> tuple:
+        """Capture+verify one gap.  Returns (report, plan, evidence).
+
+        Candles first (exclusion only), aggTrades for ambiguous
+        periods only, verification before any evaluation.  Every
+        refusal is a named held/unprovable report; nothing invented.
+        """
+        report = {"gap": self.owner_gap_view(gap), "status": "held",
+                  "reason": None}
+        if gap.is_terminal:
+            report.update(status="terminal", reason=gap.state.value)
+            return report, None, []
+        if gap.start_time_ms is None or gap.end_time_ms_exclusive is None:
+            # No proven time bounds: candle exclusion cannot run, and
+            # fetching the whole span would be the old full catch-up.
+            gap.held_reason = "gap_time_bounds_unproven"
+            self._persist(gap)
+            report["reason"] = gap.held_reason
+            report["gap"] = self.owner_gap_view(gap)
+            return report, None, []
+        try:
+            candles = tuple(fetch_candles(gap))
+            snapshots = tuple(snapshots_for(gap))
+        except ProvenAbsence as claim:
+            return self._close_unprovable(gap, claim, report, now_ms), \
+                None, []
+        except Exception as exc:  # transport: held, never closing
+            gap.held_reason = f"candle_fetch_failure:{type(exc).__name__}"
+            self._persist(gap)
+            report["reason"] = gap.held_reason
+            report["gap"] = self.owner_gap_view(gap)
+            return report, None, []
+        if self.repository is not None and gap.gap_id is not None:
+            candle_check = verify_candle_set(
+                candles, gap_scope=gap.scope,
+                start_ms=gap.start_time_ms,
+                end_ms_exclusive=gap.end_time_ms_exclusive)
+            self.repository.record_evidence(
+                gap, kind="candle", start_ms=gap.start_time_ms,
+                end_ms_exclusive=gap.end_time_ms_exclusive,
+                fingerprint=candle_check.fingerprint,
+                item_count=candle_check.count,
+                verified=candle_check.ok, reasons=candle_check.reasons)
+        plan = self.plan(gap, candles, snapshots)
+        report["plan"] = {
+            "coverage_complete": plan.coverage_complete,
+            "periods": [[p.start_ms, p.end_ms_exclusive,
+                         p.classification.value, list(p.reasons)]
+                        for p in plan.periods],
+            "agg_tasks": [[t.start_ms, t.end_ms_exclusive]
+                          for t in plan.capture_tasks],
+        }
+        try:
+            captured = self.capture([(gap, plan)], fetch_agg, now_ms)
+        except ProvenAbsence as claim:
+            return self._close_unprovable(gap, claim, report, now_ms), \
+                plan, []
+        evidence = captured.get(id(gap), [])
+        failures = self.capture_report.get("failures", {}).get(id(gap))
+        if failures or gap.state is not GapState.CAPTURED_UNVERIFIED:
+            report["reason"] = gap.held_reason or "capture_incomplete"
+            report["gap"] = self.owner_gap_view(gap)
+            return report, plan, evidence
+        ranges = self._split_context(evidence)
+        if expected_agg_ranges_for is not None:
+            supplied = expected_agg_ranges_for(gap, plan, evidence) or {}
+            ranges.update(supplied)
+        if not self.verify(gap, plan, evidence,
+                           expected_agg_ranges=ranges, now_ms=now_ms):
+            report["reason"] = gap.held_reason
+            report["gap"] = self.owner_gap_view(gap)
+            return report, plan, evidence
+        report.update(status="verified_ready", reason=None)
+        report["gap"] = self.owner_gap_view(gap)
+        return report, plan, evidence
+
+    def _close_unprovable(self, gap, claim: ProvenAbsence, report,
+                          now_ms) -> dict:
+        try:
+            self.mark_unprovable(gap, claim.absence, now_ms=now_ms)
+        except RecoveryError as refused:
+            # An unvalidated absence claim closes nothing.
+            gap.held_reason = f"unprovable_claim_refused:{refused}"
+            self._persist(gap)
+            report.update(status="held", reason=gap.held_reason)
+        else:
+            report.update(status="unprovable",
+                          reason=gap.unprovable_reason.value)
+        report["gap"] = self.owner_gap_view(gap)
+        return report
+
+    def run_pending(self, *, fetch_candles: Callable,
+                    snapshots_for: Callable, fetch_agg: Callable,
+                    engine_evaluate: Callable, now_ms: int,
+                    gaps: Optional[Iterable[MarketGap]] = None,
+                    expected_agg_ranges_for: Optional[Callable] = None
+                    ) -> list:
+        """Capture all gaps oldest-first, then evaluate in true order.
+
+        Structural order: every gap's evidence is captured and
+        verified (nearest retention deadline first) before ANY
+        evaluation runs; evaluations then run in that same order,
+        through the injected existing engine alone, on prints sorted
+        by agg_id.  One held/unprovable gap never blocks the rest.
+        Disabled (default) = named refusal, zero fetches, zero
+        evaluation -- the catch-up freeze is not lifted here.
+        """
+        if gaps is None:
+            if self.repository is not None:
+                gaps = self.repository.open_gaps(now_ms)
+            else:
+                gaps = list(self._known_gaps)
+        ordered = order_gaps(list(gaps), now_ms)
+        if not self.evaluation_enabled:
+            return [{"gap": self.owner_gap_view(gap), "status": "held",
+                     "reason":
+                     "selective_recovery_evaluation_disabled_owner_only"}
+                    for gap in ordered]
+        prepared = []
+        for gap in ordered:  # phase 1: capture + verify, oldest first
+            report, plan, evidence = self._prepare(
+                gap, fetch_candles=fetch_candles,
+                snapshots_for=snapshots_for, fetch_agg=fetch_agg,
+                expected_agg_ranges_for=expected_agg_ranges_for,
+                now_ms=now_ms)
+            prepared.append((gap, report, plan, evidence))
+        for gap, report, plan, evidence in prepared:  # phase 2: evaluate
+            if report["status"] != "verified_ready":
+                continue
+            for item in evidence:  # true order for the engine
+                item.prints = tuple(sorted(item.prints,
+                                           key=lambda p: p.agg_id))
+            try:
+                disposition = self.evaluate(
+                    gap, plan, evidence, engine_evaluate, now_ms=now_ms)
+            except Exception as exc:
+                report.update(
+                    status="held",
+                    reason=f"evaluation_error:{type(exc).__name__}")
+            else:
+                if disposition:
+                    report.update(status="closed", reason=None,
+                                  disposition=disposition)
+                else:
+                    report.update(status="held",
+                                  reason=gap.held_reason)
+            report["gap"] = self.owner_gap_view(gap)
+        return [report for _gap, report, _plan, _ev in prepared]
+
+    def run_gap(self, gap: MarketGap, **providers) -> dict:
+        """Single-gap convenience over ``run_pending`` (same gates)."""
+        return self.run_pending(gaps=[gap], **providers)[0]
