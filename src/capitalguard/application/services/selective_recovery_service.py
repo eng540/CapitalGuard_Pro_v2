@@ -676,6 +676,42 @@ class SelectiveRecoveryService:
                 item_count=candle_check.count,
                 verified=candle_check.ok, reasons=candle_check.reasons)
         plan = self.plan(gap, candles, snapshots)
+        if gap.market == "futures" and plan.needs_agg and snapshots and all(
+                snap.start_state_proven
+                and snap.conditions_versioned_throughout
+                and snap.external_events_resolved
+                for snap in snapshots):
+            # Ambiguity remains after final-candle proof with a
+            # fully proven snapshot: only aggTrades could decide
+            # it.  Futures aggTrades retention is 48h (documented
+            # in alert_service held replay); past it, with no
+            # self-archive of those prints, the period is
+            # UNPROVABLE named -- never invented, never full
+            # catch-up.  Unproven snapshots never take this path:
+            # our own proof gap must not close a recommendation.
+            retention_ms = 48 * 60 * 60 * 1000
+            oldest_ambiguous = min(
+                t.start_ms for t in plan.capture_tasks)
+            if now_ms - oldest_ambiguous > retention_ms:
+                from capitalguard.domain.selective_recovery import (
+                    AbsenceEvidence as _Absence,
+                    UnprovableReason as _Reason)
+                claim = ProvenAbsence(_Absence(
+                    reason=_Reason.RETENTION_EXPIRED_NO_ARCHIVE,
+                    retention_expired=True,
+                    self_archive_available=False,
+                    lawful_source_available=False))
+                report["plan"] = {
+                    "coverage_complete": plan.coverage_complete,
+                    "periods": [[p.start_ms, p.end_ms_exclusive,
+                                 p.classification.value,
+                                 list(p.reasons)]
+                                for p in plan.periods],
+                    "agg_tasks": [[t.start_ms, t.end_ms_exclusive]
+                                  for t in plan.capture_tasks],
+                }
+                return self._close_unprovable(
+                    gap, claim, report, now_ms), plan, []
         report["plan"] = {
             "coverage_complete": plan.coverage_complete,
             "periods": [[p.start_ms, p.end_ms_exclusive,
@@ -780,6 +816,55 @@ class SelectiveRecoveryService:
                                   reason=gap.held_reason)
             report["gap"] = self.owner_gap_view(gap)
         return [report for _gap, report, _plan, _ev in prepared]
+
+    def seed_legacy_holds(self, records) -> list:
+        """Seed durable gaps from pre-existing held records.
+
+        Legacy holds (declared before the gap sink existed, e.g.
+        BTC 1228 / ETH item-26 from 2026-12-29) live only in the
+        durable held store; without seeding, run_pending never sees
+        them and the symbol stays degraded forever.  Only proven
+        bounds are seeded: a timed window, or watermark/head agg
+        ids.  A hold with neither is recorded with unknown bounds
+        and held named by _prepare -- never fetched whole, never
+        given invented bounds.  Idempotent: re-seeding merges into
+        the one open gap per scope (on_gap_detected overlap merge).
+        """
+        seeded = []
+        for record in records or ():
+            key = str(record.get("key") or "")
+            symbol, _, market = key.partition(":")
+            symbol = str(record.get("symbol") or symbol).upper()
+            market = str(record.get("market") or market or "").lower()
+            if market in ("futures", "future"):
+                market = "futures"
+            elif market == "spot":
+                market = "spot"
+            if not symbol or market not in ("futures", "spot"):
+                continue
+            start_ms = record.get("window_start_ms")
+            end_ms = record.get("window_end_ms")
+            if type(start_ms) is not int:
+                start_ms = record.get("replay_from_ms")
+            if type(start_ms) is not int or type(end_ms) is not int \
+                    or end_ms <= start_ms:
+                start_ms = end_ms = None
+            start_id = record.get("watermark_agg_id")
+            end_id = record.get("observed_head_agg_id")
+            if type(start_id) is not int or type(end_id) is not int \
+                    or end_id <= start_id:
+                start_id = end_id = None
+            seeded.append(self.on_gap_detected({
+                "venue": "binance", "market": market, "symbol": symbol,
+                "cause": "disconnect",
+                "start_agg_id": start_id,
+                "end_agg_id_exclusive": end_id,
+                "start_time_ms": start_ms,
+                "end_time_ms_exclusive": end_ms,
+                "detected_at_ms": record.get("declared_at_ms"),
+                "financial_decisiveness": 1,
+            }))
+        return seeded
 
     def run_gap(self, gap: MarketGap, **providers) -> dict:
         """Single-gap convenience over ``run_pending`` (same gates)."""

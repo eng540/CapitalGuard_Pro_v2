@@ -2379,6 +2379,18 @@ class AlertService:
             while True:
                 service: SelectiveRecoveryService = \
                     self._selective_recovery_service()
+                # Legacy holds predate the gap sink: seed their
+                # durable gaps (proven bounds only) so BTC 1228 /
+                # ETH item-26 are visible to run_pending at all.
+                # Seeding records owner-only gaps; with the flag
+                # off run_pending still fetches/evaluates nothing.
+                try:
+                    service.seed_legacy_holds(
+                        self.evidence_gap_hold_records())
+                except Exception as exc:
+                    log.warning(
+                        "AlertService: legacy gap seeding failed "
+                        "(%s); holds stand.", type(exc).__name__)
                 reports = service.run_pending(
                     fetch_candles=self._selective_fetch_candles,
                     snapshots_for=self._selective_snapshots_for,
@@ -2386,6 +2398,7 @@ class AlertService:
                     engine_evaluate=self._selective_engine_evaluate,
                     now_ms=int(time.time() * 1000))
                 self._selective_recovery_last_reports = reports
+                self._settle_selective_recovery_reports(reports)
                 signature = tuple(
                     (report["gap"].get("gap_id"),
                      report.get("status"), report.get("reason"))
@@ -2417,6 +2430,124 @@ class AlertService:
                 "AlertService: selective recovery run failed (%s); "
                 "gaps stand owner-only, nothing invented.",
                 type(exc).__name__)
+
+    def _settle_selective_recovery_reports(self, reports) -> None:
+        """Settle holds/degradation/card after a recovery run.
+
+        A closed or UNPROVABLE gap settles its symbol's held
+        records only when the recommendation's own state is
+        terminal in DB (closed) or the gap is named UNPROVABLE
+        (no result invented; the hold ends because proof is
+        exhausted, not because a result was assumed).  Degradation
+        lifts only after that settlement AND a proven live resync
+        (feed client not degraded for the symbol with a fresh
+        tick); otherwise the symbol stays degraded owner-only.
+        The channel card face is refreshed through the existing
+        outbox UPDATE so an old face (BTC 1228) is replaced by
+        the current governing face.
+        """
+        for report in reports or ():
+            if report.get("status") not in ("closed", "unprovable"):
+                continue
+            gap = report.get("gap") or {}
+            symbol = str(gap.get("symbol") or "").upper()
+            market = "Spot" if gap.get("market") == "spot" \
+                else "Futures"
+            key = f"{symbol}:{market}"
+            held = [dict(r) for (k, _t, _i), r
+                    in self._held_map().items() if k == key]
+            if not held:
+                continue
+            settle = []
+            for record in held:
+                if report.get("status") == "unprovable":
+                    settle.append(record)
+                    continue
+                # Closed gap: settle only records whose DB state
+                # is terminal or which left the trigger index.
+                trigger_ids = {t.get("id") for t in
+                               self.active_triggers.get(key, ())}
+                if record.get("id") not in trigger_ids:
+                    settle.append(record)
+                    continue
+                try:
+                    with session_scope() as session:
+                        model = (Recommendation
+                                 if record.get("item_type")
+                                 == "recommendation" else UserTrade)
+                        row = session.get(model, record.get("id"))
+                        status = str(getattr(
+                            getattr(row, "status", None), "value",
+                            getattr(row, "status", "")) or "").upper()
+                    if status in ("CLOSED", "CANCELLED", "EXPIRED",
+                                  "INVALIDATED"):
+                        settle.append(record)
+                except Exception:
+                    continue
+            if not settle:
+                continue
+            loop = getattr(self, "_bg_loop", None)
+            if loop is not None and loop.is_running():
+                future = asyncio.run_coroutine_threadsafe(
+                    self._clear_holds(settle), loop)
+                try:
+                    future.result(timeout=120)
+                except Exception as exc:
+                    log.warning(
+                        "AlertService: selective settlement clear "
+                        "failed for %s (%s); holds stand.",
+                        key, type(exc).__name__)
+                    continue
+            # Card face refresh for settled recommendations.
+            for record in settle:
+                if record.get("item_type") == "recommendation":
+                    self._refresh_card_face(record.get("id"))
+            # Degradation lifts only with proven live resync.
+            if self._live_resync_proven(symbol, market):
+                self._maybe_lift_symbol_gate(
+                    self._scope_of_key(key))
+            else:
+                log.warning(
+                    "AlertService: selective recovery settled %s "
+                    "but live resync unproven; degradation stands "
+                    "owner-only.", key)
+
+    def _live_resync_proven(self, symbol, market) -> bool:
+        client = self._held_client(market)
+        if client is None:
+            return False
+        is_degraded = getattr(client, "is_degraded", None)
+        if callable(is_degraded) and is_degraded(symbol):
+            return False
+        last_tick = getattr(client, "_last_tick_ts", {}).get(symbol)
+        if type(last_tick) is not int:
+            return False
+        return int(time.time() * 1000) - last_tick < 120_000
+
+    def _refresh_card_face(self, rec_id) -> None:
+        """Enqueue the existing outbox UPDATE for one card face."""
+        if type(rec_id) is not int:
+            return
+        try:
+            outbox = getattr(self.lifecycle_service,
+                             "outbox_service", None)
+            if outbox is None:
+                return
+            with session_scope() as session:
+                msgs = self.lifecycle_service.repo.\
+                    get_published_messages(session, rec_id)
+                channel_ids = [m.telegram_channel_id for m in msgs]
+                if not channel_ids:
+                    return
+                outbox.enqueue_operation(
+                    session, rec_id, channel_ids, "UPDATE",
+                    f"selective-recovery-face:{rec_id}:"
+                    f"{int(time.time())}")
+                session.commit()
+        except Exception as exc:
+            log.warning(
+                "AlertService: card face refresh failed for %s "
+                "(%s).", rec_id, type(exc).__name__)
 
     def _selective_fetch_candles(self, gap):
         """Final 1m TRADE candles covering the gap, existing client.
@@ -2467,16 +2598,20 @@ class AlertService:
         return candles
 
     def _selective_snapshots_for(self, gap):
-        """Influencing recommendations from the live trigger index.
+        """Influencing recommendations, proven from DB or not at all.
 
-        Levels are the written entry/stop/targets in the index.
-        Start state, condition versioning and external events are
-        NOT proven by the index alone, so every flag stays False:
-        no candle is ever excluded on an unproven snapshot, the
-        ambiguous period is captured as aggTrades and judged by
-        the engine on prints.  An unbuilt index proves nothing
-        about absence -- that is a named provider boundary, not
-        an empty snapshot list."""
+        Start state / conditions / external events are proven only
+        when the durable row and its event ledger prove them:
+        row matches the index trigger (asset/side/market), status
+        and activation are consistent with the gap start, every
+        target already hit before the gap is accounted from
+        events, unfilled plan legs are named influencers, and NO
+        lifecycle event exists at/after the gap start (an edit,
+        manual close or any later effect would mean today's
+        written levels are not proven to be the gap's levels).
+        Anything unproven keeps every flag False: no candle is
+        excluded on trust and the period stays ambiguous.
+        """
         from capitalguard.domain.selective_recovery import (
             Influencer, InfluencerKind, PathKind,
             RecommendationSnapshot)
@@ -2485,37 +2620,248 @@ class AlertService:
                 "trigger_index_not_built")
         market = "Spot" if gap.market == "spot" else "Futures"
         key = f"{gap.symbol}:{market}"
+        triggers = list(self.active_triggers.get(key, ()))
         snapshots = []
-        for trigger in list(self.active_triggers.get(key, ())):
-            rec_id = str(trigger.get("id"))
-            side = str(trigger.get("side") or "LONG").upper()
-            if side not in ("LONG", "SHORT"):
-                side = "LONG"
-            influencers = []
-            entry = _decimal_or_none(trigger.get("entry"))
-            if entry is not None:
-                influencers.append(Influencer(
-                    InfluencerKind.ENTRY_LIMIT, rec_id, entry,
-                    direction=side))
-            stop = _decimal_or_none(trigger.get("stop_loss"))
-            if stop is not None:
-                influencers.append(Influencer(
-                    InfluencerKind.STOP, rec_id, stop,
-                    direction=side))
-            for target in trigger.get("targets") or ():
-                if isinstance(target, dict):
-                    price = _decimal_or_none(target.get("price"))
-                    if price is not None:
-                        influencers.append(Influencer(
-                            InfluencerKind.TARGET, rec_id, price,
-                            direction=side))
-            snapshots.append(RecommendationSnapshot(
+        for trigger in triggers:
+            snapshots.append(self._selective_snapshot_for_trigger(
+                gap, trigger, market))
+        return snapshots
+
+    def _selective_snapshot_for_trigger(self, gap, trigger, market):
+        from capitalguard.domain.selective_recovery import (
+            Influencer, InfluencerKind, PathKind,
+            RecommendationSnapshot)
+        rec_id = str(trigger.get("id"))
+        side = str(trigger.get("side") or "LONG").upper()
+        if side not in ("LONG", "SHORT"):
+            side = "LONG"
+
+        def unproven(influencers=()):
+            return RecommendationSnapshot(
                 recommendation_id=rec_id, path=PathKind.SCALAR,
                 influencers=tuple(influencers),
                 start_state_proven=False,
                 conditions_versioned_throughout=False,
-                external_events_resolved=False))
-        return snapshots
+                external_events_resolved=False)
+
+        item_type = trigger.get("item_type") or "recommendation"
+        if type(trigger.get("id")) is not int:
+            return unproven()
+        try:
+            with session_scope() as session:
+                model = (Recommendation if item_type == "recommendation"
+                         else UserTrade)
+                row = session.get(model, trigger["id"])
+                if row is None:
+                    return unproven()
+                # Materialize everything inside the session.
+                asset = str(getattr(row, "asset", "") or "").upper()
+                row_side = str(getattr(row, "side", "") or "").upper()
+                status = getattr(getattr(row, "status", None),
+                                 "value", getattr(row, "status", None))
+                status = str(status or "").upper()
+                activated_at = getattr(row, "activated_at", None)
+                created_at = getattr(row, "created_at", None)
+                valid_until = getattr(row, "valid_until", None)
+                entry = _decimal_or_none(getattr(row, "entry", None))
+                stop = _decimal_or_none(
+                    getattr(row, "stop_loss", None))
+                targets = list(getattr(row, "targets", None) or ())
+                order_type = str(getattr(
+                    getattr(row, "order_type", None), "value",
+                    getattr(row, "order_type", "LIMIT")) or "LIMIT")
+                native_kind = getattr(row, "native_order_kind", None)
+                plan_terms = getattr(row, "entry_plan_terms", None)
+                profit_mode = str(getattr(
+                    row, "profit_stop_mode", "NONE") or "NONE")
+                break_even = getattr(
+                    row, "break_even_after_profit_pct", None)
+                events = []
+                for event in sorted(
+                        getattr(row, "events", None) or (),
+                        key=lambda e: (e.id or 0)):
+                    stamp = getattr(event, "event_timestamp", None)
+                    if stamp is not None and stamp.tzinfo is None:
+                        stamp = stamp.replace(tzinfo=timezone.utc)
+                    events.append((
+                        str(getattr(event, "event_type", "") or ""),
+                        int(stamp.timestamp() * 1000)
+                        if stamp is not None else None,
+                        getattr(event, "event_data", None) or {}))
+        except Exception as exc:
+            log.warning(
+                "AlertService: selective snapshot DB proof failed "
+                "for %s (%s); flags stay unproven.",
+                rec_id, type(exc).__name__)
+            return unproven()
+
+        def _ms(value):
+            if value is None:
+                return None
+            if value.tzinfo is None:
+                value = value.replace(tzinfo=timezone.utc)
+            return int(value.timestamp() * 1000)
+
+        gap_start, gap_end = gap.start_time_ms, gap.end_time_ms_exclusive
+        if asset != gap.symbol or row_side != side:
+            return unproven()
+        if profit_mode != "NONE" or break_even is not None:
+            # Trailing/break-even state at gap start is not proven
+            # by this snapshot; never exclude on it.
+            return unproven()
+        if status in ("CLOSED", "CANCELLED", "EXPIRED", "INVALIDATED"):
+            return unproven()
+        # No lifecycle event at/after the gap start: conditions and
+        # external events are then proven unchanged throughout.
+        # (Evidence-held markers are tracking metadata, not effects.)
+        for event_type, stamp_ms, _data in events:
+            if stamp_ms is not None and stamp_ms >= gap_start and \
+                    event_type not in ("PLAN_EVIDENCE_HELD",):
+                return unproven()
+        activated_ms = _ms(activated_at)
+        created_ms = _ms(created_at)
+        if created_ms is not None and created_ms > gap_start:
+            return unproven()
+        influencers = []
+        path = PathKind.SCALAR
+        if native_kind == "PLAN" or isinstance(plan_terms, dict):
+            path = PathKind.PLAN
+            try:
+                from capitalguard.domain.entry_plan import EntryPlan
+                plan = EntryPlan.from_terms(
+                    plan_terms["legs"], plan_terms["close_interval_ms"],
+                    plan_terms["close_inclusive"])
+            except Exception:
+                return unproven()
+            if plan.close_interval_ms is not None:
+                # Candle-close stop semantics need the final-candle
+                # effect path, not a range influencer.
+                return unproven()
+            filled = set()
+            for event_type, stamp_ms, data in events:
+                if stamp_ms is not None and stamp_ms >= gap_start:
+                    continue
+                detail = data.get("plan_effect") if isinstance(
+                    data, dict) else None
+                if isinstance(detail, dict) and \
+                        detail.get("kind") == "FILL" and \
+                        type(detail.get("leg")) is int:
+                    filled.add(detail["leg"])
+                elif event_type == "ENTRY_LEG_FILLED" and isinstance(
+                        data, dict) and type(data.get("leg")) is int:
+                    filled.add(data["leg"])
+            if activated_ms is not None and activated_ms <= gap_start \
+                    and not filled and len(plan.legs) == 1:
+                # A single-leg zone activated before the gap: the
+                # leg filled at activation (100% zone order).
+                filled = {0}
+            for index, leg in enumerate(plan.legs):
+                if index in filled:
+                    continue
+                kind = (InfluencerKind.ZONE_EDGE
+                        if leg.price_to is not None
+                        else InfluencerKind.WEIGHTED_LEG)
+                influencers.append(Influencer(
+                    kind, rec_id, leg.price, direction=side))
+                if leg.price_to is not None:
+                    influencers.append(Influencer(
+                        kind, rec_id, leg.price_to, direction=side))
+            if not filled:
+                # Nothing filled yet: stop/target do not govern
+                # before entry; invalidation/target-before-entry do.
+                if stop is not None:
+                    influencers.append(Influencer(
+                        InfluencerKind.INVALIDATION, rec_id, stop,
+                        direction=side))
+                for target in targets:
+                    price = _decimal_or_none(
+                        target.get("price") if isinstance(
+                            target, dict) else None)
+                    if price is not None:
+                        influencers.append(Influencer(
+                            InfluencerKind.TARGET_BEFORE_ENTRY,
+                            rec_id, price, direction=side))
+                return RecommendationSnapshot(
+                    recommendation_id=rec_id, path=path,
+                    influencers=tuple(influencers),
+                    start_state_proven=True,
+                    conditions_versioned_throughout=True,
+                    external_events_resolved=True)
+        elif activated_ms is None or activated_ms > gap_start:
+            # Pending at gap start (activation inside/after the gap
+            # is itself an event the candle must prove or refuse).
+            if status not in ("PENDING", "WATCHLIST"):
+                return unproven()
+            if entry is None:
+                return unproven()
+            kind = (InfluencerKind.ENTRY_STOP_MARKET
+                    if order_type.upper() == "STOP_MARKET"
+                    else InfluencerKind.ENTRY_LIMIT)
+            influencers.append(Influencer(
+                kind, rec_id, entry, direction=side,
+                price_outcome_matters=(
+                    kind is InfluencerKind.ENTRY_STOP_MARKET)))
+            if stop is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.INVALIDATION, rec_id, stop,
+                    direction=side))
+            for target in targets:
+                price = _decimal_or_none(
+                    target.get("price") if isinstance(
+                        target, dict) else None)
+                if price is not None:
+                    influencers.append(Influencer(
+                        InfluencerKind.TARGET_BEFORE_ENTRY,
+                        rec_id, price, direction=side))
+            valid_ms = _ms(valid_until)
+            if valid_ms is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.EXPIRY, rec_id, None,
+                    direction=side, at_time_ms=valid_ms))
+            return RecommendationSnapshot(
+                recommendation_id=rec_id, path=path,
+                influencers=tuple(influencers),
+                start_state_proven=True,
+                conditions_versioned_throughout=True,
+                external_events_resolved=True)
+        # Active at gap start: written stop + targets not yet hit
+        # before the gap (from the event ledger, never assumed).
+        if status not in ("ACTIVE", "OPEN"):
+            return unproven()
+        hit_targets = set()
+        for event_type, stamp_ms, _data in events:
+            if stamp_ms is not None and stamp_ms < gap_start and \
+                    event_type.startswith("TP") and \
+                    event_type.endswith("_HIT"):
+                digits = event_type[2:-4]
+                if digits.isdigit():
+                    hit_targets.add(int(digits))
+        if stop is None:
+            return unproven()
+        influencers.append(Influencer(
+            InfluencerKind.STOP, rec_id, stop, direction=side))
+        for index, target in enumerate(targets, 1):
+            if index in hit_targets:
+                continue
+            price = _decimal_or_none(
+                target.get("price") if isinstance(target, dict)
+                else None)
+            if price is None:
+                return unproven()
+            influencers.append(Influencer(
+                InfluencerKind.TARGET, rec_id, price,
+                direction=side))
+        valid_ms = _ms(valid_until)
+        if valid_ms is not None and valid_ms <= gap_end:
+            influencers.append(Influencer(
+                InfluencerKind.EXPIRY, rec_id, None,
+                direction=side, at_time_ms=valid_ms))
+        return RecommendationSnapshot(
+            recommendation_id=rec_id, path=path,
+            influencers=tuple(influencers),
+            start_state_proven=True,
+            conditions_versioned_throughout=True,
+            external_events_resolved=True)
 
     def _selective_fetch_agg(self, task, gap):
         """Ambiguous-window aggTrades plus bracketing context.
@@ -2612,57 +2958,173 @@ class AlertService:
         return prints
 
     def _selective_engine_evaluate(self, gap, plan, evidence):
-        """Evaluate verified prints through the existing engine.
+        """Evaluate verified evidence through the existing engine.
 
-        The prints enter the one tick router/worker path as replay
-        payloads for the symbol's current triggers (the held-replay
-        emission, page by page, waiting each page's disposition);
-        no second engine decides anything.  A plan period proven
-        by candle alone (CANDLE_PROVEN/STATE_FOLD) is not in the
-        agg evidence, so evaluating only the ambiguous prints
-        would skip a proven event -- that stays held named.
-        Returns the disposition only when every page's disposition
-        completed; otherwise None (held, nothing invented)."""
+        Agg prints enter the one tick router/worker path as replay
+        payloads in true agg_id order.  A period proven by candle
+        alone (CANDLE_PROVEN) enters as its single proven event at
+        the written level -- the candle range proved the crossing
+        and the written stop/target governs the price -- in period
+        order interleaved with the agg periods.  STATE_FOLD (a
+        proven trailing peak with no exit in any order) is applied
+        as the folded peak point so the existing trailing engine
+        ratchets from proven state, never from an invented print.
+        Plan recommendations are staged through the existing
+        ordered entry-plan writer (EntryPlanEffect STOP/TARGET),
+        never the scalar path.  Returns the disposition only when
+        every period's disposition completed; otherwise None
+        (held, nothing invented).
+        """
         from capitalguard.domain.selective_recovery import PeriodClass
-        if any(period.classification in (
-                PeriodClass.CANDLE_PROVEN, PeriodClass.STATE_FOLD)
-                for period in plan.periods):
-            log.warning(
-                "AlertService: selective recovery %s:%s held: "
-                "candle_proven_period_not_in_agg_evidence",
-                gap.market, gap.symbol)
-            return None
         market = "Spot" if gap.market == "spot" else "Futures"
         key = f"{gap.symbol}:{market}"
-        records = [{"id": trigger.get("id")}
-                   for trigger in list(
-                       self.active_triggers.get(key, ()))]
-        rows = []
+        triggers = list(self.active_triggers.get(key, ()))
+        by_id = {str(t.get("id")): t for t in triggers}
+        # Ordered proven points: (period_start, seq, row, period)
+        points = []
+        seq = 0
         for item in evidence:
             for print_ in item.prints:
-                rows.append({"a": print_.agg_id,
-                             "p": str(print_.price),
-                             "T": print_.event_time_ms})
-        rows.sort(key=lambda row: row["a"])
-        if not rows:
+                points.append((print_.event_time_ms, seq, {
+                    "a": print_.agg_id, "p": str(print_.price),
+                    "T": print_.event_time_ms}, None))
+                seq += 1
+        for period in plan.periods:
+            if period.classification is PeriodClass.CANDLE_PROVEN:
+                if period.proven_price is None or \
+                        not period.recommendation_id:
+                    return None
+                points.append((period.end_ms_exclusive - 1, seq, {
+                    "a": None, "p": str(period.proven_price),
+                    "T": period.end_ms_exclusive - 1}, period))
+                seq += 1
+            elif period.classification is PeriodClass.STATE_FOLD:
+                if period.folded_peak is None:
+                    return None
+                points.append((period.end_ms_exclusive - 1, seq, {
+                    "a": None, "p": str(period.folded_peak),
+                    "T": period.end_ms_exclusive - 1}, period))
+                seq += 1
+        points.sort(key=lambda item: (item[0], item[1]))
+        if not points:
             return "no_prints_in_verified_window"
-        if not records:
+        if not triggers:
             # The influencing recommendations are gone from the
             # index; claiming evaluation would invent it.
             return None
-        loop = getattr(self, "_bg_loop", None)
-        if loop is None or not loop.is_running() \
-                or self.price_queue is None:
-            return None
+        # Plan candle-proven effects go through the ordered plan
+        # writer first, in period order; scalar points through
+        # the tick router.  A plan trigger must never receive a
+        # scalar tick judgement.
+        plan_periods = [
+            period for _t, _s, _row, period in points
+            if period is not None
+            and period.classification is PeriodClass.CANDLE_PROVEN
+            and (by_id.get(period.recommendation_id) or {}).get(
+                "native_order_kind") == "PLAN"]
+        scalar_rows = [
+            row for _t, _s, row, period in points
+            if not (period is not None and period in plan_periods)]
+        # Agg prints for a symbol whose only triggers are plans
+        # still enter the router: the plan evidence owner consumes
+        # replay points there; scalar judgement is fenced inside
+        # _evaluate_core_triggers for native records.
+        for period in plan_periods:
+            if not self._stage_selective_plan_period(gap, period):
+                log.warning(
+                    "AlertService: selective recovery %s:%s held: "
+                    "plan_period_staging_refused:%s",
+                    gap.market, gap.symbol, period.touched)
+                return None
+        if scalar_rows:
+            records = [{"id": trigger.get("id")}
+                       for trigger in triggers]
+            loop = getattr(self, "_bg_loop", None)
+            if loop is None or not loop.is_running() \
+                    or self.price_queue is None:
+                return None
 
-        async def emit_all():
-            for offset in range(0, len(rows), 1000):
-                await self._emit_held_points(
-                    key, records, rows[offset:offset + 1000])
+            async def emit_all():
+                for offset in range(0, len(scalar_rows), 1000):
+                    await self._emit_held_points(
+                        key, records,
+                        scalar_rows[offset:offset + 1000])
 
-        future = asyncio.run_coroutine_threadsafe(emit_all(), loop)
-        future.result(timeout=600)
+            future = asyncio.run_coroutine_threadsafe(
+                emit_all(), loop)
+            future.result(timeout=600)
         return "evaluated_by_existing_engine_true_order"
+
+    def _stage_selective_plan_period(self, gap, period) -> bool:
+        """Stage one candle-proven plan STOP/TARGET via the writer.
+
+        Position continues the committed plan-effect ledger;
+        evidence_id binds the gap + candle fingerprint so a retry
+        is the exact same effect (idempotent in the reducer).
+        """
+        from capitalguard.domain.entry_plan import EntryPlanEffect
+        touched = period.touched[0] if period.touched else ""
+        if touched not in ("stop", "target"):
+            return False
+        try:
+            rec_id = int(period.recommendation_id)
+        except (TypeError, ValueError):
+            return False
+        with session_scope() as session:
+            row = session.get(Recommendation, rec_id)
+            if row is None:
+                return False
+            prior_positions = []
+            hit_targets = set()
+            for event in sorted(row.events or (),
+                                key=lambda e: e.id or 0):
+                data = event.event_data or {}
+                detail = data.get("plan_effect") if isinstance(
+                    data, dict) else None
+                if isinstance(detail, dict) and type(
+                        detail.get("position")) is int:
+                    prior_positions.append(detail["position"])
+                if event.event_type.startswith("TP") and \
+                        event.event_type.endswith("_HIT"):
+                    digits = event.event_type[2:-4]
+                    if digits.isdigit():
+                        hit_targets.add(int(digits))
+            targets = list(row.targets or ())
+            target_index = None
+            close_share = None
+            if touched == "target":
+                for index, target in enumerate(targets, 1):
+                    if index in hit_targets:
+                        continue
+                    price = _decimal_or_none(
+                        target.get("price") if isinstance(
+                            target, dict) else None)
+                    if price is not None and \
+                            price == period.proven_price:
+                        target_index = index
+                        close_share = _decimal_or_none(
+                            target.get("close_percent"))
+                        break
+                if target_index is None or close_share is None:
+                    return False
+            effect = EntryPlanEffect(
+                evidence_id=(
+                    f"selective-recovery:{gap.gap_id or gap.symbol}:"
+                    f"{period.candle_fingerprint or period.start_ms}:"
+                    f"{touched}:{period.proven_price}"),
+                position=(max(prior_positions) + 1
+                          if prior_positions else 0),
+                kind="STOP" if touched == "stop" else "TARGET",
+                price=period.proven_price,
+                target=target_index, close_share=close_share)
+            staged = self.lifecycle_service.\
+                stage_selective_recovery_plan_effects(
+                    session, rec_id, (effect,))
+            if staged:
+                session.commit()
+            else:
+                session.rollback()
+            return bool(staged)
 
     def _schedule_held_replay(self, records=None) -> None:
         records = list(records) if records is not None else \
