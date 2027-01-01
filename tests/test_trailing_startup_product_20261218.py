@@ -95,6 +95,18 @@ def child(path, phase, stamp, gate=None):
             return getattr(session.query(Recommendation).filter_by(asset=symbol).one(), 'trailing_restart_checkpoint', None)
     def query():
         with uow.independent_read_session() as session:
+            if session.bind is not None \
+                    and session.bind.dialect.name == 'postgresql':
+                # One snapshot for status/events/deliveries: under
+                # READ COMMITTED each statement sees a new snapshot,
+                # so a racing winner committing between the event
+                # read and the delivery count produced the impossible
+                # ACTIVE + no close event + one close delivery
+                # (CI run 53133172104).  The writer commits all
+                # three atomically; the reader must observe them
+                # atomically too.
+                session.connection(execution_options={
+                    'isolation_level': 'REPEATABLE READ'})
             r = session.query(Recommendation).filter_by(asset=symbol).one()
             rows = session.query(RecommendationEvent).filter_by(recommendation_id=r.id).order_by(RecommendationEvent.id).all()
             return (r.status.value, r.stop_loss, [e.event_data for e in rows if e.event_type == 'SL_UPDATED'],
