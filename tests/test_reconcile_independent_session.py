@@ -14,6 +14,10 @@ from unittest.mock import MagicMock
 import pytest
 from sqlalchemy import text
 from sqlalchemy.orm import Session, close_all_sessions, scoped_session, sessionmaker
+try:  # SQLAlchemy's process-wide session registry (a WeakValueDictionary)
+    from sqlalchemy.orm.session import _sessions as _all_sessions
+except ImportError:  # pragma: no cover - registry moved: fall back below
+    _all_sessions = None
 
 from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.lifecycle_service import LifecycleService
@@ -68,8 +72,38 @@ def _close_all_scopes(reg):
     wait out the 30s QueuePool checkout. close_all_sessions() is the SQLAlchemy 2.0 successor of the deprecated
     scoped_session.close_all(): it closes every session this process's factories still hold (leaked scoped
     sessions and independent reads alike), returning their connections. Process-wide rather than per-registry:
-    fine in test teardown, never to be called mid-test."""
-    close_all_sessions()
+    fine in test teardown, never to be called mid-test.
+
+    Snapshot first, then close: close_all_sessions() iterates the registry
+    (a WeakValueDictionary) while closing, so a session created or garbage
+    collected by a background thread/task during teardown changes the dict
+    mid-iteration and the teardown itself raises "RuntimeError: dictionary
+    changed size during iteration" (CI run 52991892509, attributed to
+    test_two_concurrent_confirmations_schedule_one_recapture, whose own
+    code creates no session). Taking the snapshot is a microseconds-wide
+    window instead of the whole close pass; retry it if a mutation lands
+    inside even that window. Sessions created after the snapshot are the
+    next teardown's to close, exactly as a late creation escaped the old
+    iteration once it had passed."""
+    if _all_sessions is None:  # pragma: no cover - registry moved
+        for _ in range(100):
+            try:
+                close_all_sessions()
+                return
+            except RuntimeError:
+                continue
+        close_all_sessions()
+        return
+    for _ in range(100):
+        try:
+            snapshot = list(_all_sessions.values())
+            break
+        except RuntimeError:
+            continue
+    else:  # pragma: no cover - 100 mutations inside the snapshot window
+        snapshot = list(_all_sessions.values())
+    for sess in snapshot:
+        sess.close()
 
 
 def _make_rec(session, telegram_id):
@@ -267,3 +301,39 @@ async def test_registry_close_all_returns_connections_leaked_into_other_task_sco
     hold.set()
     await task
 
+
+async def test_close_all_scopes_survives_sessions_created_and_collected_concurrently(registry, db_engine):
+    """CI run 52991892509: teardown raised "dictionary changed size during
+    iteration" because close_all_sessions() iterates SQLAlchemy's weak
+    session registry while closing, and a background thread/task creating
+    or dropping a Session mutates that dict mid-iteration. The snapshot in
+    _close_all_scopes must absorb concurrent creation/collection and still
+    return a leaked session's connection."""
+    import gc
+    import threading
+
+    stop = threading.Event()
+
+    def churn():
+        while not stop.is_set():
+            batch = [Session() for _ in range(50)]
+            del batch
+            gc.collect()
+
+    threads = [threading.Thread(target=churn, daemon=True) for _ in range(4)]
+    for t in threads:
+        t.start()
+    keep = [Session() for _ in range(500)]  # a long registry: a wide iteration window
+    try:
+        baseline = db_engine.pool.checkedout()
+        leaked = registry()
+        leaked.execute(text("SELECT 1"))
+        assert db_engine.pool.checkedout() == baseline + 1
+        for _ in range(20):  # none of these may raise, however the registry mutates
+            _close_all_scopes(registry)
+        assert db_engine.pool.checkedout() == baseline  # the leaked connection is back
+    finally:
+        stop.set()
+        for t in threads:
+            t.join(timeout=10)
+        del keep

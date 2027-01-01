@@ -11,7 +11,9 @@ def draft(**kw):
                    {'price':'46371.6684','close_percent':20}]},
         451,datetime(2026,12,20,8,28,1,tzinfo=timezone.utc),{'id':-1009999999999,'title':'Synthetic Test Channel'})
     p.update(review_only=True,review_actor=44,review_chat=91,card_message_id=12)
-    p.update(kw); return p
+    p.update(kw)
+    tsh.record_displayed_version(p,12)  # as show_forward_draft does at send
+    return p
 
 def ctx(p): return NS(user_data={tsh.PREVIEW_KEY:p},bot=NS())
 def press(p,action):

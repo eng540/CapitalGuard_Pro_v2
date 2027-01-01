@@ -304,6 +304,115 @@ def pid_matches(preview: Optional[Dict[str, Any]], pid: str) -> bool:
     return bool(preview) and str(preview.get("pid")) == str(pid)
 
 
+# ---------- displayed-version binding (approval integrity, 2026-12-31) ----------
+# A card approves exactly the content version it displayed. The digest of the
+# approvable content is recorded per card message at send/re-render; an
+# approve/confirm press from a card whose recorded version no longer matches
+# the current preview (superseded, duplicate, or silently mutated) is refused
+# server-side and that card is shown expired. Button removal is presentation;
+# this check is the guarantee.
+
+def _digest_value(value):
+    number = _canonical_number(value)
+    if isinstance(number, Decimal):
+        return format(number.normalize(), "f") if number else "0"
+    if isinstance(value, (list, tuple)):
+        return [_digest_value(v) for v in value]
+    if isinstance(value, (set, frozenset)):
+        return sorted((_digest_value(v) for v in value), key=repr)
+    if isinstance(value, dict):
+        return {str(k): _digest_value(v) for k, v in sorted(value.items(), key=lambda kv: str(kv[0]))}
+    return value if value is None or isinstance(value, (str, int, float, bool)) else str(value)
+
+
+# Every preview field the card displays, a blocker/gate reads, the entry
+# plan or seeded draft carries, or the correction handoff proves. A change
+# to any of them after display must refuse approval from that card
+# (reviewer 19920/19926). Excluded by design, each with its own gate:
+# pid/issued_at (identity + freshness), card_message_id/_card_versions
+# (the binding itself), awaiting_field (transient edit routing, set after
+# render by the edit buttons; never displayed, never acceptance).
+_DIGEST_FIELDS = (
+    "asset", "side", "market", "order_type", "order_type_chosen",
+    "order_type_inferred", "entry", "entry_high", "entry_kind",
+    "entry_terms", "entry_note", "entry_unread", "unread_numbers",
+    "entry_market_conflict", "entry_market_source",
+    "entry_resolved_from_market", "stop_loss", "stop_close",
+    "stop_direction", "stop_condition_unread", "leverage", "notes",
+    "shares_choice", "valid_until", "market_slippage_pct", "source",
+    "market_observed_quote", "market_quote_unavailable", "core_review_refusal",
+    "review_only", "edit_reason", "raw_text", "reading_source",
+    "reader_failure", "inferred", "inference_notes", "inference_conflicts",
+    "values_edited", "channel_info", "message_id", "message_date",
+    "source_message_id", "original_source", "review_structure",
+    "review_missing", "review_conflicts", "review_field_evidence",
+    "review_market_resolution", "review_actor", "review_chat",
+    "form_actor", "edit_batch_id", "prior_values")
+
+
+def preview_content_digest(preview: Dict[str, Any]) -> str:
+    """Digest of every value the card displays and approval would seed."""
+    import hashlib
+    import json
+
+    content = {key: _digest_value(preview.get(key)) for key in _DIGEST_FIELDS}
+    content["targets"] = [
+        {**{str(k): _digest_value(v) for k, v in t.items()},
+         "close_percent": _digest_value(_canonical_share(t.get("close_percent")))}
+        if isinstance(t, dict) else _digest_value(t)
+        for t in preview.get("targets") or []]
+    return hashlib.sha256(json.dumps(
+        content, sort_keys=True, separators=(",", ":"), ensure_ascii=False,
+        default=str).encode()).hexdigest()
+
+
+def record_displayed_version(preview: Dict[str, Any], message_id, *, main: bool = True) -> None:
+    """Bind one rendered card message to the content version it shows."""
+    if type(message_id) is not int or message_id <= 0:
+        return
+    versions = preview.setdefault("_card_versions", {})
+    versions[str(message_id)] = preview_content_digest(preview)
+    if main:
+        preview["card_message_id"] = message_id
+
+
+def displayed_version_matches(preview: Optional[Dict[str, Any]], message_id) -> bool:
+    """True only when the pressed card is a recorded rendering of the current
+    content. The legacy fallback covers ONLY a preview that was never sent
+    as a card (no card_message_id and no recorded version): it keeps its
+    existing pid/freshness gates. A real card without a recorded version —
+    e.g. persisted state surviving a restart that cleared conversations
+    while user/chat/bot/callback state stayed, so the old card's handler
+    starts again — is refused, never passed; likewise a callback carrying
+    no pressed-card identity while a card exists (reviewer 19920/19926)."""
+    if not preview:
+        return False
+    versions = preview.get("_card_versions")
+    if not isinstance(versions, dict) or not versions:
+        return not preview.get("card_message_id")
+    if type(message_id) is not int:
+        return False
+    return versions.get(str(message_id)) == preview_content_digest(preview)
+
+
+EXPIRED_CARD_TEXT = ("⌛ انتهت هذه البطاقة ولم يُنشر شيء منها. "
+                     "استخدم أحدث بطاقة معاينة أسفل المحادثة، أو أعد إرسال النص.")
+
+
+async def expire_pressed_card(query) -> None:
+    """Show the pressed card expired and strip its buttons; best effort in
+    two attempts — the server-side refusal stands even if both fail."""
+    try:
+        await query.edit_message_text(EXPIRED_CARD_TEXT, reply_markup=None)
+        return
+    except Exception as exc:
+        log.debug("pressed card expiry edit failed: error_type=%s", type(exc).__name__)
+    try:
+        await query.edit_message_reply_markup(reply_markup=None)
+    except Exception as exc:
+        log.debug("pressed card button strip failed: error_type=%s", type(exc).__name__)
+
+
 # ---------- validation (shared by the card renderer and the approve entry: defense in depth) ----------
 
 
@@ -360,6 +469,173 @@ def shares_choice_satisfied(preview: Dict[str, Any]) -> bool:
     if choice == "manual":
         return manual_shares_complete(preview)
     return False
+
+
+# ---------- MARKET slippage-band early display (2027-01-01) ----------
+# The band protection itself lives in Core preview and both confirmation
+# boundaries (market_review_terms). The first editable Telegram preview
+# used to show no band verdict at all, so the refusal first appeared at
+# approve-press and the editable preview was already gone. The preview now
+# carries a documented venue quote fetched from the same source Core
+# preview uses (resolve_web_venue_quote over the creation service's own
+# price/alert services), and preview_blockers runs the governing
+# market_review_terms on it. This is early display only: Core preview and
+# confirm still re-check on their own fresh/signed prices, unchanged.
+
+MARKET_QUOTE_KEY = "market_observed_quote"
+MARKET_QUOTE_UNAVAILABLE_KEY = "market_quote_unavailable"
+_MARKET_BAND_MESSAGE = "نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار."
+
+
+def _market_preview_market(preview: Dict[str, Any]) -> Optional[str]:
+    return {"futures": "Futures", "spot": "Spot"}.get(
+        str(preview.get("market") or "").strip().lower())
+
+
+def _is_market_creation_preview(preview: Dict[str, Any]) -> bool:
+    return (not _is_forward(preview) and preview.get("review_only") is not True
+            and str(preview.get("order_type") or "").upper() == "MARKET")
+
+
+def _quote_aden_stamp(raw_at) -> str:
+    from datetime import timedelta
+
+    try:
+        moment = datetime.fromisoformat(str(raw_at).replace("Z", "+00:00"))
+    except (TypeError, ValueError):
+        return ""
+    if moment.tzinfo is None:
+        return ""
+    # Asia/Aden is UTC+3 year-round; a fixed offset avoids a tzdata dependency.
+    return moment.astimezone(timezone(timedelta(hours=3))).strftime("%Y-%m-%d %H:%M:%S")
+
+
+def _market_band_blockers(preview: Dict[str, Any]) -> List[str]:
+    """Named slippage-band blocker for the first editable preview.
+
+    Pure recompute from the stored documented quote, so every values save
+    re-evaluates slippage/stop/targets edits immediately. A quote that was
+    sought and not found (or that belongs to another asset/market) is a
+    named blocker, never a silent approvable preview; a preview that never
+    went through a fetch (no marker, no quote) keeps its other blockers
+    only, and the approve entry fetches before it re-validates.
+    """
+    if not _is_market_creation_preview(preview):
+        return []
+    side = str(preview.get("side") or "").upper()
+    stop = _positive_decimal(preview.get("stop_loss"))
+    targets = [price for price in (
+        _positive_decimal(t.get("price")) if isinstance(t, dict) else None
+        for t in preview.get("targets") or []) if price is not None]
+    if side not in ("LONG", "SHORT") or stop is None or not targets \
+            or len(targets) != len(preview.get("targets") or []):
+        return []  # missing/invalid levels are already named by their own blockers
+    from capitalguard.domain.preview_binding import (
+        MARKET_SLIPPAGE_INPUT_ERROR, PreviewBindingError, market_review_terms,
+        market_slippage_pct)
+    try:
+        pct = market_slippage_pct(preview.get("market_slippage_pct"))
+    except PreviewBindingError:
+        return [MARKET_SLIPPAGE_INPUT_ERROR]
+    quote = preview.get(MARKET_QUOTE_KEY)
+    observed = _positive_decimal(quote.get("price")) if isinstance(quote, dict) else None
+    if observed is not None and isinstance(quote, dict):
+        from capitalguard.application.services.price_service import PriceService
+        symbol = PriceService()._normalize_symbol(str(preview.get("asset") or ""))
+        if str(quote.get("asset") or "").upper() != symbol \
+                or quote.get("market") != _market_preview_market(preview):
+            observed = None  # a quote for another asset/market proves nothing here
+    if observed is None:
+        if preview.get(MARKET_QUOTE_UNAVAILABLE_KEY) or isinstance(quote, dict):
+            return ["لا يوجد سعر سوق موثّق وحديث الآن لفحص نطاق الانزلاق قبل الاعتماد، "
+                    "فلم يُعتمد شيء. اضغط «اعتماد ومراجعة النشر» لتحديث السعر، "
+                    "أو عدّل القيم من «تعديل القيم»."]
+        return []
+    try:
+        market_review_terms(preview.get("market_slippage_pct"), observed, side, stop, targets)
+    except PreviewBindingError as exc:
+        if str(exc) != _MARKET_BAND_MESSAGE:
+            return [str(exc)]
+        span = observed * Decimal(pct) / 100
+        nearest = min(targets) if side == "LONG" else max(targets)
+        from capitalguard.interfaces.telegram.ui_texts import price_source_label_ar
+        source = price_source_label_ar(quote.get("source"), quote.get("market"))
+        stamp = _quote_aden_stamp(quote.get("observed_at"))
+        when = f" · وقت القراءة: {stamp} بتوقيت عدن" if stamp else ""
+        return [f"{_MARKET_BAND_MESSAGE} السعر المرصود {format(observed, 'f')} "
+                f"(المصدر: {source}{when})، الانزلاق المسموح {pct}%، "
+                f"النطاق {format(observed - span, 'f')}–{format(observed + span, 'f')}، "
+                f"الوقف {format(stop, 'f')}، أقرب هدف {format(nearest, 'f')}. "
+                "عدّل الانزلاق أو الوقف أو الأهداف من «تعديل القيم» في هذه المعاينة."]
+    return []
+
+
+async def refresh_market_quote(context, preview: Dict[str, Any], creation_service=None) -> None:
+    """Fetch the documented venue quote Core preview itself would use.
+
+    Same source, no new one: resolve_web_venue_quote over the creation
+    service's price/alert services, exact asset (normalized as Core does)
+    and exact market, cached_only=False. Failure is recorded as the named
+    unavailable marker instead of silence. Without registered services
+    (unit harnesses) nothing is marked; the live bot always registers
+    them, and the approve entry refreshes before re-validating blockers.
+    """
+    if not _is_market_creation_preview(preview):
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+        return
+    market = _market_preview_market(preview)
+    asset = str(preview.get("asset") or "").strip()
+    if not market or not asset:
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+        return  # asset/market choice blockers already name what is missing
+    creation = creation_service
+    if creation is None:
+        services = getattr(context, "bot_data", None)
+        services = services.get("services") if isinstance(services, dict) else None
+        creation = services.get("creation_service") if isinstance(services, dict) else None
+    if creation is None:
+        return
+    from capitalguard.application.services.price_service import PriceService
+    from capitalguard.application.services.web_venue_quote import resolve_web_venue_quote
+    symbol = PriceService()._normalize_symbol(asset)
+    try:
+        quote, remaining = await resolve_web_venue_quote(
+            getattr(creation, "price_service", None),
+            getattr(creation, "alert_service", None),
+            symbol, market, cached_only=False)
+    except Exception as exc:
+        log.warning("market preview quote fetch failed: error_type=%s", type(exc).__name__)
+        quote, remaining = None, 0
+    if quote is not None and remaining:
+        preview[MARKET_QUOTE_KEY] = {
+            "price": format(quote.price, "f"), "source": quote.source,
+            "asset": quote.symbol, "market": quote.market,
+            "observed_at": quote.observed_at.isoformat(),
+        }
+        preview.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+    else:
+        preview.pop(MARKET_QUOTE_KEY, None)
+        preview[MARKET_QUOTE_UNAVAILABLE_KEY] = True
+
+
+def _market_quote_refresh_needed(preview: Dict[str, Any], changed: Dict[str, Any]) -> bool:
+    """Whether a values save must fetch a fresh documented quote.
+
+    The stored quote belongs to one asset/market/order type, so only a
+    change to that identity (asset, market, or entering MARKET) fetches
+    live — the same condition apply_preview_value_fields voids the quote
+    on, compared on the final values so clue inference counts too. Every
+    other save (stop, targets, slippage, notes, ...) recomputes the band
+    blocker on the stored quote, exactly as a Web values save does; a
+    save never fetches a fresh price just because values were saved.
+    """
+    if not _is_market_creation_preview(changed):
+        return False
+    return (str(changed.get("asset") or "").upper() != str(preview.get("asset") or "").upper()
+            or _market_preview_market(changed) != _market_preview_market(preview)
+            or str(preview.get("order_type") or "").upper() != "MARKET")
 
 
 def preview_blockers(preview: Dict[str, Any]) -> List[str]:
@@ -472,6 +748,7 @@ def preview_blockers(preview: Dict[str, Any]) -> List[str]:
                         f"{preview['entry_market_conflict']} — صحّح المستويات أو أدخل سعر دخول صريحاً قبل الاعتماد")
     blockers.extend(preview.get("inference_conflicts") or [])
     blockers.extend(_level_blockers(preview))
+    blockers.extend(_market_band_blockers(preview))
     if preview.get("shares_choice") == "manual" and not manual_shares_complete(preview) \
             and not _is_forward(preview) and preview.get("review_only") is not True:
         blockers.append("اخترت إكمال الحصص يدوياً ولم تُدخلها بعد: اكتب حصة موجبة لكل هدف "
@@ -1045,8 +1322,26 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
                     f"متوسط الدخول الموزون: <code>{_fmt(_average)}</code> "
                     f"(على المخطط {_fmt(_planned)}%).")
     if not fwd and str(preview.get('order_type')).upper() == 'MARKET':
-        from capitalguard.domain.preview_binding import market_slippage_pct
-        lines.append(f"الانزلاق المسموح: <b>{_h(market_slippage_pct(preview.get('market_slippage_pct')))}%</b> (قابل للتعديل).")
+        from capitalguard.domain.preview_binding import (
+            MARKET_SLIPPAGE_INPUT_ERROR, PreviewBindingError, market_slippage_pct)
+        try:
+            _slippage_label = f"{market_slippage_pct(preview.get('market_slippage_pct'))}%"
+        except PreviewBindingError:
+            _slippage_label = MARKET_SLIPPAGE_INPUT_ERROR
+        lines.append(f"الانزلاق المسموح: <b>{_h(_slippage_label)}</b> (قابل للتعديل).")
+        _quote = preview.get(MARKET_QUOTE_KEY)
+        if isinstance(_quote, dict) and _positive_decimal(_quote.get("price")) is not None:
+            from capitalguard.interfaces.telegram.ui_texts import price_source_label_ar
+            _stamp = _quote_aden_stamp(_quote.get("observed_at"))
+            lines.append(
+                f"السعر المرصود لفحص النطاق: <code>{_fmt(_positive_decimal(_quote.get('price')))}</code> · "
+                f"المصدر: {_h(price_source_label_ar(_quote.get('source'), _quote.get('market')))}"
+                + (f" · وقت القراءة: {_stamp} بتوقيت عدن" if _stamp else "")
+                + " (ليس سعر دخول مسجلاً؛ الدخول سعر السوق الموثّق عند التأكيد داخل النطاق).")
+    if not fwd and preview.get("core_review_refusal"):
+        lines.append("⚠️ رفضت معاينة المراجعة النهائية الاعتماد، فعادت هذه المعاينة بقيمها "
+                     "قابلة للتعديل (الانزلاق والوقف والأهداف) في الجلسة نفسها؛ "
+                     "عدّل ما يلزم ثم اعتمد من جديد، دون /newrec.")
     if preview.get("entry_market_conflict"):
         lines.append("⚠️ لم يُسجَّل دخول: المستويات لا تتفق مع السعر الحالي. صحّح المستويات أو أدخل سعر دخول صريحاً.")
     lines.append(f"{stop_label} الشرطي: سعر للتحرير فقط <code>{stop}</code>" if conditional_stop else stop_line)
@@ -1111,7 +1406,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "هذه معاينة واحدة: اعتمادها يفتح اختيار القنوات على وجه البطاقة كما ستُنشر بقيمه حرفياً، ويُضاف عند التسليم رقمها ورابط قناتها. "
+                     else "هذه معاينة واحدة: اعتمادها يفتح المراجعة النهائية على وجه البطاقة كما ستُنشر بقيمها حرفياً، بقنوات افتراضية معلنة على وجه المراجعة، واختيار القنوات يدوياً اختياري بعدها قبل «اعتماد ونشر»، ويُضاف عند التسليم رقمها ورابط قناتها. "
                           "تنتهي خلال 10 دقائق، وبعدها تُحفظ مسودتك وتستأنفها دون إعادة إدخال.")
     return "\n".join(lines)
 
@@ -1145,12 +1440,26 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
     # its approve press unexplained (item 23 repeat). Strip its buttons
     # before installing the new card; failure never blocks the preview.
     if previous is not None and previous is not preview and previous.get("card_message_id"):
+        # Show the superseded card expired, not merely buttonless; if the
+        # text edit fails, strip its buttons. Either way the server refuses
+        # any press from it (pid/version mismatch), so a failed edit can
+        # never make the old card approvable.
         try:
-            await context.bot.edit_message_reply_markup(
+            await context.bot.edit_message_text(
                 chat_id=message.chat_id, message_id=previous["card_message_id"],
-                reply_markup=None)
+                text=EXPIRED_CARD_TEXT, reply_markup=None)
         except Exception as exc:
-            log.debug("superseded preview card strip failed: error_type=%s", type(exc).__name__)
+            log.debug("superseded preview card expiry failed: error_type=%s", type(exc).__name__)
+            try:
+                await context.bot.edit_message_reply_markup(
+                    chat_id=message.chat_id, message_id=previous["card_message_id"],
+                    reply_markup=None)
+            except Exception as strip_exc:
+                log.debug("superseded preview card strip failed: error_type=%s",
+                          type(strip_exc).__name__)
+    # MARKET band verdict on the FIRST card: fetch the documented quote
+    # before rendering so a band crossing is named here, not at approve.
+    await refresh_market_quote(context, preview)
     clear_preview(context)
     context.user_data[PREVIEW_KEY] = preview
     try:
@@ -1160,6 +1469,7 @@ async def send_creation_preview(message, context, preview, **reply_kwargs):
             clear_preview(context)
         raise
     preview["card_message_id"] = getattr(sent, "message_id", None)
+    record_displayed_version(preview, preview["card_message_id"])
 
 
 def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
@@ -1196,7 +1506,7 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
             [InlineKeyboardButton("سيناريو متساوٍ منفصل خارج المقام", callback_data=f"txtrec:sh:equal_separate:{pid}")],
             [InlineKeyboardButton("إكمال الحصص يدوياً", callback_data=f"txtrec:sh:manual:{pid}")],
         ]
-    proceed = "✅ اعتماد واختيار القنوات"
+    proceed = "✅ اعتماد ومراجعة النشر"
     # No approve button before the shares choice is complete: a press
     # queued before the choice must never approve after it.
     shares_incomplete = (shares_unstated(preview) or (preview.get("shares_choice") == "manual"
@@ -1491,10 +1801,19 @@ def _parse_cb(data: str):
     return parts  # [prefix, action, *rest, pid]
 
 
-async def _guard_preview(query, context, pid: str) -> Optional[Dict[str, Any]]:
+async def _guard_preview(query, context, pid: str, action: str = None) -> Optional[Dict[str, Any]]:
     preview = get_preview(context)
     if not pid_matches(preview, pid):
         await query.answer("⚠️ هذه بطاقة سابقة لم تعد صالحة. استخدم أحدث بطاقة معاينة أسفل المحادثة، أو أعد إرسال النص.", show_alert=True)
+        await expire_pressed_card(query)
+        return None
+    if action != "back" and not displayed_version_matches(
+            preview, getattr(getattr(query, "message", None), "message_id", None)):
+        # The pressed card displays an older version than the current
+        # preview (duplicate/stale card or a mutation it never showed):
+        # refuse server-side and show that card expired.
+        await query.answer("⚠️ تغيّرت قيم هذه المعاينة بعد عرض هذه البطاقة، فلا تُعتمد منها. استخدم أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
+        await expire_pressed_card(query)
         return None
     if preview.get("review_only") is True and not _review_actor_matches(preview, query.from_user, query.message):
         await query.answer("⚠️ هذه المعاينة ليست لك.", show_alert=True)
@@ -1596,22 +1915,28 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
             clear_preview(context)
         _unregister_pid(pid)
         await query.answer()
-        if saved_pid:
-            await query.edit_message_text(
-                "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
-                reply_markup=InlineKeyboardMarkup([[
-                    InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
-        else:
-            # Item 28: nothing was saved (the preview this button belonged
-            # to is no longer the active one, e.g. replaced after a
-            # direction-check rejection) — say so plainly instead of
-            # announcing a saved draft and offering a resume button that
-            # would open an older draft with different values.
-            await query.edit_message_text(
-                "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
-                "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
+        try:
+            if saved_pid:
+                await query.edit_message_text(
+                    "❌ أُلغيت المعاينة ولم يُنشأ شيء. مسودتك محفوظة؛ استأنفها متى شئت.",
+                    reply_markup=InlineKeyboardMarkup([[
+                        InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{saved_pid}")]]))
+            else:
+                # Item 28: nothing was saved (the preview this button belonged
+                # to is no longer the active one, e.g. replaced after a
+                # direction-check rejection) — say so plainly instead of
+                # announcing a saved draft and offering a resume button that
+                # would open an older draft with different values.
+                await query.edit_message_text(
+                    "❌ أُلغيت المعاينة ولم يُنشأ شيء. تعذّر حفظ مسودة هذه المعاينة، فلا مسودة "
+                    "للاستئناف منها؛ ألصق النص من جديد أو أرسل /newrec.")
+        except Exception as exc:
+            # A failed cancel edit must never leave a live-looking publish
+            # button behind (witnessed 2026-12-31): expire/strip the card.
+            log.debug("cancel card edit failed: error_type=%s", type(exc).__name__)
+            await expire_pressed_card(query)
         return
-    preview = await _guard_preview(query, context, pid)
+    preview = await _guard_preview(query, context, pid, action)
     if preview is None:
         return
     if action == "ai":
@@ -1641,6 +1966,7 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 if not _preview_form_url(fresh):
                     fresh.pop("form_actor")
             _unregister_pid(pid)
+            await refresh_market_quote(context, fresh)
             clear_preview(context)
             context.user_data[PREVIEW_KEY] = fresh
             try:
@@ -1655,7 +1981,8 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                     log.debug("stale card button strip failed: %s", type(exc).__name__)
                 await send_creation_preview(query.message, context, fresh)
             else:
-                fresh["card_message_id"] = getattr(query.message, "message_id", None)
+                fresh["card_message_id"] = getattr(getattr(query, "message", None), "message_id", None)
+                record_displayed_version(fresh, fresh["card_message_id"])
         return
     if action == "sh" and len(parts) == 4 and parts[2] in SHARES_CHOICES:
         preview["shares_choice"] = parts[2]
@@ -1668,18 +1995,20 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         if parts[2] == "manual":
             await _open_values_prompt(update, context, db_user, preview)
             return
+        tracked = preview.get("card_message_id")
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                       reply_markup=preview_keyboard(preview))
+        record_displayed_version(preview, query.message.message_id)
         # A duplicate card for the same preview (tracked id differs from
         # the pressed one) gets the same updated face, never left stale
         # with the old shares/approve buttons (item 23 repeat).
-        tracked = preview.get("card_message_id")
         if tracked and tracked != query.message.message_id:
             try:
                 await context.bot.edit_message_text(
                     chat_id=query.message.chat_id, message_id=tracked,
                     text=render_preview_card(preview), parse_mode="HTML",
                     reply_markup=preview_keyboard(preview))
+                record_displayed_version(preview, tracked, main=False)
             except Exception as exc:
                 log.debug("duplicate preview card sync failed: error_type=%s", type(exc).__name__)
         return
@@ -1711,6 +2040,7 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
                 preview["review_structure"] = structure
         await query.answer()
         await query.edit_message_text(render_preview_card(preview), parse_mode="HTML", reply_markup=preview_keyboard(preview))
+        record_displayed_version(preview, query.message.message_id)
         return
     if action == "ed" and len(parts) == 4:
         field = parts[2]
@@ -1810,6 +2140,7 @@ async def show_forward_draft(message, context: ContextTypes.DEFAULT_TYPE, previe
     context.user_data[PREVIEW_KEY] = preview
     sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
     preview["card_message_id"] = getattr(sent, "message_id", None)
+    record_displayed_version(preview, preview["card_message_id"])
 
 
 async def send_edit_reason_prompt(message, preview: Dict[str, Any]) -> None:
@@ -1946,6 +2277,7 @@ async def _handoff_to_historical(update: Update, context: ContextTypes.DEFAULT_T
         try:
             await query.edit_message_text(render_preview_card(preview), parse_mode="HTML",
                                           reply_markup=preview_keyboard(preview))
+            record_displayed_version(preview, query.message.message_id)
         except Exception as edit_exc:
             log.debug("text-signal handoff card restore failed: error_type=%s", type(edit_exc).__name__)
         await context.bot.send_message(chat_id=update.effective_chat.id, text="⚠️ " + reason)
@@ -2401,6 +2733,22 @@ def apply_preview_value_fields(preview, parts):
         raise ValueError("Spot يدعم LONG فقط وبدون رافعة.")
     if blockers := _level_blockers(result):
         raise ValueError(blockers[0])
+    # The documented quote belongs to one asset/market/order type: a change
+    # to any of them voids it (the correction save fetches a fresh one for
+    # that identity change, and the approve entry always refreshes; until
+    # then the named unavailable blocker stands instead of a silent
+    # approvable card). Slippage/stop/target edits keep the quote and
+    # preview_blockers recomputes the band on it at once, with no live
+    # fetch on the save.
+    result.pop("core_review_refusal", None)
+    if not _is_market_creation_preview(result):
+        result.pop(MARKET_QUOTE_KEY, None)
+        result.pop(MARKET_QUOTE_UNAVAILABLE_KEY, None)
+    elif (str(result.get("asset") or "").upper() != str(preview.get("asset") or "").upper()
+            or _market_preview_market(result) != _market_preview_market(preview)
+            or str(preview.get("order_type") or "").upper() != "MARKET"):
+        result.pop(MARKET_QUOTE_KEY, None)
+        result[MARKET_QUOTE_UNAVAILABLE_KEY] = True
     return result
 
 
@@ -2475,6 +2823,7 @@ async def save_preview_values(user_data, bot, actor, preview, changed, *, replac
         _unregister_pid(old_pid)
         preview.clear()
         preview.update(changed)
+        record_displayed_version(preview, preview.get("card_message_id"))
         return True
     finally:
         _VALUE_SAVES.discard(old_pid)
@@ -2517,6 +2866,12 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             reason = str(exc) if isinstance(exc, ValueError) else "القيم الرقمية غير صالحة."
             await message.reply_text(f"❌ {reason} ردّ مرة أخرى على رسالة التعديل.")
             return
+        # Fresh documented quote only when the quote's identity changed
+        # (asset/market/order type); a stop/targets/slippage save
+        # recomputes the band blocker on the stored quote instead of
+        # fetching a live price, as a Web values save does.
+        if _market_quote_refresh_needed(preview, changed):
+            await refresh_market_quote(context, changed)
         try:
             if not await save_preview_values(context.user_data, context.bot, message.chat_id, preview, changed,
                                              replacement=message.reply_html):
@@ -2561,6 +2916,7 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
                 chat_id=message.chat_id, message_id=card_id,
                 text=render_preview_card(preview), parse_mode="HTML",
                 reply_markup=preview_keyboard(preview))
+            record_displayed_version(preview, card_id)
             try:
                 await context.bot.delete_message(chat_id=message.chat_id, message_id=reply_to.message_id)
             except Exception as exc:
@@ -2568,7 +2924,8 @@ async def text_signal_correction(update: Update, context: ContextTypes.DEFAULT_T
             return
         except Exception as exc:
             log.debug("text-signal card re-render failed: error_type=%s", type(exc).__name__)
-    await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+    sent = await message.reply_html(render_preview_card(preview), reply_markup=preview_keyboard(preview))
+    record_displayed_version(preview, getattr(sent, "message_id", None))
 
 
 # ---------- registration ----------

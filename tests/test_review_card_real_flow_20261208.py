@@ -51,6 +51,7 @@ def _run(monkeypatch, db_session, persist, action, edit_fails=False, jq=False, v
     preview["card_message_id"] = 99
     if not via_editor:
         preview.update(order_type="LIMIT", market="Futures")
+    tsh.record_displayed_version(preview, 99)  # as send_creation_preview does at send
     user, _ = base._wire(monkeypatch, db_session, app, preview)
     user.user_type = UserType.ANALYST
     db_session.flush()

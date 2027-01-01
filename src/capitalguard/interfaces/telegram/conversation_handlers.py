@@ -94,10 +94,13 @@ _GENERIC_USER_ERROR = "The operation failed. Please try again."
 
 _MARKET_LIMIT_ALTERNATIVE = 'السوق: يسجّل السعر الموثّق عند التأكيد داخل الانزلاق المسموح. حدّد LIMIT إذا أردت كتابة سعر دخول؛ تبقى التوصية معلّقة حتى يبلغه السعر.'
 _MARKET_QUOTE_UNAVAILABLE = 'سعر المكان غير متاح أو متقادم. ' + _MARKET_LIMIT_ALTERNATIVE
-_MARKET_INPUT_REQUIRED = 'أدخل وقف الخسارة ثم هدفاً واحداً على الأقل، مثال 95 110@100. الانزلاق 0.10% افتراضياً، ويُعدّل من النموذج.'
+_MARKET_INPUT_REQUIRED = ('أدخل وقف الخسارة ثم هدفاً واحداً على الأقل في سطر واحد، مثال 95 110@100. '
+                          'الانزلاق 0.10% افتراضياً؛ لتعديله أضف slippage=0.05 في السطر نفسه.')
 _SAFE_PRICES_ERRORS = frozenset({
     _MARKET_LIMIT_ALTERNATIVE,
     _MARKET_INPUT_REQUIRED,
+    MARKET_SLIPPAGE_INPUT_ERROR,
+    'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
     "تنسيق LIMIT/STOP: سعر الدخول، وقف الخسارة، ثم الأهداف...",
     "لم يتم تحليل أي أهداف صالحة.",
     "Entry and SL must be positive finite Decimals.",
@@ -264,6 +267,14 @@ def clean_creation_state(context: ContextTypes.DEFAULT_TYPE):
                 CREATION_MENU_CHAT_ID_KEY, CREATION_MENU_MESSAGE_ID_KEY,
                 "txtsig_preview"]:
         context.user_data.pop(key, None)
+
+
+def _clean_creation_state_if_current(context, draft):
+    """Clean only when the slot still holds this draft: a concurrent newer
+    request installed during an awaited save/publish is never wiped by the
+    older approval finishing."""
+    if context.user_data.get(DRAFT_KEY) is draft:
+        clean_creation_state(context)
 
 LAST_INPUT_STATE_KEY = "last_input_state"  # management_handlers fallback prompt state, persisted with user_data
 
@@ -582,10 +593,40 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     pid = parts[-1] if len(parts) >= 3 else ""
     preview = tsh.get_preview(context)
     if not tsh.pid_matches(preview, pid):
+        # A retired-pid press (e.g. a queued double-tap of the first
+        # approve button) is refused server-side: nothing is created or
+        # published. It must not wipe a live face or end the conversation:
+        # after the first press the final review card IS this same
+        # message edited in place, so expiring the pressed card would
+        # erase the live review the analyst is about to confirm, and
+        # END would strand its signed token. Alert only and keep the
+        # current state (returning None leaves it unchanged) whenever a
+        # signed review draft is live, or the pressed message is the
+        # current preview's own card face under a rotated pid.
+        draft = context.user_data.get(DRAFT_KEY)
+        live_review = isinstance(draft, dict) and bool(draft.get("token"))
+        pressed_id = getattr(getattr(query, "message", None), "message_id", None)
+        live_preview_face = (
+            preview is not None and pressed_id is not None
+            and preview.get("card_message_id") == pressed_id)
+        if live_review or live_preview_face:
+            await query.answer(
+                "⚠️ هذه المعاينة لم تعد صالحة، ولم يُنشأ أو يُنشر شيء. "
+                "بطاقتك الحالية كما هي؛ تابع منها.", show_alert=True)
+            return None
         await query.answer("⚠️ هذه المعاينة لم تعد صالحة.", show_alert=True)
+        await tsh.expire_pressed_card(query)
         return ConversationHandler.END
     if tsh.preview_edit_in_progress(pid):
+        # A save is mid-flight: refuse with "wait" (never approve, never
+        # expire the card being re-rendered) before the version check.
         await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
+    if not tsh.displayed_version_matches(preview, getattr(getattr(query, "message", None), "message_id", None)):
+        # Approval binds the exact version this card displayed; a superseded,
+        # duplicate, or silently mutated card never approves newer values.
+        await query.answer("⚠️ تغيّرت قيم هذه المعاينة بعد عرض هذه البطاقة، فلا تُعتمد منها. استخدم أحدث بطاقة معاينة أسفل المحادثة.", show_alert=True)
+        await tsh.expire_pressed_card(query)
         return ConversationHandler.END
     if preview.get("source") == "forward":
         # A forwarded draft can only be followed (watch only), never published: a hand-made txtrec:ok callback must not reach the review card.
@@ -601,25 +642,67 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
             reply_markup=InlineKeyboardMarkup([[
                 InlineKeyboardButton("▶️ استئناف المسودة", callback_data=f"txtrec:resume:{pid}")]]))
         return ConversationHandler.END
+    # Fresh documented quote before re-validating: a price that moved into
+    # the stop/nearest target since the card rendered is named on this
+    # same editable preview, never first discovered inside Core review.
+    # The creation service is the same one show_review_card will use.
+    try:
+        creation_service = get_service(context, "creation_service", CreationService)
+    except Exception:
+        creation_service = None
+    await tsh.refresh_market_quote(context, preview, creation_service=creation_service)
     blockers = tsh.preview_blockers(preview)
     if blockers:
         await query.answer("⚠️ " + blockers[0], show_alert=True)
         try:
             await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML", reply_markup=tsh.preview_keyboard(preview))
+            tsh.record_displayed_version(preview, getattr(getattr(query, "message", None), "message_id", None))
         except BadRequest as exc:
             # The card already shows these blockers, so the edit is often identical; that must not become a second, generic error.
             if "not modified" not in str(exc).lower():
                 raise
         return ConversationHandler.END
-    clean_creation_state(context)
+    if not tsh.claim_preview_handoff(preview["pid"]):
+        await query.answer("انتظر حتى يكتمل تحديث المعاينة.", show_alert=True)
+        return ConversationHandler.END
+    # The editable preview is cleared ONLY after the final review card is
+    # shown. If Core review refuses (band crossing on its fresh price, no
+    # documented quote, any validation), the same preview returns with its
+    # values editable — slippage, stop and targets — in this session,
+    # instead of stranding the analyst in the bare prices state.
+    for key in (DRAFT_KEY, CHANNEL_PICKER_KEY, CREATION_MENU_CHAT_ID_KEY,
+                CREATION_MENU_MESSAGE_ID_KEY):
+        context.user_data.pop(key, None)
     clean_management_state(context)
     update_creation_activity(context)
-    context.user_data[DRAFT_KEY] = tsh.seed_draft_from_preview(preview)
-    tsh.clear_preview(context)
-    tsh._unregister_pid(preview["pid"])
+    try:
+        context.user_data[DRAFT_KEY] = tsh.seed_draft_from_preview(preview)
+    except Exception:
+        tsh.release_preview_handoff(preview["pid"])
+        raise
     await query.answer()
-    next_state = await show_review_card(update, context)
-    return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
+    try:
+        next_state = await show_review_card(update, context)
+    except Exception:
+        tsh.release_preview_handoff(preview["pid"])
+        context.user_data.pop(DRAFT_KEY, None)
+        raise
+    if next_state != AWAITING_PRICES:
+        tsh.clear_preview(context)
+        tsh._unregister_pid(preview["pid"])
+        return AWAITING_REVIEW
+    tsh.release_preview_handoff(preview["pid"])
+    context.user_data.pop(DRAFT_KEY, None)
+    preview["core_review_refusal"] = True
+    await tsh.refresh_market_quote(context, preview, creation_service=creation_service)
+    try:
+        await query.edit_message_text(tsh.render_preview_card(preview), parse_mode="HTML",
+                                      reply_markup=tsh.preview_keyboard(preview))
+        tsh.record_displayed_version(preview, getattr(getattr(query, "message", None), "message_id", None))
+    except BadRequest as exc:
+        if "not modified" not in str(exc).lower():
+            log.warning('refused preview re-render failed (%s)', type(exc).__name__)
+    return ConversationHandler.END
 
 
 async def asset_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:
@@ -883,7 +966,7 @@ async def _renew_market_review(update, context, exc):
     draft.pop('entry', None)
     detail = str(exc) if isinstance(exc, WebMarketReviewChanged) and str(exc).startswith('لم تُنشأ توصية: سعر المعاينة ') else (
         'لم تُحفظ توصية. انتهت المعاينة أو لا يوجد سعر سوق موثّق وحديث. اطلب معاينة جديدة.')
-    await safe_edit_message(update.callback_query, text=detail)
+    await safe_edit_message(update.callback_query, text=f"{detail}\n{_MARKET_INPUT_REQUIRED}")
     return AWAITING_PRICES
 
 
@@ -912,11 +995,21 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
             draft.pop('entry', None)
             if tokens and tokens[0].casefold() in {'يدوي', 'manual'}:
                 raise RecommendationValidationError(_MARKET_LIMIT_ALTERNATIVE)
+            # Explicit slippage correction in this state itself (the refusal
+            # names it as a remedy): one slippage=<pct> token in the line.
+            slippage_tokens = [t for t in tokens
+                               if t.casefold().startswith(('slippage=', 'الانزلاق='))]
+            if len(slippage_tokens) > 1:
+                raise RecommendationValidationError(MARKET_SLIPPAGE_INPUT_ERROR)
+            if slippage_tokens:
+                tokens.remove(slippage_tokens[0])
             if len(tokens) < 2:
                 raise RecommendationValidationError(_MARKET_INPUT_REQUIRED)
             stop_loss = parse_number(tokens[0])
             draft.update(stop_loss=stop_loss, targets=parse_targets_list(tokens[1:], strict=True),
-                         market_slippage_pct=market_slippage_pct(draft.get('market_slippage_pct')))
+                         market_slippage_pct=market_slippage_pct(
+                             slippage_tokens[0].split('=', 1)[1] if slippage_tokens
+                             else draft.get('market_slippage_pct')))
         else:
             if len(tokens) < 3: raise ValueError("تنسيق LIMIT/STOP: الدخول (سعر، أو منطقة 1495..1480، أو موزون 1495@40+1480@35+1460@10)، وقف الخسارة، ثم الأهداف...")
             from capitalguard.interfaces.telegram.parsers import parse_entry_plan_token
@@ -939,12 +1032,16 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         return AWAITING_PRICES if next_state == AWAITING_PRICES else AWAITING_REVIEW
 
     except ValueError as e:
-        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}\nيرجى المحاولة مرة أخرى.")
+        # A MARKET refusal in this state must carry the input format with
+        # its example (incl. the slippage remedy), never a bare retry.
+        hint = f"\n{_MARKET_INPUT_REQUIRED}" if draft.get("order_type") == 'MARKET' else ""
+        await update.message.reply_text(f"⚠️ {_safe_prices_error(e)}{hint}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
     except (InvalidOperation, TypeError) as e:
         # Builtin/Decimal messages are not constructor-bounded: fixed text only.
         log.warning("prices_handler rejected input (%s)", type(e).__name__)
-        await update.message.reply_text("⚠️ مدخلات الأسعار غير صالحة.\nيرجى المحاولة مرة أخرى.")
+        hint = f"\n{_MARKET_INPUT_REQUIRED}" if draft.get("order_type") == 'MARKET' else ""
+        await update.message.reply_text(f"⚠️ مدخلات الأسعار غير صالحة.{hint}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
 
 async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
@@ -977,7 +1074,12 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
                     'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
                     MARKET_SLIPPAGE_INPUT_ERROR)
-            await message.reply_text(message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.')
+            refusal = message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.'
+            if not context.user_data.get("txtsig_preview"):
+                # No editable preview to return to: this bare prices state
+                # must carry its input format and the slippage remedy.
+                refusal = f"{refusal}\n{_MARKET_INPUT_REQUIRED}"
+            await message.reply_text(refusal)
             return AWAITING_PRICES
         except (PreviewBindingError, KeyError, ValueError):
             await message.reply_text('تعذّر توقيع المعاينة. لم تُحفظ توصية. ' + _MARKET_LIMIT_ALTERNATIVE)
@@ -1035,9 +1137,13 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             'تعذّر بناء وجه البطاقة كما سيُنشر، فلم تُعرض معاينة ولم يُتح النشر. '
             'لم تُحفظ توصية؛ مسودتك باقية، أعد المحاولة أو عدّل القيم.')
         return AWAITING_PRICES
-    fixed_review = draft.get(_FIXED_REVIEW_KEY)
-    if fixed_review:
-        reviewed = fixed_review['preview']
+    # The preview card promises default channels declared on this review
+    # face for every order type: a MARKET draft stages _MARKET_REVIEW_KEY
+    # instead of _FIXED_REVIEW_KEY, but its signed preview carries the same
+    # publication.channels, so declare them from whichever review staged.
+    staged_review = draft.get(_FIXED_REVIEW_KEY) or draft.get(_MARKET_REVIEW_KEY)
+    if staged_review:
+        reviewed = staged_review['preview']
         titles = '، '.join(_h(channel['title']) for channel in reviewed['publication']['channels'])
         if titles:
             card += (f"\n📢 قنوات النشر المختارة: {titles}"
@@ -1227,13 +1333,22 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             paper = _is_paper_breakout(draft, context, creation_service)
             if paper:
                 selected_ids = set()
-            elif str(draft.get('order_type', '')).upper() == 'MARKET':
-                # Don't regenerate default destinations after the signed card. An
-                # explicit picker change still goes through the existing guards.
-                selected_ids = set(context.user_data.get(CHANNEL_PICKER_KEY, draft.get('target_channel_ids', ())))
             else:
-                # Send only to the exact set displayed and signed on the new final card.
+                # One audience source for every order type: the exact set
+                # displayed and signed on the final review card. If the
+                # picker moved after that card was signed, neither set is
+                # published to: refuse and re-render a fresh signed card
+                # naming the new audience for explicit approval.
                 selected_ids = set(draft.get('target_channel_ids', ()))
+                picker_ids = context.user_data.get(CHANNEL_PICKER_KEY)
+                if picker_ids is not None and set(picker_ids) != selected_ids:
+                    await _mh.PortfolioController._deliver_outcome(
+                        update, context,
+                        pf.refusal("لم تُنشر التوصية",
+                                   "تغيّر اختيار القنوات بعد عرض بطاقة المراجعة الموقّعة.",
+                                   "راجع بطاقة المراجعة الجديدة بقنواتها المعروضة ثم اعتمدها؛ لم يُنشر شيء بعد."),
+                        parse_mode="HTML")
+                    return await show_review_card(update, context)
             draft['target_channel_ids'] = selected_ids
             if not selected_ids and not paper:
                 await _mh.PortfolioController._deliver_outcome(
@@ -1281,7 +1396,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             if not receipt.get('activation_scheduled'):
                 creation_service.schedule_activation_after_commit(db_session, created_rec_entity.id, db_user.id, selected_ids)
             
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             return ConversationHandler.END
 
         elif action == "choose_channels":
@@ -1317,11 +1432,11 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             await safe_edit_message(
                 query, text="💾 حُفظت مسودتك. استأنفها من الزر أسفل أو بإرسال /newrec؛ لم يُنشر شيء.",
                 reply_markup=_M([[_B("▶️ استئناف المسودة", callback_data="txtrec:resume:saved")]]))
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             return ConversationHandler.END
         elif action == "cancel":
             await safe_edit_message(query, text="❌ أُلغي الإنشاء ولم يُحفظ أو يُنشر شيء من هذه المعاينة.")
-            clean_creation_state(context)
+            _clean_creation_state_if_current(context, draft)
             clear_stray_input_state(context)
             return ConversationHandler.END
 
@@ -1334,7 +1449,7 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
         await safe_edit_message(
             query, text="✅ استُخدمت هذه المعاينة من قبل واعتُمدت توصيتها؛ لم يُنشأ سجل جديد. "
                         "راجع إيصال النشر في هذه المحادثة أو توصياتك في /myportfolio.")
-        clean_creation_state(context)
+        _clean_creation_state_if_current(context, draft)
         return ConversationHandler.END
     except WebCommandError as exc:
         return await _renew_market_review(update, context, exc)
