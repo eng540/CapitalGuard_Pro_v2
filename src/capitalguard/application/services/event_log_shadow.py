@@ -1100,12 +1100,16 @@ class EventLogShadowWriter:
 
     @staticmethod
     def _chain_verify_duty_sleep(chunk_seconds: float) -> float:
-        """Sleep after a chunk so verification stays at most ~20%
-        of one core: sleep >= 4x the chunk's own duration, with a
+        """Sleep after a chunk so verification stays at most ~5%
+        of one core: sleep >= 19x the chunk's own duration, with a
         1s floor for tiny chunks (which only lowers the duty).
         No upper cap: capping the sleep at 30s silently broke the
-        declared ratio for any chunk over 7.5s (reviewer 19944)."""
-        return max(1.0, 4.0 * max(0.0, chunk_seconds))
+        declared ratio for any chunk over 7.5s (reviewer 19944).
+        20% of one core was two-thirds of the compact deployment's
+        whole CPU quota, so background re-hashing competed with the
+        live path it only audits (live 2027-01-01 slowness); the
+        cycle still completes, it just yields."""
+        return max(1.0, 19.0 * max(0.0, chunk_seconds))
 
     @staticmethod
     def _tail_anchor_problems_bounded(session, scope: tuple) -> tuple:
@@ -1465,7 +1469,7 @@ class EventLogShadowWriter:
                         break
                     if complete:
                         break
-                    # Duty cap: verification may use at most ~20%
+                    # Duty cap: verification may use at most ~5%
                     # of one core, however large the log grows or
                     # however long one chunk takes (no sleep cap
                     # that would break the ratio, reviewer 19944).

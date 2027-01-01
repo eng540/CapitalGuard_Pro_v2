@@ -6,6 +6,7 @@ from datetime import datetime, timezone
 from decimal import Decimal
 import json
 import logging
+import threading
 from secrets import token_hex
 import time
 
@@ -36,6 +37,26 @@ _WORKER_RESTART_MAX_SECONDS = 30.0
 _WORKER_STABLE_SECONDS = 60.0
 _VERIFY_INTERVAL_SECONDS = 10.0
 _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS = 180
+# /ready must never wait on the acceptance-order DB aggregation: it is
+# an informational diagnostic, refreshed in the background at most this
+# often (live 2027-01-01: the uncached query made every /ready pay
+# 100-750ms server-side, and under pool contention its wait reached the
+# 10s pool timeout behind a 502). Failure still reads False, and so does
+# an expired cached verdict: a stale True is never reported as verified
+# while its refresh is pending or hung (reviewer 20288) -- the detailed
+# face names the stale/unknown state and the verdict's age instead.
+# A False verdict (including a read failure, named "read-error", never
+# "fresh") is cached only briefly: it means "not yet", and caching it
+# for the full window hid a marker committed seconds later for up to
+# 30s (CI PostgreSQL Stage B, 2027-01-01). Only a confirmed
+# acceptance-order marker commit through this owner expires a fresh
+# False at once (reviewer 20335/20336): apply returns True solely for
+# that settlement, so swallowed SQL errors, failed commits, no-op
+# applies and fence-only binds never expire False/read-error and never
+# re-run the aggregation under pressure. A fresh True is never expired
+# by new evidence, so it cannot flicker fail-closed.
+_ACCEPTANCE_ORDER_CACHE_SECONDS = 30.0
+_ACCEPTANCE_ORDER_FALSE_CACHE_SECONDS = 5.0
 _WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
 _ACCEPTANCE_DISCOVERY_SECONDS = 2.0
@@ -114,6 +135,9 @@ class LiveSpotEvidenceOwner:
         self._acceptance_work = asyncio.Event()
         self._acceptance_executor = None
         self._observer_restarts = dict.fromkeys(('capture', 'audit', 'gap-recovery', 'acceptance-bind', 'acceptance-discovery'), 0)
+        self._acceptance_order_cache = (False, None, 'unknown')
+        self._acceptance_order_refreshing = False
+        self._acceptance_order_lock = threading.Lock()
         self._stream_retry_not_before = 0.0
 
     def close_admission(self):
@@ -149,24 +173,106 @@ class LiveSpotEvidenceOwner:
         # boundary. Even a healthy probe cannot authorize a recommendation cut.
         return None
 
+    def _ensure_acceptance_order_cache(self):
+        if not hasattr(self, '_acceptance_order_lock'):
+            self._acceptance_order_cache = (False, None, 'unknown')
+            self._acceptance_order_refreshing = False
+            self._acceptance_order_lock = threading.Lock()
+
+    def _refresh_acceptance_order(self, reader):
+        try:
+            value, state = bool(reader()), 'fresh'
+        except Exception:
+            # Fail-closed False, but named for what it is: the read
+            # failed, no verdict was verified (reviewer note on
+            # dc787bc0 -- never label this "fresh").
+            value, state = False, 'read-error'
+        with self._acceptance_order_lock:
+            self._acceptance_order_cache = (value, time.monotonic(), state)
+            self._acceptance_order_refreshing = False
+
+    def _note_acceptance_evidence_committed(self):
+        """Expire a fresh False after a confirmed marker commit only.
+
+        Callers invoke this solely when apply confirmed that a new or
+        changed acceptance-order marker committed (its write scope
+        exited normally) -- never after an unconditional apply, whose
+        swallowed SQLAlchemyError, failed commit or no-op return would
+        otherwise expire False/read-error and re-run the aggregation
+        under pressure (reviewer 20335/20336). A False cached just
+        before that marker must not hide it until its window ends. A
+        fresh True is left alone (expiring it would flicker verified
+        to fail-closed), and an unknown/stale cache is left to the
+        refresh already due -- its landing False is bounded by the
+        short False window.
+        """
+        self._ensure_acceptance_order_cache()
+        with self._acceptance_order_lock:
+            value, at, _state = self._acceptance_order_cache
+            if not value and at is not None and \
+                    time.monotonic() - at <= \
+                    _ACCEPTANCE_ORDER_FALSE_CACHE_SECONDS:
+                self._acceptance_order_cache = (False, None, 'unknown')
+
+    def _acceptance_order_snapshot(self):
+        """(verified, state, age_seconds); never blocks the caller.
+
+        Fail-closed (reviewer 20288): only a fresh cached verdict may
+        read verified. A stale (or never-filled) cache starts one
+        background refresh and meanwhile reports False with its state
+        named -- "stale" with the expired verdict's age, "unknown"
+        before the first refresh lands, "unavailable" with no reader
+        -- so a hung refresh or a DB that has since turned False can
+        never keep displaying the old True as ready. A read failure
+        lands as False named "read-error" (never "fresh"), and a
+        False verdict expires after the short False window so a
+        marker committed meanwhile is seen within seconds.
+        """
+        dispatch = getattr(self, '_on_verified_page', None)
+        reader = getattr(dispatch, 'acceptance_order_verified_any', None)
+        if reader is None:
+            return False, 'unavailable', None
+        self._ensure_acceptance_order_cache()
+        with self._acceptance_order_lock:
+            value, at, state = self._acceptance_order_cache
+            now = time.monotonic()
+            age = None if at is None else now - at
+            window = _ACCEPTANCE_ORDER_CACHE_SECONDS if value else \
+                _ACCEPTANCE_ORDER_FALSE_CACHE_SECONDS
+            stale = age is None or age > window
+            if stale and not self._acceptance_order_refreshing:
+                self._acceptance_order_refreshing = True
+                try:
+                    threading.Thread(
+                        target=self._refresh_acceptance_order,
+                        args=(reader,),
+                        name='acceptance-order-diagnostics',
+                        daemon=True).start()
+                except Exception:
+                    # No refresh is running; the next call may retry.
+                    # This call still reports fail-closed below.
+                    self._acceptance_order_refreshing = False
+            if age is None:
+                return False, 'unknown', None
+            if stale:
+                return False, 'stale', round(age, 1)
+            return bool(value), state, round(age, 1)
+
     def diagnostics(self):
         attempts, successes, ok, last_success = self._checks
         # Aggregated from durable per-case markers committed by the fenced recovery writer
-        # (never a provider-witness claim and never a constant). Any read failure stays False.
-        acceptance_order = False
-        dispatch = self._on_verified_page
-        reader = getattr(dispatch, 'acceptance_order_verified_any', None)
-        if reader is not None:
-            try:
-                acceptance_order = bool(reader())
-            except Exception:
-                acceptance_order = False
+        # (never a provider-witness claim and never a constant). Any read failure stays False,
+        # and an expired verdict reports fail-closed with its state and age (reviewer 20288).
+        (acceptance_order, acceptance_order_state,
+         acceptance_order_age) = self._acceptance_order_snapshot()
         return {
             'native_spot_source': 'binance-spot-individual-trade',
             'native_spot_probe_attempts': attempts,
             'native_spot_probe_matches': successes,
             'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS,
             'native_spot_acceptance_order_verified': acceptance_order,
+            'native_spot_acceptance_order_state': acceptance_order_state,
+            'native_spot_acceptance_order_age_seconds': acceptance_order_age,
             'native_spot_capture_rows_retained': len(self._spool),
             'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
             'native_spot_capture_declared_gaps': self._declared_gap_count,
@@ -254,9 +360,11 @@ class LiveSpotEvidenceOwner:
     async def _apply_verified(self, eligible, points):
         claim = _PROBE_CLAIM.get()
         if claim is None:
-            await self._on_verified_page.apply(eligible, points)
+            confirmed_marker = await self._on_verified_page.apply(eligible, points)
         else:
-            await self._on_verified_page.apply(eligible, points, claim=claim)
+            confirmed_marker = await self._on_verified_page.apply(eligible, points, claim=claim)
+        if confirmed_marker:
+            self._note_acceptance_evidence_committed()
 
     async def _continue_verified_stream(self, ws, source, eligible, points):
         # Stay on the same WS already corroborated by REST. Never use the
@@ -907,6 +1015,11 @@ class LiveSpotEvidenceOwner:
                     if identity in settled:
                         self._armed_acceptances.pop(identity, None)
                         self._armed_horizons.pop(identity, None)
+                        # No cache expiry here: a settled bind writes only
+                        # the sequence fence (or is an applied=False
+                        # no-op), never the acceptance-order marker, so
+                        # it cannot flip the verdict. The writer apply
+                        # that commits the marker expires the cache.
                         self._page_event.set()  # writer can now evaluate the original successor
             if not self._closing and any(row is not None for row in self._armed_acceptances.values()):
                 # Never strand a frozen row: re-wake after overflow, a failed
@@ -1040,7 +1153,8 @@ class LiveSpotEvidenceOwner:
                     context = _ACTIVE.set(trace)
                     self._writer_safe_to_finish = False
                     try:
-                        await self._on_verified_page.apply(eligible, points, claim=claim)
+                        if await self._on_verified_page.apply(eligible, points, claim=claim):
+                            self._note_acceptance_evidence_committed()
                         self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
                         verify_owner = self._writer_safe_to_finish and trace.fence_refused()
                     finally:

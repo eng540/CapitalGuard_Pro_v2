@@ -45,7 +45,7 @@ from dataclasses import dataclass
 from datetime import datetime, timedelta, timezone
 from enum import Enum
 
-from sqlalchemy import and_, func, select
+from sqlalchemy import and_, func, insert, select
 from sqlalchemy.orm import Session
 
 from capitalguard.application.services.evaluation_checkpoint import (
@@ -387,6 +387,7 @@ class ProgressCheckpointStore:
                     MarketEventReceipt.symbol == key.symbol,
                     MarketEventReceipt.agg_id.in_(list(by_agg_id)))
             ).scalars()}
+        new_rows = []
         for agg_id, receipt in by_agg_id.items():
             row = existing.get(agg_id)
             if row is not None:
@@ -394,13 +395,19 @@ class ProgressCheckpointStore:
                     raise ProgressConflictError(
                         f"receipt_conflict:{key.symbol}:{agg_id}")
             else:
-                session.add(MarketEventReceipt(
-                    venue=key.venue, market=key.market, symbol=key.symbol,
-                    agg_id=receipt.agg_id,
-                    first_agg_id=receipt.first_agg_id,
-                    fingerprint=receipt.fingerprint,
-                    source=receipt.source,
-                    receive_time_ms=receipt.receive_time_ms))
+                new_rows.append({
+                    "venue": key.venue, "market": key.market,
+                    "symbol": key.symbol, "agg_id": receipt.agg_id,
+                    "first_agg_id": receipt.first_agg_id,
+                    "fingerprint": receipt.fingerprint,
+                    "source": receipt.source,
+                    "receive_time_ms": receipt.receive_time_ms})
+        if new_rows:
+            # One executemany insert for the whole flush, not one ORM
+            # unit-of-work row per aggTrade event: receipts land beside
+            # every shadow-log event, so per-row overhead is paid at
+            # full feed rate on the writer thread (2027-01-01).
+            session.execute(insert(MarketEventReceipt), new_rows)
         session.flush()
         return self._apply(
             session, key, ProgressPoint.RECEIVED,

@@ -3875,7 +3875,14 @@ class PublicationOutboxService:
             await self._neutralize_replaced_original(replace_id)
         self._pending_replacements = []
         processed = 0
-        for delivery_id, recommendation_id in work:
+        for index, (delivery_id, recommendation_id) in enumerate(work):
+            if index:
+                # One delivery's synchronous DB segments run on this
+                # loop; yield between deliveries so webhook/health
+                # work interleaves instead of waiting out a whole
+                # serial batch (live 2027-01-01 slowness). Order,
+                # claims and sends are unchanged.
+                await asyncio.sleep(0)
             measuring = probe is not None and probe.row_id == delivery_id
             if measuring:
                 probe.seen(delivery_id, scan)
