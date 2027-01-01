@@ -4948,16 +4948,20 @@ class AlertService:
                 adopted = self._adopt_own_lease(key, ck, factory)
                 if adopted is not None:
                     return adopted
+                holder_owner_id = exc.owner_id
+                holder_generation = exc.generation
+                holder_state = exc.state
                 self._note_lease_blocked(
                     key,
-                    f"lease_held:owner={exc.owner_id}"
-                    f":generation={exc.generation}"
-                    f":state={exc.state}")
+                    f"lease_held:owner={holder_owner_id}"
+                    f":generation={holder_generation}"
+                    f":state={holder_state}")
                 log.error(
                     "AlertService: %s lease held by %s at generation "
                     "%s (%s); this symbol does not evaluate here, "
                     "other symbols continue.",
-                    key, exc.owner_id, exc.generation, exc.state)
+                    key, holder_owner_id, holder_generation,
+                    holder_state)
                 raise
             except Exception:
                 try:
@@ -5685,15 +5689,17 @@ class AlertService:
                     _log_swallowed(log, "alert_service:checkpoint_rollback",
                                    _rb_exc, level=logging.WARNING)
                 self._drop_lease_grant(key)
+                worker_generation = _exc.generation
+                current_generation = _exc.current_generation
                 self._note_lease_blocked(
                     key,
-                    f"stale_lease_rejected:worker={_exc.generation}"
-                    f":current={_exc.current_generation}")
+                    f"stale_lease_rejected:worker={worker_generation}"
+                    f":current={current_generation}")
                 log.error(
                     "AlertService: %s checkpoint advance fenced "
                     "stale (worker generation %s, current %s); "
                     "marker unmoved, other symbols continue.",
-                    key, _exc.generation, _exc.current_generation)
+                    key, worker_generation, current_generation)
             except Exception as _exc:
                 try:
                     session.rollback()
