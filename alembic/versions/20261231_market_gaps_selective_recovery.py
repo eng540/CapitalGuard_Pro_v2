@@ -1,18 +1,17 @@
 """Durable market gaps + evidence manifest (selective recovery).
 
-Chained after the event-log anchor head in this tree.  Parallel
-architecture owners (checkpoints/resumer, worker lease) must chain
-their migrations after this revision at integration time, never as a
-second head off 20261231_event_log_anchor.
+Chained after the worker-lease path_leases migration (merged to
+main first as d9be7b7f), which itself chains after the event-log
+anchor: event_log_anchor -> path_leases -> market_gaps, one head.
 
 Revision ID: 20261231_market_gaps
-Revises: 20261231_event_log_anchor
+Revises: 20261231_path_leases
 """
 from alembic import op
 import sqlalchemy as sa
 
 revision = '20261231_market_gaps'
-down_revision = '20261231_event_log_anchor'
+down_revision = '20261231_path_leases'
 branch_labels = None
 depends_on = None
 
