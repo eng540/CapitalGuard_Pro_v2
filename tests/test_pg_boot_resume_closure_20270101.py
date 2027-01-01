@@ -503,3 +503,20 @@ def test_pg_settled_payload_immutable_under_horizon(pg_factory):
             "UPDATE market_event_log SET sources='live+backfill' "
             "WHERE symbol='BTCUSDT' AND agg_id=1"))
         conn.commit()
+
+
+def test_pg_event_log_truncate_and_sources_monotonic(pg_factory):
+    engine, factory = pg_factory
+    _seed_large(engine, heads=3)
+    with engine.connect() as conn:
+        with pytest.raises(Exception):
+            conn.execute(text("TRUNCATE market_event_log"))
+            conn.commit()
+        conn.rollback()
+        with pytest.raises(Exception) as caught:
+            conn.execute(text(
+                "UPDATE market_event_log SET sources='evil' "
+                "WHERE symbol='BTCUSDT' AND agg_id=1"))
+            conn.commit()
+        assert "sources_not_monotonic" in str(caught.value)
+        conn.rollback()
