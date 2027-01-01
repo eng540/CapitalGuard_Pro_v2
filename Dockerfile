@@ -53,7 +53,7 @@ RUN apt-get update && apt-get install -y --no-install-recommends \
     http://apt.postgresql.org/pub/repos/apt bookworm-pgdg main" \
     > /etc/apt/sources.list.d/pgdg.list \
  && apt-get update \
- && apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18 \
+ && apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-16 postgresql-client-17 postgresql-client-18 \
  && rm -rf /var/lib/apt/lists/*
 
 # ── مستخدم التشغيل (بدون root) ───────────────────────────────────

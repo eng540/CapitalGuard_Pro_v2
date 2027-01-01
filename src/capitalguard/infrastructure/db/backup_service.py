@@ -299,7 +299,12 @@ def _libpq_env(url: str) -> Iterator[Dict[str, str]]:
         shutil.rmtree(tmpdir, ignore_errors=True)
 
 
-_SUPPORTED_BACKUP_MAJORS = frozenset({15, 18})
+# Every major whose matching client the Core image installs (Dockerfile).
+# Live defect 2027-01-01: Core moved to a clean Supabase database whose
+# server major is outside {15, 18}, so manual /backup failed closed with
+# 'unsupported PostgreSQL backup version' before any dump. 16/17 cover
+# the Supabase majors; 15/18 keep the previous Neon-era coverage.
+_SUPPORTED_BACKUP_MAJORS = frozenset({15, 16, 17, 18})
 _BACKUP_CLIENT_ROOT = Path("/usr/lib/postgresql")
 _BACKUP_VERSION_TIMEOUT = 8
 

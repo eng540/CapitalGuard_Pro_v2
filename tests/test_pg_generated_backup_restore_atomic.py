@@ -27,8 +27,8 @@ def databases(monkeypatch, tmp_path):
     if root:
         monkeypatch.setattr(backup, '_BACKUP_CLIENT_ROOT', Path(root))
     major = int(os.environ.get('CG_BACKUP_EXPECT_CLIENT_MAJOR', '0'))
-    assert major in (15, 18), 'pin the expected supported PostgreSQL server major'
-    for expected in (15, 18):
+    assert major in (15, 16, 17, 18), 'pin the expected supported PostgreSQL server major'
+    for expected in (15, 16, 17, 18):
         for name in ('pg_dump', 'psql'):
             binary = backup._backup_client(expected, name)
             version = subprocess.check_output([binary, '--version'], text=True).strip()

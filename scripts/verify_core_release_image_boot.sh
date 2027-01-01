@@ -76,7 +76,7 @@ check_eq image-revision-label "$head" \
   "$(docker image inspect "$tag" --format '{{ index .Config.Labels "org.opencontainers.image.revision" }}')"
 if [[ ${CG_BOOT_VERIFY_BACKUP_CLIENTS:-0} == 1 ]]; then
   docker run --rm --network none --entrypoint sh "$tag" -ec '
-    for major in 15 18; do
+    for major in 15 16 17 18; do
       for tool in pg_dump psql; do
         "/usr/lib/postgresql/$major/bin/$tool" --version | grep -E "^$tool \(PostgreSQL\) ${major}\." \
           || { echo "FAIL condition=backup-client-$tool-$major" >&2; exit 1; }
