@@ -299,7 +299,7 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
     # Insert guard on the migrated schema: sealed batch rejects,
     # same-transaction head+event lands.
     with eng.connect() as conn:
-        try:
+        with pytest.raises(Exception) as caught:
             conn.execute(text(
                 "INSERT INTO market_event_log (venue, market, symbol,"
                 " agg_id, price, qty, event_time_ms, receive_time_ms,"
@@ -308,9 +308,8 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
                 "'BTCUSDT',9,'1','1',1,1,'live','point',1,:fp,1,9)"),
                 {"fp": "d" * 64})
             conn.commit()
-            raise AssertionError("sealed insert must block")
-        except Exception:
-            conn.rollback()
+        assert "insert_into_sealed_batch" in str(caught.value)
+        conn.rollback()
     with eng.begin() as conn:
         conn.execute(text(
             "INSERT INTO market_event_batch_head (venue, market,"
