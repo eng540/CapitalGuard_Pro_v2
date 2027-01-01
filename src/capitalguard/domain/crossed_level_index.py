@@ -19,10 +19,14 @@ decides the result (an entry leg and the stop, or a target and the
 stop), the crossing is held pending finer aggTrades evidence instead of
 inventing an order.
 
-Wiring into the live evaluation loop is deliberately not done here: the
-alert service is owned by the phase-2 batch in flight, and this phase
-must not overlap its files.  The index is complete and tested as the
-component that loop will query.
+Live wiring (owner order 2026-12-31): the alert service queries this
+same index for the triggers a live tick range actually touches
+(``touched``) and evaluates only those plus triggers carrying a
+non-price duty; the existing evaluation loop remains the one decision
+writer, so no lifecycle or financial rule changes.  ``touched`` is a
+pure query: it consumes nothing, so re-processing a tick returns the
+same candidates and the lifecycle's own processed-event guards remain
+the duplicate-effect barrier.
 """
 from bisect import bisect_left, bisect_right
 from dataclasses import dataclass, field
@@ -49,6 +53,8 @@ class IndexedLevel:
     share: Decimal | None = None     # entry weight or target close share, as written
     leg: int | None = None           # entry-plan leg index for ENTRY
     target: int | None = None        # 1-based target number for TARGET
+    order_type: str = 'LIMIT'        # ENTRY only: LIMIT | MARKET | STOP_MARKET
+    reference_price: Decimal | None = None  # ENTRY approach reference, if known
 
     def __post_init__(self):
         if self.market not in ('Spot', 'Futures'):
@@ -70,6 +76,37 @@ class IndexedLevel:
             raise ValueError('An entry level names its plan leg.')
         if self.kind == 'TARGET' and (type(self.target) is not int or self.target < 1):
             raise ValueError('A target level names its 1-based target number.')
+        order = str(getattr(self.order_type, 'value', self.order_type) or 'LIMIT').upper()
+        if order not in ('LIMIT', 'MARKET', 'STOP_MARKET'):
+            raise ValueError('Unknown order type.')
+        object.__setattr__(self, 'order_type', order)
+        if self.reference_price is not None:
+            object.__setattr__(self, 'reference_price', _decimal(self.reference_price))
+
+    @property
+    def approach(self) -> str:
+        """How a live range [low, high] touches this level, exactly as the
+        governing activation contract decides it: 'UP_TO' hit iff
+        price <= high, 'DOWN_TO' hit iff price >= low, 'CONTAIN' hit iff
+        low <= price <= high, 'ALWAYS' hit on any tick.  Bucketing levels
+        by approach makes a range query return only exact hits."""
+        favourable = 'UP_TO' if self.side == 'LONG' else 'DOWN_TO'
+        adverse = 'DOWN_TO' if self.side == 'LONG' else 'UP_TO'
+        if self.kind == 'TARGET':
+            return favourable
+        if self.kind in _STOP_KINDS:
+            return adverse
+        # ENTRY
+        if self.order_type == 'MARKET':
+            return 'ALWAYS'
+        if self.order_type == 'STOP_MARKET':
+            return favourable
+        ref = self.reference_price
+        if ref is None:
+            return 'CONTAIN'
+        if self.side == 'LONG':
+            return 'DOWN_TO' if self.price < ref else 'UP_TO'
+        return 'UP_TO' if self.price > ref else 'DOWN_TO'
 
 
 @dataclass(frozen=True)
@@ -119,6 +156,11 @@ class CrossedLevelIndex:
 
     def __init__(self):
         self._buckets: dict[tuple[str, str, str], _Bucket] = {}
+        # Range-touch buckets keyed (market, symbol, state, approach):
+        # the same levels, sorted, so a live [low, high] query binary
+        # searches each approach bucket and returns only exact hits.
+        self._touch_buckets: dict[tuple[str, str, str, str], _Bucket] = {}
+        self._touch_at: dict[int, tuple[tuple[str, str, str, str], tuple]] = {}
         self._seq = 0
         self._last_event_id: dict[tuple[str, str], int] = {}
         # scope -> event_id -> held crossings (never overwritten)
@@ -140,6 +182,8 @@ class CrossedLevelIndex:
 
     def _register(self, level: IndexedLevel, bucket_key, sort_key) -> None:
         self._level_at[id(level)] = (bucket_key, sort_key)
+        self._touch_at[id(level)] = (
+            (level.market, level.symbol, level.state, level.approach), sort_key)
         self._by_rec.setdefault(level.recommendation_id, set()).add(id(level))
         if level.kind == 'ENTRY':
             self._by_leg.setdefault((level.recommendation_id, level.leg), set()).add(id(level))
@@ -151,6 +195,11 @@ class CrossedLevelIndex:
         at = bisect_left(bucket.keys, sort_key)
         bucket.keys.insert(at, sort_key)
         bucket.levels.insert(at, level)
+        touch = self._touch_buckets.setdefault(
+            (level.market, level.symbol, level.state, level.approach), _Bucket())
+        at = bisect_left(touch.keys, sort_key)
+        touch.keys.insert(at, sort_key)
+        touch.levels.insert(at, level)
         self._register(level, (level.market, level.symbol, level.state), sort_key)
 
     def bulk_add(self, levels) -> None:
@@ -167,11 +216,37 @@ class CrossedLevelIndex:
             rows.sort(key=lambda row: row[0])
             bucket.keys = [row[0] for row in rows]
             bucket.levels = [row[1] for row in rows]
+        by_touch: dict[tuple[str, str, str, str], list] = {}
+        for rows in by_bucket.values():
+            for sort_key, level in rows:
+                by_touch.setdefault(
+                    (level.market, level.symbol, level.state, level.approach),
+                    []).append((sort_key, level))
+        for touch_key, rows in by_touch.items():
+            bucket = self._touch_buckets.setdefault(touch_key, _Bucket())
+            # Rows already in the touch bucket are exactly the levels
+            # _register recorded before this bulk_add; merge by sort key
+            # identity so a level is never duplicated.
+            seen = {id(level) for level in bucket.levels}
+            merged = list(zip(bucket.keys, bucket.levels)) + [
+                row for row in rows if id(row[1]) not in seen]
+            merged.sort(key=lambda row: row[0])
+            bucket.keys = [row[0] for row in merged]
+            bucket.levels = [row[1] for row in merged]
 
     def _remove_level_id(self, level_id: int) -> bool:
         at = self._level_at.pop(level_id, None)
         if at is None:
             return False
+        touch_at = self._touch_at.pop(level_id, None)
+        if touch_at is not None:
+            touch_key, touch_sort = touch_at
+            touch = self._touch_buckets.get(touch_key)
+            if touch is not None:
+                index = bisect_left(touch.keys, touch_sort)
+                if index < len(touch.keys) and touch.keys[index] == touch_sort:
+                    del touch.keys[index]
+                    del touch.levels[index]
         bucket_key, sort_key = at
         bucket = self._buckets.get(bucket_key)
         if bucket is not None:
@@ -253,7 +328,8 @@ class CrossedLevelIndex:
             self._remove_level_id(level_id)
             moved = IndexedLevel(
                 level.recommendation_id, level.market, level.symbol, level.side,
-                kind, new_price, level.state, level.share, level.leg, level.target)
+                kind, new_price, level.state, level.share, level.leg, level.target,
+                level.order_type, level.reference_price)
             self.add(moved)
             return moved
         raise KeyError(f'No stop level indexed for {recommendation_id}.')
@@ -312,6 +388,54 @@ class CrossedLevelIndex:
         return tuple(Crossing(level, level.price, 'DOWN') for level in reversed(levels)
                      if id(level) not in self._reserved)
 
+    def touched(self, *, market: str, symbol: str, low_price, high_price,
+                state: LevelState | None = None) -> tuple[Crossing, ...]:
+        """Exact live range-touch hits for one tick [low, high].
+
+        This is the live-loop query: a level is returned iff the
+        governing touch predicate for its kind/side/order/reference is
+        met by this range (see ``IndexedLevel.approach``), located by
+        binary search in each approach bucket -- O(log n + k) for k
+        hits, never a scan of untouched levels.  Pure query: nothing
+        is consumed, reserved, or reordered, so re-processing the same
+        tick returns the same hits; duplicate financial effect remains
+        barred by the lifecycle's processed-event guards, exactly as
+        before this wiring.  HELD levels never return live; levels
+        claimed by a held/deferred crossing never return either.
+        """
+        low, high = _decimal(low_price), _decimal(high_price)
+        if low > high:
+            low, high = high, low
+        states = (state,) if state is not None else ('PENDING', 'ACTIVE')
+        hits: list[Crossing] = []
+        for st in states:
+            if st == 'HELD':
+                continue
+            for approach in ('UP_TO', 'DOWN_TO', 'CONTAIN', 'ALWAYS'):
+                bucket = self._touch_buckets.get(
+                    (market, symbol.upper(), st, approach))
+                if bucket is None or not bucket.keys:
+                    continue
+                if approach == 'UP_TO':
+                    lo, hi = 0, bisect_right(bucket.keys, (high, float('inf')))
+                    direction = 'UP'
+                elif approach == 'DOWN_TO':
+                    lo, hi = bisect_left(bucket.keys, (low, -1)), len(bucket.keys)
+                    direction = 'DOWN'
+                elif approach == 'CONTAIN':
+                    lo = bisect_left(bucket.keys, (low, -1))
+                    hi = bisect_right(bucket.keys, (high, float('inf')))
+                    direction = 'DOWN'
+                else:
+                    lo, hi, direction = 0, len(bucket.keys), 'UP'
+                for level in bucket.levels[lo:hi]:
+                    if id(level) not in self._reserved:
+                        hits.append(Crossing(level, level.price, direction))
+        hits.sort(key=lambda c: (c.level.price, c.level.recommendation_id,
+                                 c.level.kind, c.level.target or 0,
+                                 c.level.leg if c.level.leg is not None else -1))
+        return tuple(hits)
+
     @staticmethod
     def _is_hit(crossing: Crossing) -> bool:
         """A level is hit only in its own direction: a LONG target on the
@@ -320,6 +444,8 @@ class CrossedLevelIndex:
         level = crossing.level
         favourable = 'UP' if level.side == 'LONG' else 'DOWN'
         if level.kind == 'TARGET':
+            return crossing.direction == favourable
+        if level.kind == 'ENTRY' and level.order_type in ('STOP_MARKET', 'MARKET'):
             return crossing.direction == favourable
         return crossing.direction != favourable
 

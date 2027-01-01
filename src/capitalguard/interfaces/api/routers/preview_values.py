@@ -241,7 +241,7 @@ async def _confirm_correction(app, actor, user_data, preview, fields):
             candidate["review_structure"] = structure
         blockers = editor.correction_blockers(candidate)
         if blockers:
-            _keep_latest(user_data, preview, candidate)
+            await _keep_latest(app, actor, user_data, preview, candidate)
             _deny(422, blockers[0])
         from types import SimpleNamespace
         # The real direct-path context: bot + job_queue scheduler + the owner's user_data, so the
@@ -257,10 +257,10 @@ async def _confirm_correction(app, actor, user_data, preview, fields):
                                                     session, db_user, candidate,
                                                     context=context, claimed=True)
         except HTTPException:
-            _keep_latest(user_data, preview, candidate)
+            await _keep_latest(app, actor, user_data, preview, candidate)
             raise
         except Exception as exc:
-            _keep_latest(user_data, preview, candidate)
+            await _keep_latest(app, actor, user_data, preview, candidate)
             log.warning("Web correction handoff failed (%s)", type(exc).__name__)
             reason = str(exc) if isinstance(exc, editor.HandoffNotAcknowledged) else \
                 "تعذّرت متابعة المحاكاة الآن. المسودة باقية بقيمها المصححة، أعد المحاولة."
@@ -274,8 +274,24 @@ async def _confirm_correction(app, actor, user_data, preview, fields):
     return JSONResponse({"ok": True, "simulation": True}, headers=_NO_STORE)
 
 
-def _keep_latest(user_data, preview, candidate):
-    """Latest corrected values stay on the server-side draft (same pid/identity) after a failure."""
-    if user_data.get(editor.PREVIEW_KEY) is preview:
-        preview.clear()
-        preview.update(candidate)
+async def _keep_latest(app, actor, user_data, preview, candidate):
+    """Latest corrected values stay on the server-side draft after a failure,
+    and the Telegram card is re-rendered to display exactly those values
+    (recorded version). If the card cannot be re-rendered, the pid rotates
+    so the stale card can never confirm values it does not display."""
+    if user_data.get(editor.PREVIEW_KEY) is not preview:
+        return
+    preview.clear()
+    preview.update(candidate)
+    card_id = preview.get("card_message_id")
+    try:
+        await app.bot.edit_message_text(
+            chat_id=actor, message_id=card_id,
+            text=editor.render_preview_card(preview), parse_mode="HTML",
+            reply_markup=editor.preview_keyboard(preview))
+    except Exception as exc:
+        log.debug("correction card re-render failed: error_type=%s", type(exc).__name__)
+        import uuid
+        preview["pid"] = uuid.uuid4().hex[:12]
+    else:
+        editor.record_displayed_version(preview, card_id)

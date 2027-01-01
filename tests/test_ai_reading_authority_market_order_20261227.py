@@ -435,3 +435,101 @@ async def test_ai_first_conflicting_order_type_corrected_only_by_reread(text, ri
     assert decision.data.get('order_type') == right
     assert decision.data.get('order_type_evidence') == f'order_type={right}'
     assert unread == []
+
+
+# The third literal live sample (owner/reviewer 2026-12-31, queue update
+# 18:53 Aden): it arrived after head c5feb443 was cut, so it never entered
+# that head's committed tests; committed here as a regression in the first
+# following batch on this tree. Text and values exactly as written.
+LITERAL_LIMIT = 'BTCUSDT Futures LONG order_type=LIMIT | Entry: 50200 | Stop: 50050 | TP1: 50320 @50% | TP2: 50450 @50%'
+
+
+def _literal_limit_reply(order_type=None):
+    return {
+        'message_kind': 'SIGNAL',
+        'asset': {'value': 'BTCUSDT', 'evidence': 'BTCUSDT'},
+        'side': {'value': 'LONG', 'source': 'STATED', 'evidence': 'LONG'},
+        'entry_kind': 'SINGLE',
+        'entries': [{'price': '50200', 'evidence': 'Entry: 50200'}],
+        'stop_loss': {'value': '50050', 'evidence': 'Stop: 50050'},
+        'targets': [{'price': '50320', 'pct': 50, 'evidence': 'TP1: 50320 @50%'},
+                    {'price': '50450', 'pct': 50, 'evidence': 'TP2: 50450 @50%'}],
+        'market': {'value': 'FUTURES', 'evidence': 'Futures'},
+        'order_type': ({'value': order_type, 'evidence': f'order_type={order_type}'}
+                       if order_type else {'value': None, 'evidence': ''}),
+    }
+
+
+def test_literal_limit_dropped_by_reading_is_reasked_with_exact_selector():
+    from capitalguard.application.services import single_truth_extraction as S
+    failures = S.verify(LITERAL_LIMIT, S.parse_reading(_literal_limit_reply()))
+    assert [f.code for f in failures] == ['ORDER_TYPE_DROPPED']
+    assert 'order_type=LIMIT' in failures[0].question()
+    assert '"evidence": "order_type=LIMIT"' in failures[0].question()
+
+
+@pytest.mark.asyncio
+async def test_literal_limit_single_truth_loop_carries_limit_and_values_as_written():
+    """First reply drops the labelled LIMIT; the re-ask quotes the exact
+    selector and the AI carries order_type=LIMIT with the entry, stop and
+    targets exactly as written in the literal text."""
+    from decimal import Decimal
+
+    from capitalguard.application.services import single_truth_extraction as S
+    seen_feedback = []
+
+    async def call(_text, feedback):
+        seen_feedback.append(feedback)
+        if feedback is None:
+            return _literal_limit_reply()
+        assert 'order_type=LIMIT' in feedback
+        return _literal_limit_reply('LIMIT')
+
+    out = await S.read_single_truth(LITERAL_LIMIT, call)
+    assert out.status == S.READ and out.attempts == 2
+    assert out.reading.order_type == 'LIMIT'
+    assert out.reading.order_type_evidence == 'order_type=LIMIT'
+    assert [e['price'] for e in out.reading.entries] == [Decimal('50200')]
+    assert out.reading.stop_loss == Decimal('50050')
+    assert [(t['price'], t['pct']) for t in out.reading.targets] == [
+        (Decimal('50320'), 50), (Decimal('50450'), 50)]
+    assert len(seen_feedback) == 2
+
+
+def _ai_first_limit_reply(order_type=None):
+    data = {'asset': 'BTCUSDT', 'side': 'LONG', 'market': 'FUTURES',
+            'entry': '50200', 'stop_loss': '50050', 'entry_kind': 'LIMIT',
+            'targets': [{'price': '50320', 'close_percent': 50},
+                        {'price': '50450', 'close_percent': 50}]}
+    if order_type:
+        data['order_type'] = order_type
+        data['order_type_evidence'] = f'order_type={order_type}'
+    return {'status': 'success', 'data': data}
+
+
+@pytest.mark.asyncio
+async def test_literal_limit_ai_first_path_reasks_dropped_and_carries_limit():
+    """AI-first reader path: a dropped labelled order_type=LIMIT is
+    re-asked quoting the exact selector, then carried with its evidence
+    and the values as written; nothing unread remains."""
+    from capitalguard.application.services import historical_ai_routing as r
+    asks = []
+
+    async def call(ask_text):
+        asks.append(ask_text)
+        if len(asks) == 1:
+            return _ai_first_limit_reply()
+        assert 'order_type=LIMIT' in ask_text
+        return _ai_first_limit_reply('LIMIT')
+
+    decision, unread = await r.route_text_ai_first_verified(
+        r.NO_LOCAL, LITERAL_LIMIT, call)
+    assert len(asks) >= 2 and 'order_type=LIMIT' in asks[1]
+    assert decision.data.get('order_type') == 'LIMIT'
+    assert decision.data.get('order_type_evidence') == 'order_type=LIMIT'
+    assert str(decision.data.get('entry')) == '50200'
+    assert str(decision.data.get('stop_loss')) == '50050'
+    assert [(str(t['price']), t['close_percent'])
+            for t in decision.data.get('targets') or []] == [
+        ('50320', 50), ('50450', 50)]
+    assert unread == []

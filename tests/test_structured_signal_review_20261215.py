@@ -218,8 +218,9 @@ async def test_owner_field_correction_rerenders_existing_card_without_simulating
     actor, chat = NS(id=44), NS(type='private')
     preview = tsh.forward_preview_from_reading('', {}, 10, None, None)
     preview.update(review_only=True, review_actor=44, review_chat=91, card_message_id=12)
+    tsh.record_displayed_version(preview, 12)  # as show_forward_draft does at send
     ctx = NS(user_data={tsh.PREVIEW_KEY: preview}, bot=NS(edit_message_text=AsyncMock(), delete_message=AsyncMock()))
-    source = NS(chat_id=91, chat=chat, reply_html=AsyncMock(return_value=NS(message_id=13)))
+    source = NS(chat_id=91, chat=chat, message_id=12, reply_html=AsyncMock(return_value=NS(message_id=13)))
     edit_press = NS(data=f'txtrec:ed:stop_close:{preview["pid"]}', answer=AsyncMock(), message=source, from_user=actor)
     await tsh.text_signal_callback(NS(callback_query=edit_press), ctx)
     for text in ('1h then touch', '1h'):
