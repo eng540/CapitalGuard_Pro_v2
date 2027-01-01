@@ -260,6 +260,18 @@ class PriceStreamer:
             if callable(setter):
                 setter(provider)
 
+    def set_gap_sink(self, sink) -> None:
+        """Wire the selective-recovery gap recorder into every venue
+        client (owner-only; evaluation only).  Unset by default:
+        feed behaviour is unchanged until a caller wires it, and
+        wiring it alone lifts no freeze -- evaluation additionally
+        requires SELECTIVE_RECOVERY_EVALUATION_ENABLED."""
+        for client in (getattr(self, "client", None),
+                       getattr(self, "spot_client", None)):
+            setter = getattr(client, "set_gap_sink", None)
+            if callable(setter):
+                setter(sink)
+
     def start(self, loop: Optional[asyncio.AbstractEventLoop] = None) -> None:
         """يبدأ WebSocket + Initial Load + Pub/Sub listener + Safety Sweep."""
         if self._running:
