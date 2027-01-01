@@ -347,7 +347,7 @@ _DIGEST_FIELDS = (
     "source_message_id", "original_source", "review_structure",
     "review_missing", "review_conflicts", "review_field_evidence",
     "review_market_resolution", "review_actor", "review_chat",
-    "form_actor", "edit_batch_id", "prior_values")
+    "form_actor", "edit_batch_id", "prior_values", "target_channel_ids")
 
 
 def preview_content_digest(preview: Dict[str, Any]) -> str:
@@ -892,6 +892,23 @@ def canonical_entry_plan_from_preview(preview: Dict[str, Any]):
     return EntryPlan.from_terms(terms, interval_ms, close_inclusive=direction is None)
 
 
+def preserved_channel_ids(value) -> Optional[list]:
+    """Normalize a preserved channel selection, or None when none was made.
+
+    Absent (None) means no explicit selection exists and the declared
+    default (all active linked channels) applies at the final review.
+    A present selection — including an explicitly empty one — is the
+    analyst's chosen audience and must survive save/resume exactly,
+    never silently widen back to the default."""
+    if value is None or isinstance(value, (str, bytes, dict)):
+        return None
+    try:
+        return sorted({int(channel_id) for channel_id in value
+                       if type(channel_id) is int or str(channel_id).lstrip("-").isdigit()})
+    except TypeError:
+        return None
+
+
 def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
     """The complete draft written into DRAFT_KEY by the approve entry point. order_type and market
     are always present (approval is blocked until both are chosen). leverage_x only when stated."""
@@ -936,6 +953,9 @@ def seed_draft_from_preview(preview: Dict[str, Any]) -> Dict[str, Any]:
         draft["notes"] = preview["notes"]
     if preview.get("valid_until"):
         draft["valid_until"] = preview["valid_until"]
+    preserved_channels = preserved_channel_ids(preview.get("target_channel_ids"))
+    if preserved_channels is not None:
+        draft["target_channel_ids"] = set(preserved_channels)
     if preview.get("reading_source"):
         # Display-only provenance for the private confirm card; the signed
         # preview hash covers financial fields only, never this key.
@@ -1395,6 +1415,14 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
         if preview.get("stop_close"):
             lines.append("شرط الوقف المقروء: إغلاق شمعة " + _fmt(preview["stop_close"]))
         lines.append("عدّل ما يلزم ثم اضغط «تأكيد القيم ومتابعة المحاكاة».")
+    preserved_channels = preserved_channel_ids(preview.get("target_channel_ids"))
+    if preserved_channels is not None and not review_only and not fwd:
+        lines.append(
+            f"📢 قنوات النشر: اختيارك المحفوظ كما هو ({len(preserved_channels)} قناة)، "
+            "يظهر بأسمائه على المراجعة النهائية قبل النشر ويمكن تغييره منها؛ "
+            "لن يُستبدل بالافتراضي صمتاً." if preserved_channels else
+            "📢 قنوات النشر: اختيارك المحفوظ فارغ كما هو، فلا نشر حتى تختار قناة "
+            "من المراجعة النهائية؛ لن يُستبدل بالافتراضي صمتاً.")
     blockers = [] if review_only else preview_blockers(preview)
     warnings = [] if review_only else preview_warnings(preview)
     if warnings:
@@ -1406,7 +1434,7 @@ def render_preview_card(preview: Dict[str, Any]) -> str:
     elif not review_only:
         lines.append("")
         lines.append("اضغط «متابعة» لتتبّع هذه التوصية من وقت نشرها الأصلي (لا تُنشر)." if fwd
-                     else "هذه معاينة واحدة: اعتمادها يفتح المراجعة النهائية على وجه البطاقة كما ستُنشر بقيمها حرفياً، بقنوات افتراضية معلنة على وجه المراجعة، واختيار القنوات يدوياً اختياري بعدها قبل «اعتماد ونشر»، ويُضاف عند التسليم رقمها ورابط قناتها. "
+                     else "هذه معاينة واحدة: اعتمادها يفتح المراجعة النهائية على وجه البطاقة كما ستُنشر بقيمها حرفياً، " + ("باختيار قنواتك المحفوظ معلناً بأسمائه على وجه المراجعة، وتغييره يدوياً اختياري بعدها" if preserved_channels is not None else "بقنوات افتراضية معلنة على وجه المراجعة، واختيار القنوات يدوياً اختياري بعدها") + " قبل «اعتماد ونشر»، ويُضاف عند التسليم رقمها ورابط قناتها. "
                           "تنتهي خلال 10 دقائق، وبعدها تُحفظ مسودتك وتستأنفها دون إعادة إدخال.")
     return "\n".join(lines)
 
@@ -1850,7 +1878,13 @@ def save_draft(context, preview) -> Optional[str]:
     «مسودتك محفوظة» or offer a resume button for a save that never happened,
     and resume can prove it opens the announced draft, not an older one.
     Guided-creation drafts have no preview pid; their identity is "saved",
-    matching the existing txtrec:resume:saved button."""
+    matching the existing txtrec:resume:saved button.
+
+    A chosen audience (target_channel_ids) is part of the draft values:
+    a custom selection saved here must resume as that exact selection,
+    not widen silently to every active channel. It is stored as a sorted
+    list (persisted user_data) and only when a selection was actually
+    made — absent stays absent so the declared default still applies."""
     if preview and preview.get("review_only") is not True and not _is_forward(preview):
         identity = str(preview.get("pid") or "saved")
         context.user_data[SAVED_DRAFT_KEY] = {
@@ -1859,6 +1893,9 @@ def save_draft(context, preview) -> Optional[str]:
                 "leverage", "order_type", "notes", "shares_choice", "entry_terms",
                 "entry_high", "entry_kind", "valid_until", "market_slippage_pct")
                if preview.get(k) is not None},
+            **({"target_channel_ids": preserved}
+               if (preserved := preserved_channel_ids(
+                   preview.get("target_channel_ids"))) is not None else {}),
             "pid": identity}
         return identity
     return None
@@ -1902,6 +1939,9 @@ async def text_signal_callback(update: Update, context: ContextTypes.DEFAULT_TYP
         for key in ("order_type", "notes", "shares_choice", "valid_until", "market_slippage_pct"):
             if saved.get(key) is not None:
                 preview[key] = saved[key]
+        preserved_channels = preserved_channel_ids(saved.get("target_channel_ids"))
+        if preserved_channels is not None:
+            preview["target_channel_ids"] = set(preserved_channels)
         await send_creation_preview(query.message, context, preview)
         return
     if action == "no":

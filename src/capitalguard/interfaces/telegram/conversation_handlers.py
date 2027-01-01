@@ -1086,6 +1086,27 @@ async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> 
         await update.message.reply_text(f"⚠️ مدخلات الأسعار غير صالحة.{hint}\nيرجى المحاولة مرة أخرى.")
         return AWAITING_PRICES
 
+
+def _resolve_channel_selection(context, draft, allowed_ids):
+    """The audience for this signed review, in explicit precedence order.
+
+    1. The live picker selection, when the analyst has used the picker.
+    2. A preserved selection carried on the draft (custom choice saved
+       through a failed renewal / saved-draft resume) — installed as the
+       picker selection so «اختيار القنوات» and the publish fence read
+       the same audience the card declares, never the wider default.
+    3. The declared default: every active linked channel."""
+    picker_ids = context.user_data.get(CHANNEL_PICKER_KEY)
+    if picker_ids is not None:
+        return set(picker_ids)
+    preserved = draft.get('target_channel_ids')
+    if preserved is not None:
+        selection = {int(channel_id) for channel_id in preserved}
+        context.user_data[CHANNEL_PICKER_KEY] = set(selection)
+        return selection
+    return set(allowed_ids)
+
+
 async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     """Render a new signed final review for every Telegram authoring method."""
     draft = context.user_data[DRAFT_KEY]
@@ -1106,8 +1127,9 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not user or not user.is_active or user.user_type != UserTypeEntity.ANALYST:
                     raise RecommendationValidationError('An active analyst is required.')
                 allowed = ChannelRepository(session).list_by_analyst(user.id, only_active=True)
-                selected = context.user_data.get(CHANNEL_PICKER_KEY, {ch.telegram_channel_id for ch in allowed})
-                draft['target_channel_ids'] = set(selected)
+                allowed_channel_ids = {ch.telegram_channel_id for ch in allowed}
+                draft['target_channel_ids'] = _resolve_channel_selection(
+                    context, draft, allowed_channel_ids)
                 terms = _market_recommendation(draft)
                 card = await creation.preview_recommendation_async(str(actor_id), session, explicit_channel_selection=True, **terms)
             envelope = bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, actor_id, terms, card)
@@ -1116,7 +1138,12 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
                     'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
                     MARKET_SLIPPAGE_INPUT_ERROR)
-            refusal = message_text if message_text in safe else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.'
+            refusal = message_text if message_text in safe else (
+                'إحدى قنواتك المختارة لم تعد مرتبطة مفعّلة بحسابك، فلم تُعرض معاينة '
+                'ولم يُنشر شيء ولم يُستبدل اختيارك صمتاً. أعد اختيار القنوات من '
+                'معاينة جديدة أو ابدأ من جديد بـ /newrec.'
+                if message_text == 'One or more selected channels are not active for this analyst.'
+                else 'تعذرت المعاينة. راجع وقف الخسارة والأهداف والانزلاق.')
             if not context.user_data.get("txtsig_preview"):
                 # No editable preview to return to: this bare prices state
                 # must carry its input format and the slippage remedy.
@@ -1143,8 +1170,9 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 if not user or not user.is_active or user.user_type != UserTypeEntity.ANALYST:
                     raise RecommendationValidationError('An active analyst is required.')
                 allowed = [] if paper else ChannelRepository(session).list_by_analyst(user.id, only_active=True)
-                draft['target_channel_ids'] = set() if paper else set(context.user_data.get(
-                    CHANNEL_PICKER_KEY, {channel.telegram_channel_id for channel in allowed}))
+                allowed_channel_ids = {channel.telegram_channel_id for channel in allowed}
+                draft['target_channel_ids'] = set() if paper else _resolve_channel_selection(
+                    context, draft, allowed_channel_ids)
                 card = await creation.preview_recommendation_async(str(actor_id), session,
                                                                   explicit_channel_selection=True, **draft)
             _stage_fixed_preview(draft, actor_id, card)
@@ -1184,12 +1212,20 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
     # instead of _FIXED_REVIEW_KEY, but its signed preview carries the same
     # publication.channels, so declare them from whichever review staged.
     staged_review = draft.get(_FIXED_REVIEW_KEY) or draft.get(_MARKET_REVIEW_KEY)
-    if staged_review:
+    if staged_review and not paper:
         reviewed = staged_review['preview']
         titles = '، '.join(_h(channel['title']) for channel in reviewed['publication']['channels'])
-        if titles:
+        if titles and set(draft['target_channel_ids']) == allowed_channel_ids:
             card += (f"\n📢 قنوات النشر المختارة: {titles}"
                      "\n(الافتراضي المعلن: كل قنواتك المفعّلة ما لم تغيّرها من «اختيار القنوات».)")
+        elif titles:
+            card += (f"\n📢 قنوات النشر المختارة: {titles}"
+                     "\n(اختيارك المخصص كما هو، لم يُستبدل بالافتراضي؛ "
+                     "غيّره من «اختيار القنوات» قبل الاعتماد إن شئت.)")
+        elif allowed_channel_ids:
+            card += ("\n📢 لم تُختر قنوات للنشر بعد، فلا يمكن النشر الآن رغم وجود "
+                     "قنوات مرتبطة مفعّلة بحسابك. اختر قناة من «اختيار القنوات» "
+                     "أدناه، أو احفظ هذه مسودة واستأنفها؛ لن تضيع قيمك.")
         else:
             card += ("\n📢 لا قنوات مرتبطة مفعّلة بحسابك، فلا يمكن النشر بعد. "
                      "اربط قناة بالزر أدناه، أو احفظ هذه مسودة واستأنفها بعد الربط؛ لن تضيع قيمك.")

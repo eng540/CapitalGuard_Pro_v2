@@ -19,6 +19,14 @@ Proven diagnosis (code, not hypothesis):
    guard itself is unchanged; no price is invented.
 3. The non-text edit button is a WebApp page, not a chat prompt; it is now
    labelled as such beside the immediate text path.
+4. Reviewer 20279/20281: the renewed preview's actual keyboard was never
+   asserted (show_review_card was mocked) — with channels it must carry
+   the real «اعتماد ونشر» publish action for the new signed token, and
+   with none the card must declare that reason and offer link/save with
+   no publish action. And a failed renewal saved the draft through
+   save_draft, whose whitelist dropped target_channel_ids while
+   clean_creation_state dropped the picker selection, so a custom
+   audience silently widened to every active channel on resume.
 """
 import asyncio
 import time
@@ -97,6 +105,7 @@ def test_failed_renewal_ends_guided_with_saved_resumable_draft(monkeypatch):
     saved = ctx.user_data[tsh.SAVED_DRAFT_KEY]
     assert saved["asset"] == "PEPEUSDT" and str(saved["stop_loss"]) == "95"
     assert saved["order_type"] == "MARKET"
+    assert saved["target_channel_ids"] == [-1001]  # chosen audience survives the save
     edit = query.edit_message_text.await_args
     assert "مسودتك محفوظة" in edit.kwargs["text"]
     callbacks = [b.callback_data for row in edit.kwargs["reply_markup"].inline_keyboard
@@ -208,3 +217,230 @@ def test_web_edit_button_names_its_page_beside_text_path(monkeypatch):
     assert len(web) == 1 and "صفحة Web" in web[0].text
     assert any("تعديل القيم نصياً" in b.text for b in buttons)
     assert any((b.callback_data or "").startswith("txtrec:ok:") for b in buttons)
+
+
+# --- 4: reviewer 20279/20281 — renewed keyboard + preserved audience ------
+
+def _renewed_face(monkeypatch, db_session, actor_id, *, channels=1,
+                  picker=None, draft_channels=None):
+    """Drive the REAL _renew_market_review -> show_review_card face.
+
+    channels: active linked channels to create (0 = none). picker /
+    draft_channels: a custom selection to stage, or None for default."""
+    from contextlib import nullcontext
+
+    from capitalguard.config import settings
+    from capitalguard.domain.entities import UserType as UserTypeEntity
+    from capitalguard.infrastructure.db.models import Channel
+    from capitalguard.infrastructure.db.repository import UserRepository
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    from tests.test_webapp_analyst_preview_confirm import (
+        _analyst_and_channel, _creation_service)
+
+    created = []
+    if channels:
+        analyst, first = _analyst_and_channel(db_session, actor_id)
+        created.append(first)
+        for index in range(2, channels + 1):
+            extra = Channel(analyst_id=analyst.id,
+                            telegram_channel_id=-1000000000000 - actor_id - index,
+                            title=f"Preview Channel {index}", is_active=True)
+            db_session.add(extra)
+            created.append(extra)
+        db_session.flush()
+    else:
+        UserRepository(db_session).find_or_create(
+            telegram_id=actor_id, first_name="Preview Analyst",
+            user_type=UserTypeEntity.ANALYST, is_active=True)
+        db_session.flush()
+    monkeypatch.setattr(settings, "API_KEY", "fixture-preview-key")
+    service = _creation_service(with_outbox=True)
+    service.alert_service = NS(observed_card_quote=lambda asset, market:
+        CardObservedQuote(asset, market, "BINANCE_WS", Decimal("49250"),
+                          datetime.now(timezone.utc)))
+    monkeypatch.setattr(ch, "independent_read_session",
+                        lambda: nullcontext(db_session))
+    monkeypatch.setattr(ch, "get_service",
+                        lambda _, name, _type: service
+                        if name == "creation_service" else service.price_service)
+    draft = {"asset": "BTCUSDT", "market": "Futures", "side": "LONG",
+             "order_type": "MARKET", "entry": Decimal("49250"),
+             "stop_loss": Decimal("47750"),
+             "targets": [{"price": Decimal("50400"), "close_percent": 50.0},
+                         {"price": Decimal("51700"), "close_percent": 50.0}],
+             "market_slippage_pct": "0.10", "notes": "",
+             "token": "refused-token",
+             ch._MARKET_REVIEW_KEY: {"revision": "refused-token"}}
+    if draft_channels is not None:
+        draft["target_channel_ids"] = set(draft_channels)
+    user_data = {ch.DRAFT_KEY: draft}
+    if picker is not None:
+        user_data[ch.CHANNEL_PICKER_KEY] = set(picker)
+    message = NS(message_id=77, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    query = NS(edit_message_text=AsyncMock(),
+               edit_message_reply_markup=AsyncMock(), message=message,
+               from_user=NS(id=actor_id))
+    update = NS(callback_query=query, effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    context = NS(user_data=user_data, bot_data={})
+    state = asyncio.run(ch._renew_market_review(
+        update, context, WebMarketReviewChanged(_SLIPPAGE_REFUSAL)))
+    return state, draft, context, query, created
+
+
+def _buttons(markup):
+    return [b for row in markup.inline_keyboard for b in row]
+
+
+def test_renewed_preview_keyboard_carries_real_approve_button(monkeypatch, db_session):
+    from capitalguard.interfaces.telegram.keyboards import CallbackBuilder
+
+    state, draft, _ctx, query, created = _renewed_face(
+        monkeypatch, db_session, 9100782, channels=1)
+    assert state == ch.AWAITING_REVIEW
+    assert draft["token"] != "refused-token"  # a fresh signing, not the refused one
+    assert draft["target_channel_ids"] == {created[0].telegram_channel_id}
+    edit = query.edit_message_text.await_args
+    assert f"📢 قنوات النشر المختارة: {created[0].title}" in edit.kwargs["text"]
+    buttons = _buttons(edit.kwargs["reply_markup"])
+    approve = [b for b in buttons if b.text == "✅ اعتماد ونشر"]
+    assert len(approve) == 1
+    parsed = CallbackBuilder.parse(approve[0].callback_data)
+    assert parsed["action"] == "publish"
+    assert draft["token"].startswith(parsed["params"][0])  # bound to this renewed review
+    assert not any("اربط قناة" in b.text for b in buttons)
+
+
+def test_renewed_preview_without_channels_declares_reason_and_link_save(
+        monkeypatch, db_session):
+    from capitalguard.interfaces.telegram.keyboards import CallbackBuilder
+
+    state, draft, _ctx, query, _created = _renewed_face(
+        monkeypatch, db_session, 9100783, channels=0)
+    assert state == ch.AWAITING_REVIEW
+    assert draft["target_channel_ids"] == set()
+    edit = query.edit_message_text.await_args
+    # The card itself declares why publishing is unavailable and the way out.
+    assert "📢 لا قنوات مرتبطة مفعّلة بحسابك، فلا يمكن النشر بعد" in edit.kwargs["text"]
+    assert "اربط قناة بالزر أدناه، أو احفظ هذه مسودة واستأنفها بعد الربط" in edit.kwargs["text"]
+    buttons = _buttons(edit.kwargs["reply_markup"])
+    actions = {CallbackBuilder.parse(b.callback_data)["action"]
+               for b in buttons if b.callback_data}
+    assert "publish" not in actions  # no approve button without an audience
+    assert not any("اعتماد ونشر" in b.text for b in buttons)
+    assert {"link_channel", "save_draft", "choose_channels", "cancel"} <= actions
+    assert any("اربط قناة" in b.text for b in buttons)
+    assert any("حفظ مسودة" in b.text for b in buttons)
+
+
+def test_custom_selection_survives_failed_renewal_and_resume(
+        monkeypatch, db_session):
+    """Custom audience {-second only} -> renewal fails -> saved draft ->
+    resume -> seeded draft -> final review: same audience, declared as
+    the custom choice, never widened to all active channels."""
+    from contextlib import nullcontext
+
+    from capitalguard.config import settings
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    from tests.test_webapp_analyst_preview_confirm import (
+        _analyst_and_channel, _creation_service)
+    from capitalguard.infrastructure.db.models import Channel
+
+    actor_id = 9100784
+    analyst, first = _analyst_and_channel(db_session, actor_id)
+    second = Channel(analyst_id=analyst.id,
+                     telegram_channel_id=-1000000000000 - actor_id - 2,
+                     title="Preview Channel 2", is_active=True)
+    db_session.add(second)
+    db_session.flush()
+    custom = {second.telegram_channel_id}
+
+    # 1. Renewal fails: the guided save must keep the custom audience.
+    draft = {"asset": "BTCUSDT", "market": "Futures", "side": "LONG",
+             "order_type": "MARKET", "entry": Decimal("49250"),
+             "stop_loss": Decimal("47750"),
+             "targets": [{"price": Decimal("50400"), "close_percent": 50.0},
+                         {"price": Decimal("51700"), "close_percent": 50.0}],
+             "market_slippage_pct": "0.10", "notes": "", "raw_text": "BTCUSDT MARKET",
+             "token": "refused-token", "target_channel_ids": set(custom),
+             ch._MARKET_REVIEW_KEY: {"revision": "refused-token"}}
+    context = NS(user_data={ch.DRAFT_KEY: draft,
+                            ch.CHANNEL_PICKER_KEY: set(custom)}, bot_data={})
+    message = NS(message_id=77, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    query = NS(edit_message_text=AsyncMock(), message=message,
+               from_user=NS(id=actor_id))
+    update = NS(callback_query=query, effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+
+    async def cannot_renew(_update, _ctx):
+        return ch.AWAITING_PRICES
+
+    real_show_review_card = ch.show_review_card
+    monkeypatch.setattr(ch, "show_review_card", cannot_renew)
+    state = asyncio.run(ch._renew_market_review(
+        update, context, WebMarketReviewChanged(_SLIPPAGE_REFUSAL)))
+    assert state == ConversationHandler.END
+    monkeypatch.setattr(ch, "show_review_card", real_show_review_card)
+    saved = context.user_data[tsh.SAVED_DRAFT_KEY]
+    assert saved["target_channel_ids"] == sorted(custom)
+    assert ch.CHANNEL_PICKER_KEY not in context.user_data  # picker is gone; the save carries it
+
+    # 2. Resume opens a preview carrying that exact audience, declared.
+    captured = {}
+
+    async def capture_preview(_message, _ctx, preview, **_kw):
+        captured["preview"] = preview
+
+    monkeypatch.setattr(tsh, "send_creation_preview", capture_preview)
+    resume_query = NS(data="txtrec:resume:saved", answer=AsyncMock(),
+                      edit_message_text=AsyncMock(), message=message,
+                      from_user=NS(id=actor_id))
+    asyncio.run(tsh.text_signal_callback(
+        NS(callback_query=resume_query), context))
+    preview = captured["preview"]
+    assert preview["target_channel_ids"] == custom
+    assert "اختيارك المحفوظ كما هو (1 قناة)" in tsh.render_preview_card(preview)
+
+    # 3. Approval seeds the draft with it; the final review signs exactly
+    #    that audience and declares it as the custom choice.
+    preview["shares_choice"] = "as_written"
+    seeded = tsh.seed_draft_from_preview(preview)
+    assert seeded["target_channel_ids"] == custom
+    monkeypatch.setattr(settings, "API_KEY", "fixture-preview-key")
+    service = _creation_service(with_outbox=True)
+    service.alert_service = NS(observed_card_quote=lambda asset, market:
+        CardObservedQuote(asset, market, "BINANCE_WS", Decimal("49250"),
+                          datetime.now(timezone.utc)))
+    monkeypatch.setattr(ch, "independent_read_session",
+                        lambda: nullcontext(db_session))
+    monkeypatch.setattr(ch, "get_service",
+                        lambda _, name, _type: service
+                        if name == "creation_service" else service.price_service)
+    review_message = NS(message_id=88, chat_id=actor_id,
+                        reply_text=AsyncMock(), reply_html=AsyncMock())
+    review_update = NS(callback_query=None,
+                       effective_user=NS(id=actor_id, is_bot=False),
+                       effective_message=review_message, message=review_message)
+    review_context = NS(user_data={ch.DRAFT_KEY: seeded}, bot_data={})
+    assert asyncio.run(ch.show_review_card(review_update, review_context)) == ch.AWAITING_REVIEW
+    assert seeded["target_channel_ids"] == custom  # not {first, second}
+    assert review_context.user_data[ch.CHANNEL_PICKER_KEY] == custom
+    rendered = review_message.reply_html.await_args.args[0]
+    assert "📢 قنوات النشر المختارة: Preview Channel 2" in rendered
+    assert rendered.split("قنوات النشر المختارة:")[1].split("\n")[0].strip() == second.title
+    assert "اختيارك المخصص كما هو، لم يُستبدل بالافتراضي" in rendered
+    buttons = _buttons(review_message.reply_html.await_args.kwargs["reply_markup"])
+    assert any(b.text == "✅ اعتماد ونشر" for b in buttons)
+
+
+def test_explicitly_empty_selection_is_preserved_not_widened():
+    ctx = NS(user_data={})
+    assert tsh.save_draft(ctx, {"asset": "BTCUSDT", "raw_text": "x",
+                                "target_channel_ids": set()}) == "saved"
+    assert ctx.user_data[tsh.SAVED_DRAFT_KEY]["target_channel_ids"] == []
+    # No selection made at all stays absent, so the declared default applies.
+    ctx2 = NS(user_data={})
+    tsh.save_draft(ctx2, {"asset": "BTCUSDT", "raw_text": "x"})
+    assert "target_channel_ids" not in ctx2.user_data[tsh.SAVED_DRAFT_KEY]
