@@ -509,3 +509,232 @@ def test_alert_service_stop_releases_leases_for_next_owner(db_path):
             service._ensure_tick_generation("BTCUSDT:Futures")) is False
     finally:
         engine.dispose()
+
+
+def _stop_lease_thread(service):
+    service.__dict__["_stopping"] = True
+    wake = service.__dict__.get("_evaluation_checkpoint_wake")
+    if wake is not None:
+        wake.set()
+
+
+def test_transient_renewal_db_error_revokes_grant_at_once(
+        db_path, monkeypatch):
+    """Reviewer blocker: a transient DB error at renewal kept the
+    grant and evaluation continued until TTL, against the
+    worker_lease contract (renewal failure stops new work at
+    once).  Now the grant is revoked immediately, the symbol does
+    not evaluate, the unrenewed generation is never adopted back
+    while its row is still unexpired, the other symbol renews and
+    keeps evaluating, and work resumes only at a higher
+    generation after the lease row expires."""
+    import asyncio
+    service, factory, engine = _alert_service(db_path)
+    try:
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
+        assert asyncio.run(
+            service._ensure_tick_generation("ETHUSDT:Futures")) is True
+        real_renew = WorkerLeaseStore.renew
+
+        def flaky_renew(self, session, key, owner_id, generation,
+                        **kwargs):
+            if key.symbol == "BTCUSDT":
+                raise RuntimeError("transient db error")
+            return real_renew(
+                self, session, key, owner_id, generation, **kwargs)
+
+        monkeypatch.setattr(WorkerLeaseStore, "renew", flaky_renew)
+        outcomes = service._renew_worker_leases(factory)
+        monkeypatch.undo()
+        assert outcomes["BTCUSDT:Futures"] == \
+            "lease_renew_error:RuntimeError"
+        assert outcomes["ETHUSDT:Futures"] == "lease_renewed"
+        # Revoked at once, named, blocked -- not kept until TTL.
+        assert "BTCUSDT:Futures" not in service._worker_lease_grants
+        assert "BTCUSDT:Futures" not in \
+            service._evaluation_checkpoint_generations
+        assert service._evaluation_checkpoint_outcomes[
+            "BTCUSDT:Futures"] == "lease_renew_error:RuntimeError"
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is False
+        # Isolation: ETH keeps its grant and keeps evaluating.
+        assert "ETHUSDT:Futures" in service._worker_lease_grants
+        assert asyncio.run(
+            service._ensure_tick_generation("ETHUSDT:Futures")) is True
+        # Even after the retry backoff, the still-unexpired lease
+        # row (ours, generation 1) is NOT adopted back: renewal
+        # did not land, so generation 1 evaluates nothing more and
+        # no generation is bumped by the attempt.
+        service.__dict__["_worker_lease_blocked_until"][
+            "BTCUSDT:Futures"] = 0.0
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is False
+        assert "BTCUSDT:Futures" not in service._worker_lease_grants
+        check = factory()
+        row = STORE.get(check, KEY)
+        assert (row.owner_id, row.generation, row.state) == (
+            service._lease_owner_id(), 1, "active")
+        assert EvaluationCheckpointStore().get(check, KEY).generation == 1
+        # An in-flight tick write under the revoked generation is
+        # fenced whole too.
+        from types import SimpleNamespace
+        from capitalguard.application.services import alert_service as mod
+        mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures", "agg_start": 1,
+                               "agg_end": 1, "transitions": []})
+        try:
+            with pytest.raises((LeaseHeldError, StaleLeaseError)):
+                service.verify_tick_generation(
+                    check, SimpleNamespace(
+                        asset="BTCUSDT", market="Futures"))
+        finally:
+            mod._TICK_CONTEXT.set(None)
+        check.rollback()
+        check.close()
+        # Only expiry + fresh acquisition at a higher generation
+        # resumes the symbol.
+        expire_lease(db_path)  # both rows expire in the DB clock
+        service.__dict__["_worker_lease_blocked_until"][
+            "BTCUSDT:Futures"] = 0.0
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
+        assert service._worker_lease_grants[
+            "BTCUSDT:Futures"].generation == 2
+    finally:
+        _stop_lease_thread(service)
+        engine.dispose()
+
+
+def test_shadow_disabled_ownership_and_fencing_still_wired(
+        db_path, monkeypatch):
+    """Reviewer blocker: fencing was tied to
+    EVENT_LOG_SHADOW_ENABLED (off by default), so with the shadow
+    off a second process could steal a live symbol.  Ownership,
+    renewal and tick fencing now run with the shadow off; only
+    result-row staging and checkpoint advance stay shadow-gated."""
+    import asyncio
+    from types import SimpleNamespace
+    from capitalguard.application.services import alert_service as mod
+    from capitalguard.infrastructure.db import uow
+    first, factory, engine1 = _alert_service(db_path)
+    second, _factory2, engine2 = _alert_service(db_path)
+    try:
+        # Production wiring, shadow kill switch OFF: no injected
+        # factory (the live default factory is the DB), streamer
+        # present carrying a disabled shadow writer.
+        for service in (first, second):
+            service.__dict__[
+                "_evaluation_checkpoint_session_factory"] = None
+            service.__dict__["streamer"] = SimpleNamespace(
+                event_log_shadow=SimpleNamespace(enabled=False))
+        monkeypatch.setattr(uow, "_session_factory", factory)
+        assert first._worker_lease_wired() is True
+        assert first._evaluation_checkpoint_wired() is False
+        # First worker acquires; the rival cannot steal BTC with
+        # the shadow off, and its ETH worker is independent.
+        assert asyncio.run(
+            first._ensure_tick_generation("BTCUSDT:Futures")) is True
+        assert asyncio.run(
+            second._ensure_tick_generation("BTCUSDT:Futures")) is False
+        assert second._evaluation_checkpoint_outcomes[
+            "BTCUSDT:Futures"].startswith("lease_held:")
+        assert asyncio.run(
+            second._ensure_tick_generation("ETHUSDT:Futures")) is True
+        # Renewal runs shadow-off.
+        assert first._renew_worker_leases(factory) == {
+            "BTCUSDT:Futures": "lease_renewed"}
+        # Tick write is fenced shadow-off; staging stages nothing
+        # and the checkpoint marker does not move.
+        mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures",
+                               "agg_start": 100, "agg_end": 199,
+                               "transitions": []})
+        try:
+            session = factory()
+            obj = SimpleNamespace(asset="BTCUSDT", market="Futures")
+            assert first.verify_tick_generation(session, obj) == 1
+            assert first.stage_tick_results(session, obj, [{
+                "transition_key": "recommendation_event:11",
+                "subject_type": "recommendation", "subject_id": 7,
+                "event_id": 11, "action": "ACTIVATED",
+                "result_status": "ACTIVE", "payload": {}}]) == 0
+            # The rival's tick write is fenced whole shadow-off.
+            rival_session = factory()
+            with pytest.raises((LeaseHeldError, StaleLeaseError)):
+                second.verify_tick_generation(rival_session, obj)
+            rival_session.rollback(); rival_session.close()
+            session.commit(); session.close()
+        finally:
+            mod._TICK_CONTEXT.set(None)
+        assert first._flush_evaluation_checkpoints(factory) == {}
+        check = factory()
+        assert check.query(EvaluationResult).count() == 0
+        assert EvaluationCheckpointStore().resume_after(
+            check, KEY) is None
+        assert STORE.get(check, KEY).owner_id == \
+            first._lease_owner_id()
+        check.close()
+        # Flipping the shadow on wires checkpointing; ownership
+        # was already wired and the grant is untouched.
+        first.__dict__["streamer"] = SimpleNamespace(
+            event_log_shadow=SimpleNamespace(enabled=True))
+        assert first._evaluation_checkpoint_wired() is True
+        assert first._worker_lease_grants[
+            "BTCUSDT:Futures"].generation == 1
+    finally:
+        _stop_lease_thread(first)
+        _stop_lease_thread(second)
+        engine1.dispose()
+        engine2.dispose()
+
+
+def test_tick_fence_verified_once_per_transaction(db_path, monkeypatch):
+    """Double-lock cost in the tick path: defer + lifecycle verify
+    + staging verify used to re-lock/re-query lease+checkpoint on
+    every call inside one transaction.  The first verification
+    holds both row locks until commit, so repeats in the same
+    transaction reuse it; a new transaction re-verifies."""
+    import asyncio
+    from types import SimpleNamespace
+    from capitalguard.application.services import alert_service as mod
+    service, factory, engine = _alert_service(db_path)
+    try:
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
+        calls = []
+        real_verify = WorkerLeaseStore.verify_fencing
+
+        def counting_verify(self, session, key, owner_id, generation):
+            calls.append(key.symbol)
+            return real_verify(
+                self, session, key, owner_id, generation)
+
+        monkeypatch.setattr(
+            WorkerLeaseStore, "verify_fencing", counting_verify)
+        mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures",
+                               "agg_start": 100, "agg_end": 199,
+                               "transitions": []})
+        try:
+            obj = SimpleNamespace(asset="BTCUSDT", market="Futures")
+            session = factory()
+            assert service.defer_tick_commit(session, obj) is True
+            assert service.verify_tick_generation(session, obj) == 1
+            assert service.stage_tick_results(session, obj, [{
+                "transition_key": "recommendation_event:11",
+                "subject_type": "recommendation", "subject_id": 7,
+                "event_id": 11, "action": "ACTIVATED",
+                "result_status": "ACTIVE", "payload": {}}]) == 1
+            # One fence verification for the whole transaction.
+            assert calls == ["BTCUSDT"]
+            session.commit()
+            # New transaction on the same session: re-verifies.
+            assert service.verify_tick_generation(session, obj) == 1
+            assert calls == ["BTCUSDT", "BTCUSDT"]
+            session.rollback()
+            assert service.verify_tick_generation(session, obj) == 1
+            assert calls == ["BTCUSDT"] * 3
+            session.rollback(); session.close()
+        finally:
+            mod._TICK_CONTEXT.set(None)
+    finally:
+        _stop_lease_thread(service)
+        engine.dispose()
