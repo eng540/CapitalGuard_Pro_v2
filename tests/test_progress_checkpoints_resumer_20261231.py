@@ -27,6 +27,8 @@ from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressConflictError,
     ProgressOrderingError, ProgressPoint, ReceiptInput,
     contiguous_state)
+from capitalguard.application.services.boot_resume_wiring import (
+    resume_scopes_with_lease)
 from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, EvaluationOutcome, VerifiedReadyInterval)
 from capitalguard.domain.market_event import (
@@ -498,7 +500,8 @@ def test_scope_isolation_one_blocked_other_resumes(db_path):
     session.commit()
     session.close()
     evaluator = Evaluator()
-    reports = BootProgressResumer(factory, evaluator).resume_all(
+    reports = resume_scopes_with_lease(
+        factory, BootProgressResumer(factory, evaluator),
         [KEY, KEY2])
     assert reports[KEY.scope].evaluated_intervals == ()
     assert reports[KEY2.scope].evaluated_intervals == ((1, 10), (11, 20))

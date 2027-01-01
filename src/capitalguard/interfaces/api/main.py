@@ -133,8 +133,10 @@ def _run_boot_progress_resume() -> None:
     interval evaluator exists to inject), so those intervals stop
     named ``boot_evaluator_unavailable`` at the proven bound."""
     try:
+        from capitalguard.application.services.boot_resume_wiring import (
+            run_boot_progress_resume)
         from capitalguard.application.services.progress_resumer import (
-            boot_resume_summary, run_boot_progress_resume)
+            boot_resume_summary)
         from capitalguard.infrastructure.db.uow import _session_factory
         reports = run_boot_progress_resume(_session_factory)
         summary = boot_resume_summary(reports)
@@ -490,9 +492,20 @@ async def on_shutdown():
     alert_service: AlertService | None = (
         app.state.services.get("alert_service") if app.state.services else None
     )
+    # Reviewer 20342: AlertService.stop() returns False on a
+    # declared degraded/incomplete stop (e.g. checkpoint thread
+    # alive past the bounded join, leases not released).  That
+    # must never be marked graceful or logged complete.
+    alert_stop_complete = True
     if alert_service:
-        alert_service.stop()
-        log.info("AlertService stopped.")
+        alert_stop_complete = alert_service.stop() is not False
+        if alert_stop_complete:
+            log.info("AlertService stopped.")
+        else:
+            log.error(
+                "AlertService stop DEGRADED/incomplete: declared "
+                "in owner diagnostics (stop_degraded); shutdown "
+                "will not be marked graceful.")
     publication_outbox = app.state.services.get("publication_outbox_service") if app.state.services else None
     if publication_outbox:
         await publication_outbox.stop()
@@ -501,18 +514,29 @@ async def on_shutdown():
         await app.state.ptb_app.stop()
         await app.state.ptb_app.shutdown()
         log.info("Telegram app shut down.")
-    try:
-        from capitalguard.infrastructure.db.uow import session_scope as _gs
-        from capitalguard.infrastructure.observability.feed_evidence import (
-            mark_graceful_shutdown as _mark_graceful,
-        )
-        with _gs() as _graceful_session:
-            _mark_graceful(_graceful_session)
-    except Exception as _exc:
-        log.warning("Feed evidence graceful marker unavailable (%s)",
-                    type(_exc).__name__)
-    app.state.runtime_status = "stopped"
-    log.info("🔌 Application shutdown complete.")
+    if alert_stop_complete:
+        try:
+            from capitalguard.infrastructure.db.uow import session_scope as _gs
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                mark_graceful_shutdown as _mark_graceful,
+            )
+            with _gs() as _graceful_session:
+                _mark_graceful(_graceful_session)
+        except Exception as _exc:
+            log.warning("Feed evidence graceful marker unavailable (%s)",
+                        type(_exc).__name__)
+    else:
+        log.error(
+            "Graceful-shutdown marker withheld: AlertService "
+            "stop was degraded/incomplete.")
+    app.state.runtime_status = (
+        "stopped" if alert_stop_complete else "stopped_degraded")
+    if alert_stop_complete:
+        log.info("🔌 Application shutdown complete.")
+    else:
+        log.error(
+            "🔌 Application shutdown DEGRADED/incomplete "
+            "(AlertService stop did not complete).")
 
 @app.get("/live", status_code=200, tags=["System"])
 def liveness_check():

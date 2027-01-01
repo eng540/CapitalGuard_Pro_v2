@@ -23,6 +23,8 @@ from capitalguard.application.services.evaluation_checkpoint import (
     CheckpointKey)
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint, ReceiptInput)
+from capitalguard.application.services.boot_resume_wiring import (
+    resume_scopes_with_lease)
 from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, existing_financial_proof_provider)
 from capitalguard.application.services.worker_lease import (
@@ -185,8 +187,9 @@ def test_absent_probe_names_scope_without_manifests(factory):
     assert problems == (
         "evidence_manifest_probe_unavailable:scope:"
         "binance:Futures:BTCUSDT:no_manifests",)
-    report = BootProgressResumer(
-        factory, lease_owner_id="boot:test").resume_all([KEY])[KEY.scope]
+    report = resume_scopes_with_lease(
+        factory, BootProgressResumer(factory), [KEY],
+        lease_owner_id="boot:test")[KEY.scope]
     assert problems[0] in report.blockers
     assert problems[0] not in report.reconciled
 
@@ -364,8 +367,8 @@ def test_gap_sink_failure_clears_dedupe_and_retries():
     assert len(calls) == 2
 
 
-def test_resume_all_passes_lease_generation_and_releases(factory):
-    resumer = BootProgressResumer(factory, lease_owner_id="boot:test")
+def test_boot_wiring_passes_lease_generation_and_releases(factory):
+    resumer = BootProgressResumer(factory)
     seen = {}
     original = resumer.resume_scope
 
@@ -383,7 +386,8 @@ def test_resume_all_passes_lease_generation_and_releases(factory):
                         frontier_agg_id=frontier_agg_id)
 
     resumer.resume_scope = spy
-    reports = resumer.resume_all([KEY])
+    reports = resume_scopes_with_lease(
+        factory, resumer, [KEY], lease_owner_id="boot:test")
     report = reports[KEY.scope]
     # The generation resume_scope fenced with IS the lease grant's.
     assert seen["passed_generation"] is not None
@@ -401,13 +405,14 @@ def test_resume_all_passes_lease_generation_and_releases(factory):
         session.close()
 
 
-def test_resume_all_never_fences_live_owner(factory):
+def test_boot_wiring_never_fences_live_owner(factory):
     session = factory()
     grant = WorkerLeaseStore().acquire(session, KEY, "alert:live")
     session.commit()
     session.close()
-    resumer = BootProgressResumer(factory, lease_owner_id="boot:test")
-    reports = resumer.resume_all([KEY])
+    resumer = BootProgressResumer(factory)
+    reports = resume_scopes_with_lease(
+        factory, resumer, [KEY], lease_owner_id="boot:test")
     report = reports[KEY.scope]
     assert report.generation is None
     assert report.blockers[0].startswith("lease_held_by_live_owner:")
@@ -619,3 +624,86 @@ def test_schedule_racing_stop_creates_no_thread_after_stop(factory):
     assert not scheduler.is_alive()
     thread = alert.__dict__.get("_evaluation_checkpoint_thread")
     assert thread is None or not thread.is_alive()
+
+
+def test_busy_checkpoint_thread_join_timeout_declared_degraded(
+        factory):
+    # Reviewer 20342: a checkpoint thread busy past the bounded
+    # join must not read as a clean stop and leases must not be
+    # released silently under it.  The stop is declared
+    # degraded/incomplete (return value, flags, named errors,
+    # owner diagnostics), the lease stays held in the database,
+    # and a later stop() after the thread exits completes and
+    # releases it.
+    import time as _time
+    alert = _wired_alert(factory)
+    alert.__dict__.update({
+        "_bg_loop": None, "_bg_thread": None, "streamer": None,
+        "_stop_drain_timeout_seconds": 0.2,
+        "active_triggers": {}, "_degraded_symbols": set(),
+        "_symbol_queues": {}, "_symbol_last_tick": {},
+        "_last_tick_at": None,
+    })
+    session = factory()
+    grant = WorkerLeaseStore().acquire(
+        session, KEY, alert._lease_owner_id())
+    session.commit()
+    session.close()
+    alert._worker_lease_grants["BTCUSDT:Futures"] = grant
+    entered = threading.Event()
+    release = threading.Event()
+
+    def busy_loop():
+        entered.set()
+        release.wait(timeout=10)
+
+    alert._evaluation_checkpoint_loop = busy_loop
+    alert._schedule_evaluation_checkpoint_flush()
+    assert entered.wait(timeout=10)
+    thread = alert.__dict__["_evaluation_checkpoint_thread"]
+    try:
+        started = _time.monotonic()
+        assert alert.stop() is False
+        assert _time.monotonic() - started < 5  # bounded join
+        assert thread.is_alive()
+        assert alert.__dict__["_stop_degraded"] is True
+        assert alert.__dict__["_stop_complete"] is False
+        assert alert.__dict__[
+            "_stop_lease_release_refused"] is True
+        errors = alert.__dict__["_stop_drain_errors"]
+        assert "stop_checkpoint_thread_join_timeout" in errors
+        assert "stop_degraded_checkpoint_thread_alive" in errors
+        assert ("stop_lease_release_refused_"
+                "checkpoint_thread_alive") in errors
+        # No silent lease release: grant retained, DB lease still
+        # active under the same owner/generation.
+        assert alert._worker_lease_grants[
+            "BTCUSDT:Futures"] is grant
+        session = factory()
+        lease = WorkerLeaseStore().get(session, KEY)
+        assert lease.state == "active"
+        assert lease.owner_id == grant.owner_id
+        assert lease.generation == grant.generation
+        session.close()
+        # Declared on the owner diagnostics face, not only logs.
+        face = alert.feed_diagnostics()
+        assert face["stop_degraded"] is True
+        assert face["stop_complete"] is False
+        assert face["stop_lease_release_refused"] is True
+        assert face["checkpoint_thread_alive"] is True
+    finally:
+        release.set()
+    thread.join(timeout=10)
+    assert not thread.is_alive()
+    # Recovery: a later stop() joins the exited thread, releases
+    # the lease and completes -- the degraded stop is not a
+    # permanent false state.
+    assert alert.stop() is True
+    assert alert.__dict__["_stop_degraded"] is False
+    assert alert.__dict__["_stop_complete"] is True
+    assert alert.__dict__["_stop_lease_release_refused"] is False
+    assert "BTCUSDT:Futures" not in alert._worker_lease_grants
+    session = factory()
+    lease = WorkerLeaseStore().get(session, KEY)
+    assert lease.state == "evacuated"
+    session.close()

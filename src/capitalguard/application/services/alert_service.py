@@ -471,6 +471,14 @@ class AlertService:
         self._stop_drain_timeout_seconds: float = 30.0
         self._stop_unsettled_hold_writes: list = []
         self._stop_drain_errors: list = []
+        # Declared stop outcome (reviewer 20342): a checkpoint
+        # thread still alive past the bounded join makes the stop
+        # degraded and incomplete -- never a false completion --
+        # and leases are not released under it.  _stop_complete
+        # is None until a stop() has actually run.
+        self._stop_degraded: bool = False
+        self._stop_complete: Optional[bool] = None
+        self._stop_lease_release_refused: bool = False
         # Startup rebuild task and every future submitted through
         # _schedule_on_background_loop: tracked so stop() drains
         # them instead of leaving them pending on the loop
@@ -3637,6 +3645,20 @@ class AlertService:
                     "_stop_unsettled_hold_writes", ())],
             "stop_drain_errors": list(
                 self.__dict__.get("_stop_drain_errors", ())),
+            # Owner-only declared stop outcome (reviewer 20342):
+            # a checkpoint thread alive past the bounded join is
+            # degraded/incomplete with lease release refused, so
+            # no face can read the stop as cleanly complete.
+            "stop_degraded": bool(
+                self.__dict__.get("_stop_degraded", False)),
+            "stop_complete": self.__dict__.get("_stop_complete"),
+            "stop_lease_release_refused": bool(self.__dict__.get(
+                "_stop_lease_release_refused", False)),
+            "checkpoint_thread_alive": bool(
+                (self.__dict__.get(
+                    "_evaluation_checkpoint_thread") is not None)
+                and self.__dict__[
+                    "_evaluation_checkpoint_thread"].is_alive()),
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
@@ -3802,6 +3824,13 @@ class AlertService:
             self._feed_blind_first_seen = {}
         with self._checkpoint_thread_lock_get():
             self._stopping = False
+            # A restart supersedes the previous stop outcome: a
+            # checkpoint thread that outlived a degraded stop
+            # resumes its steps under the new lifecycle instead
+            # of staying declared stopped-degraded while running.
+            self._stop_degraded = False
+            self._stop_complete = None
+            self._stop_lease_release_refused = False
         self._loop_heartbeat_mono = None
         self._guard_stopped_at = None
         self._heartbeat_task = None
@@ -4817,10 +4846,18 @@ class AlertService:
             named = "stop_checkpoint_thread_join_timeout"
             if named not in errors:
                 errors.append(named)
+            # Declared degradation, not a silent pass (reviewer
+            # 20342): the stop is incomplete while this thread
+            # can still commit renew/flush/release steps, and
+            # stop() must not release leases under it or report
+            # a clean completion.
+            self.__dict__["_stop_degraded"] = True
+            self.__dict__["_stop_complete"] = False
             log.error(
                 "AlertService: %s -- checkpoint thread did not exit "
-                "inside the bounded join; stop() returns with the "
-                "failure named.", named)
+                "inside the bounded join; stop is declared "
+                "degraded/incomplete, leases are not released "
+                "under the live thread.", named)
             return False
         return True
 
@@ -9473,7 +9510,19 @@ class AlertService:
                 return (t.get("user_id") or "present") if _present_only else t.get("user_id")
         return None
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Stop the service; True only on a complete stop.
+
+        A checkpoint thread still alive past the bounded join
+        (reviewer 20342) makes this return False with the stop
+        declared degraded/incomplete in owner diagnostics and
+        leases deliberately NOT released under the live thread
+        (they expire by TTL, or a later stop() releases them
+        once the thread has exited).  Callers must not mark a
+        graceful/complete shutdown on False.
+        """
+        errors_before = len(
+            self.__dict__.get("_stop_drain_errors", ()))
         # _stopping under the checkpoint-thread lock: a scheduler
         # either created its thread before this point (the join
         # below then waits for it) or re-checks inside the lock
@@ -9780,17 +9829,69 @@ class AlertService:
         # before releasing leases, so no commit of its can land
         # after stop() returns and race the caller's session/engine
         # teardown close().
-        self._join_evaluation_checkpoint_thread(drain_budget)
+        joined = self._join_evaluation_checkpoint_thread(drain_budget)
+        if not joined:
+            # Reviewer 20342: explicit declared degradation and
+            # refusal of a false completion.  The thread may
+            # still renew/flush/release on its own sessions, so
+            # releasing leases here would hand ownership to the
+            # next owner while the old thread can still commit
+            # beside it -- and doing so silently would read as a
+            # clean stop.  Leases stay held (grants retained):
+            # they expire by TTL if the process exits, and a
+            # later stop() releases them once the thread exits.
+            errors = self.__dict__.setdefault(
+                "_stop_drain_errors", [])
+            for named in (
+                    "stop_degraded_checkpoint_thread_alive",
+                    "stop_lease_release_refused_"
+                    "checkpoint_thread_alive"):
+                if named not in errors:
+                    errors.append(named)
+            self.__dict__["_stop_degraded"] = True
+            self.__dict__["_stop_complete"] = False
+            self.__dict__["_stop_lease_release_refused"] = True
+            log.error(
+                "AlertService: stop_degraded_checkpoint_thread_"
+                "alive -- checkpoint thread still alive after "
+                "the bounded join; stop is incomplete, worker "
+                "leases were NOT released and stay held until "
+                "TTL expiry or a later stop() after the thread "
+                "exits. Do not mark this shutdown graceful.")
+            return False
+        self.__dict__["_stop_lease_release_refused"] = False
         # Release every held lease so the next owner acquires at
         # once at a higher generation instead of waiting out the
         # TTL.  Per-symbol isolated and best-effort: a release
         # failure leaves that lease to expire, named in owner
-        # diagnostics, and never blocks shutdown.
+        # diagnostics, and never blocks shutdown -- but it is
+        # not a complete stop either.
+        release_incomplete = False
         try:
-            self._release_all_worker_leases()
+            released = self._release_all_worker_leases()
+            if released and not all(released.values()):
+                release_incomplete = True
         except Exception as _e:
+            release_incomplete = True
             log.error(
                 "Error releasing worker leases on stop. (%s)",
                 type(_e).__name__)
+        if release_incomplete:
+            errors = self.__dict__.setdefault(
+                "_stop_drain_errors", [])
+            named = "stop_lease_release_incomplete"
+            if named not in errors:
+                errors.append(named)
+            log.error(
+                "AlertService: %s -- some worker leases were not "
+                "released on stop and are left to expire by TTL; "
+                "stop is declared degraded/incomplete.", named)
+        new_errors = len(
+            self.__dict__.get("_stop_drain_errors", ())) \
+            > errors_before
+        complete = not (release_incomplete or new_errors)
+        self.__dict__["_stop_degraded"] = not complete
+        self.__dict__["_stop_complete"] = complete
+        return complete
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

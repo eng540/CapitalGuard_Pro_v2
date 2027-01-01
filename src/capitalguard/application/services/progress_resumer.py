@@ -38,14 +38,16 @@ No lifecycle or financial rule is read or changed here: the
 evaluator callback owns evaluation, this module owns progress.
 
 Live boot wiring (2027-01-01): Core startup calls
-``run_boot_progress_resume`` before the market observers start.
-Ownership is the worker lease: ``resume_all`` CAS-acquires the
-path lease per scope, passes that grant's generation into
-``resume_scope`` (never a bare checkpoint raise past the CAS),
-and releases at once so the live alert worker acquires next at a
-higher generation; a scope held by a live owner stops named
-``lease_held_by_live_owner`` and is never fenced by boot.  Scopes
-are discovered from the durable tables themselves (batch heads,
+``boot_resume_wiring.run_boot_progress_resume`` before the
+market observers start.  Ownership is the worker lease, held by
+that wiring loop outside this module: it CAS-acquires the path
+lease per scope, passes that grant's generation explicitly into
+``resume_scope`` for the same scope (never a bare checkpoint
+raise past the CAS), and releases at once so the live alert
+worker acquires next at a higher generation; a scope held by a
+live owner stops named ``lease_held_by_live_owner`` and is
+never fenced by boot.  Scopes are
+discovered from the durable tables themselves (batch heads,
 progress rows, evaluation markers), never from in-memory state a
 restart has lost.  Production has no synchronous interval evaluator
 to inject -- the live evaluator is the alert tick path, which
@@ -70,13 +72,10 @@ picks up exactly there, with no loss and no repeat.
 
 from __future__ import annotations
 
-import uuid
 from dataclasses import dataclass
 
 from capitalguard.application.services.evaluation_checkpoint import (
     AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
-from capitalguard.application.services.worker_lease import (
-    LeaseHeldError, WorkerLeaseStore)
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint)
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
@@ -130,17 +129,12 @@ class BootProgressResumer:
                  verified_ready_provider=None,
                  financial_proof_provider=None,
                  object_probe=None,
-                 orphan_after_seconds: int = 3600,
-                 lease_owner_id: str | None = None):
+                 orphan_after_seconds: int = 3600):
         self._session_factory = session_factory
-        # Boot ownership is the worker lease, never a bare
-        # checkpoint raise: resume_all CAS-acquires the path lease
-        # per scope and passes that grant's generation into
-        # resume_scope, then releases so the live alert worker
-        # acquires next at a higher generation.  A live owner is
-        # never fenced by boot resume -- its scope stops named.
-        self._lease_owner_id = lease_owner_id or \
-            f"boot-resumer:{uuid.uuid4().hex}"
+        # Boot ownership is the worker lease, acquired by the
+        # wiring loop (boot_resume_wiring) which passes the
+        # grant's generation into resume_scope; this class never
+        # acquires ownership itself on the live path.
         self._evaluator = evaluator
         self._verified_ready_provider = verified_ready_provider
         self._financial_proof_provider = financial_proof_provider
@@ -148,57 +142,6 @@ class BootProgressResumer:
         self._orphan_after_seconds = orphan_after_seconds
         self._progress = ProgressCheckpointStore()
         self._checkpoints = EvaluationCheckpointStore()
-
-    def resume_all(self, keys, *, frontier_agg_id=None) -> dict:
-        """Per-scope isolation: one scope's blocker or failure stops
-        that scope named, never the others (section 8.6)."""
-        reports = {}
-        for key in keys:
-            key = key.normalized()
-            grant = None
-            try:
-                session = self._session_factory()
-                try:
-                    grant = WorkerLeaseStore().acquire(
-                        session, key, self._lease_owner_id)
-                    session.commit()
-                except LeaseHeldError as held:
-                    session.rollback()
-                    reports[key.scope] = ResumeReport(
-                        key, None, (), (), (), (),
-                        (f"lease_held_by_live_owner:"
-                         f"owner={held.owner_id}"
-                         f":generation={held.generation}"
-                         f":state={held.state}",), None)
-                    continue
-                finally:
-                    session.close()
-                # The generation resume_scope fences with is the
-                # lease grant's -- acquired above, never minted
-                # inside the resumer past the ownership CAS.
-                reports[key.scope] = self.resume_scope(
-                    key, generation=grant.generation,
-                    frontier_agg_id=frontier_agg_id)
-            except Exception as exc:  # named per scope, others continue
-                reports[key.scope] = ResumeReport(
-                    key, None if grant is None else grant.generation,
-                    (), (), (), (),
-                    (f"resume_failed:{type(exc).__name__}:{exc}",), None)
-            finally:
-                if grant is not None:
-                    # Release at once: boot resume must not hold the
-                    # path against the live worker that starts next.
-                    session = self._session_factory()
-                    try:
-                        WorkerLeaseStore().release(
-                            session, key, self._lease_owner_id,
-                            grant.generation)
-                        session.commit()
-                    except Exception:
-                        session.rollback()
-                    finally:
-                        session.close()
-        return reports
 
     def resume_scope(self, key: CheckpointKey, *, generation=None,
                      frontier_agg_id=None) -> ResumeReport:
@@ -594,31 +537,6 @@ def discover_progress_scopes(session_factory) -> tuple:
         return tuple(CheckpointKey(*scope) for scope in sorted(scopes))
     finally:
         session.close()
-
-
-def run_boot_progress_resume(session_factory, evaluator=None, *,
-                             verified_ready_provider=None,
-                             financial_proof_provider=None,
-                             object_probe=None) -> dict:
-    """The Core-startup entry: discover scopes, resume each in
-    isolation, return ``{scope: ResumeReport}``.
-
-    Per-scope failures are named inside their report and never stop
-    the other scopes (``resume_all``).  Only scope discovery itself
-    may raise, so the startup caller can name that one failure and
-    continue starting -- healthy symbols are not held hostage to a
-    resume bookkeeping failure, and no result is invented either
-    way."""
-    keys = discover_progress_scopes(session_factory)
-    if financial_proof_provider is None:
-        financial_proof_provider = existing_financial_proof_provider(
-            session_factory)
-    resumer = BootProgressResumer(
-        session_factory, evaluator,
-        verified_ready_provider=verified_ready_provider,
-        financial_proof_provider=financial_proof_provider,
-        object_probe=object_probe)
-    return resumer.resume_all(keys)
 
 
 def boot_resume_summary(reports) -> dict:

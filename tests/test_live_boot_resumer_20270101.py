@@ -24,9 +24,10 @@ from capitalguard.application.services.event_log_shadow import (
     upsert_tail_anchor)
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint)
-from capitalguard.application.services.progress_resumer import (
-    boot_resume_summary, discover_progress_scopes,
+from capitalguard.application.services.boot_resume_wiring import (
     run_boot_progress_resume)
+from capitalguard.application.services.progress_resumer import (
+    boot_resume_summary, discover_progress_scopes)
 from capitalguard.domain.market_event import MarketEvent, batch_fingerprint
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
