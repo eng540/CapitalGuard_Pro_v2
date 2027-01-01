@@ -62,7 +62,7 @@ from capitalguard.application.services.creation_service import CreationService
 from capitalguard.infrastructure.db.repository import ChannelRepository, UserRepository
 from capitalguard.infrastructure.db.uow import queue_telegram_after_commit
 from capitalguard.domain.entities import UserTradeStatus
-from capitalguard.infrastructure.db.models import Recommendation, UserType as UserTypeEntity
+from capitalguard.infrastructure.db.models import ChannelCatalog, Recommendation, UserType as UserTypeEntity
 from capitalguard.config import settings
 from capitalguard.application.services.web_command_service import (WebCommandError, WebCommandService, WebConfirmationPending,
     WebMarketPreviewAlreadyUsed, WebMarketReviewChanged)
@@ -691,10 +691,12 @@ async def text_signal_approve_entry(update: Update, context: ContextTypes.DEFAUL
     if next_state != AWAITING_PRICES:
         # AWAITING_REVIEW, or AWAITING_CHANNELS when a preserved channel
         # died between save and resume and reselection is on screen: the
-        # draft (values intact) owns the session either way.
+        # draft (values intact) owns the session either way. Only the
+        # reselection state passes through; the review state is the
+        # default, exactly as every other show_review_card caller reads it.
         tsh.clear_preview(context)
         tsh._unregister_pid(preview["pid"])
-        return next_state
+        return AWAITING_CHANNELS if next_state == AWAITING_CHANNELS else AWAITING_REVIEW
     tsh.release_preview_handoff(preview["pid"])
     context.user_data.pop(DRAFT_KEY, None)
     preview["core_review_refusal"] = True
@@ -1143,7 +1145,32 @@ def _picker_markup(token, channels, selected_ids):
     ])
 
 
-async def _offer_channel_reselection(update, context, draft, all_channels):
+def _catalog_channel_titles(session, channel_ids):
+    """Canonical titles for selected ids, for naming a dead channel only.
+
+    Unlinking deletes the analyst's Channel row and a deleted row leaves
+    nothing in list_by_analyst, but the ChannelCatalog identity (created
+    when the channel was linked) survives both, so the reselection face
+    can still declare the removed channel by its real name. These titles
+    are naming evidence only: a catalog-only channel is never added to
+    the picker, so it cannot be re-selected from that face."""
+    wanted = set()
+    for channel_id in channel_ids or ():
+        try:
+            wanted.add(int(channel_id))
+        except (TypeError, ValueError) as exc:
+            _log_swallowed(log, "conversation_handlers:catalog-title-id", exc,
+                           level=logging.DEBUG)
+    if session is None or not wanted:
+        return {}
+    rows = session.execute(
+        select(ChannelCatalog.telegram_channel_id, ChannelCatalog.title)
+        .where(ChannelCatalog.telegram_channel_id.in_(wanted))).all()
+    return {int(channel_id): title for channel_id, title in rows if title}
+
+
+async def _offer_channel_reselection(update, context, draft, all_channels,
+                                     catalog_titles=None):
     """Real reselection from the inactive-channel refusal, values preserved.
 
     A channel chosen earlier (e.g. saved in a draft) can deactivate or
@@ -1154,16 +1181,26 @@ async def _offer_channel_reselection(update, context, draft, all_channels):
     chosen, and the analyst picks any replacement explicitly in the real
     picker before a fresh signed review declares the resulting audience.
     Draft and picker are cleaned together, so a later save (button or
-    timeout) can never persist the invalid ids again."""
+    timeout) can never persist the invalid ids again. A channel whose
+    link row is gone (unlinked/deleted) is named from ChannelCatalog via
+    ``catalog_titles`` but stays out of the picker: naming it never makes
+    it selectable again."""
     channels = _channel_snapshot(all_channels)
     active_ids = {channel.telegram_channel_id for channel in channels if channel.is_active}
     titles = {channel.telegram_channel_id: (channel.title or 'قناة بلا عنوان')
               for channel in channels}
+    for channel_id, title in (catalog_titles or {}).items():
+        # Naming only for ids with no linked row; the picker below is
+        # built from `channels` alone, so this cannot resurrect a
+        # selectable button for an unlinked/deleted channel.
+        titles.setdefault(int(channel_id), title)
     selected = set()
     for channel_id in draft.get('target_channel_ids') or ():
         try:
             selected.add(int(channel_id))
-        except (TypeError, ValueError):
+        except (TypeError, ValueError) as exc:
+            _log_swallowed(log, "conversation_handlers:reselection-selected-id",
+                           exc, level=logging.DEBUG)
             continue
     dead_ids = selected - active_ids
     kept_ids = selected & active_ids
@@ -1249,6 +1286,7 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             return AWAITING_PRICES
         creation = get_service(context, 'creation_service', CreationService)
         all_channels = []
+        catalog_titles = {}
         try:
             with independent_read_session() as session:
                 user = UserRepository(session).find_by_telegram_id(actor_id)
@@ -1259,6 +1297,8 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                 allowed_channel_ids = {ch.telegram_channel_id for ch in all_channels if ch.is_active}
                 draft['target_channel_ids'] = _resolve_channel_selection(
                     context, draft, allowed_channel_ids)
+                catalog_titles = _catalog_channel_titles(
+                    session, draft['target_channel_ids'])
                 terms = _market_recommendation(draft)
                 card = await creation.preview_recommendation_async(str(actor_id), session, explicit_channel_selection=True, **terms)
             envelope = bind_analyst_preview(settings.API_KEY or settings.TELEGRAM_BOT_TOKEN, actor_id, terms, card)
@@ -1266,7 +1306,8 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
             message_text = str(exc)
             if message_text == _INACTIVE_CHANNEL_ERROR:
                 return await _offer_channel_reselection(
-                    update, context, draft, all_channels)
+                    update, context, draft, all_channels,
+                    catalog_titles=catalog_titles)
             safe = ('لا يوجد سعر سوق موثّق وحديث. حدّث السعر ثم اطلب معاينة.',
                     'نطاق الانزلاق يتجاوز الوقف أو أقرب هدف. عدّل الانزلاق أو مستويات الأسعار.',
                     MARKET_SLIPPAGE_INPUT_ERROR)
@@ -1291,6 +1332,7 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
         creation = get_service(context, 'creation_service', CreationService)
         paper = _is_paper_breakout(draft, context, creation)
         all_channels = []
+        catalog_titles = {}
         try:
             if actor_id is None:
                 raise PreviewBindingError('missing actor')
@@ -1304,13 +1346,16 @@ async def show_review_card(update: Update, context: ContextTypes.DEFAULT_TYPE):
                                        for channel in all_channels if channel.is_active}
                 draft['target_channel_ids'] = set() if paper else _resolve_channel_selection(
                     context, draft, allowed_channel_ids)
+                catalog_titles = {} if paper else _catalog_channel_titles(
+                    session, draft['target_channel_ids'])
                 card = await creation.preview_recommendation_async(str(actor_id), session,
                                                                   explicit_channel_selection=True, **draft)
             _stage_fixed_preview(draft, actor_id, card)
         except RecommendationValidationError as exc:
             if str(exc) == _INACTIVE_CHANNEL_ERROR and not paper:
                 return await _offer_channel_reselection(
-                    update, context, draft, all_channels)
+                    update, context, draft, all_channels,
+                    catalog_titles=catalog_titles)
             _, reason = _review_validation_error(exc)
             await message.reply_text(f'⚠️ {reason}')
             return AWAITING_PRICES
@@ -1672,7 +1717,9 @@ async def review_handler(update: Update, context: ContextTypes.DEFAULT_TYPE, db_
             return await _offer_channel_reselection(
                 update, context, draft,
                 ChannelRepository(db_session).list_by_analyst(
-                    db_user.id, only_active=False))
+                    db_user.id, only_active=False),
+                catalog_titles=_catalog_channel_titles(
+                    db_session, draft.get('target_channel_ids')))
         return await _finish_invalid_review(query, context, exc, 'publish_now')
     except Exception as e:
         log.error("Review handler error (%s)", type(e).__name__)
@@ -1768,10 +1815,18 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
                          if ch.telegram_channel_id == channel_id_to_toggle), None)
                     if channel is None or not channel.is_active:
                         # A dead channel can be deselected, never added:
-                        # adding it would only re-refuse at the review.
+                        # adding it would only re-refuse at the review. An
+                        # unlinked/deleted one is named from ChannelCatalog
+                        # (its link row is gone) but never re-listed.
+                        catalog_title = None if channel is not None else (
+                            _catalog_channel_titles(
+                                db_session, {channel_id_to_toggle}).get(
+                                    channel_id_to_toggle))
                         name = (f"القناة «{_h(channel.title or 'قناة بلا عنوان')}» "
                                 "غير مفعّلة للنشر حتى تُفعَّل أو يُعاد ربطها"
                                 if channel is not None else
+                                f"القناة «{_h(catalog_title)}» لم تعد مرتبطة بحسابك"
+                                if catalog_title else
                                 "هذه القناة لم تعد مرتبطة بحسابك")
                         await safe_edit_message(
                             query,
@@ -1809,7 +1864,9 @@ async def channel_picker_handler(update: Update, context: ContextTypes.DEFAULT_T
             return await _offer_channel_reselection(
                 update, context, draft,
                 ChannelRepository(db_session).list_by_analyst(
-                    db_user.id, only_active=False))
+                    db_user.id, only_active=False),
+                catalog_titles=_catalog_channel_titles(
+                    db_session, draft.get('target_channel_ids')))
         return await _finish_invalid_review(query, context, exc, 'channel_picker')
     except Exception as e:
         log.error("Error in channel picker (%s)", type(e).__name__)

@@ -35,6 +35,12 @@ Proven diagnosis (code, not hypothesis):
    name (never replaced, never widened), the still-active remainder
    stays selected, values stay intact, and no later save can persist
    the invalid ids.
+6. Reviewer 20324/20326: unlinking/deleting removes the Channel link row,
+   so list_by_analyst no longer carries the dead channel's name at all —
+   it is now declared by name from the surviving ChannelCatalog identity
+   without being listed as selectable again. And a channel that dies
+   between the signed review and the publish press is refused at publish
+   time into the same reselection, with nothing created.
 """
 import asyncio
 import time
@@ -727,3 +733,154 @@ def test_reselection_without_any_active_channel_guides_to_link_and_save(
     assert saved["target_channel_ids"] == []  # dead id never re-saved
     assert saved["asset"] == "BTCUSDT" and str(saved["stop_loss"]) == "47750"
     assert [str(t["price"]) for t in saved["targets"]] == ["50400", "51700"]
+
+
+# --- 6: reviewer 20324/20326 — unlinked/deleted naming + publish refusal --
+
+def _catalogued(db_session, channel):
+    """Link a fixture channel to its canonical catalog identity, as the
+    real link path (ChannelRepository.add) does when it is linked."""
+    from capitalguard.application.services.identity_service import IdentityService
+
+    catalog = IdentityService.ensure_channel_catalog(
+        db_session, channel.telegram_channel_id, title=channel.title)
+    channel.channel_catalog_id = catalog.id
+    db_session.flush()
+    return catalog
+
+
+@pytest.mark.parametrize("mode", ["unlinked", "deleted"])
+def test_unlinked_or_deleted_channel_named_from_catalog_not_reselectable(
+        monkeypatch, db_session, mode):
+    from capitalguard.infrastructure.db.models import Channel, ChannelCatalog
+    from capitalguard.infrastructure.db.repository import ChannelRepository
+
+    actor_id = 9100790 if mode == "unlinked" else 9100791
+    analyst, (first, second, third) = _reselection_setup(
+        monkeypatch, db_session, actor_id)
+    catalog = _catalogued(db_session, second)
+    dead_id = second.telegram_channel_id
+    draft = {**_market_values(),
+             "target_channel_ids": {dead_id, third.telegram_channel_id}}
+    if mode == "unlinked":
+        # The real unlink path: confirm_unlink_channel deletes the link row.
+        ChannelRepository(db_session).delete(second)
+    else:
+        # Row deleted outright, catalog identity deactivated too: the name
+        # must still be declared from the catalog, never invented.
+        db_session.delete(second)
+        catalog.is_active = False
+    db_session.flush()
+    assert db_session.query(Channel).filter_by(
+        telegram_channel_id=dead_id).one_or_none() is None
+    assert db_session.query(ChannelCatalog).filter_by(
+        telegram_channel_id=dead_id).one().title == "Preview Channel 2"
+
+    context = NS(user_data={ch.DRAFT_KEY: draft}, bot_data={})
+    message = NS(message_id=88, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    update = NS(callback_query=None,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    assert asyncio.run(ch.show_review_card(update, context)) == ch.AWAITING_CHANNELS
+    face = message.reply_html.await_args
+    # Declared by its catalog name, not as an anonymous saved choice.
+    assert "«Preview Channel 2» لم تعد مرتبطة مفعّلة بحسابك" in face.args[0]
+    assert "قناة من اختيارك المحفوظ" not in face.args[0]
+    assert "بقية اختيارك كما هو ومحددة الآن: Preview Channel 3" in face.args[0]
+    assert draft["target_channel_ids"] == {third.telegram_channel_id}
+    assert context.user_data[ch.CHANNEL_PICKER_KEY] == {
+        third.telegram_channel_id}
+    # Naming never resurrects it as selectable: no button carries its
+    # title or its id, while the live remainder stays listed selected.
+    buttons = _buttons(face.kwargs["reply_markup"])
+    assert not any("Preview Channel 2" in b.text for b in buttons)
+    assert not any(str(dead_id) in (b.callback_data or "") for b in buttons)
+    assert _button(face.kwargs["reply_markup"], "✅ Preview Channel 3") is not None
+    assert _button(face.kwargs["reply_markup"], "⬜ Preview Channel") is not None
+
+    # Confirming signs exactly the remainder; the dead channel is not in
+    # the declared audience and the values are untouched.
+    confirm = next(b for b in buttons if b.text.startswith("🔎 مراجعة المختارة"))
+    state, query = _press_picker(
+        context, analyst, db_session, actor_id, confirm.callback_data)
+    assert state == ch.AWAITING_REVIEW
+    assert draft["target_channel_ids"] == {third.telegram_channel_id}
+    declared = query.edit_message_text.await_args.kwargs["text"].split(
+        "قنوات النشر المختارة:")[1].split("\n")[0]
+    assert declared.strip() == "Preview Channel 3"
+    assert draft["stop_loss"] == Decimal("47750")
+
+
+def test_channel_dying_after_signed_review_refused_at_publish_into_reselection(
+        monkeypatch, db_session):
+    import inspect
+
+    from capitalguard.infrastructure.db.models import Recommendation
+    from capitalguard.infrastructure.db.repository import ChannelRepository
+
+    actor_id = 9100792
+    analyst, (first, second) = _reselection_setup(
+        monkeypatch, db_session, actor_id, channels=2)
+    _catalogued(db_session, second)
+    dead_id = second.telegram_channel_id
+    draft = {**_market_values(),
+             "target_channel_ids": {first.telegram_channel_id, dead_id}}
+    context = NS(user_data={ch.DRAFT_KEY: draft}, bot_data={})
+    message = NS(message_id=88, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    update = NS(callback_query=None,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    # Signed review while both channels are live, publish button in hand.
+    assert asyncio.run(ch.show_review_card(update, context)) == ch.AWAITING_REVIEW
+    review_markup = message.reply_html.await_args.kwargs["reply_markup"]
+    publish = _button(review_markup, "✅ اعتماد ونشر")
+
+    # The channel is unlinked between that signing and the publish press.
+    ChannelRepository(db_session).delete(second)
+    db_session.flush()
+    before = db_session.query(Recommendation).count()
+
+    press_message = NS(message_id=89, chat_id=actor_id,
+                       reply_text=AsyncMock(), reply_html=AsyncMock())
+    query = NS(id="publish-press", data=publish.callback_data,
+               answer=AsyncMock(), edit_message_text=AsyncMock(),
+               edit_message_reply_markup=AsyncMock(), message=press_message,
+               from_user=NS(id=actor_id))
+    press_update = NS(callback_query=query,
+                      effective_user=NS(id=actor_id, is_bot=False),
+                      effective_message=press_message, message=press_message)
+    context.user_data[ch.LAST_ACTIVITY_KEY_CREATION] = time.time()
+    state = asyncio.run(inspect.unwrap(ch.review_handler)(
+        press_update, context, db_session=db_session, db_user=analyst))
+
+    # Refused at publish into real reselection — not published, not wiped.
+    assert state == ch.AWAITING_CHANNELS
+    assert db_session.query(Recommendation).count() == before
+    face = query.edit_message_text.await_args
+    assert "أعد اختيار قنوات النشر" in face.kwargs["text"]
+    assert "«Preview Channel 2» لم تعد مرتبطة مفعّلة بحسابك" in face.kwargs["text"]
+    assert "ولم يُنشر شيء" in face.kwargs["text"]
+    assert "قيم توصيتك كما هي لم تتغير" in face.kwargs["text"]
+    assert draft["target_channel_ids"] == {first.telegram_channel_id}
+    assert context.user_data[ch.CHANNEL_PICKER_KEY] == {
+        first.telegram_channel_id}
+    assert draft["stop_loss"] == Decimal("47750")
+    assert [t["price"] for t in draft["targets"]] == [
+        Decimal("50400"), Decimal("51700")]
+    buttons = _buttons(face.kwargs["reply_markup"])
+    assert not any("Preview Channel 2" in b.text for b in buttons)
+    assert not any(str(dead_id) in (b.callback_data or "") for b in buttons)
+    assert _button(face.kwargs["reply_markup"], "✅ Preview Channel") is not None
+
+    # The remainder can be re-signed from there for a fresh explicit approval.
+    confirm = next(b for b in buttons if b.text.startswith("🔎 مراجعة المختارة"))
+    state, query = _press_picker(
+        context, analyst, db_session, actor_id, confirm.callback_data)
+    assert state == ch.AWAITING_REVIEW
+    assert draft["target_channel_ids"] == {first.telegram_channel_id}
+    declared = query.edit_message_text.await_args.kwargs["text"].split(
+        "قنوات النشر المختارة:")[1].split("\n")[0]
+    assert declared.strip() == "Preview Channel"
+    assert db_session.query(Recommendation).count() == before
