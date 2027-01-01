@@ -7,6 +7,7 @@ on:
       - 'src/capitalguard/interfaces/telegram/admin_commands.py'
       - 'tests/test_pg_generated_backup_restore_atomic.py'
       - 'tests/test_backup_secret_safety.py'
+      - 'tests/test_backup_supported_majors_20270101.py'
       - 'Dockerfile'
       - 'scripts/verify_core_release_image_boot.sh'
       - '.github/workflows/atomic-generated-backup-restore.yml'
@@ -16,6 +17,7 @@ on:
       - 'src/capitalguard/interfaces/telegram/admin_commands.py'
       - 'tests/test_pg_generated_backup_restore_atomic.py'
       - 'tests/test_backup_secret_safety.py'
+      - 'tests/test_backup_supported_majors_20270101.py'
       - 'Dockerfile'
       - 'scripts/verify_core_release_image_boot.sh'
       - '.github/workflows/atomic-generated-backup-restore.yml'
@@ -38,7 +40,7 @@ jobs:
     strategy:
       fail-fast: false
       matrix:
-        major: [15, 18]
+        major: [15, 16, 17, 18]
     runs-on: ubuntu-latest
     timeout-minutes: 12
     services:
@@ -66,9 +68,9 @@ jobs:
       - uses: actions/setup-python@v5
         with:
           python-version: '3.11'
-      - name: Verify Core image includes both supported client majors
+      - name: Verify Core image includes all supported client majors
         run: |
-          grep -q 'apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-18' Dockerfile
+          grep -q 'apt-get install -y --no-install-recommends postgresql-client-15 postgresql-client-16 postgresql-client-17 postgresql-client-18' Dockerfile
           # The runner image carries an unrelated third-party apt repo (packages.microsoft.com)
           # whose CDN intermittently answers 403, failing the whole apt-get update before any
           # client is installed (observed on the #785 merge run and on this PR's PG15 leg, while
@@ -78,8 +80,8 @@ jobs:
             if sudo grep -q 'packages\.microsoft\.com' "$f" 2>/dev/null; then sudo rm -f "$f"; fi
           done
           sudo /usr/share/postgresql-common/pgdg/apt.postgresql.org.sh -y
-          sudo apt-get install -y postgresql-client-15 postgresql-client-18
-          for major in 15 18; do
+          sudo apt-get install -y postgresql-client-15 postgresql-client-16 postgresql-client-17 postgresql-client-18
+          for major in 15 16 17 18; do
             test -x "/usr/lib/postgresql/$major/bin/psql"
             test -x "/usr/lib/postgresql/$major/bin/pg_dump"
           done
@@ -93,7 +95,7 @@ jobs:
             -d cg_test_generated_restore -Atc 'SELECT system_identifier FROM pg_control_system()')
           test -n "$cluster_id"
           export CG_TEST_PG_CLUSTER_ID="$cluster_id"
-          pytest -q -s tests/test_pg_generated_backup_restore_atomic.py tests/test_backup_secret_safety.py
+          pytest -q -s tests/test_pg_generated_backup_restore_atomic.py tests/test_backup_secret_safety.py tests/test_backup_supported_majors_20270101.py
 
   backup-core-release-image-boot:
     name: Generated backup Core image boot / PG15

@@ -416,7 +416,7 @@ async def test_restore_delivery_separate_and_never_retries(setup, monkeypatch, c
 @pytest.mark.asyncio
 @pytest.mark.parametrize('header', [b'-- PostgreSQL database dump\n',
         GENERATED_HEADER.replace(b'pg_dump version 15.20', b'pg_dump version 18.7'),
-        GENERATED_HEADER.replace(b'15.20', b'16.2'), GENERATED_HEADER * 2])
+        GENERATED_HEADER.replace(b'15.20', b'19.2'), GENERATED_HEADER * 2])
 async def test_missing_or_mismatched_generated_header_denies_before_target_lookup(setup, monkeypatch, header):
     dump = setup / 'synthetic.sql'
     dump.write_bytes(header if header != GENERATED_HEADER * 2 else header.replace(b'SET statement_timeout = 0;\n', b''))
