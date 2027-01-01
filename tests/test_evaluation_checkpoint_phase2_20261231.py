@@ -586,6 +586,9 @@ def _real_service(db_path):
         "_evaluation_checkpoint_result_writers": {},
         "_evaluation_result_buffer": {},
         "_stopping": False,
+        "streamer": None,
+        "_bg_loop": None,
+        "_bg_thread": None,
     })
     engine = create_engine(
         f"sqlite:///{db_path}", connect_args={"timeout": 30})
@@ -616,9 +619,17 @@ def _stage_two_transitions(service, factory):
     ])
     assert staged == 2
     session.commit(); session.close()
-    # Flush is driven directly below; stop the coalescing thread
-    # from racing it (production scheduling is unchanged).
+    # Flush is driven directly below (or the process "crashes"):
+    # end the coalescing thread the acquisition started, without
+    # releasing the lease, so it cannot race the direct flush,
+    # release the lease the crash case relies on standing, or leak
+    # committing into later tests. Production scheduling unchanged.
     service.__dict__["_evaluation_checkpoint_enabled"] = False
+    service._stopping = True
+    wake = service.__dict__.get("_evaluation_checkpoint_wake")
+    if wake is not None:
+        wake.set()
+    assert service._join_evaluation_checkpoint_thread(10.0)
 
 
 def test_production_result_writer_moves_checkpoint_in_periodic_flush(db_path):
@@ -868,7 +879,9 @@ def test_lifecycle_commit_stages_one_row_per_event_in_its_transaction(db_path):
             for r in rows] == [
         (7, "ACTIVATED", "ACTIVE", 1), (7, "TP1_HIT", "ACTIVE", 1)]
     assert len({r.transition_key for r in rows}) == 2
-    session.close(); engine.dispose(); _fengine.dispose()
+    session.close()
+    service.stop()  # join the checkpoint thread acquisition started
+    engine.dispose(); _fengine.dispose()
 
 
 # ── Real tick transition, generation fenced in the result transaction ──
@@ -971,6 +984,12 @@ async def _stop_tick_env(env):
             await task
         except (asyncio.CancelledError, Exception):
             pass
+    # The wired tick started the checkpoint thread, which renews/
+    # flushes on its own sessions every renew interval: stop() joins
+    # it (and releases the leases) before the engine is disposed, or
+    # it keeps committing into later tests and races their teardown
+    # close_all_sessions() with its commit().
+    await asyncio.to_thread(env.svc.stop)
     env.scoped.remove()
     env.engine.dispose()
 

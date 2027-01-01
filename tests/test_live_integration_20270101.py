@@ -8,6 +8,7 @@ real providers, and the default-off evaluation flag.
 """
 import asyncio
 import inspect
+import threading
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
 from types import SimpleNamespace
@@ -231,10 +232,28 @@ def _wired_alert(factory=None, *, shadow_enabled=True):
         "_evaluation_checkpoint_blocked": set(),
         "_worker_lease_grants": {},
         "_worker_lease_blocked_until": {},
+        "_evaluated_state": {},
+        "_evaluated_lock": threading.Lock(),
+        "_evaluation_result_buffer": {},
+        "_bg_loop": None,
+        "_bg_thread": None,
         "streamer": SimpleNamespace(event_log_shadow=SimpleNamespace(
             enabled=shadow_enabled)),
     })
     return alert
+
+
+def _quiesce_checkpoint_thread(alert):
+    """Stop the renewal thread an acquisition started, without
+    releasing the grants, so a manually driven renew/flush is the
+    only actor (the thread's 5s step otherwise races the manual
+    call and can clear the very block under test)."""
+    alert._stopping = True
+    wake = alert.__dict__.get("_evaluation_checkpoint_wake")
+    if wake is not None:
+        wake.set()
+    assert alert._join_evaluation_checkpoint_thread(10.0)
+    alert._stopping = False
 
 
 def test_transient_renewal_error_isolated_and_stops_acceptance(
@@ -247,6 +266,7 @@ def test_transient_renewal_error_isolated_and_stops_acceptance(
         alert._ensure_tick_generation("BTCUSDT:Futures")) is True
     assert asyncio.run(
         alert._ensure_tick_generation("ETHUSDT:Futures")) is True
+    _quiesce_checkpoint_thread(alert)
     original_renew = WorkerLeaseStore.renew
 
     def flaky_renew(self, session, key, owner_id, generation, **kw):
@@ -270,6 +290,7 @@ def test_transient_renewal_error_isolated_and_stops_acceptance(
         alert._ensure_tick_generation("BTCUSDT:Futures")) is False
     assert asyncio.run(
         alert._ensure_tick_generation("ETHUSDT:Futures")) is True
+    alert.stop()
 
 
 def test_shadow_off_old_grant_holder_does_not_pass_fence(factory):
@@ -497,3 +518,30 @@ def test_engine_evaluate_holds_candle_proven_period():
         capture_tasks=(), coverage_complete=True)
     gap = SimpleNamespace(market="futures", symbol="BTCUSDT")
     assert alert._selective_engine_evaluate(gap, plan, []) is None
+
+
+def test_stop_joins_checkpoint_thread_no_commit_after_return(factory):
+    # The checkpoint thread renews/flushes on its own sessions and
+    # commits them: stop() must join it before returning (and before
+    # releasing leases), or its commit() races the caller's teardown
+    # close() of those sessions/engine. A late interval note after
+    # stop must not restart it.
+    alert = _wired_alert(factory)
+    alert.__dict__.update({
+        "_evaluated_state": {},
+        "_evaluated_lock": threading.Lock(),
+        "_evaluation_result_buffer": {},
+        "_bg_loop": None,
+        "_bg_thread": None,
+        "streamer": None,
+    })
+    alert._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
+    thread = alert.__dict__["_evaluation_checkpoint_thread"]
+    assert thread.is_alive()
+    alert.stop()
+    assert not thread.is_alive()
+    assert "stop_checkpoint_thread_join_timeout" not in \
+        alert.__dict__.get("_stop_drain_errors", [])
+    alert._note_evaluated_interval("BTCUSDT:Futures", 200, 299)
+    assert alert.__dict__["_evaluation_checkpoint_thread"] is thread
+    assert not thread.is_alive()

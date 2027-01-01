@@ -366,6 +366,9 @@ def _alert_service(db_path):
         "_evaluation_checkpoint_result_writers": {},
         "_evaluation_result_buffer": {},
         "_stopping": False,
+        "streamer": None,
+        "_bg_loop": None,
+        "_bg_thread": None,
     })
     return service, factory, engine
 
@@ -443,6 +446,12 @@ def test_alert_service_acquires_lease_and_rival_cannot_steal(db_path):
         session.close()
         mod._TICK_CONTEXT.set(None)
     finally:
+        # Acquisitions started each service's checkpoint thread,
+        # which commits renew/flush steps on its own sessions:
+        # stop (join + release) before disposing, or it leaks into
+        # later tests and races their teardown close().
+        first.stop()
+        second.stop()
         engine1.dispose()
         engine2.dispose()
 
@@ -455,6 +464,14 @@ def test_alert_service_renewal_failure_isolated_per_symbol(db_path):
             service._ensure_tick_generation("BTCUSDT:Futures")) is True
         assert asyncio.run(
             service._ensure_tick_generation("ETHUSDT:Futures")) is True
+        # Quiesce the renewal thread the acquisitions started (grants
+        # kept) so the manually driven renew below is the only actor.
+        service._stopping = True
+        wake = service.__dict__.get("_evaluation_checkpoint_wake")
+        if wake is not None:
+            wake.set()
+        assert service._join_evaluation_checkpoint_thread(10.0)
+        service._stopping = False
         # BTC ownership transfers (lease expired in the database
         # clock, rival acquired); ETH is untouched.
         expire_lease(db_path)  # expires both rows in the DB clock
@@ -479,6 +496,7 @@ def test_alert_service_renewal_failure_isolated_per_symbol(db_path):
         assert "ETHUSDT:Futures" in service._worker_lease_grants
         assert rival.generation == 2
     finally:
+        service.stop()
         engine.dispose()
 
 
@@ -489,13 +507,16 @@ def test_alert_service_stop_releases_leases_for_next_owner(db_path):
         assert asyncio.run(
             service._ensure_tick_generation("BTCUSDT:Futures")) is True
         service.__dict__.update({
-            "streamer": None, "_bg_loop": None, "_bg_thread": None,
             "_heartbeat_task": None, "_loop_heartbeat_mono": None,
             "_guard_stopped_at": None,
-            "_evaluation_checkpoint_wake": None,
-            "_stop_drain_timeout_seconds": 0.05,
+            "_stop_drain_timeout_seconds": 5.0,
         })
+        thread = service.__dict__["_evaluation_checkpoint_thread"]
+        assert thread.is_alive()
         service.stop()
+        # stop() joined the checkpoint thread: no renew/flush commit
+        # of its can land after stop returns.
+        assert not thread.is_alive()
         check = factory()
         assert STORE.get(check, KEY).state == "evacuated"
         # The next owner acquires at once, higher generation; the

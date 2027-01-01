@@ -4710,6 +4710,8 @@ class AlertService:
 
     def _schedule_evaluation_checkpoint_flush(self) -> None:
         """Wake the coalescing checkpoint thread; never blocks caller."""
+        if self.__dict__.get("_stopping"):
+            return  # stop() joins the thread; never start one past it
         if not self.__dict__.get("_evaluation_checkpoint_enabled"):
             return
         # Wired to phase 1: without the shadow event log there is no
@@ -4765,6 +4767,34 @@ class AlertService:
                     _log_swallowed(
                         log, f"alert_service:{name}", _exc,
                         level=logging.WARNING)
+
+    def _join_evaluation_checkpoint_thread(self, timeout) -> bool:
+        """Bounded join of the checkpoint thread during stop().
+
+        The loop renews/flushes/releases leases on its own sessions
+        and commits them; returning from stop() while it is still
+        mid-step lets the caller close sessions/engine under an
+        in-flight commit (the teardown close()/commit() race).
+        stop() sets _stopping and wakes the loop first, so an idle
+        thread exits at once and a busy one exits after its current
+        step; a thread still alive past the bound is named, never
+        waited on forever."""
+        thread = self.__dict__.get("_evaluation_checkpoint_thread")
+        if thread is None or not thread.is_alive() \
+                or thread is threading.current_thread():
+            return True
+        thread.join(timeout=max(0.05, float(timeout)))
+        if thread.is_alive():
+            errors = self.__dict__.setdefault("_stop_drain_errors", [])
+            named = "stop_checkpoint_thread_join_timeout"
+            if named not in errors:
+                errors.append(named)
+            log.error(
+                "AlertService: %s -- checkpoint thread did not exit "
+                "inside the bounded join; stop() returns with the "
+                "failure named.", named)
+            return False
+        return True
 
     def _evaluation_checkpoint_wired(self) -> bool:
         """True when result staging/checkpointing is actually wired:
@@ -9711,6 +9741,12 @@ class AlertService:
             self._loop_heartbeat_mono = None
         except Exception as _e:
             log.error("Error stopping AlertService. (%s)", type(_e).__name__)
+        # The checkpoint thread commits renew/flush/release steps on
+        # its own sessions: join it (bounded by the drain budget)
+        # before releasing leases, so no commit of its can land
+        # after stop() returns and race the caller's session/engine
+        # teardown close().
+        self._join_evaluation_checkpoint_thread(drain_budget)
         # Release every held lease so the next owner acquires at
         # once at a higher generation instead of waiting out the
         # TTL.  Per-symbol isolated and best-effort: a release
