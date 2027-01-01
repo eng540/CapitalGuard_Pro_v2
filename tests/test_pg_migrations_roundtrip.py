@@ -263,3 +263,43 @@ def test_migrated_schema_event_log_append_only(cfg):
         except Exception as exc:
             assert "market_event_log_payload_immutable" in str(exc)
             conn.rollback()
+
+
+def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
+    from alembic import command
+    c, eng = cfg
+    command.upgrade(c, "head")
+    with eng.begin() as conn:
+        conn.execute(text(
+            "INSERT INTO market_event_batch_head (venue, market,"
+            " symbol, batch_seq, id_min, id_max, event_count,"
+            " fingerprint, prev_fingerprint) VALUES ('binance',"
+            "'Futures','BTCUSDT',1,1,1,1,:fp,'')"),
+            {"fp": "a" * 64})
+        conn.execute(text(
+            "INSERT INTO market_event_log_anchor (venue, market,"
+            " symbol, anchored_batch_seq, anchored_head_fingerprint,"
+            " anchored_id_max, anchored_event_total,"
+            " anchor_fingerprint, prev_anchor_fingerprint) VALUES "
+            "('binance','Futures','BTCUSDT',1,:fp,1,1,:afp,'')"),
+            {"fp": "a" * 64, "afp": "b" * 64})
+    with eng.connect() as conn:
+        for stmt in (
+                "UPDATE market_event_batch_head SET event_count=9",
+                "DELETE FROM market_event_log_anchor",
+                "UPDATE market_event_log_anchor "
+                "SET prev_anchor_fingerprint='x'"):
+            try:
+                conn.execute(text(stmt))
+                conn.commit()
+                raise AssertionError(f"must block: {stmt}")
+            except Exception:
+                conn.rollback()
+    command.downgrade(c, "-1")
+    command.upgrade(c, "head")
+    with eng.connect() as conn:
+        names = {row[0] for row in conn.execute(text(
+            "SELECT tgname FROM pg_trigger WHERE NOT tgisinternal"))}
+    assert "trg_market_event_head_immutable" in names
+    assert "trg_market_event_anchor_guard" in names
+    assert "trg_market_event_log_insert_guard" in names

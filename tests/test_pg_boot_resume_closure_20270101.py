@@ -576,3 +576,67 @@ def test_pg_lease_commit_then_response_lost_recovers(pg_factory):
         ProgressPoint.PERSISTED) == 10
     assert not any(b.startswith("lease_held")
                    for b in reports[BTC.scope].blockers)
+
+
+def test_pg_insert_into_sealed_batch_blocked(pg_factory):
+    engine, factory = pg_factory
+    _seed_large(engine, heads=5)
+    run_boot_progress_resume(factory)
+    with engine.connect() as conn:
+        with pytest.raises(Exception) as caught:
+            conn.execute(text(
+                "INSERT INTO market_event_log (venue, market, symbol,"
+                " agg_id, price, qty, event_time_ms, receive_time_ms,"
+                " sources, sequence_state, window_n, fingerprint,"
+                " batch_seq, position) VALUES ('binance','Futures',"
+                "'BTCUSDT',999,'100','1',1000,1000,'live','point',1,"
+                ":fp,3,99)"), {"fp": "b" * 64})
+            conn.commit()
+        assert "insert_into_sealed_batch" in str(caught.value)
+        conn.rollback()
+        with pytest.raises(Exception) as caught:
+            conn.execute(text(
+                "UPDATE market_event_log_anchor "
+                "SET prev_anchor_fingerprint=:fp "
+                "WHERE symbol='BTCUSDT'"), {"fp": "c" * 64})
+            conn.commit()
+        assert "anchor_not_monotonic" in str(caught.value)
+        conn.rollback()
+
+
+def test_pg_resume_commit_then_response_lost_no_duplicate(pg_factory):
+    """resume_scope's own reconcile COMMIT lands, response lost;
+    wiring retry observes durable state, duplicates nothing."""
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.progress_resumer import (
+        BootProgressResumer)
+    engine, factory = pg_factory
+    _seed_large(engine, heads=20)
+    state = {"commits": 0}
+
+    def flaky_factory():
+        session = factory()
+        real_commit = session.commit
+
+        def commit_then_maybe_raise():
+            real_commit()
+            state["commits"] += 1
+            # 1st commit = lease acquire; 2nd = resume reconcile.
+            if state["commits"] == 2:
+                raise OperationalError(
+                    "commit", None, Exception("response lost"))
+
+        session.commit = commit_then_maybe_raise
+        return session
+
+    reports = resume_scopes_with_lease(
+        flaky_factory, BootProgressResumer(flaky_factory), [BTC],
+        retry_delays=(0, 0))
+    assert reports[BTC.scope].snapshot.bound(
+        ProgressPoint.PERSISTED) == 20
+    session = factory()
+    try:
+        assert session.query(MarketEventReceipt).count() == 20
+    finally:
+        session.close()
