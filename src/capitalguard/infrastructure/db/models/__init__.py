@@ -62,6 +62,7 @@ from .event_log import (MarketEventLog, MarketEventBatchHead,
                         MarketEventLogAnchor)
 from .evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
+from .path_lease import PathLease, ShardAssignment
 from .role_menu_scope import RoleMenuScope
 from .channel_audit_retry_job import ChannelAuditRetryJob
 from .telegram_persistence import TelegramPersistenceEntry
@@ -137,5 +138,7 @@ __all__ = [
     "EvaluationCheckpoint",
     "EvaluationIntervalDeposit",
     "EvaluationResult",
+    "PathLease",
+    "ShardAssignment",
 ]
 # --- END of models init ---
