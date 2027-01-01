@@ -89,10 +89,10 @@ def test_discover_scopes_skip_scans_batch_heads(tmp_path):
         event.remove(engine, "before_cursor_execute", _count)
         engine.dispose()
     assert [key.scope for key in scopes] == [
-        ("binance", "futures", "BTCUSDT"),
-        ("binance", "futures", "ETHUSDT"),
-        ("binance", "futures", "SOLUSDT"),
-        ("binance", "spot", "XRPUSDT"),
+        ("binance", "Futures", "BTCUSDT"),
+        ("binance", "Futures", "ETHUSDT"),
+        ("binance", "Futures", "SOLUSDT"),
+        ("binance", "Spot", "XRPUSDT"),
     ]
     # One index seek per batch-head scope plus the empty probe --
     # never a distinct scan over every head.

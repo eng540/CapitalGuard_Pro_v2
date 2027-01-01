@@ -550,10 +550,10 @@ def _batch_head_scopes(session) -> set:
     scopes = set()
     last = None
     while True:
-        query = (session.query(*columns)
-                 .order_by(*columns).limit(1))
+        query = session.query(*columns)
         if last is not None:
             query = query.filter(tuple_(*columns) > last)
+        query = query.order_by(*columns).limit(1)
         row = query.first()
         if row is None:
             return scopes

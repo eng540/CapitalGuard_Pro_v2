@@ -268,9 +268,14 @@ def test_startup_wiring_runs_resume_before_market_observers(db_path, monkeypatch
         raise RuntimeError("db down")
 
     monkeypatch.setattr(uow, "_session_factory", broken_factory)
+    # No retry delays in the test: a database that stays down ends
+    # named failed after the bounded attempts (2027-01-01 incident
+    # repair), with the SQLSTATE slot present for diagnosis.
+    monkeypatch.setattr(api, "BOOT_RESUME_RETRY_DELAYS_SECONDS", ())
     api._run_boot_progress_resume()
     assert api.app.state.boot_progress_resume == {
-        "status": "failed", "error": "RuntimeError"}
+        "status": "failed", "error": "RuntimeError",
+        "sqlstate": None, "attempts": 1}
 
     # Ordering in the real startup sequence: resume starts before
     # the market observers (alert evaluation) and the finisher
