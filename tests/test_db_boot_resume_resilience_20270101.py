@@ -428,3 +428,49 @@ def test_foreign_lease_owner_report_not_polluted(tmp_path):
     assert blockers[0].startswith("lease_held_by_live_owner:")
     assert "foreign-owner" not in blockers[0]
     engine.dispose()
+
+
+def test_own_lease_release_commit_failure_closes_session(tmp_path):
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.worker_lease import (
+        WorkerLeaseStore)
+    from sqlalchemy.exc import OperationalError as SAOperationalError
+    engine, factory = _full_factory(tmp_path)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+    session = factory()
+    WorkerLeaseStore().acquire(session, key, "boot-owner-3")
+    session.commit()
+    session.close()
+    closed = {"count": 0}
+
+    def flaky_factory():
+        s = factory()
+        real_commit = s.commit
+        real_close = s.close
+
+        def commit_then_raise():
+            real_commit()
+            raise SAOperationalError(
+                "commit", None, Exception("response lost"))
+
+        def close_counted():
+            closed["count"] += 1
+            real_close()
+
+        s.commit = commit_then_raise
+        s.close = close_counted
+        return s
+
+    class Fake:
+        def resume_scope(self, *a, **k):
+            raise AssertionError("must not resume")
+
+    reports = resume_scopes_with_lease(
+        flaky_factory, Fake(), [key], lease_owner_id="boot-owner-3",
+        retry_delays=())
+    assert closed["count"] >= 1
+    assert reports[key.scope].blockers[0].startswith("resume_failed:")
+    engine.dispose()

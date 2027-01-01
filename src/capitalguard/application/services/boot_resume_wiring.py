@@ -122,9 +122,13 @@ def resume_scopes_with_lease(session_factory,
                     # fence with a generation we did not just
                     # acquire, never treat our own lease as
                     # foreign (fail-open).
-                    lease_store.release(
-                        _session, key, owner_id, held.generation)
-                    _session.commit()
+                    try:
+                        lease_store.release(
+                            _session, key, owner_id, held.generation)
+                        _session.commit()
+                    except BaseException:
+                        _session.close()
+                        raise
                     try:
                         grant = lease_store.acquire(
                             _session, key, owner_id)
