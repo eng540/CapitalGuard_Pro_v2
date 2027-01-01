@@ -1611,7 +1611,7 @@ async def outbox_reconcile_cmd(update: Update, context: ContextTypes.DEFAULT_TYP
     from capitalguard.infrastructure.db.uow import session_scope
     def _run():
         with session_scope() as s:
-            verdicts = reconcile_uncertain(s)
+            verdicts = reconcile_uncertain(s, limit=50, force=True)
             s.commit()
             return verdicts
     try:

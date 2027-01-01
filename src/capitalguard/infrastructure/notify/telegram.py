@@ -247,7 +247,8 @@ class TelegramNotifier:
     async def post_to_channel(self, channel_id: Union[int, str], rec: Recommendation,
                             keyboard: Optional[InlineKeyboardMarkup] = None, *, plan_delivery_id: int | None = None,
                             display_number: int | None = None, channel_name: str | None = None,
-                            channel_url: str | None = None, strict: bool = False) -> Optional[Tuple[int, int]]:
+                            channel_url: str | None = None, strict: bool = False,
+                            attempted_text_sink=None) -> Optional[Tuple[int, int]]:
         if carries_plan(rec):
             if type(plan_delivery_id) is not int or plan_delivery_id <= 0:
                 return None
@@ -266,6 +267,13 @@ class TelegramNotifier:
         text = await self.render_trade_card(rec, self.bot_username, is_initial_publish=True, raise_on_error=True,
                                             channel_decision=True, display_number=display_number,
                                             channel_name=channel_name, channel_url=channel_url)
+        if attempted_text_sink is not None:
+            # Durable exact-text stamp before Telegram contact: an
+            # unconfirmed CREATE/REPLACE can then be matched in the
+            # channel instead of staying sealed forever.  A sink
+            # failure raises before any send, so it is confirmed
+            # not-sent and safely retryable by the outbox.
+            attempted_text_sink(text)
         return await self._send_text(channel_id, text, keyboard, strict=strict)
 
     async def edit_recommendation_card_by_ids(self, channel_id: Union[int, str],

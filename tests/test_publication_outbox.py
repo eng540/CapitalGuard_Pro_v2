@@ -273,7 +273,9 @@ async def test_plan_outbox_reuses_exact_sent_create_identity_for_update(db_sessi
     assert resolve_plan_source(db_session, create.id) is None
     assert (await outbox._deliver_one(create.id, repo._to_entity(rec)))['bucket'] == 'success'
     notifier.post_to_channel.assert_awaited_once()
-    assert notifier.post_to_channel.await_args.kwargs == {'plan_delivery_id': create.id, 'display_number': 1, 'channel_name': None, 'channel_url': None}
+    kwargs = dict(notifier.post_to_channel.await_args.kwargs)
+    assert callable(kwargs.pop('attempted_text_sink'))
+    assert kwargs == {'plan_delivery_id': create.id, 'display_number': 1, 'channel_name': None, 'channel_url': None}
     assert resolve_plan_source(db_session, create.id).message_id == 501
     edit, = outbox.enqueue_operation(db_session, rec.id, [-1001], 'UPDATE', 'verified-event')
     assert (await outbox._deliver_one(edit.id, repo._to_entity(rec)))['bucket'] == 'success'

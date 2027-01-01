@@ -632,6 +632,7 @@ class PublicationOutboxService:
         self._worker_task: Optional[asyncio.Task] = None
         self._worker_loop: Optional[asyncio.AbstractEventLoop] = None
         self._due_signal: Optional[asyncio.Event] = None
+        self._next_uncertain_reconcile_at = 0.0
         self._pickup_trace = (PickupTrace(pickup_trace_lab_channel)
                               if type(pickup_trace_lab_channel) is int and pickup_trace_lab_channel < 0 else None)
 
@@ -2804,6 +2805,34 @@ class PublicationOutboxService:
             if operation in (PublicationDeliveryOperation.CREATE.value,
                              PublicationDeliveryOperation.UPDATE.value, REPLACE):
                 source_options = {**source_options, **face_identity}
+                if operation in (PublicationDeliveryOperation.CREATE.value, REPLACE):
+                    def _attempted_text_sink(text, _delivery_id=delivery_id,
+                                             _attempt=attempt):
+                        # Real CREATE/REPLACE rows are enqueued without
+                        # payload text (the card is rendered at send
+                        # time).  Stamp the exact rendered text durably
+                        # before Telegram contact so channel
+                        # reconciliation can match this attempt; a
+                        # failure here raises pre-send (confirmed
+                        # not-sent), never an uncertain duplicate.
+                        if not isinstance(text, str) or not text:
+                            raise RuntimeError('rendered card text unavailable')
+                        stamp = datetime.now(timezone.utc)
+                        with session_scope() as sink_session:
+                            row = sink_session.query(PublicationDelivery).filter_by(
+                                id=_delivery_id).with_for_update().one()
+                            if (row.status != PublicationDeliveryStatus.PROCESSING.value
+                                    or row.attempts != _attempt):
+                                raise RuntimeError('delivery claim lost before send')
+                            row.payload_json = {
+                                **(row.payload_json or {}),
+                                'text': text,
+                                'attempted_text_at': stamp.isoformat(),
+                                'send_attempt_started_at': stamp.isoformat(),
+                                'send_attempt_number': _attempt,
+                            }
+                            sink_session.commit()
+                    source_options['attempted_text_sink'] = _attempted_text_sink
                 # Notifier doubles/older adapters may not accept face
                 # identity kwargs; pass only what the callable declares.
                 _fn = (self.notifier.post_to_channel
@@ -3097,6 +3126,10 @@ class PublicationOutboxService:
                         # Literal Retry-After for every path; no head-of-line
                         # sleep and no ignoring the flood limit.
                         delivery.next_attempt_at = now + timedelta(seconds=retry_after)
+                    elif unconfirmed:
+                        # Sealed uncertain: due for automatic channel
+                        # reconciliation now, not a send retry.
+                        delivery.next_attempt_at = now
                     elif operation == "UPDATE":
                         delivery.next_attempt_at = now + timedelta(
                             seconds=min(240, 30 * 2 ** max(0, attempt - 1)))
@@ -3909,6 +3942,25 @@ class PublicationOutboxService:
                         _log_swallowed(logger, 'publication_outbox:pickup_trace_sink', exc)
         return processed
 
+    async def reconcile_uncertain_once(self, limit: int = 5, *, reader=None) -> list[dict]:
+        """Automatic bounded settlement of sealed uncertain sends.
+
+        Evidence-only (see outbox_channel_reader): found records SENT
+        without resending, proven absence returns that one row to the
+        normal atomic send claim, inconclusive stays sealed with
+        backoff.  Runs off-loop; never a mass resend.
+        """
+        def _run():
+            from capitalguard.application.services.outbox_channel_reader import (
+                reconcile_uncertain,
+            )
+            kwargs = {'reader': reader} if reader is not None else {}
+            with session_scope() as session:
+                verdicts = reconcile_uncertain(session, limit=limit, **kwargs)
+                session.commit()
+                return verdicts
+        return await asyncio.to_thread(_run)
+
     async def run_worker(self, interval_seconds: float = 15.0) -> None:
         self._stop_event.clear()
         signal = asyncio.Event()
@@ -3920,12 +3972,30 @@ class PublicationOutboxService:
             while not self._stop_event.is_set():
                 signal.clear()  # before scanning, so a commit during the scan is not lost
                 processed = 0
+                resend_allowed = False
                 try:
                     processed = await self.process_due_once(isolate_reads=True)
+                    loop_now = asyncio.get_running_loop().time()
+                    if loop_now >= self._next_uncertain_reconcile_at:
+                        self._next_uncertain_reconcile_at = loop_now + 60.0
+                        verdicts = await self.reconcile_uncertain_once(limit=5)
+                        resend_allowed = any(
+                            verdict.get('verdict') == 'resend_allowed'
+                            for verdict in verdicts)
+                        if verdicts:
+                            logger.info(
+                                "PublicationOutbox uncertain reconciliation verdicts=%s",
+                                [(v.get('delivery_id'), v.get('verdict'))
+                                 for v in verdicts])
                 except Exception as exc:
                     logger.error("Publication outbox worker iteration failed: error_type=%s", type(exc).__name__)
                 if self._stop_event.is_set():
                     break
+                if resend_allowed:
+                    # Exactly the proven-absent row(s) are PENDING now;
+                    # deliver through the normal atomic claim at once.
+                    await asyncio.sleep(0)
+                    continue
                 if can_continue and processed >= _DUE_BATCH_LIMIT:
                     # A full pass can leave work that was already due. Give it one
                     # immediate serial pass; a blocked row must not cause a hot loop.

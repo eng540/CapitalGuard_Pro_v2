@@ -21,6 +21,8 @@ import html
 import re
 from datetime import datetime, timedelta, timezone
 
+from sqlalchemy import or_
+
 from capitalguard.infrastructure.db.models import Channel, PublicationDelivery
 
 from .channel_audit_public_reader import read_public_channel
@@ -112,28 +114,76 @@ def channel_evidence(session, row: PublicationDelivery, *,
         "channel_reader:window_unproven")
 
 
-def reconcile_uncertain(session, *, limit: int = 50,
-                        reader=read_public_channel) -> list[dict]:
-    """Run channel reconciliation over every sealed uncertain row.
+def reconcile_uncertain(session, *, limit: int = 5,
+                        reader=read_public_channel, now=None,
+                        force: bool = False) -> list[dict]:
+    """Settle a bounded batch of sealed uncertain rows from evidence.
 
-    One read per row through the production reader; each row settles
-    by the existing evidence rules.  The caller owns the transaction.
-    Returns one verdict dict per row for the owner face.
+    Safe to run automatically: each row is claimed atomically by
+    moving ``next_attempt_at`` to a short lease (only the claim winner
+    reads/settles it), inconclusive rows back off 15m->60m instead of
+    being re-read every worker pass, a unique found post records SENT
+    with no resend, and only proven absence returns exactly that one
+    row to PENDING for the normal atomic send claim.  No mass resend:
+    ``limit`` bounds every pass and absence is never inferred from a
+    failed/truncated/private read.  ``force`` is the owner command:
+    it may claim a backed-off row early, never a row under an active
+    lease.  The caller owns the transaction.
     """
     from .outbox_reconciliation import UNCONFIRMED_CODES
     from capitalguard.infrastructure.db.models import (
         PublicationDeliveryStatus,
     )
-    rows = session.query(PublicationDelivery).filter(
+    now = now or datetime.now(timezone.utc)
+    if now.tzinfo is None:
+        now = now.replace(tzinfo=timezone.utc)
+    query = session.query(PublicationDelivery.id).filter(
         PublicationDelivery.status == PublicationDeliveryStatus.FAILED.value,
         PublicationDelivery.last_error.in_(sorted(UNCONFIRMED_CODES)),
-    ).order_by(PublicationDelivery.id.asc()).limit(limit).all()
+    )
+    if not force:
+        query = query.filter(or_(
+            PublicationDelivery.next_attempt_at.is_(None),
+            PublicationDelivery.next_attempt_at <= now))
+    candidate_ids = [row_id for (row_id,) in query.order_by(
+        PublicationDelivery.id.asc()).limit(max(1, limit)).all()]
     verdicts = []
-    for row in rows:
+    for row_id in candidate_ids:
+        claim_until = now + timedelta(minutes=2)
+        claimable = [or_(
+            PublicationDelivery.next_attempt_at.is_(None),
+            PublicationDelivery.next_attempt_at <= now)]
+        if force:
+            # Backoff is >=15m; a lease is 2m.  Owner force may take a
+            # backed-off row, but not one another reconciler claimed
+            # within its lease window.
+            claimable = [or_(
+                PublicationDelivery.next_attempt_at.is_(None),
+                PublicationDelivery.next_attempt_at <= now,
+                PublicationDelivery.next_attempt_at
+                > now + timedelta(minutes=2))]
+        claimed = session.query(PublicationDelivery).filter(
+            PublicationDelivery.id == row_id,
+            PublicationDelivery.status
+            == PublicationDeliveryStatus.FAILED.value,
+            PublicationDelivery.last_error.in_(sorted(UNCONFIRMED_CODES)),
+            *claimable,
+        ).update({PublicationDelivery.next_attempt_at: claim_until},
+                 synchronize_session=False)
+        if claimed != 1:
+            continue
+        session.expire_all()
+        row = session.query(PublicationDelivery).filter_by(id=row_id).one()
         if not is_uncertain(row):
             continue
         evidence = channel_evidence(session, row, reader=reader)
-        verdict = reconcile_delivery(session, row, evidence)
+        verdict = reconcile_delivery(session, row, evidence, now=now)
+        if verdict == "inconclusive":
+            history = len((row.payload_json or {}).get(
+                "reconciliation_history") or [])
+            delay = min(60, 15 * 2 ** min(max(history - 1, 0), 2))
+            row.next_attempt_at = now + timedelta(minutes=delay)
+        session.flush()
         verdicts.append({
             "delivery_id": row.id,
             "operation": row.operation,
