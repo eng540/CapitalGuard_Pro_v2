@@ -545,3 +545,77 @@ def test_stop_joins_checkpoint_thread_no_commit_after_return(factory):
     alert._note_evaluated_interval("BTCUSDT:Futures", 200, 299)
     assert alert.__dict__["_evaluation_checkpoint_thread"] is thread
     assert not thread.is_alive()
+
+
+def test_concurrent_schedule_creates_exactly_one_checkpoint_thread(
+        factory):
+    # Symbol workers schedule from many threads at once: creation
+    # is serialized, so exactly one checkpoint thread exists --
+    # never a second, overwritten and unjoinable, committing
+    # renew/flush steps beside the first.
+    alert = _wired_alert(factory)
+    alert.__dict__.update({"_bg_loop": None, "_bg_thread": None,
+                           "streamer": None})
+    created = []
+    release = threading.Event()
+
+    def loop_stub():
+        created.append(threading.current_thread())
+        release.wait(timeout=10)
+
+    alert._evaluation_checkpoint_loop = loop_stub
+    original_wired = alert._evaluation_checkpoint_wired
+
+    def slow_wired():
+        # Hold every scheduler in the pre-lock checks together so
+        # they all contend for creation at the same moment.
+        threading.Event().wait(timeout=0.05)
+        return original_wired()
+
+    alert._evaluation_checkpoint_wired = slow_wired
+    schedulers = [threading.Thread(
+        target=alert._schedule_evaluation_checkpoint_flush)
+        for _ in range(16)]
+    for scheduler in schedulers:
+        scheduler.start()
+    for scheduler in schedulers:
+        scheduler.join(timeout=10)
+    try:
+        assert len(created) == 1
+        assert alert.__dict__["_evaluation_checkpoint_thread"] \
+            is created[0]
+        assert created[0].is_alive()
+    finally:
+        release.set()
+        alert.stop()
+    assert not created[0].is_alive()
+
+
+def test_schedule_racing_stop_creates_no_thread_after_stop(factory):
+    # A scheduler that passed its _stopping/wired checks while
+    # stop() ran must not create the thread after stop() joined
+    # and returned: its commit() would race the caller's teardown
+    # close().  The in-lock _stopping re-check refuses it.
+    alert = _wired_alert(factory)
+    alert.__dict__.update({"_bg_loop": None, "_bg_thread": None,
+                           "streamer": None})
+    entered = threading.Event()
+    proceed = threading.Event()
+    original_wired = alert._evaluation_checkpoint_wired
+
+    def blocking_wired():
+        entered.set()
+        proceed.wait(timeout=10)
+        return original_wired()
+
+    alert._evaluation_checkpoint_wired = blocking_wired
+    scheduler = threading.Thread(
+        target=alert._schedule_evaluation_checkpoint_flush)
+    scheduler.start()
+    assert entered.wait(timeout=10)
+    alert.stop()  # joins nothing: no thread created yet
+    proceed.set()
+    scheduler.join(timeout=10)
+    assert not scheduler.is_alive()
+    thread = alert.__dict__.get("_evaluation_checkpoint_thread")
+    assert thread is None or not thread.is_alive()

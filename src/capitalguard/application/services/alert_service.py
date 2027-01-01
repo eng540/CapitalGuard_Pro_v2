@@ -521,6 +521,14 @@ class AlertService:
         self._evaluation_result_buffer: Dict[str, list] = {}
         self._evaluation_checkpoint_wake = threading.Event()
         self._evaluation_checkpoint_thread: Optional[threading.Thread] = None
+        # Serializes checkpoint-thread creation against stop()
+        # setting _stopping: without it two concurrent schedulers
+        # can each create a thread (one overwritten, unjoinable,
+        # committing leases forever) and a scheduler that passed
+        # its _stopping check can create one after stop() joined
+        # and returned -- its commit() then races the caller's
+        # session/engine teardown close().
+        self._evaluation_checkpoint_thread_lock = threading.Lock()
         # Worker lease/fencing ownership (architecture audit 4.5),
         # wired live: each symbol worker acquires its path lease
         # before evaluating, the checkpoint thread renews held
@@ -3792,7 +3800,8 @@ class AlertService:
             blind_lock = self._feed_blind_lock = threading.Lock()
         with blind_lock:
             self._feed_blind_first_seen = {}
-        self._stopping = False
+        with self._checkpoint_thread_lock_get():
+            self._stopping = False
         self._loop_heartbeat_mono = None
         self._guard_stopped_at = None
         self._heartbeat_task = None
@@ -4708,6 +4717,12 @@ class AlertService:
 
     # ── Durable evaluation checkpoints (architecture phase 2) ──────
 
+    def _checkpoint_thread_lock_get(self) -> threading.Lock:
+        # setdefault is atomic: concurrent bare-object callers all
+        # receive the one lock that won insertion.
+        return self.__dict__.setdefault(
+            "_evaluation_checkpoint_thread_lock", threading.Lock())
+
     def _schedule_evaluation_checkpoint_flush(self) -> None:
         """Wake the coalescing checkpoint thread; never blocks caller."""
         if self.__dict__.get("_stopping"):
@@ -4720,17 +4735,28 @@ class AlertService:
         # as the explicit wiring.
         if not self._evaluation_checkpoint_wired():
             return
-        wake = self.__dict__.setdefault(
-            "_evaluation_checkpoint_wake", threading.Event())
-        wake.set()
-        thread = self.__dict__.get("_evaluation_checkpoint_thread")
-        if thread is not None and thread.is_alive():
-            return
-        thread = threading.Thread(
-            target=self._evaluation_checkpoint_loop,
-            name="evaluation-checkpoints", daemon=True)
-        self.__dict__["_evaluation_checkpoint_thread"] = thread
-        thread.start()
+        # Creation is serialized against stop() setting _stopping
+        # (same lock) and against concurrent schedulers: exactly
+        # one thread is ever created, and none after stop() has
+        # begun -- a scheduler that passed the checks above while
+        # stop() ran re-checks _stopping inside the lock.  The
+        # loop's steps never take this lock, so starting the
+        # thread inside it cannot deadlock.
+        with self._checkpoint_thread_lock_get():
+            if self.__dict__.get("_stopping"):
+                return
+            wake = self.__dict__.setdefault(
+                "_evaluation_checkpoint_wake", threading.Event())
+            wake.set()
+            thread = self.__dict__.get(
+                "_evaluation_checkpoint_thread")
+            if thread is not None and thread.is_alive():
+                return
+            thread = threading.Thread(
+                target=self._evaluation_checkpoint_loop,
+                name="evaluation-checkpoints", daemon=True)
+            self.__dict__["_evaluation_checkpoint_thread"] = thread
+            thread.start()
 
     def _evaluation_checkpoint_loop(self) -> None:
         wake = self.__dict__["_evaluation_checkpoint_wake"]
@@ -4779,7 +4805,9 @@ class AlertService:
         thread exits at once and a busy one exits after its current
         step; a thread still alive past the bound is named, never
         waited on forever."""
-        thread = self.__dict__.get("_evaluation_checkpoint_thread")
+        with self._checkpoint_thread_lock_get():
+            thread = self.__dict__.get(
+                "_evaluation_checkpoint_thread")
         if thread is None or not thread.is_alive() \
                 or thread is threading.current_thread():
             return True
@@ -9446,10 +9474,16 @@ class AlertService:
         return None
 
     def stop(self) -> None:
-        self._stopping = True
-        wake = self.__dict__.get("_evaluation_checkpoint_wake")
-        if wake is not None:
-            wake.set()
+        # _stopping under the checkpoint-thread lock: a scheduler
+        # either created its thread before this point (the join
+        # below then waits for it) or re-checks inside the lock
+        # and creates none.  No checkpoint commit can start after
+        # stop() returns.
+        with self._checkpoint_thread_lock_get():
+            self._stopping = True
+            wake = self.__dict__.get("_evaluation_checkpoint_wake")
+            if wake is not None:
+                wake.set()
         self._guard_stopped_at = time.monotonic()
         self._loop_heartbeat_mono = None
         # Bounded drain budget (see __init__): 3x the persist
