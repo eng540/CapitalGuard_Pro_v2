@@ -4985,29 +4985,39 @@ class AlertService:
     def _renew_worker_leases(self, session_factory=None) -> Dict[str, str]:
         """Renew every held lease (database-clock CAS on
         owner+generation).  Per-symbol isolation: one symbol's
-        renewal failure drops only its grant, names it, and stops
-        it accepting new work; every other symbol renews and keeps
-        evaluating.  A transient DB error keeps the grant for the
-        next interval -- the fence in the write transaction is
-        what rejects writes if the lease lapses meanwhile."""
+        renewal failure -- a lost CAS or a transient DB error
+        alike -- drops only its grant, names it, and stops it
+        accepting new work until it re-acquires (adopting its own
+        lease if the error was only in reporting); every other
+        symbol renews and keeps evaluating.  Keeping the grant
+        after an unproven renewal would let the symbol accept new
+        work under ownership nobody verified."""
         outcomes: Dict[str, str] = {}
         factory = self._checkpoint_session_factory(session_factory)
         for key, grant in list(self._lease_grants().items()):
-            session = factory()
+            session = None
             try:
+                session = factory()
                 WorkerLeaseStore().renew(
                     session, grant.key, grant.owner_id,
                     grant.generation,
                     ttl_seconds=DEFAULT_LEASE_TTL_SECONDS)
                 session.commit()
                 outcomes[key] = "lease_renewed"
+                # Proven ownership lifts any earlier block on this
+                # symbol; acceptance resumes under the same grant.
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_blocked", set()).discard(key)
+                self.__dict__.setdefault(
+                    "_worker_lease_blocked_until", {}).pop(key, None)
             except LeaseRenewalFailed:
-                try:
-                    session.rollback()
-                except Exception as _rb_exc:
-                    _log_swallowed(
-                        log, "alert_service:lease_renew_rollback",
-                        _rb_exc, level=logging.WARNING)
+                if session is not None:
+                    try:
+                        session.rollback()
+                    except Exception as _rb_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_rollback",
+                            _rb_exc, level=logging.WARNING)
                 self._drop_lease_grant(key)
                 self._note_lease_blocked(key, "lease_renewal_failed")
                 outcomes[key] = "lease_renewal_failed"
@@ -5017,21 +5027,27 @@ class AlertService:
                     "work here, other symbols continue.",
                     key, grant.generation)
             except Exception as _exc:
-                try:
-                    session.rollback()
-                except Exception as _rb_exc:
-                    _log_swallowed(
-                        log, "alert_service:lease_renew_rollback",
-                        _rb_exc, level=logging.WARNING)
+                if session is not None:
+                    try:
+                        session.rollback()
+                    except Exception as _rb_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_rollback",
+                            _rb_exc, level=logging.WARNING)
                 outcomes[key] = f"lease_renew_error:{type(_exc).__name__}"
-                self.__dict__.setdefault(
-                    "_evaluation_checkpoint_outcomes", {})[key] = (
-                        outcomes[key])
+                self._drop_lease_grant(key)
+                self._note_lease_blocked(key, outcomes[key])
                 _log_swallowed(
                     log, "alert_service:lease_renew", _exc,
                     level=logging.WARNING)
             finally:
-                session.close()
+                if session is not None:
+                    try:
+                        session.close()
+                    except Exception as _close_exc:
+                        _log_swallowed(
+                            log, "alert_service:lease_renew_close",
+                            _close_exc, level=logging.WARNING)
         return outcomes
 
     def _release_worker_lease(self, key: str,
@@ -5145,13 +5161,31 @@ class AlertService:
                         "lease_released")
         return released
 
-    def _tick_checkpoint_key(self, obj):
+    def _held_lease_generation(self, key: str):
+        """This process's remembered lease generation for ``key``
+        (grant first, then a seeded generation), or None."""
+        grant = self._lease_grants().get(key)
+        if grant is not None:
+            return grant.generation
+        return self.__dict__.get(
+            "_evaluation_checkpoint_generations", {}).get(key)
+
+    def _note_fence_unwired(self, key: str, generation) -> None:
+        self.__dict__.setdefault(
+            "_evaluation_checkpoint_outcomes", {})[key] = (
+                f"lease_fence_unwired:checkpoint_disabled"
+                f":generation={generation}")
+
+    def _tick_checkpoint_key(self, obj, *, require_wired=True):
         """(key, CheckpointKey, ctx) when this commit belongs to the
         current worker tick's path and checkpointing is wired, else
-        None (outside a tick, another path, or not wired).  The
-        agg interval is NOT required here: fencing covers every
-        tick write, including plan-candle and unsequenced ticks;
-        only result-row staging needs the interval."""
+        None (outside a tick, another path, or not wired).  With
+        ``require_wired=False`` the tick's path is identified even
+        unwired, so the fence can refuse a stale grant holder
+        instead of waving it through.  The agg interval is NOT
+        required here: fencing covers every tick write, including
+        plan-candle and unsequenced ticks; only result-row staging
+        needs the interval."""
         ctx = _TICK_CONTEXT.get()
         if ctx is None:
             return None
@@ -5161,7 +5195,7 @@ class AlertService:
         key = f"{asset}:{market}"
         if ctx.get("key") != key:
             return None
-        if not self._evaluation_checkpoint_wired():
+        if require_wired and not self._evaluation_checkpoint_wired():
             return None
         return key, self._checkpoint_key_for(key), ctx
 
@@ -5177,11 +5211,28 @@ class AlertService:
         rejection, drops its grant (never steals ownership back),
         blocks only this symbol and raises, rejecting the whole
         transaction with no partial effect.  Returns the verified
-        generation, or None when not wired/not this tick."""
-        found = self._tick_checkpoint_key(obj)
+        generation, or None when not this tick, or unwired with no
+        grant held (the legacy shadow-off path).  Unwired WITH a
+        grant held -- the shadow flag turned off under a live
+        holder -- raises: the stale holder's write must not slip
+        past a fence that merely stopped being checked."""
+        found = self._tick_checkpoint_key(obj, require_wired=False)
         if found is None:
             return None
         key, ck, _ctx = found
+        if not self._evaluation_checkpoint_wired():
+            generation = self._held_lease_generation(key)
+            if generation is None:
+                return None
+            self._note_fence_unwired(key, generation)
+            log.error(
+                "AlertService: %s write fenced whole at generation "
+                "%s: checkpointing unwired (shadow flag off) under "
+                "a held lease; no financial effect committed.",
+                key, generation)
+            raise StaleLeaseError(
+                ck, self._lease_owner_id(), generation,
+                None, None, "checkpoint_unwired")
         from capitalguard.application.services.evaluation_checkpoint import (
             StaleGenerationError)
         generation = self._ensure_checkpoint_generation(key, ck)
@@ -5211,21 +5262,30 @@ class AlertService:
         on SQLite -- and the fence check itself must never be the
         thing that blocks the tick.
 
-        Returns True when this worker may evaluate (lease held, or
-        checkpointing not wired so behaviour is unchanged), False
-        when another live owner holds the symbol or the service is
-        stopping: the tick is not evaluated here, no catch-up is
-        requested for a path the live owner is evaluating, and
-        other symbols continue.  A DB failure raises: the tick
-        stays unevaluated rather than evaluating under no
-        ownership."""
-        if key in self._lease_grants() or key in self.__dict__.get(
-                "_evaluation_checkpoint_generations", {}):
-            return not self.__dict__.get("_stopping")
+        Returns True when this worker may evaluate (lease held
+        under wired checkpointing, or checkpointing never wired
+        for this symbol so behaviour is unchanged), False when
+        another live owner holds the symbol, the service is
+        stopping, or the shadow flag was turned off under a held
+        grant -- a stale holder never passes before the fence
+        check merely because the flag went off; its grant stays
+        remembered so the checkpoint loop releases the lease for
+        the next owner.  The tick is not evaluated here, no
+        catch-up is requested for a path the live owner is
+        evaluating, and other symbols continue.  A DB failure
+        raises: the tick stays unevaluated rather than evaluating
+        under no ownership."""
         if self.__dict__.get("_stopping"):
             return False
+        generation = self._held_lease_generation(key)
         if not self._evaluation_checkpoint_wired():
-            return True
+            if generation is None:
+                return True
+            self._note_fence_unwired(key, generation)
+            return False
+        if generation is not None:
+            return key not in self.__dict__.get(
+                "_evaluation_checkpoint_blocked", set())
         blocked_until = self.__dict__.get(
             "_worker_lease_blocked_until", {}).get(key)
         if blocked_until is not None \
@@ -5249,11 +5309,13 @@ class AlertService:
         result rows together.  Without this, a notice helper
         committing mid-transaction would land the financial event
         before the fence -- the exact partial effect blueprint 3.3
-        forbids.  False outside a wired tick (behaviour unchanged)."""
-        if self._tick_checkpoint_key(obj) is None:
+        forbids.  False outside a wired tick (behaviour unchanged);
+        a stale grant holder under a turned-off shadow flag raises
+        from the fence instead of committing early."""
+        if self._tick_checkpoint_key(obj, require_wired=False) is None:
             return False
         self.verify_tick_generation(session, obj)
-        return True
+        return self._evaluation_checkpoint_wired()
 
     def stage_tick_results(self, session, obj, transitions) -> int:
         """Stage this tick's per-transition result rows in the
@@ -5272,14 +5334,18 @@ class AlertService:
         without its row."""
         if not transitions:
             return 0
-        found = self._tick_checkpoint_key(obj)
+        found = self._tick_checkpoint_key(obj, require_wired=False)
         if found is None:
             return 0
         _key, ck, ctx = found
         # Fencing covers every tick write; result rows additionally
         # need the agg interval they name.  An unsequenced tick is
-        # fenced above and stages nothing.
+        # fenced above and stages nothing.  Unwired with a grant
+        # held raises from the fence; unwired without one stages
+        # nothing (legacy shadow-off behaviour).
         generation = self.verify_tick_generation(session, obj)
+        if generation is None:
+            return 0
         if type(ctx.get("agg_start")) is not int \
                 or type(ctx.get("agg_end")) is not int:
             return 0

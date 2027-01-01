@@ -6,6 +6,7 @@ boot resumer, absent evidence probe never orphans, gap-sink
 failure retries, alert wiring order (sink before streamer start),
 real providers, and the default-off evaluation flag.
 """
+import asyncio
 import inspect
 from datetime import datetime, timedelta, timezone
 from decimal import Decimal
@@ -20,11 +21,11 @@ from capitalguard.application.services.alert_service import AlertService
 from capitalguard.application.services.evaluation_checkpoint import (
     CheckpointKey)
 from capitalguard.application.services.progress_checkpoints import (
-    ProgressCheckpointStore, ProgressPoint)
+    ProgressCheckpointStore, ProgressPoint, ReceiptInput)
 from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, existing_financial_proof_provider)
 from capitalguard.application.services.worker_lease import (
-    WorkerLeaseStore)
+    LeaseGrant, StaleLeaseError, WorkerLeaseStore)
 from capitalguard.infrastructure.db.models.base import Base
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
@@ -108,6 +109,213 @@ def test_confirmed_absence_still_orphans(factory):
     assert session.query(EvidenceManifest).one().status == "ORPHAN"
     assert problems == ("evidence_manifest_orphan:evidence/btc/old",)
     session.close()
+
+
+def test_absent_probe_names_fresh_pending_manifest(factory):
+    # Provider unavailable is named at once, not only after the
+    # orphan TTL: a fresh PENDING manifest keeps its status (no
+    # ORPHAN conversion) and coverage is untouched.
+    session = factory()
+    progress = ProgressCheckpointStore()
+    progress.declare_archive_intent(
+        session, KEY, start=1, end=20, object_key="evidence/btc/fresh",
+        object_fingerprint="e" * 64, object_size=10)
+    session.commit()
+    before = progress.snapshot(session, KEY).bound(
+        ProgressPoint.EVIDENCE_COMPLETE)
+    problems = progress.reconcile_manifests(session, KEY,
+                                            object_probe=None)
+    session.commit()
+    assert session.query(EvidenceManifest).one().status == "PENDING"
+    assert problems == (
+        "evidence_manifest_probe_unavailable:evidence/btc/fresh",)
+    assert progress.snapshot(session, KEY).bound(
+        ProgressPoint.EVIDENCE_COMPLETE) == before
+    session.close()
+
+
+def _committed_manifest(factory):
+    session = factory()
+    progress = ProgressCheckpointStore()
+    progress.record_received(session, KEY, [ReceiptInput(
+        1, 20, "a" * 64, "live", 1000)])
+    progress.declare_archive_intent(
+        session, KEY, start=1, end=20,
+        object_key="evidence/btc/committed",
+        object_fingerprint="e" * 64, object_size=10)
+    _state, problems = progress.commit_evidence_manifest(
+        session, KEY, object_key="evidence/btc/committed",
+        readback_fingerprint="e" * 64, readback_size=10)
+    assert problems == ()
+    session.commit()
+    assert progress.snapshot(session, KEY).bound(
+        ProgressPoint.EVIDENCE_COMPLETE) == 20
+    session.close()
+    return progress
+
+
+def test_absent_probe_names_committed_manifest_coverage_kept(factory):
+    # COMMITTED without a probe enters reconciliation: the missing
+    # provider is a named blocker, the manifest is not regressed
+    # and proven evidence coverage is not lowered.
+    progress = _committed_manifest(factory)
+    session = factory()
+    problems = progress.reconcile_manifests(session, KEY,
+                                            object_probe=None)
+    session.commit()
+    assert session.query(EvidenceManifest).one().status == "COMMITTED"
+    assert problems == (
+        "evidence_manifest_probe_unavailable:evidence/btc/committed",)
+    assert progress.snapshot(session, KEY).bound(
+        ProgressPoint.EVIDENCE_COMPLETE) == 20
+    session.close()
+
+
+def test_absent_probe_names_scope_without_manifests(factory):
+    # A scope with no manifests at all still returns the named
+    # provider blocker instead of silently passing evidence
+    # completeness, and it surfaces as a resumer blocker.
+    progress = ProgressCheckpointStore()
+    session = factory()
+    problems = progress.reconcile_manifests(session, KEY,
+                                            object_probe=None)
+    session.commit()
+    session.close()
+    assert problems == (
+        "evidence_manifest_probe_unavailable:scope:"
+        "binance:Futures:BTCUSDT:no_manifests",)
+    report = BootProgressResumer(
+        factory, lease_owner_id="boot:test").resume_all([KEY])[KEY.scope]
+    assert problems[0] in report.blockers
+    assert problems[0] not in report.reconciled
+
+
+def test_failing_probe_names_fresh_pending_and_committed(factory):
+    # A probe that raises is provider-unavailable for both a fresh
+    # PENDING and a COMMITTED manifest: named, statuses and proven
+    # coverage untouched, nothing orphaned or regressed.
+    progress = _committed_manifest(factory)
+    session = factory()
+    progress.declare_archive_intent(
+        session, KEY, start=21, end=30, object_key="evidence/btc/fresh",
+        object_fingerprint="f" * 64, object_size=10)
+    session.commit()
+
+    def boom(_key):
+        raise RuntimeError("archive down")
+
+    problems = progress.reconcile_manifests(session, KEY,
+                                            object_probe=boom)
+    session.commit()
+    statuses = {m.object_key: m.status
+                for m in session.query(EvidenceManifest).all()}
+    assert statuses == {"evidence/btc/committed": "COMMITTED",
+                        "evidence/btc/fresh": "PENDING"}
+    assert set(problems) == {
+        "evidence_manifest_probe_unavailable:evidence/btc/committed",
+        "evidence_manifest_probe_unavailable:evidence/btc/fresh"}
+    assert progress.snapshot(session, KEY).bound(
+        ProgressPoint.EVIDENCE_COMPLETE) == 20
+    session.close()
+
+
+def _wired_alert(factory=None, *, shadow_enabled=True):
+    alert = object.__new__(AlertService)
+    alert.__dict__.update({
+        "_instance_id": "reviewer-blockers",
+        "_stopping": False,
+        "_evaluation_checkpoint_enabled": True,
+        "_evaluation_checkpoint_session_factory": factory,
+        "_evaluation_checkpoint_generations": {},
+        "_evaluation_checkpoint_outcomes": {},
+        "_evaluation_checkpoint_blocked": set(),
+        "_worker_lease_grants": {},
+        "_worker_lease_blocked_until": {},
+        "streamer": SimpleNamespace(event_log_shadow=SimpleNamespace(
+            enabled=shadow_enabled)),
+    })
+    return alert
+
+
+def test_transient_renewal_error_isolated_and_stops_acceptance(
+        factory, monkeypatch):
+    # One symbol's transient renewal error drops only its grant,
+    # names it and stops it accepting new work; the other symbol
+    # renews and keeps evaluating.
+    alert = _wired_alert(factory)
+    assert asyncio.run(
+        alert._ensure_tick_generation("BTCUSDT:Futures")) is True
+    assert asyncio.run(
+        alert._ensure_tick_generation("ETHUSDT:Futures")) is True
+    original_renew = WorkerLeaseStore.renew
+
+    def flaky_renew(self, session, key, owner_id, generation, **kw):
+        if key.symbol == "BTCUSDT":
+            raise RuntimeError("transient db error")
+        return original_renew(
+            self, session, key, owner_id, generation, **kw)
+
+    monkeypatch.setattr(WorkerLeaseStore, "renew", flaky_renew)
+    outcomes = alert._renew_worker_leases(factory)
+    assert outcomes == {
+        "BTCUSDT:Futures": "lease_renew_error:RuntimeError",
+        "ETHUSDT:Futures": "lease_renewed"}
+    assert "BTCUSDT:Futures" not in alert._worker_lease_grants
+    assert "ETHUSDT:Futures" in alert._worker_lease_grants
+    assert "BTCUSDT:Futures" in alert._evaluation_checkpoint_blocked
+    assert alert._evaluation_checkpoint_outcomes[
+        "BTCUSDT:Futures"] == "lease_renew_error:RuntimeError"
+    # Acceptance stopped for the failed symbol only.
+    assert asyncio.run(
+        alert._ensure_tick_generation("BTCUSDT:Futures")) is False
+    assert asyncio.run(
+        alert._ensure_tick_generation("ETHUSDT:Futures")) is True
+
+
+def test_shadow_off_old_grant_holder_does_not_pass_fence(factory):
+    # Turning the shadow flag off must not let a stale grant holder
+    # pass before the fence check: tick acceptance and the write
+    # fence both refuse it named, while a never-wired holder (no
+    # grant) keeps the legacy unwired behaviour.
+    alert = _wired_alert(None, shadow_enabled=True)
+    grant = LeaseGrant(KEY, alert._lease_owner_id(), 3, 1, "shard")
+    alert._worker_lease_grants["BTCUSDT:Futures"] = grant
+    alert._evaluation_checkpoint_generations["BTCUSDT:Futures"] = 3
+    assert asyncio.run(
+        alert._ensure_tick_generation("BTCUSDT:Futures")) is True
+    # Shadow kill switch off: the old holder no longer passes.
+    alert.streamer = SimpleNamespace(
+        event_log_shadow=SimpleNamespace(enabled=False))
+    assert alert._evaluation_checkpoint_wired() is False
+    assert asyncio.run(
+        alert._ensure_tick_generation("BTCUSDT:Futures")) is False
+    assert alert._evaluation_checkpoint_outcomes[
+        "BTCUSDT:Futures"].startswith("lease_fence_unwired")
+    from capitalguard.application.services import alert_service as mod
+    mod._TICK_CONTEXT.set({"key": "BTCUSDT:Futures", "agg_start": 1,
+                           "agg_end": 1, "transitions": []})
+    try:
+        obj = SimpleNamespace(asset="BTCUSDT", market="Futures")
+        session = factory()
+        try:
+            with pytest.raises(StaleLeaseError):
+                alert.verify_tick_generation(session, obj)
+            session.rollback()
+            with pytest.raises(StaleLeaseError):
+                alert.stage_tick_results(session, obj, [{
+                    "transition_key": "recommendation_event:11",
+                    "subject_type": "recommendation", "subject_id": 7,
+                    "event_id": 11, "action": "ACTIVATED",
+                    "result_status": "ACTIVE", "payload": {}}])
+            session.rollback()
+        finally:
+            session.close()
+    finally:
+        mod._TICK_CONTEXT.set(None)
+    # No grant held: shadow off is the unchanged legacy path.
+    legacy = _wired_alert(None, shadow_enabled=False)
+    assert asyncio.run(
+        legacy._ensure_tick_generation("BTCUSDT:Futures")) is True
 
 
 def test_gap_sink_failure_clears_dedupe_and_retries():

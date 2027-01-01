@@ -57,11 +57,14 @@ trust.  Financial proof is supplied from existing rows only where
 they prove it (evaluated action row + no transition row =
 no-transition); transition intervals have no durable
 interval-to-outbox-intent link and stay ``financial_proof_pending``.
-No archive object probe is wired in production yet: an old PENDING
-manifest then stops named ``evidence_manifest_probe_unavailable``
-with status and coverage untouched -- provider absence is never
-read as object absence.  Nothing is skipped: bounds stay at the
-last contiguous proven interval, so the alert checkpoint flush
+No archive object probe is wired in production yet: evidence
+completeness then stops named
+``evidence_manifest_probe_unavailable`` as a report blocker for a
+PENDING manifest of any age, a COMMITTED manifest, and a scope
+with no manifests at all, with status and coverage untouched --
+provider absence is never read as object absence.  Nothing is
+skipped: bounds stay at the last contiguous proven interval, so
+the alert checkpoint flush
 picks up exactly there, with no loss and no repeat.
 """
 
@@ -245,7 +248,16 @@ class BootProgressResumer:
                 manifest_problems = self._progress.reconcile_manifests(
                     session, key, object_probe=self._object_probe,
                     orphan_after_seconds=self._orphan_after_seconds)
-                reconciled.extend(manifest_problems)
+                for problem in manifest_problems:
+                    # Adoption is a reconciliation; every other
+                    # manifest outcome (probe unavailable, orphan,
+                    # missing object, deletion blocked) is a named
+                    # blocker in the report, never buried as
+                    # reconciled.
+                    if problem.startswith("evidence_orphan_adopted:"):
+                        reconciled.append(problem)
+                    else:
+                        blockers.append(problem)
                 financial_done = self._reconcile_financial(
                     session, key, generation, reconciled, blockers)
             except ValueError as exc:
