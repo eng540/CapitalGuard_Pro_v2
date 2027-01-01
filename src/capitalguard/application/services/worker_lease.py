@@ -154,8 +154,13 @@ def shard_key_for(key: CheckpointKey, *, hot_scopes=(),
 
 def moved_shards(old: dict, new: dict) -> list:
     """Shard keys whose worker changes between two assignment maps:
-    exactly the shards a rebalance must evacuate and re-acquire."""
-    return sorted(k for k in new if old.get(k) != new[k])
+    exactly the shards a rebalance must evacuate and re-acquire.
+    A shard present in ``old`` but absent from ``new`` (a hot scope
+    removed, a shard count shrunk) is reported too: its old owner
+    must still evacuate it, or it would keep evaluating a shard the
+    current epoch no longer assigns to anyone."""
+    return sorted(k for k in old.keys() | new.keys()
+                  if old.get(k) != new.get(k))
 
 
 class WorkerLeaseStore:

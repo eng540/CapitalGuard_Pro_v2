@@ -258,8 +258,25 @@ def test_virtual_shards_hot_symbol_and_assignment_epoch(db_path):
     s.commit()
     assert STORE.assignment_map(s) == third
     assert STORE.assigned_worker(s, KEY, hot_scopes=hot) is None
+    # The removed hot shard is reported as moved, so its old owner
+    # is driven to evacuate it instead of silently keeping it.
+    assert "hot:binance:Futures:BTCUSDT" in moved_shards(second, third)
     s.close()
     engine.dispose()
+
+
+def test_moved_shards_reports_removed_shards():
+    old = {"shard:000": "worker-a", "shard:001": "worker-b",
+           "hot:binance:Futures:BTCUSDT": "worker-a"}
+    # shard:000 unchanged, shard:001 reassigned, the hot shard
+    # removed entirely, shard:002 newly added.
+    new = {"shard:000": "worker-a", "shard:001": "worker-c",
+           "shard:002": "worker-b"}
+    assert moved_shards(old, new) == [
+        "hot:binance:Futures:BTCUSDT", "shard:001", "shard:002"]
+    # Removal alone is a move; identity is not.
+    assert moved_shards(old, {}) == sorted(old)
+    assert moved_shards(old, dict(old)) == []
 
 
 def test_rebalance_evacuation_at_bound_during_gap(db_path):
