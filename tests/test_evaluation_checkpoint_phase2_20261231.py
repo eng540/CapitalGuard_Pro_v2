@@ -1088,6 +1088,10 @@ def test_shadow_disabled_writer_is_not_wired(db_path):
     service.__dict__["streamer"] = SimpleNamespace(
         event_log_shadow=SimpleNamespace(enabled=False))
     assert service._evaluation_checkpoint_wired() is False
+    # A hand-assigned streamer alone is not live wiring; start()'s
+    # runner setting the live flag is (shadow switch irrelevant).
+    assert service._worker_lease_wired() is False
+    service.__dict__["_worker_lease_live_started"] = True
     assert service._worker_lease_wired() is True
     service.__dict__["streamer"] = SimpleNamespace(
         event_log_shadow=SimpleNamespace(enabled=True))
@@ -1134,6 +1138,9 @@ def test_postgresql_shadow_disabled_fencing_without_checkpoint_writes(
             "_evaluation_checkpoint_result_writers": {},
             "_evaluation_result_buffer": {},
             "_stopping": False,
+            # start()'s live runner built the streamer (production
+            # wiring, shadow off); hand-assignment alone is not.
+            "_worker_lease_live_started": True,
             "streamer": SimpleNamespace(
                 event_log_shadow=SimpleNamespace(enabled=False)),
         })
@@ -1180,6 +1187,9 @@ def test_postgresql_shadow_disabled_fencing_without_checkpoint_writes(
             "_evaluation_checkpoint_result_writers": {},
             "_evaluation_result_buffer": {},
             "_stopping": False,
+            # start()'s live runner built the streamer (production
+            # wiring, shadow off); hand-assignment alone is not.
+            "_worker_lease_live_started": True,
             "streamer": SimpleNamespace(
                 event_log_shadow=SimpleNamespace(enabled=False)),
         })

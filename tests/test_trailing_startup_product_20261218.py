@@ -819,7 +819,36 @@ def child_args(target, phase, stamp, gate=None):
 ENV = {'PATH': os.environ.get('PATH', ''), 'PYTHONPATH': 'src:.'}
 
 
+def expire_lease_before_restart(target):
+    """Simulate the crashed incarnation's lease TTL passing in the
+    database clock before the restart incarnation starts.
+
+    The seed child exits via os._exit (crash, no stop/release), so
+    its path lease stays active: a restart must not steal it from
+    a possibly-live owner, and takeover is lawful only after
+    expiry/release (worker-lease contract, same DB-clock expiry
+    the checkpoint crash-replay suite uses).  Expiring here is
+    the passage of that TTL, not a weakening of any assertion:
+    every phase assertion below is unchanged."""
+    from sqlalchemy import create_engine, inspect, text
+    url = target if target.startswith('postgresql') else f'sqlite:///{target}'
+    engine = create_engine(url)
+    try:
+        if not inspect(engine).has_table('path_leases'):
+            return
+        past = ("CURRENT_TIMESTAMP - interval '1 second'"
+                if engine.dialect.name == 'postgresql'
+                else "datetime('now', '-1 second')")
+        with engine.begin() as conn:
+            conn.execute(text(
+                f'UPDATE path_leases SET expires_at = {past}'))
+    finally:
+        engine.dispose()
+
+
 def run(target, phase, stamp):
+    if not phase.startswith(('seed', 'bench', 'followers', 'verify')):
+        expire_lease_before_restart(target)
     proc = subprocess.run(child_args(target, phase, stamp), env=ENV, text=True, capture_output=True, timeout=30)
     assert proc.returncode == 0, (proc.stdout, proc.stderr)
     return proc.stdout, proc.stderr
@@ -884,6 +913,10 @@ def test_pg_source_target_edit_persists_nested_decimal_for_both_followers(pg_tar
 def test_pg_workers_race_on_existing_writer(pg_target, tmp_path, phase):
     stamp = int(time.time() * 1000) + 30000
     run(pg_target, 'seed', stamp)
+    # Restart takeover is lawful only after the crashed seed
+    # incarnation's lease expires in the database clock; the two
+    # racers then race the CAS acquisition itself.
+    expire_lease_before_restart(pg_target)
     gate = tmp_path / 'release'
     processes = []
     try:
@@ -897,7 +930,11 @@ def test_pg_workers_race_on_existing_writer(pg_target, tmp_path, phase):
         gate.touch()
         outputs = [p.communicate(timeout=30) for p in processes]
         assert [p.returncode for p in processes] == [0, 0], outputs
-        assert any('TERMS_VERSION_CHANGED' in err or 'SCOPE_VERSION_CHANGED' in err for _, err in outputs)
+        # Exactly one racer owns the path: the loser is fenced by
+        # name (lease held / stale terms), never a second writer;
+        # verify-race below proves one close and two moves total.
+        assert any('TERMS_VERSION_CHANGED' in err or 'SCOPE_VERSION_CHANGED' in err
+                   or 'lease held by' in err for _, err in outputs)
         run(pg_target, 'verify-race', stamp)
     finally:
         for p in processes:

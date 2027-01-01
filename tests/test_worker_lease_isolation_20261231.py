@@ -672,13 +672,19 @@ def test_shadow_disabled_ownership_and_fencing_still_wired(
     second, _factory2, engine2 = _alert_service(db_path)
     try:
         # Production wiring, shadow kill switch OFF: no injected
-        # factory (the live default factory is the DB), streamer
-        # present carrying a disabled shadow writer.
+        # factory (the live default factory is the DB), and
+        # start()'s live runner built the streamer (the flag it
+        # sets before the streamer starts), carrying a disabled
+        # shadow writer.  A streamer assigned by hand alone is
+        # not live wiring (backfill unit stubs must not reach
+        # for the default DB or be fenced by a rival lease).
         for service in (first, second):
             service.__dict__[
                 "_evaluation_checkpoint_session_factory"] = None
             service.__dict__["streamer"] = SimpleNamespace(
                 event_log_shadow=SimpleNamespace(enabled=False))
+            assert service._worker_lease_wired() is False
+            service.__dict__["_worker_lease_live_started"] = True
         monkeypatch.setattr(uow, "_session_factory", factory)
         assert first._worker_lease_wired() is True
         assert first._evaluation_checkpoint_wired() is False
@@ -787,6 +793,100 @@ def test_tick_fence_verified_once_per_transaction(db_path, monkeypatch):
             session.rollback(); session.close()
         finally:
             mod._TICK_CONTEXT.set(None)
+    finally:
+        _stop_lease_thread(service)
+        engine.dispose()
+
+
+def test_renewal_due_only_not_per_flush_wake(db_path):
+    """The checkpoint thread wakes per evaluated interval; renewal
+    must run only on the renew interval since acquisition/last
+    renewal, never one lease write + commit per tick (the DML-count
+    regression: 6 path_lease updates inside 6 trailing moves)."""
+    import asyncio
+    import time as _time
+    service, factory, engine = _alert_service(db_path)
+    try:
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
+        check = factory()
+        before = STORE.get(check, KEY).expires_at
+        check.close()
+        assert service._renew_worker_leases(
+            factory, only_due=True) == {}
+        check = factory()
+        assert STORE.get(check, KEY).expires_at == before
+        check.close()
+        # Once the interval has elapsed the same call renews.
+        service.__dict__["_worker_lease_renewed_mono"][
+            "BTCUSDT:Futures"] = _time.monotonic() - 60
+        assert service._renew_worker_leases(
+            factory, only_due=True) == {
+                "BTCUSDT:Futures": "lease_renewed"}
+    finally:
+        _stop_lease_thread(service)
+        engine.dispose()
+
+
+def test_lease_blocked_drops_resimulated_after_takeover(db_path):
+    """Ticks dropped while a rival owned the symbol are not lost
+    behind the next live price: after the rival lease expires in
+    the database clock, the retry step acquires, gates live ticks
+    and requests resync from the earliest dropped agg id; replay
+    ticks evaluate, and the gate lifts only once the evaluated
+    frontier covers the dropped interval."""
+    import asyncio
+    from types import SimpleNamespace
+    engine, session = open_session(db_path)
+    STORE.acquire(session, KEY, "worker-rival")
+    session.commit(); session.close(); engine.dispose()
+    service, factory, engine = _alert_service(db_path)
+    calls = []
+    service.__dict__["streamer"] = SimpleNamespace(
+        client=SimpleNamespace(
+            request_resync=lambda sym, from_id: (
+                calls.append((sym, from_id)) or "launched")))
+    try:
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is False
+        for agg_id in (11, 12):
+            service._note_lease_dropped_tick(
+                "BTCUSDT:Futures",
+                {"symbol": "BTCUSDT", "market": "Futures",
+                 "agg_id": agg_id})
+        assert service.__dict__["_worker_lease_dropped"] == {
+            "BTCUSDT:Futures": [11, 12]}
+        # Still held: retry steals nothing and requests nothing.
+        service.__dict__["_worker_lease_blocked_until"][
+            "BTCUSDT:Futures"] = 0.0
+        assert service._retry_blocked_worker_leases() == {
+            "BTCUSDT:Futures": "lease_still_held"}
+        assert calls == []
+        # Rival lease expires in the database clock: takeover,
+        # gate, and resync from the earliest dropped id.
+        expire_lease(db_path)
+        service.__dict__["_worker_lease_blocked_until"][
+            "BTCUSDT:Futures"] = 0.0
+        assert service._retry_blocked_worker_leases() == {
+            "BTCUSDT:Futures": "lease_acquired_resync_begun"}
+        assert calls == [("BTCUSDT", 11)]
+        assert service._worker_lease_grants[
+            "BTCUSDT:Futures"].generation == 2
+        assert "BTCUSDT:Futures" in service.__dict__[
+            "_worker_degraded"]
+        # Live ticks wait behind the replay; replay evaluates.
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is False
+        assert asyncio.run(service._ensure_tick_generation(
+            "BTCUSDT:Futures", replay=True)) is True
+        assert service._lease_resync_outstanding(
+            "BTCUSDT:Futures") is True
+        service.__dict__["_evaluated_state"]["BTCUSDT:Futures"] = [
+            12, {}]
+        assert service._lease_resync_outstanding(
+            "BTCUSDT:Futures") is False
+        assert asyncio.run(
+            service._ensure_tick_generation("BTCUSDT:Futures")) is True
     finally:
         _stop_lease_thread(service)
         engine.dispose()
