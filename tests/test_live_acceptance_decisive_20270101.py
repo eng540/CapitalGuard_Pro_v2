@@ -3434,11 +3434,12 @@ def db(request, tmp_path):
         handle = Db(f"sqlite:///{tmp_path / 'acceptance.db'}")
     else:
         handle = Db(_pg_url_or_skip())
-    Base.metadata.create_all(handle.engine, tables=TABLES)
     if request.param == "postgresql":
-        names = ", ".join(t.name for t in TABLES)
-        with handle.engine.begin() as conn:
-            conn.execute(text(f"TRUNCATE {names} CASCADE"))
+        # Event log/heads/anchor are append-only (truncate is
+        # blocked by trigger); reset the disposable schema by
+        # drop/create instead.
+        Base.metadata.drop_all(handle.engine, tables=TABLES)
+    Base.metadata.create_all(handle.engine, tables=TABLES)
     yield handle
     handle.close()
 
