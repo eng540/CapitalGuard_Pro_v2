@@ -189,12 +189,20 @@ def test_pg_composite_index_plan_and_tamper_after_horizon(pg_factory):
     reports = run_boot_progress_resume(factory)
     assert reports[BTC.scope].snapshot.bound(
         ProgressPoint.PERSISTED) == 3000
-    # Corrupt the tail head fingerprint: anchor/horizon must name it.
+    # Corrupt the tail head fingerprint (DDL bypass of the
+    # append-only trigger, the declared threat-model limit):
+    # anchor/horizon must name it.
     with engine.begin() as conn:
+        conn.execute(text(
+            "ALTER TABLE market_event_batch_head "
+            "DISABLE TRIGGER trg_market_event_head_immutable"))
         conn.execute(text(
             "UPDATE market_event_batch_head SET fingerprint=:fp "
             "WHERE symbol='BTCUSDT' AND batch_seq=3000"),
             {"fp": "0" * 64})
+        conn.execute(text(
+            "ALTER TABLE market_event_batch_head "
+            "ENABLE TRIGGER trg_market_event_head_immutable"))
     store = ProgressCheckpointStore()
     session = factory()
     try:
@@ -335,15 +343,20 @@ def test_pg_corrupt_new_batch_after_horizon_blocks(pg_factory):
             venue="binance", market="Futures", symbol="BTCUSDT",
             batch_seq=21, id_min=21, id_max=21, event_count=1,
             fingerprint=head_fp, prev_fingerprint=prev)])
+        old_afp = conn.execute(text(
+            "SELECT anchor_fingerprint FROM market_event_log_anchor "
+            "WHERE symbol='BTCUSDT'")).scalar()
         conn.execute(text(
             "UPDATE market_event_log_anchor SET "
             "anchored_batch_seq=21, anchored_head_fingerprint=:fp, "
             "anchored_id_max=21, anchored_event_total=21, "
-            "anchor_fingerprint=:afp WHERE symbol='BTCUSDT'"),
-            {"fp": head_fp, "afp": anchor_fingerprint(
+            "anchor_fingerprint=:afp, prev_anchor_fingerprint=:pafp "
+            "WHERE symbol='BTCUSDT'"),
+            {"fp": head_fp, "pafp": old_afp,
+             "afp": anchor_fingerprint(
                 BTC.scope, batch_seq=21, head_fingerprint=head_fp,
                 id_max=21, event_total=21,
-                prev_anchor_fingerprint="")})
+                prev_anchor_fingerprint=old_afp)})
     session = factory()
     try:
         problems = ProgressCheckpointStore().verify_chain_and_anchor(
@@ -470,7 +483,7 @@ def test_pg_ambiguous_lease_acquire_recovers_generation(pg_factory):
     reports = resume_scopes_with_lease(
         factory, BootProgressResumer(factory), [BTC],
         lease_owner_id="boot-owner-pg", retry_delays=(0,))
-    assert reports[BTC.scope].generation == grant.generation
+    assert reports[BTC.scope].generation > grant.generation
     assert reports[BTC.scope].snapshot.bound(
         ProgressPoint.PERSISTED) == 10
     assert not any(b.startswith("lease_held")
