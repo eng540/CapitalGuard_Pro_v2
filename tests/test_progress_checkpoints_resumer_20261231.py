@@ -826,11 +826,15 @@ def test_models_registered_and_migration_chained():
     versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
     migration = (versions / "20261231_progress_checkpoints.py").read_text()
     assert "revision = '20261231_progress_checkpoints'" in migration
-    assert "down_revision = '20261231_event_log_anchor'" in migration
-    # Single chain: no other migration also revises the anchor head
-    # into a competing branch, and nothing revises this revision yet
-    # except a future single successor.
+    assert "down_revision = '20261231_path_leases'" in migration
+    # Single chain: path_leases alone revises the anchor head, this
+    # revision alone revises path_leases (no competing branch), and
+    # it is the single Alembic head.
+    anchor_successors = [p.name for p in versions.glob("*.py")
+                         if "down_revision = '20261231_event_log_anchor'"
+                         in p.read_text()]
+    assert anchor_successors == ["20261231_path_leases.py"]
     successors = [p.name for p in versions.glob("*.py")
-                  if "down_revision = '20261231_event_log_anchor'"
+                  if "down_revision = '20261231_path_leases'"
                   in p.read_text()]
     assert successors == ["20261231_progress_checkpoints.py"]

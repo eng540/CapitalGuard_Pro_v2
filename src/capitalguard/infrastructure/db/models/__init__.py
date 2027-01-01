@@ -62,6 +62,7 @@ from .event_log import (MarketEventLog, MarketEventBatchHead,
                         MarketEventLogAnchor)
 from .evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
+from .path_lease import PathLease, ShardAssignment
 from .progress_checkpoint import (
     PathProgressCheckpoint, MarketEventReceipt, EvidenceManifest)
 from .role_menu_scope import RoleMenuScope
@@ -139,6 +140,8 @@ __all__ = [
     "EvaluationCheckpoint",
     "EvaluationIntervalDeposit",
     "EvaluationResult",
+    "PathLease",
+    "ShardAssignment",
     "PathProgressCheckpoint",
     "MarketEventReceipt",
     "EvidenceManifest",

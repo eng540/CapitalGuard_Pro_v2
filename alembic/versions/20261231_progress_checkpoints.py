@@ -7,13 +7,13 @@ the section-5.2 archive manifest.  Built on the phase-1 event log
 and phase-2 evaluation checkpoints; no existing table changes.
 
 Revision ID: 20261231_progress_checkpoints
-Revises: 20261231_event_log_anchor
+Revises: 20261231_path_leases
 """
 from alembic import op
 import sqlalchemy as sa
 
 revision = '20261231_progress_checkpoints'
-down_revision = '20261231_event_log_anchor'
+down_revision = '20261231_path_leases'
 branch_labels = None
 depends_on = None
 
