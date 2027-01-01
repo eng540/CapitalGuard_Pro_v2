@@ -41,7 +41,10 @@ _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS = 180
 # an informational diagnostic, refreshed in the background at most this
 # often (live 2027-01-01: the uncached query made every /ready pay
 # 100-750ms server-side, and under pool contention its wait reached the
-# 10s pool timeout behind a 502). Failure still reads False.
+# 10s pool timeout behind a 502). Failure still reads False, and so does
+# an expired cached verdict: a stale True is never reported as verified
+# while its refresh is pending or hung (reviewer 20288) -- the detailed
+# face names the stale/unknown state and the verdict's age instead.
 _ACCEPTANCE_ORDER_CACHE_SECONDS = 30.0
 _WRITER_RENEW_SECONDS = 5.0
 _GATE_RETRY_SECONDS = 2.0
@@ -168,44 +171,64 @@ class LiveSpotEvidenceOwner:
             self._acceptance_order_cache = (value, time.monotonic())
             self._acceptance_order_refreshing = False
 
-    def _acceptance_order_verified(self):
-        """Last known acceptance-order verdict; never blocks the caller.
+    def _acceptance_order_snapshot(self):
+        """(verified, state, age_seconds); never blocks the caller.
 
-        A stale (or never-filled) cache starts one background refresh
-        and returns the previous value meanwhile -- False until the
-        first refresh lands, and False after any read failure, exactly
-        as the former synchronous read behaved on failure.
+        Fail-closed (reviewer 20288): only a fresh cached verdict may
+        read verified. A stale (or never-filled) cache starts one
+        background refresh and meanwhile reports False with its state
+        named -- "stale" with the expired verdict's age, "unknown"
+        before the first refresh lands, "unavailable" with no reader
+        -- so a hung refresh or a DB that has since turned False can
+        never keep displaying the old True as ready. A read failure
+        lands as a fresh False, as the former synchronous read behaved.
         """
         dispatch = getattr(self, '_on_verified_page', None)
         reader = getattr(dispatch, 'acceptance_order_verified_any', None)
         if reader is None:
-            return False
+            return False, 'unavailable', None
         if not hasattr(self, '_acceptance_order_lock'):
             self._acceptance_order_cache = (False, None)
             self._acceptance_order_refreshing = False
             self._acceptance_order_lock = threading.Lock()
         with self._acceptance_order_lock:
             value, at = self._acceptance_order_cache
-            stale = at is None or \
-                time.monotonic() - at > _ACCEPTANCE_ORDER_CACHE_SECONDS
+            now = time.monotonic()
+            age = None if at is None else now - at
+            stale = age is None or age > _ACCEPTANCE_ORDER_CACHE_SECONDS
             if stale and not self._acceptance_order_refreshing:
                 self._acceptance_order_refreshing = True
-                threading.Thread(
-                    target=self._refresh_acceptance_order, args=(reader,),
-                    name='acceptance-order-diagnostics', daemon=True).start()
-            return value
+                try:
+                    threading.Thread(
+                        target=self._refresh_acceptance_order,
+                        args=(reader,),
+                        name='acceptance-order-diagnostics',
+                        daemon=True).start()
+                except Exception:
+                    # No refresh is running; the next call may retry.
+                    # This call still reports fail-closed below.
+                    self._acceptance_order_refreshing = False
+            if age is None:
+                return False, 'unknown', None
+            if stale:
+                return False, 'stale', round(age, 1)
+            return bool(value), 'fresh', round(age, 1)
 
     def diagnostics(self):
         attempts, successes, ok, last_success = self._checks
         # Aggregated from durable per-case markers committed by the fenced recovery writer
-        # (never a provider-witness claim and never a constant). Any read failure stays False.
-        acceptance_order = self._acceptance_order_verified()
+        # (never a provider-witness claim and never a constant). Any read failure stays False,
+        # and an expired verdict reports fail-closed with its state and age (reviewer 20288).
+        (acceptance_order, acceptance_order_state,
+         acceptance_order_age) = self._acceptance_order_snapshot()
         return {
             'native_spot_source': 'binance-spot-individual-trade',
             'native_spot_probe_attempts': attempts,
             'native_spot_probe_matches': successes,
             'native_spot_transport_verified': ok and last_success is not None and time.monotonic() - last_success < _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS,
             'native_spot_acceptance_order_verified': acceptance_order,
+            'native_spot_acceptance_order_state': acceptance_order_state,
+            'native_spot_acceptance_order_age_seconds': acceptance_order_age,
             'native_spot_capture_rows_retained': len(self._spool),
             'native_spot_capture_unrecovered_gaps': int(bool(self._pending_live) or self._capture_overflow),
             'native_spot_capture_declared_gaps': self._declared_gap_count,

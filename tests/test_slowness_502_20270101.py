@@ -53,14 +53,20 @@ def test_diagnostics_never_blocks_on_acceptance_order_query():
     started = time.monotonic()
     result = owner.diagnostics()
     elapsed = time.monotonic() - started
-    # Returns at once with the not-yet-known verdict, refresh in flight.
+    # Returns at once with the not-yet-known verdict, refresh in flight:
+    # fail-closed, named unknown, no age to report yet.
     assert elapsed < 0.5
     assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "unknown"
+    assert result["native_spot_acceptance_order_age_seconds"] is None
     assert dispatch.entered.wait(timeout=5)
     dispatch.release.set()
     assert _wait_for(
         lambda: owner.diagnostics()
         ["native_spot_acceptance_order_verified"] is True)
+    fresh = owner.diagnostics()
+    assert fresh["native_spot_acceptance_order_state"] == "fresh"
+    assert 0 <= fresh["native_spot_acceptance_order_age_seconds"] <= 30
     # Within the cache window the DB aggregation is not re-run.
     calls = dispatch.calls
     owner.diagnostics()
@@ -81,8 +87,53 @@ def test_diagnostics_read_failure_stays_false():
 
 def test_diagnostics_without_dispatch_is_false():
     owner = LiveSpotEvidenceOwner(_Gate(), None)
-    assert owner.diagnostics()[
-        "native_spot_acceptance_order_verified"] is False
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "unavailable"
+    assert result["native_spot_acceptance_order_age_seconds"] is None
+
+
+def test_expired_true_is_fail_closed_with_age_while_refresh_hangs():
+    # Reviewer 20288: a cached True older than the 30s window must not
+    # keep reading as verified during its background refresh -- the DB
+    # may since have turned False, or the refresh may hang. It reports
+    # fail-closed, named stale, with the expired verdict's age, and
+    # /ready still never waits on the query.
+    dispatch = _Dispatch(value=True)
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner.diagnostics()
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_verified"] is True)
+    # Expire the True; the refresh now hangs and would return False.
+    dispatch.value = False
+    dispatch.delay = 1
+    dispatch.entered.clear()
+    dispatch.release.clear()
+    owner._acceptance_order_cache = (True, time.monotonic() - 45)
+    started = time.monotonic()
+    result = owner.diagnostics()
+    assert time.monotonic() - started < 0.5
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "stale"
+    assert 45 <= result["native_spot_acceptance_order_age_seconds"] < 50
+    # While the refresh hangs, repeated reads stay fail-closed and do
+    # not pile up further refresh threads.
+    assert dispatch.entered.wait(timeout=5)
+    calls = dispatch.calls
+    again = owner.diagnostics()
+    assert again["native_spot_acceptance_order_verified"] is False
+    assert again["native_spot_acceptance_order_state"] == "stale"
+    assert again["native_spot_acceptance_order_age_seconds"] >= 45
+    assert dispatch.calls == calls
+    # The refresh lands False: a fresh verdict, no longer stale.
+    dispatch.release.set()
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_state"] == "fresh")
+    landed = owner.diagnostics()
+    assert landed["native_spot_acceptance_order_verified"] is False
+    assert landed["native_spot_acceptance_order_age_seconds"] <= 30
 
 
 def test_chain_verify_duty_cap_yields_to_live_path():
