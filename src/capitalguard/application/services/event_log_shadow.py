@@ -130,6 +130,11 @@ def upsert_tail_anchor(session, scope: tuple, *, batch_seq: int,
         event_total = sum(int(head.event_count) for head in heads)
         if all(head.batch_seq != batch_seq for head in heads):
             event_total += int(event_count)
+    # anchored_id_max is the cumulative running maximum: a
+    # late-refill batch below the covered max advances seq/total
+    # without regressing the anchored bound.
+    if row is not None:
+        id_max = max(int(id_max), int(row.anchored_id_max))
     fingerprint = anchor_fingerprint(
         scope, batch_seq=batch_seq, head_fingerprint=head_fingerprint,
         id_max=id_max, event_total=event_total,
@@ -193,7 +198,7 @@ def tail_anchor_problems(session, scope: tuple, heads: list) -> list:
         problems.append(
             f"tail_batch_deleted:{row.anchored_batch_seq}")
     elif anchored.fingerprint != row.anchored_head_fingerprint \
-            or anchored.id_max != row.anchored_id_max:
+            or anchored.id_max > row.anchored_id_max:
         problems.append(
             f"anchored_head_mismatch:{row.anchored_batch_seq}")
     total = sum(head.event_count for head in heads
@@ -1152,7 +1157,7 @@ class EventLogShadowWriter:
             problems.append(
                 f"tail_batch_deleted:{row.anchored_batch_seq}")
         elif anchored.fingerprint != row.anchored_head_fingerprint \
-                or anchored.id_max != row.anchored_id_max:
+                or anchored.id_max > row.anchored_id_max:
             problems.append(
                 f"anchored_head_mismatch:{row.anchored_batch_seq}")
         # Cumulative total without rescanning settled heads: a

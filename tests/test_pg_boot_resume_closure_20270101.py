@@ -640,3 +640,29 @@ def test_pg_resume_commit_then_response_lost_no_duplicate(pg_factory):
         assert session.query(MarketEventReceipt).count() == 20
     finally:
         session.close()
+
+
+def test_pg_late_refill_anchor_id_max_running_max(pg_factory):
+    from capitalguard.application.services.event_log_shadow import (
+        upsert_tail_anchor)
+    engine, factory = pg_factory
+    session = factory()
+    upsert_tail_anchor(session, BTC.scope, batch_seq=1,
+                       head_fingerprint="a" * 64, id_max=3,
+                       event_count=3)
+    session.commit()
+    upsert_tail_anchor(session, BTC.scope, batch_seq=2,
+                       head_fingerprint="b" * 64, id_max=5,
+                       event_count=1)
+    session.commit()
+    # Late refill [4] in seq3: id_max regresses per batch, anchor
+    # keeps cumulative max 5 and the trigger accepts it.
+    upsert_tail_anchor(session, BTC.scope, batch_seq=3,
+                       head_fingerprint="c" * 64, id_max=4,
+                       event_count=1)
+    session.commit()
+    row = session.query(MarketEventLogAnchor).one()
+    assert row.anchored_batch_seq == 3
+    assert row.anchored_id_max == 5
+    assert row.anchored_event_total == 5
+    session.close()
