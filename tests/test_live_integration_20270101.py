@@ -543,7 +543,7 @@ def test_stop_joins_checkpoint_thread_no_commit_after_return(factory):
     alert._note_evaluated_interval("BTCUSDT:Futures", 100, 199)
     thread = alert.__dict__["_evaluation_checkpoint_thread"]
     assert thread.is_alive()
-    alert.stop()
+    assert alert.stop() is True
     assert not thread.is_alive()
     assert "stop_checkpoint_thread_join_timeout" not in \
         alert.__dict__.get("_stop_drain_errors", [])
@@ -707,3 +707,94 @@ def test_busy_checkpoint_thread_join_timeout_declared_degraded(
     lease = WorkerLeaseStore().get(session, KEY)
     assert lease.state == "evacuated"
     session.close()
+
+
+def test_stop_busy_checkpoint_join_timeout_refuses_false_completion(
+        factory, monkeypatch):
+    # Reviewer 20342: a checkpoint thread stuck inside its flush
+    # past the bounded join must not be ignored -- stop() used to
+    # release leases and return as if stopped while the stuck
+    # thread could still commit afterwards. Now the join timeout
+    # is a declared incomplete stop: False returned, degradation
+    # named, leases NOT released under the stuck thread; a retry
+    # after it exits joins, releases and completes.
+    alert = _wired_alert(factory)
+    alert.__dict__.update({
+        "_stop_drain_timeout_seconds": 0.2,
+        "_bg_loop": None,
+        "_bg_thread": None,
+        "streamer": None,
+    })
+    assert asyncio.run(
+        alert._ensure_tick_generation("BTCUSDT:Futures")) is True
+    _quiesce_checkpoint_thread(alert)  # grants kept, thread stopped
+    assert "BTCUSDT:Futures" in alert._worker_lease_grants
+    session = factory()
+    try:
+        assert session.query(PathLease).one().state == "active"
+    finally:
+        session.close()
+
+    entered = threading.Event()
+    release_flush = threading.Event()
+    committed_after_stop = []
+
+    def busy_flush(*_args, **_kwargs):
+        entered.set()
+        assert release_flush.wait(timeout=10)
+        committed_after_stop.append(True)  # the late commit
+        return {}
+
+    monkeypatch.setattr(
+        alert, "_flush_evaluation_checkpoints", busy_flush)
+    alert._schedule_evaluation_checkpoint_flush()
+    thread = alert.__dict__["_evaluation_checkpoint_thread"]
+    assert entered.wait(timeout=5)
+    try:
+        assert alert.stop() is False
+        assert thread.is_alive()  # still stuck inside the flush
+        assert "stop_checkpoint_thread_join_timeout" in \
+            alert.__dict__.get("_stop_drain_errors", [])
+        assert alert.__dict__["_stop_checkpoint_thread_stuck"] is True
+        # Leases were not released under the stuck thread: the
+        # grant is still held and the durable lease still active,
+        # so no next owner is invited in under a predecessor that
+        # may still commit.
+        assert "BTCUSDT:Futures" in alert._worker_lease_grants
+        assert alert._evaluation_checkpoint_outcomes.get(
+            "BTCUSDT:Futures") != "lease_released"
+        session = factory()
+        try:
+            assert session.query(PathLease).one().state == "active"
+        finally:
+            session.close()
+    finally:
+        release_flush.set()
+    # The stuck flush lands after the incomplete stop returned --
+    # exactly the race that must stay declared, never hidden.
+    thread.join(timeout=5)
+    assert committed_after_stop == [True]
+    assert not thread.is_alive()
+    # Retry completes honestly: joins the exited thread, releases
+    # the lease, clears the stuck declaration.
+    assert alert.stop() is True
+    assert alert.__dict__["_stop_checkpoint_thread_stuck"] is False
+    assert "BTCUSDT:Futures" not in alert._worker_lease_grants
+    session = factory()
+    try:
+        assert session.query(PathLease).one().state == "evacuated"
+    finally:
+        session.close()
+
+
+def test_owner_face_names_stuck_checkpoint_thread_stop():
+    from capitalguard.application.services.owner_operations import (
+        feed_diagnosis_lines)
+    lines = feed_diagnosis_lines({
+        "stop_drain_errors": ["stop_checkpoint_thread_join_timeout"],
+        "stop_checkpoint_thread_stuck": True})
+    assert any("إيقاف غير مكتمل" in line for line in lines), lines
+    lines = feed_diagnosis_lines({
+        "stop_drain_errors": [],
+        "stop_checkpoint_thread_stuck": False})
+    assert not any("إيقاف غير مكتمل" in line for line in lines), lines

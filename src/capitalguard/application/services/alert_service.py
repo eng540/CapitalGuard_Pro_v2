@@ -479,6 +479,7 @@ class AlertService:
         self._stop_degraded: bool = False
         self._stop_complete: Optional[bool] = None
         self._stop_lease_release_refused: bool = False
+        self._stop_checkpoint_thread_stuck: bool = False
         # Startup rebuild task and every future submitted through
         # _schedule_on_background_loop: tracked so stop() drains
         # them instead of leaving them pending on the loop
@@ -3659,6 +3660,11 @@ class AlertService:
                     "_evaluation_checkpoint_thread") is not None)
                 and self.__dict__[
                     "_evaluation_checkpoint_thread"].is_alive()),
+            # Owner-only: True while a stop() checkpoint-thread join
+            # timed out and the thread may still commit -- stop was
+            # declared incomplete and leases were not released.
+            "stop_checkpoint_thread_stuck": bool(self.__dict__.get(
+                "_stop_checkpoint_thread_stuck")),
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
@@ -3831,6 +3837,7 @@ class AlertService:
             self._stop_degraded = False
             self._stop_complete = None
             self._stop_lease_release_refused = False
+            self._stop_checkpoint_thread_stuck = False
         self._loop_heartbeat_mono = None
         self._guard_stopped_at = None
         self._heartbeat_task = None
@@ -4833,15 +4840,25 @@ class AlertService:
         stop() sets _stopping and wakes the loop first, so an idle
         thread exits at once and a busy one exits after its current
         step; a thread still alive past the bound is named, never
-        waited on forever."""
+        waited on forever.  False is a declared degradation, not a
+        completed stop: the stuck thread may still commit after
+        stop() returns, so stop() must not release leases (inviting
+        the next owner under a possibly-committing predecessor) and
+        must not claim completion.  The stuck state stays named in
+        owner diagnostics until a later stop() joins the thread."""
+        # Read under the creation lock: stop() set _stopping under
+        # the same lock, so the thread seen here is the only one
+        # that can exist -- no scheduler can create another after.
         with self._checkpoint_thread_lock_get():
             thread = self.__dict__.get(
                 "_evaluation_checkpoint_thread")
         if thread is None or not thread.is_alive() \
                 or thread is threading.current_thread():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = False
             return True
         thread.join(timeout=max(0.05, float(timeout)))
         if thread.is_alive():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = True
             errors = self.__dict__.setdefault("_stop_drain_errors", [])
             named = "stop_checkpoint_thread_join_timeout"
             if named not in errors:
@@ -4857,8 +4874,10 @@ class AlertService:
                 "AlertService: %s -- checkpoint thread did not exit "
                 "inside the bounded join; stop is declared "
                 "degraded/incomplete, leases are not released "
-                "under the live thread.", named)
+                "under the stuck thread (they expire by TTL), "
+                "and its in-flight commit may still land.", named)
             return False
+        self.__dict__["_stop_checkpoint_thread_stuck"] = False
         return True
 
     def _evaluation_checkpoint_wired(self) -> bool:
@@ -9526,8 +9545,9 @@ class AlertService:
         # _stopping under the checkpoint-thread lock: a scheduler
         # either created its thread before this point (the join
         # below then waits for it) or re-checks inside the lock
-        # and creates none.  No checkpoint commit can start after
-        # stop() returns.
+        # and creates none after stop() has begun; the existing
+        # thread is joined below, or the stop is declared
+        # degraded/incomplete on join timeout.
         with self._checkpoint_thread_lock_get():
             self._stopping = True
             wake = self.__dict__.get("_evaluation_checkpoint_wake")

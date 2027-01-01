@@ -1028,6 +1028,11 @@ def feed_diagnosis_lines(feed, *, name_cap: int = 4,
                     if len(names) > name_cap else "")
             lines.append(
                 f"أخطاء تصريف الإيقاف: {len(names)} ({shown}{rest}).")
+    if feed.get("stop_checkpoint_thread_stuck") is True:
+        lines.append(
+            "إيقاف غير مكتمل: خيط نقاط التقدم عالق بعد مهلة الضم؛ "
+            "لم تُحرَّر عقود الملكية تحته (تنتهي بمهلتها) وقد يلتزم "
+            "عمله الجاري بعد عودة الإيقاف.")
     # Event-log writer (reviewer HOLD 19633 on 3db9f883): report()
     # collecting last_write_error is not the owner face -- render it
     # here, bounded, before the no-streamer early return. Error type

@@ -495,7 +495,9 @@ async def on_shutdown():
     # Reviewer 20342: AlertService.stop() returns False on a
     # declared degraded/incomplete stop (e.g. checkpoint thread
     # alive past the bounded join, leases not released).  That
-    # must never be marked graceful or logged complete.
+    # must never be marked graceful or logged complete,
+    # and the graceful marker below is withheld while the
+    # stuck thread commit may still land.
     alert_stop_complete = True
     if alert_service:
         alert_stop_complete = alert_service.stop() is not False
@@ -530,7 +532,7 @@ async def on_shutdown():
             "Graceful-shutdown marker withheld: AlertService "
             "stop was degraded/incomplete.")
     app.state.runtime_status = (
-        "stopped" if alert_stop_complete else "stopped_degraded")
+        "stopped" if alert_stop_complete else "stopped_incomplete")
     if alert_stop_complete:
         log.info("🔌 Application shutdown complete.")
     else:
