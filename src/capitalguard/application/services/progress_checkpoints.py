@@ -994,8 +994,12 @@ class ProgressCheckpointStore:
         MISSING_INCIDENT: Evidence complete regresses to the
         remaining committed coverage and PostgreSQL evidence
         deletion is blocked named.  ``object_probe(object_key)``
-        returns (fingerprint, size) or None; without a probe,
-        nothing is adopted or regressed on assumption."""
+        returns (fingerprint, size) or None (confirmed absence).
+        No probe wired -- or a probe that fails -- is NOT confirmed
+        absence: the manifest keeps its status, coverage is
+        untouched, and the missing provider is named as a blocker
+        (``evidence_manifest_probe_unavailable``).  Only a probe
+        that actually ran may adopt, orphan or regress."""
         key = key.normalized()
         now = now or datetime.now(timezone.utc)
         problems = []
@@ -1012,8 +1016,21 @@ class ProgressCheckpointStore:
             if manifest.status == "PENDING" and created is not None \
                     and now - created > timedelta(
                         seconds=orphan_after_seconds):
-                probe = object_probe(manifest.object_key) \
-                    if object_probe is not None else None
+                if object_probe is None:
+                    # Provider absent != object absent: no ORPHAN
+                    # conversion and no coverage change without
+                    # evidence of loss; name the blocker instead.
+                    problems.append(
+                        "evidence_manifest_probe_unavailable:"
+                        f"{manifest.object_key}")
+                    continue
+                try:
+                    probe = object_probe(manifest.object_key)
+                except Exception:
+                    problems.append(
+                        "evidence_manifest_probe_unavailable:"
+                        f"{manifest.object_key}")
+                    continue
                 if probe is not None and probe[0] == \
                         manifest.object_fingerprint \
                         and probe[1] == manifest.object_size:
@@ -1031,7 +1048,15 @@ class ProgressCheckpointStore:
                 changed = True
             elif manifest.status == "COMMITTED" \
                     and object_probe is not None:
-                probe = object_probe(manifest.object_key)
+                try:
+                    probe = object_probe(manifest.object_key)
+                except Exception:
+                    # A failed probe confirms nothing: no incident,
+                    # no regression; name the unavailable provider.
+                    problems.append(
+                        "evidence_manifest_probe_unavailable:"
+                        f"{manifest.object_key}")
+                    continue
                 if probe is None:
                     manifest.status = "MISSING_INCIDENT"
                     manifest.updated_at = now

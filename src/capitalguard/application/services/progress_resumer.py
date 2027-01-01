@@ -38,30 +38,42 @@ No lifecycle or financial rule is read or changed here: the
 evaluator callback owns evaluation, this module owns progress.
 
 Live boot wiring (2027-01-01): Core startup calls
-``run_boot_progress_resume`` before the market observers start, so
-the generation this resumer acquires never fences a live tick and
-live evaluation resumes only over bounds reconciled here.  Scopes
+``run_boot_progress_resume`` before the market observers start.
+Ownership is the worker lease: ``resume_all`` CAS-acquires the
+path lease per scope, passes that grant's generation into
+``resume_scope`` (never a bare checkpoint raise past the CAS),
+and releases at once so the live alert worker acquires next at a
+higher generation; a scope held by a live owner stops named
+``lease_held_by_live_owner`` and is never fenced by boot.  Scopes
 are discovered from the durable tables themselves (batch heads,
 progress rows, evaluation markers), never from in-memory state a
 restart has lost.  Production has no synchronous interval evaluator
-to inject yet -- the live evaluator is the alert tick path, owned
-outside this module -- so the boot call passes ``evaluator=None``:
-reconciliation (verify, receipts, persisted/evaluated bounds,
-manifests, named financial holes) commits for real, and every
-verified-but-unevaluated interval stops named
-``boot_evaluator_unavailable:...:owner=alert_evaluation`` instead of
-being deposited as evaluated on trust.  Nothing is skipped: the
-evaluated bound stays at the last contiguous proven interval, so
-the alert checkpoint flush (or a future injected evaluator) picks
-up exactly there, with no loss and no repeat.
+to inject -- the live evaluator is the alert tick path, which
+writes its own lifecycle transactions and checkpoint deposits, so
+injecting it here would double-advance; that boundary stays named
+``boot_evaluator_unavailable:...:owner=alert_evaluation`` instead
+of depositing a verified-but-unevaluated interval as evaluated on
+trust.  Financial proof is supplied from existing rows only where
+they prove it (evaluated action row + no transition row =
+no-transition); transition intervals have no durable
+interval-to-outbox-intent link and stay ``financial_proof_pending``.
+No archive object probe is wired in production yet: an old PENDING
+manifest then stops named ``evidence_manifest_probe_unavailable``
+with status and coverage untouched -- provider absence is never
+read as object absence.  Nothing is skipped: bounds stay at the
+last contiguous proven interval, so the alert checkpoint flush
+picks up exactly there, with no loss and no repeat.
 """
 
 from __future__ import annotations
 
+import uuid
 from dataclasses import dataclass
 
 from capitalguard.application.services.evaluation_checkpoint import (
     AdvanceOutcome, CheckpointKey, EvaluationCheckpointStore)
+from capitalguard.application.services.worker_lease import (
+    LeaseHeldError, WorkerLeaseStore)
 from capitalguard.application.services.progress_checkpoints import (
     ProgressCheckpointStore, ProgressPoint)
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
@@ -115,8 +127,17 @@ class BootProgressResumer:
                  verified_ready_provider=None,
                  financial_proof_provider=None,
                  object_probe=None,
-                 orphan_after_seconds: int = 3600):
+                 orphan_after_seconds: int = 3600,
+                 lease_owner_id: str | None = None):
         self._session_factory = session_factory
+        # Boot ownership is the worker lease, never a bare
+        # checkpoint raise: resume_all CAS-acquires the path lease
+        # per scope and passes that grant's generation into
+        # resume_scope, then releases so the live alert worker
+        # acquires next at a higher generation.  A live owner is
+        # never fenced by boot resume -- its scope stops named.
+        self._lease_owner_id = lease_owner_id or \
+            f"boot-resumer:{uuid.uuid4().hex}"
         self._evaluator = evaluator
         self._verified_ready_provider = verified_ready_provider
         self._financial_proof_provider = financial_proof_provider
@@ -130,13 +151,50 @@ class BootProgressResumer:
         that scope named, never the others (section 8.6)."""
         reports = {}
         for key in keys:
+            key = key.normalized()
+            grant = None
             try:
-                reports[key.normalized().scope] = self.resume_scope(
-                    key, frontier_agg_id=frontier_agg_id)
+                session = self._session_factory()
+                try:
+                    grant = WorkerLeaseStore().acquire(
+                        session, key, self._lease_owner_id)
+                    session.commit()
+                except LeaseHeldError as held:
+                    session.rollback()
+                    reports[key.scope] = ResumeReport(
+                        key, None, (), (), (), (),
+                        (f"lease_held_by_live_owner:"
+                         f"owner={held.owner_id}"
+                         f":generation={held.generation}"
+                         f":state={held.state}",), None)
+                    continue
+                finally:
+                    session.close()
+                # The generation resume_scope fences with is the
+                # lease grant's -- acquired above, never minted
+                # inside the resumer past the ownership CAS.
+                reports[key.scope] = self.resume_scope(
+                    key, generation=grant.generation,
+                    frontier_agg_id=frontier_agg_id)
             except Exception as exc:  # named per scope, others continue
-                reports[key.normalized().scope] = ResumeReport(
-                    key.normalized(), None, (), (), (), (),
+                reports[key.scope] = ResumeReport(
+                    key, None if grant is None else grant.generation,
+                    (), (), (), (),
                     (f"resume_failed:{type(exc).__name__}:{exc}",), None)
+            finally:
+                if grant is not None:
+                    # Release at once: boot resume must not hold the
+                    # path against the live worker that starts next.
+                    session = self._session_factory()
+                    try:
+                        WorkerLeaseStore().release(
+                            session, key, self._lease_owner_id,
+                            grant.generation)
+                        session.commit()
+                    except Exception:
+                        session.rollback()
+                    finally:
+                        session.close()
         return reports
 
     def resume_scope(self, key: CheckpointKey, *, generation=None,
@@ -458,6 +516,46 @@ class BootProgressResumer:
 
 
 # -- live boot wiring ----------------------------------------------------
+def existing_financial_proof_provider(session_factory):
+    """Financial proof from the existing evaluation-result rows.
+
+    An interval whose evaluated action row covers it and which no
+    transition row overlaps is proven no-transition from durable
+    rows alone (``mark_financially_committed`` revalidates the
+    evaluated row in its own transaction).  An interval with
+    transition rows returns None: no durable link from an interval
+    to its publication-outbox intent keys exists in the schema, so
+    that proof stays a named ``financial_proof_pending`` hole --
+    never assumed from a deposit or an outbox row's mere presence.
+    """
+    from capitalguard.infrastructure.db.models.evaluation_checkpoint \
+        import EvaluationResult
+
+    def proof(key, start, end):
+        key = key.normalized()
+        session = session_factory()
+        try:
+            rows = (session.query(EvaluationResult)
+                    .filter_by(venue=key.venue, market=key.market,
+                               symbol=key.symbol)
+                    .filter(EvaluationResult.agg_start <= end,
+                            EvaluationResult.agg_end >= start)
+                    .all())
+            evaluated = any(
+                row.action == "evaluated"
+                and row.agg_start <= start and row.agg_end >= end
+                for row in rows)
+            transitions = [row for row in rows
+                           if row.action != "evaluated"]
+            if evaluated and not transitions:
+                return ((), True)
+            return None
+        finally:
+            session.close()
+
+    return proof
+
+
 def discover_progress_scopes(session_factory) -> tuple:
     """Every scope with durable progress state, from the tables.
 
@@ -500,6 +598,9 @@ def run_boot_progress_resume(session_factory, evaluator=None, *,
     resume bookkeeping failure, and no result is invented either
     way."""
     keys = discover_progress_scopes(session_factory)
+    if financial_proof_provider is None:
+        financial_proof_provider = existing_financial_proof_provider(
+            session_factory)
     resumer = BootProgressResumer(
         session_factory, evaluator,
         verified_ready_provider=verified_ready_provider,

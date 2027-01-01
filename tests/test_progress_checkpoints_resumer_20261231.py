@@ -36,6 +36,7 @@ from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.path_lease import PathLease
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
@@ -47,7 +48,8 @@ TABLES = [EvaluationCheckpoint.__table__,
           MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__,
           PathProgressCheckpoint.__table__,
-          MarketEventReceipt.__table__, EvidenceManifest.__table__]
+          MarketEventReceipt.__table__, EvidenceManifest.__table__,
+          PathLease.__table__]
 
 
 @pytest.fixture(scope="module")

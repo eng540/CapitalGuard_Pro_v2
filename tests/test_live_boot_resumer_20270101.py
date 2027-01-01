@@ -33,6 +33,7 @@ from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
 from capitalguard.infrastructure.db.models.event_log import (
     MarketEventBatchHead, MarketEventLog, MarketEventLogAnchor)
+from capitalguard.infrastructure.db.models.path_lease import PathLease
 from capitalguard.infrastructure.db.models.progress_checkpoint import (
     EvidenceManifest, MarketEventReceipt, PathProgressCheckpoint)
 
@@ -44,7 +45,8 @@ TABLES = [EvaluationCheckpoint.__table__,
           MarketEventBatchHead.__table__,
           MarketEventLogAnchor.__table__,
           PathProgressCheckpoint.__table__,
-          MarketEventReceipt.__table__, EvidenceManifest.__table__]
+          MarketEventReceipt.__table__, EvidenceManifest.__table__,
+          PathLease.__table__]
 
 
 @pytest.fixture()
@@ -162,7 +164,7 @@ def test_boot_discovers_scopes_and_reconciles_bounds_without_inventing_evaluatio
         engine.dispose()
 
 
-def test_boot_resumes_after_committed_evaluation_and_names_financial_hole(db_path):
+def test_boot_resumes_after_committed_evaluation_and_proves_no_transition_financial(db_path):
     seed(db_path, [(BTC, 1, 10, 1)])
     # Pre-crash process: interval evaluated and deposited for real
     # through the existing checkpoint contract.
@@ -199,11 +201,12 @@ def test_boot_resumes_after_committed_evaluation_and_names_financial_hole(db_pat
     reports = boot(db_path)
     btc = reports[BTC.scope]
     assert bound(btc, ProgressPoint.EVALUATED) == 10
-    # Financially committed is never assumed from the deposit: the
-    # hole is named pending explicit proof.
-    assert bound(btc, ProgressPoint.FINANCIALLY_COMMITTED) is None
-    assert any(b.startswith("financial_proof_pending:")
-               for b in btc.blockers), btc.blockers
+    # Financially committed is never assumed from the deposit: it
+    # advances here only because the existing evaluated action row
+    # proves no transition for the interval (integration provider).
+    assert bound(btc, ProgressPoint.FINANCIALLY_COMMITTED) == 10
+    assert not any(b.startswith("financial_proof_pending:")
+                   for b in btc.blockers), btc.blockers
     assert not any(b.startswith("boot_evaluator_unavailable")
                    for b in btc.blockers)
 

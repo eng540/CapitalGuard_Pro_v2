@@ -1694,9 +1694,16 @@ class BinanceWSClient:
         try:
             sink(payload)
         except Exception as exc:  # recording never breaks the feed
+            # The dedupe marker was set before the sink ran; a
+            # transient sink failure must not swallow this episode
+            # forever -- clear the marker (only if it is still this
+            # episode's) so the next detection retries the notice.
+            if self._gap_notified.get(symbol) == key:
+                self._gap_notified.pop(symbol, None)
             log.warning(
                 "BinanceWSClient: gap sink failed for %s (%s); "
-                "feed state unchanged.", symbol, type(exc).__name__)
+                "feed state unchanged, notice will retry.",
+                symbol, type(exc).__name__)
 
     async def _await_evaluation_headroom(self, symbol: str,
                                          agg_id: int,

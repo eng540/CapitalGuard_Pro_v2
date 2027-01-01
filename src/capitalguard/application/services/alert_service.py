@@ -84,6 +84,8 @@ from capitalguard.application.services.worker_lease import (
     DEFAULT_LEASE_TTL_SECONDS, DEFAULT_RENEW_INTERVAL_SECONDS,
     LeaseHeldError, LeaseRenewalFailed, StaleLeaseError,
     WorkerLeaseStore)
+from capitalguard.application.services.selective_recovery_service import (
+    MarketGapRepository, SelectiveRecoveryService)
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.domain.scalar_crossing import ScalarCrossing
 from capitalguard.domain.crossed_level_index import CrossedLevelIndex, IndexedLevel
@@ -247,6 +249,65 @@ class _SymbolQueue(asyncio.Queue):
         super().__init__(maxsize=maxsize)
         self.trailing_db_pause: TrailingDBPause | None = None
         self.trailing_check_in_progress = False
+
+
+class _SessionPerCallGapRepository(MarketGapRepository):
+    """Durable gap store for the live sink/scheduler threads.
+
+    ``MarketGapRepository`` works on a caller session; the gap sink
+    runs on feed threads and ``run_pending`` on its own thread, so
+    every operation here opens, commits and closes its own session
+    -- no session is ever shared across threads, and a recorded
+    gap is durable before the sink returns.
+    """
+
+    def __init__(self, session_factory):
+        super().__init__(None)
+        self._session_factory = session_factory
+        self._lock = threading.Lock()
+
+    def _run(self, operation):
+        with self._lock:
+            session = self._session_factory()
+            try:
+                self.session = session
+                result = operation()
+                session.commit()
+                return result
+            except Exception:
+                session.rollback()
+                raise
+            finally:
+                self.session = None
+                session.close()
+
+    def save(self, gap, proof_plan=None):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).save(gap, proof_plan))
+
+    def get(self, gap_id):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).get(gap_id))
+
+    def open_gaps(self, now_ms):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).open_gaps(now_ms))
+
+    def find_open_overlapping(self, venue, market, symbol,
+                              start_agg_id, end_agg_id_exclusive):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).find_open_overlapping(
+                venue, market, symbol, start_agg_id,
+                end_agg_id_exclusive))
+
+    def record_evidence(self, gap, **kwargs):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).record_evidence(
+                gap, **kwargs))
+
+
+class _SelectiveRecoveryProviderUnavailable(RuntimeError):
+    """A named provider boundary: held, never an invented result."""
 
 
 class AlertService:
@@ -485,6 +546,19 @@ class AlertService:
         self._crossed_always: Dict[str, set] = {}
         self._crossed_known: set = set()
         self._crossed_last: Dict[str, Any] = {}
+        # Selective recovery (owner decision 2027-01-01): the gap
+        # sink is wired into the streamer before it starts and
+        # run_pending is scheduled single-flight with real
+        # providers below.  Evaluation stays behind
+        # SELECTIVE_RECOVERY_EVALUATION_ENABLED (default OFF): the
+        # sink records owner-only gaps, the freeze is not lifted
+        # by wiring, and run_pending fetches/evaluates nothing
+        # while the flag is off.
+        self._selective_recovery: Optional[SelectiveRecoveryService] = None
+        self._selective_recovery_lock = threading.Lock()
+        self._selective_recovery_running = False
+        self._selective_recovery_dirty = False
+        self._selective_recovery_last_reports: list = []
 
     # ── Health surface (B3 / F-11) ────────────────────────────────────────
     def is_running(self) -> bool:
@@ -2208,6 +2282,345 @@ class AlertService:
             return pick(market)
         return getattr(streamer, "client", None)
 
+    # -- Selective recovery live wiring ------------------------------
+    # Gap sink -> durable owner-only gap -> scheduled run_pending
+    # (capture oldest first, final TRADE candles exclude only,
+    # aggTrades for ambiguous periods only through the existing
+    # budget-admitted client, verify, then the existing tick
+    # evaluation engine alone, in true agg_id order).  No parallel
+    # engine and no lifecycle rule lives here; every provider
+    # below is an existing path, and every unproven input is held
+    # named by the service instead of invented.
+
+    def _selective_recovery_service(self) -> SelectiveRecoveryService:
+        service = self.__dict__.get("_selective_recovery")
+        if service is None:
+            service = SelectiveRecoveryService(
+                repository=_SessionPerCallGapRepository(
+                    self._checkpoint_session_factory()))
+            self._selective_recovery = service
+        return service
+
+    def _selective_recovery_scheduler_loop(self) -> None:
+        """Schedule run_pending at start and on a slow cadence.
+
+        The sink itself only records the durable owner-only gap;
+        this loop is what runs capture/verify/evaluate over
+        pending gaps (including gaps recorded before a restart).
+        While SELECTIVE_RECOVERY_EVALUATION_ENABLED is off each
+        run refuses named with zero fetches -- the freeze stands.
+        Cadence is slow on purpose: retention is measured in
+        hours, and the aggTrades budget is shared with live
+        recovery."""
+        while not getattr(self, "_stopping", False):
+            self._schedule_selective_recovery()
+            for _ in range(60):
+                if getattr(self, "_stopping", False):
+                    return
+                time.sleep(1)
+
+    def _schedule_selective_recovery(self) -> None:
+        lock = self.__dict__.setdefault(
+            "_selective_recovery_lock", threading.Lock())
+        with lock:
+            if self.__dict__.get("_selective_recovery_running"):
+                self._selective_recovery_dirty = True
+                return
+            self._selective_recovery_running = True
+        threading.Thread(
+            target=self._run_selective_recovery_pending,
+            name="selective-recovery", daemon=True).start()
+
+    def _run_selective_recovery_pending(self) -> None:
+        try:
+            while True:
+                service: SelectiveRecoveryService = \
+                    self._selective_recovery_service()
+                reports = service.run_pending(
+                    fetch_candles=self._selective_fetch_candles,
+                    snapshots_for=self._selective_snapshots_for,
+                    fetch_agg=self._selective_fetch_agg,
+                    engine_evaluate=self._selective_engine_evaluate,
+                    now_ms=int(time.time() * 1000))
+                self._selective_recovery_last_reports = reports
+                signature = tuple(
+                    (report["gap"].get("gap_id"),
+                     report.get("status"), report.get("reason"))
+                    for report in reports)
+                if signature != self.__dict__.get(
+                        "_selective_recovery_log_signature"):
+                    self._selective_recovery_log_signature = signature
+                    for report in reports:
+                        if report.get("status") != "closed":
+                            log.warning(
+                                "AlertService: selective recovery "
+                                "gap %s:%s %s held: %s",
+                                report["gap"].get("market"),
+                                report["gap"].get("symbol"),
+                                report["gap"].get("state"),
+                                report.get("reason"))
+                with self._selective_recovery_lock:
+                    if self.__dict__.get(
+                            "_selective_recovery_dirty"):
+                        self._selective_recovery_dirty = False
+                        continue
+                    self._selective_recovery_running = False
+                    return
+        except Exception as exc:
+            with self._selective_recovery_lock:
+                self._selective_recovery_running = False
+                self._selective_recovery_dirty = False
+            log.error(
+                "AlertService: selective recovery run failed (%s); "
+                "gaps stand owner-only, nothing invented.",
+                type(exc).__name__)
+
+    def _selective_fetch_candles(self, gap):
+        """Final 1m TRADE candles covering the gap, existing client.
+
+        Klines are last-trade (TRADE) candles; a candle is final
+        only when its close time is already past at fetch time --
+        the still-forming candle is returned non-final so the
+        proof plan treats it ambiguous, never excluded on trust.
+        Paged at the client's kline limit; a short page ends it.
+        """
+        from capitalguard.domain.selective_recovery import Candle
+        from capitalguard.infrastructure.market.binance_client import (
+            BinanceClient)
+        client = self.__dict__.get("_selective_candle_client")
+        if client is None:
+            client = self._selective_candle_client = BinanceClient()
+        start_ms = gap.start_time_ms - gap.start_time_ms % 60_000
+        end_ms = gap.end_time_ms_exclusive
+        now_ms = int(time.time() * 1000)
+        candles = []
+        cursor = start_ms
+        while cursor < end_ms:
+            rows = client.get_historical_ohlcv(
+                symbol=gap.symbol, interval="1m",
+                start=datetime.fromtimestamp(cursor / 1000,
+                                             tz=timezone.utc),
+                end=datetime.fromtimestamp((end_ms - 1) / 1000,
+                                           tz=timezone.utc),
+                market=gap.market.upper(), limit=1000)
+            if not rows:
+                break
+            for row in rows:
+                open_ms = int(row.open_time.timestamp() * 1000)
+                close_ms = row.close_time_ms \
+                    if type(row.close_time_ms) is int \
+                    else open_ms + 59_999
+                candles.append(Candle(
+                    venue=gap.venue, market=gap.market,
+                    symbol=gap.symbol, start_ms=open_ms,
+                    end_ms_exclusive=open_ms + 60_000,
+                    open=row.open, high=row.high, low=row.low,
+                    close=row.close, volume=row.volume,
+                    is_final=close_ms < now_ms, price_type="TRADE"))
+            last_open = int(rows[-1].open_time.timestamp() * 1000)
+            if len(rows) < 1000 or last_open + 60_000 <= cursor:
+                break
+            cursor = last_open + 60_000
+        return candles
+
+    def _selective_snapshots_for(self, gap):
+        """Influencing recommendations from the live trigger index.
+
+        Levels are the written entry/stop/targets in the index.
+        Start state, condition versioning and external events are
+        NOT proven by the index alone, so every flag stays False:
+        no candle is ever excluded on an unproven snapshot, the
+        ambiguous period is captured as aggTrades and judged by
+        the engine on prints.  An unbuilt index proves nothing
+        about absence -- that is a named provider boundary, not
+        an empty snapshot list."""
+        from capitalguard.domain.selective_recovery import (
+            Influencer, InfluencerKind, PathKind,
+            RecommendationSnapshot)
+        if getattr(self, "_index_built_at", None) is None:
+            raise _SelectiveRecoveryProviderUnavailable(
+                "trigger_index_not_built")
+        market = "Spot" if gap.market == "spot" else "Futures"
+        key = f"{gap.symbol}:{market}"
+        snapshots = []
+        for trigger in list(self.active_triggers.get(key, ())):
+            rec_id = str(trigger.get("id"))
+            side = str(trigger.get("side") or "LONG").upper()
+            if side not in ("LONG", "SHORT"):
+                side = "LONG"
+            influencers = []
+            entry = _decimal_or_none(trigger.get("entry"))
+            if entry is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.ENTRY_LIMIT, rec_id, entry,
+                    direction=side))
+            stop = _decimal_or_none(trigger.get("stop_loss"))
+            if stop is not None:
+                influencers.append(Influencer(
+                    InfluencerKind.STOP, rec_id, stop,
+                    direction=side))
+            for target in trigger.get("targets") or ():
+                if isinstance(target, dict):
+                    price = _decimal_or_none(target.get("price"))
+                    if price is not None:
+                        influencers.append(Influencer(
+                            InfluencerKind.TARGET, rec_id, price,
+                            direction=side))
+            snapshots.append(RecommendationSnapshot(
+                recommendation_id=rec_id, path=PathKind.SCALAR,
+                influencers=tuple(influencers),
+                start_state_proven=False,
+                conditions_versioned_throughout=False,
+                external_events_resolved=False))
+        return snapshots
+
+    def _selective_fetch_agg(self, task, gap):
+        """Ambiguous-window aggTrades plus bracketing context.
+
+        Interior prints page through the existing budget-admitted
+        timed client (the one aggTrades budget of the venue, via
+        the recovery lane); the predecessor/successor context
+        prints are then read by agg id through the same client,
+        so continuity is proven arithmetically by verification --
+        never assumed from timestamps.  Runs on the recovery
+        thread; the client coroutines run on the alert loop.
+        """
+        from capitalguard.domain.selective_recovery import AggPrint
+        market = "Spot" if gap.market == "spot" else "Futures"
+        client = self._held_client(market)
+        loop = getattr(self, "_bg_loop", None)
+        if client is None or loop is None or not loop.is_running():
+            raise _SelectiveRecoveryProviderUnavailable(
+                "agg_client_unavailable")
+
+        async def fetch_all():
+            rows = []
+            window_start = task.start_ms
+            while window_start < task.end_ms_exclusive:
+                window_end = min(task.end_ms_exclusive - 1,
+                                 window_start + 3_599_998)
+                page_start = window_start
+                while True:
+                    page = await client.fetch_timed_agg_trades(
+                        gap.symbol, page_start, window_end, 1000)
+                    if not page:
+                        break
+                    for row in page:
+                        agg_id, stamp = row.get("a"), row.get("T")
+                        if type(agg_id) is not int \
+                                or type(stamp) is not int:
+                            raise _SelectiveRecoveryProviderUnavailable(
+                                "agg_row_malformed")
+                        if task.start_ms <= stamp \
+                                < task.end_ms_exclusive and (
+                                    not rows
+                                    or agg_id > rows[-1]["a"]):
+                            rows.append(row)
+                    if len(rows) > 200_000:
+                        raise _SelectiveRecoveryProviderUnavailable(
+                            "agg_window_too_large_for_one_capture")
+                    if len(page) < 1000:
+                        break
+                    last_ts = page[-1].get("T")
+                    if type(last_ts) is not int \
+                            or last_ts <= page_start:
+                        break
+                    page_start = last_ts
+                window_start = window_end + 1
+            context = []
+            if rows:
+                first_id, last_id = rows[0]["a"], rows[-1]["a"]
+                if first_id > 0:
+                    before = await client.fetch_agg_trades_from(
+                        gap.symbol, first_id - 1, 1)
+                    context.extend(
+                        r for r in before if r.get("a") == first_id - 1)
+                after = await client.fetch_agg_trades_from(
+                    gap.symbol, last_id + 1, 1)
+                context.extend(
+                    r for r in after if r.get("a") == last_id + 1)
+            else:
+                # No interior print: bracket by the first print at
+                # or after the window end and its predecessor.
+                after = await client.fetch_timed_agg_trades(
+                    gap.symbol, task.end_ms_exclusive,
+                    min(task.end_ms_exclusive + 3_599_998,
+                        int(time.time() * 1000)), 1)
+                if after and type(after[0].get("a")) is int:
+                    context.append(after[0])
+                    if after[0]["a"] > 0:
+                        before = await client.fetch_agg_trades_from(
+                            gap.symbol, after[0]["a"] - 1, 1)
+                        context.extend(
+                            r for r in before
+                            if r.get("a") == after[0]["a"] - 1)
+            return context + rows
+
+        future = asyncio.run_coroutine_threadsafe(fetch_all(), loop)
+        raw = future.result(timeout=600)
+        prints = []
+        for row in raw:
+            price = _decimal_or_none(row.get("p"))
+            if price is None or type(row.get("a")) is not int \
+                    or type(row.get("T")) is not int:
+                raise _SelectiveRecoveryProviderUnavailable(
+                    "agg_row_malformed")
+            prints.append(AggPrint(row["a"], price, row["T"]))
+        return prints
+
+    def _selective_engine_evaluate(self, gap, plan, evidence):
+        """Evaluate verified prints through the existing engine.
+
+        The prints enter the one tick router/worker path as replay
+        payloads for the symbol's current triggers (the held-replay
+        emission, page by page, waiting each page's disposition);
+        no second engine decides anything.  A plan period proven
+        by candle alone (CANDLE_PROVEN/STATE_FOLD) is not in the
+        agg evidence, so evaluating only the ambiguous prints
+        would skip a proven event -- that stays held named.
+        Returns the disposition only when every page's disposition
+        completed; otherwise None (held, nothing invented)."""
+        from capitalguard.domain.selective_recovery import PeriodClass
+        if any(period.classification in (
+                PeriodClass.CANDLE_PROVEN, PeriodClass.STATE_FOLD)
+                for period in plan.periods):
+            log.warning(
+                "AlertService: selective recovery %s:%s held: "
+                "candle_proven_period_not_in_agg_evidence",
+                gap.market, gap.symbol)
+            return None
+        market = "Spot" if gap.market == "spot" else "Futures"
+        key = f"{gap.symbol}:{market}"
+        records = [{"id": trigger.get("id")}
+                   for trigger in list(
+                       self.active_triggers.get(key, ()))]
+        rows = []
+        for item in evidence:
+            for print_ in item.prints:
+                rows.append({"a": print_.agg_id,
+                             "p": str(print_.price),
+                             "T": print_.event_time_ms})
+        rows.sort(key=lambda row: row["a"])
+        if not rows:
+            return "no_prints_in_verified_window"
+        if not records:
+            # The influencing recommendations are gone from the
+            # index; claiming evaluation would invent it.
+            return None
+        loop = getattr(self, "_bg_loop", None)
+        if loop is None or not loop.is_running() \
+                or self.price_queue is None:
+            return None
+
+        async def emit_all():
+            for offset in range(0, len(rows), 1000):
+                await self._emit_held_points(
+                    key, records, rows[offset:offset + 1000])
+
+        future = asyncio.run_coroutine_threadsafe(emit_all(), loop)
+        future.result(timeout=600)
+        return "evaluated_by_existing_engine_true_order"
+
     def _schedule_held_replay(self, records=None) -> None:
         records = list(records) if records is not None else \
             list(self._held_map().values())
@@ -3429,6 +3842,16 @@ class AlertService:
                     self.streamer.set_evaluated_frontier_provider(
                         lambda sym, market: self._backpressure_frontier(
                             sym, market))
+                # Selective-recovery gap sink, wired BEFORE the
+                # streamer starts so no detected gap episode is
+                # missed: detection records the durable owner-only
+                # gap and schedules run_pending; evaluation itself
+                # stays behind SELECTIVE_RECOVERY_EVALUATION_ENABLED
+                # (default OFF, freeze not lifted by wiring).
+                service: SelectiveRecoveryService = \
+                    self._selective_recovery_service()
+                if hasattr(self.streamer, "set_gap_sink"):
+                    self.streamer.set_gap_sink(service.on_gap_detected)
 
                 # ── Tasks ──────────────────────────────────────────────────
                 # Router يقرأ من price_queue ويُوجِّه لـ symbol queues
@@ -3469,6 +3892,13 @@ class AlertService:
                         type(e).__name__,
                     )
                     raise
+                # run_pending scheduler: pending gaps (including
+                # pre-restart ones) are captured/verified/evaluated
+                # only under the default-off evaluation flag.
+                threading.Thread(
+                    target=self._selective_recovery_scheduler_loop,
+                    name="selective-recovery-scheduler",
+                    daemon=True).start()
 
                 # ── نقل triggers مُحمَّلة مسبقاً ──────────────────────────
                 if self.active_triggers:
