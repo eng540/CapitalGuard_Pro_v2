@@ -377,17 +377,49 @@ async def test_close_all_scopes_waits_out_a_foreign_session_mid_commit(registry,
     earlier tests (checkpoint/lease renewal commits its own session); a
     Session is not thread-safe, so closing it mid-commit raises. Teardown
     must wait out the owner's finite commit, let it land, then close the
-    idle session and return its connection -- never fight the owner."""
+    idle session and return its connection -- never fight the owner.
+
+    The race is proven, not timed (reviewer 20398): the owner's commit is
+    held open until teardown's first close of the foreign session has
+    actually raised IllegalStateChangeError, observed by wrapping
+    foreign.close. Only that observed failure signals the release of the
+    commit -- no timer -- so a teardown that never raced the commit (or
+    gave up on the first failure instead of retrying) cannot pass: the
+    first close must fail, a later close must succeed, and teardown must
+    return only after the commit has finished."""
     foreign = sessionmaker(bind=db_engine, expire_on_commit=False)()
     foreign.add(User(telegram_user_id=7806, first_name="A"))
     foreign.flush()  # connection checked out, row uncommitted
     in_commit, release = threading.Event(), threading.Event()
+    first_close_failed, commit_finished = threading.Event(), threading.Event()
+    close_outcomes = []  # "illegal-state" / "closed", in teardown call order
+    closed_after_commit = []  # commit_finished at each successful close
 
     @event.listens_for(foreign, "before_commit")
     def _hold_commit(sess):
         in_commit.set()
         release.wait(timeout=10)  # commit in progress, held open
 
+    @event.listens_for(foreign, "after_commit")
+    def _commit_finished(sess):
+        commit_finished.set()
+
+    real_close = foreign.close
+
+    def observed_close():
+        try:
+            result = real_close()
+        except IllegalStateChangeError:
+            close_outcomes.append("illegal-state")
+            if not first_close_failed.is_set():
+                first_close_failed.set()
+                release.set()  # the proven race, and only it, frees the commit
+            raise
+        close_outcomes.append("closed")
+        closed_after_commit.append(commit_finished.is_set())
+        return result
+
+    foreign.close = observed_close
     errors = []
 
     def owner():
@@ -399,14 +431,26 @@ async def test_close_all_scopes_waits_out_a_foreign_session_mid_commit(registry,
     baseline = db_engine.pool.checkedout()
     thread = threading.Thread(target=owner, name="foreign-committer", daemon=True)
     thread.start()
+    teardown_returned_after_commit = False
     try:
         assert in_commit.wait(timeout=10), "owner commit never started"
-        threading.Timer(0.3, release.set).start()
         _close_all_scopes(registry)  # must not raise IllegalStateChangeError
+        teardown_returned_after_commit = commit_finished.is_set()
     finally:
         release.set()
         thread.join(timeout=10)
+        foreign.close = real_close
     assert not thread.is_alive() and errors == []
+    assert first_close_failed.is_set(), \
+        "teardown never raced the commit: no close raised IllegalStateChangeError"
+    assert close_outcomes and close_outcomes[0] == "illegal-state", \
+        f"first close must fail mid-commit, got {close_outcomes}"
+    assert "closed" in close_outcomes[1:], \
+        f"a later close must succeed after the commit, got {close_outcomes}"
+    assert closed_after_commit and all(closed_after_commit), \
+        "the successful close must happen only after the commit finished"
+    assert teardown_returned_after_commit, \
+        "teardown must return only after the owner's commit finished"
     assert db_engine.pool.checkedout() <= baseline - 1  # foreign connection returned by teardown
     check = sessionmaker(bind=db_engine, expire_on_commit=False)()
     try:
