@@ -452,3 +452,26 @@ def test_pg_disconnect_during_commit_retry_no_duplicate(pg_factory):
         assert session.query(MarketEventReceipt).count() == 30
     finally:
         session.close()
+
+
+def test_pg_ambiguous_lease_acquire_recovers_generation(pg_factory):
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.progress_resumer import (
+        BootProgressResumer)
+    from capitalguard.application.services.worker_lease import (
+        WorkerLeaseStore)
+    engine, factory = pg_factory
+    _seed_large(engine, heads=10)
+    session = factory()
+    grant = WorkerLeaseStore().acquire(session, BTC, "boot-owner-pg")
+    session.commit()
+    session.close()
+    reports = resume_scopes_with_lease(
+        factory, BootProgressResumer(factory), [BTC],
+        lease_owner_id="boot-owner-pg", retry_delays=(0,))
+    assert reports[BTC.scope].generation == grant.generation
+    assert reports[BTC.scope].snapshot.bound(
+        ProgressPoint.PERSISTED) == 10
+    assert not any(b.startswith("lease_held")
+                   for b in reports[BTC.scope].blockers)

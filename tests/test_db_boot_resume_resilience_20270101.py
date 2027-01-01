@@ -357,3 +357,46 @@ def test_safe_blocker_never_leaks_exception_text():
                           ("boot_evaluator_unavailable:1-9",), None)
     assert fatal_boot_blockers({key.scope: fatal})
     assert not fatal_boot_blockers({key.scope: benign})
+
+
+def test_safe_blocker_allowlist_rejects_credential_shape():
+    from capitalguard.application.services.progress_resumer import (
+        _safe_blocker)
+    assert _safe_blocker(ValueError("db_password:abc123")) == "ValueError"
+    assert _safe_blocker(ValueError(
+        "ordering:evaluated>persisted:5>3")) == \
+        "ordering:evaluated>persisted:5>3"
+
+
+def test_ambiguous_lease_acquire_recovers_same_generation(tmp_path):
+    """Acquire commit landed, response lost: retry with the same
+    boot owner recovers the exact generation instead of reporting
+    its own lease as a foreign live owner."""
+    from capitalguard.application.services.boot_resume_wiring import (
+        resume_scopes_with_lease)
+    from capitalguard.application.services.evaluation_checkpoint import (
+        CheckpointKey)
+    from capitalguard.application.services.progress_resumer import (
+        ResumeReport)
+    from capitalguard.application.services.worker_lease import (
+        WorkerLeaseStore)
+    engine, factory = _full_factory(tmp_path)
+    key = CheckpointKey("binance", "Futures", "BTCUSDT")
+    session = factory()
+    grant = WorkerLeaseStore().acquire(session, key, "boot-owner-1")
+    session.commit()
+    session.close()
+    seen = {}
+
+    class Fake:
+        def resume_scope(self, key, *, generation=None,
+                         frontier_agg_id=None):
+            seen["generation"] = generation
+            return ResumeReport(key, generation, (), (), (), (), (), None)
+
+    reports = resume_scopes_with_lease(
+        factory, Fake(), [key], lease_owner_id="boot-owner-1",
+        retry_delays=(0,))
+    assert seen["generation"] == grant.generation
+    assert reports[key.scope].blockers == ()
+    engine.dispose()

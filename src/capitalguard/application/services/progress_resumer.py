@@ -128,7 +128,11 @@ class ResumeReport:
 
 
 _SAFE_BLOCKER_RE = re.compile(
-    r"[a-z][a-z0-9_]*(?::[a-z0-9_]+(?:>[a-z0-9_]+)?)*(?::[0-9]+(?:-[0-9]+)?(?:>[0-9]+)?)?")
+    r"(?:ordering|progress|receipt|evidence|financial|evaluated|"
+    r"invalid|lease|verified|anchored|tail|unanchored|missing|"
+    r"prev|count|event|batch|chain|hole|gap)"
+    r"[a-z0-9_]*(?::[a-z0-9_]+(?:>[a-z0-9_]+)?)*"
+    r"(?::[0-9]+(?:-[0-9]+)?(?:>[0-9]+)?)?")
 
 
 def _safe_blocker(exc) -> str:
@@ -151,7 +155,6 @@ NONFATAL_BLOCKER_PREFIXES = (
     "financial_proof_pending:",
     "hole:financially_committed:",
     "hole:evidence_complete:",
-    "lease_held_by_live_owner:",
 )
 
 
@@ -314,24 +317,27 @@ class BootProgressResumer:
                         f"{start}-{candidate.end_agg_id}"
                         ":owner=alert_evaluation")
                     break
-                segments = self._segments(
-                    session, key, start, candidate.end_agg_id,
-                    candidate.batch_seq)
-                if segments is None:
-                    blockers.append(
-                        "verified_ready_not_persisted:"
-                        f"{start}-{candidate.end_agg_id}")
-                    break
                 stopped = False
-                for seg_start, seg_end, batch_seq in segments:
-                    outcome_blocker = self._evaluate_segment(
-                        session, key, seg_start, seg_end, batch_seq,
-                        generation, evaluated, financial_done)
-                    if outcome_blocker:
-                        blockers.append(outcome_blocker)
+                for page in self._segment_pages(
+                        session, key, start, candidate.end_agg_id,
+                        candidate.batch_seq):
+                    if page is None:
+                        blockers.append(
+                            "verified_ready_not_persisted:"
+                            f"{start}-{candidate.end_agg_id}")
                         stopped = True
                         break
-                    expected = seg_end + 1
+                    for seg_start, seg_end, batch_seq in page:
+                        outcome_blocker = self._evaluate_segment(
+                            session, key, seg_start, seg_end, batch_seq,
+                            generation, evaluated, financial_done)
+                        if outcome_blocker:
+                            blockers.append(outcome_blocker)
+                            stopped = True
+                            break
+                        expected = seg_end + 1
+                    if stopped:
+                        break
                 if stopped:
                     break
             snapshot = self._progress.snapshot(session, key)
@@ -459,7 +465,8 @@ class BootProgressResumer:
         candidates: list = []
         plan_blocker = None
         if self._verified_ready_provider is not None:
-            provided = self._verified_ready_provider(key) or ()
+            provided = itertools.islice(
+                self._verified_ready_provider(key) or (), 250)
             for item in provided:
                 if isinstance(item, VerifiedReadyInterval):
                     candidates.append(item)
@@ -479,7 +486,7 @@ class BootProgressResumer:
         context = getattr(self, "_last_context", None)
         plan = self._checkpoints.verified_recovery_plan(
             session, key, frontier_agg_id=frontier_agg_id,
-            max_intervals=1 if self._evaluator is None else None,
+            max_intervals=1 if self._evaluator is None else 250,
             trusted_through_batch_seq=(
                 context.through_batch_seq if context else None),
             trusted_event_total=(
@@ -506,10 +513,10 @@ class BootProgressResumer:
                 deduped.append(candidate)
         return deduped, plan_blocker
 
-    def _segments(self, session, key, start, end, batch_seq):
-        """Split [start, end] into per-batch segments the checkpoint
-        contract can advance; None when no verified batch covers
-        some id (evidence not persisted -- never evaluated)."""
+    def _segment_pages(self, session, key, start, end, batch_seq):
+        """Yield pages (<=250) of per-batch segments; None page
+        when no verified batch covers some id.  Memory is one
+        page however large the candidate backlog."""
         heads = self._heads(session, key, start=start, end=end,
                             batch_seq=batch_seq)
         if batch_seq is not None:
@@ -518,23 +525,34 @@ class BootProgressResumer:
                 heads = self._heads(session, key, start=start, end=end)
             else:
                 heads = itertools.chain([first], heads)
-        segments = []
+        page = []
         cursor = start
         for head in heads:
             if head.id_max < cursor or head.id_min > end:
                 continue
             if head.id_min > cursor:
-                return None
+                yield None
+                return
             seg_end = min(end, head.id_max)
             if self._checkpoints.verified_interval_fingerprint(
                     session, key, start=cursor, end=seg_end,
                     batch_seq=head.batch_seq) is None:
-                return None
-            segments.append((cursor, seg_end, head.batch_seq))
+                yield None
+                return
+            page.append((cursor, seg_end, head.batch_seq))
             cursor = seg_end + 1
+            if len(page) >= 250:
+                yield page
+                page = []
             if cursor > end:
-                return segments
-        return segments if cursor > end else None
+                if page:
+                    yield page
+                return
+        if cursor > end:
+            if page:
+                yield page
+        else:
+            yield None
 
     def _evaluate_segment(self, session, key, start, end, batch_seq,
                           generation, evaluated, financial_done):

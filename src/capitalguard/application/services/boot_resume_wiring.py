@@ -15,6 +15,7 @@ is what the decisive acceptance gate proves: reachability with
 """
 from __future__ import annotations
 
+import hashlib
 import logging
 import time
 import uuid
@@ -24,7 +25,7 @@ from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, ResumeReport, iter_progress_scopes,
     existing_financial_proof_provider)
 from capitalguard.application.services.worker_lease import (
-    LeaseHeldError, WorkerLeaseStore)
+    LeaseGrant, LeaseHeldError, WorkerLeaseStore, shard_key_for)
 
 log = logging.getLogger(__name__)
 
@@ -65,7 +66,26 @@ def _acquire_boot_lease(session_factory, key, owner_id):
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
     session = session_factory()
     try:
-        grant = lease_store.acquire(session, key, owner_id)
+        try:
+            grant = lease_store.acquire(session, key, owner_id)
+        except LeaseHeldError as held:
+            session.rollback()
+            if held.owner_id != owner_id:
+                raise
+            # Ambiguous acquire commit from this same boot: the
+            # lease landed under our owner_id but its response was
+            # lost.  Recover that exact generation; never treat
+            # our own lease as a foreign live owner (fail-open)
+            # and never bump a second generation.
+            row = lease_store.get(session, key)
+            if row is None or row.owner_id != owner_id \
+                    or row.state != "active" or not row.generation:
+                raise
+            grant = LeaseGrant(
+                key.normalized(), owner_id, row.generation,
+                row.assignment_epoch or 0, shard_key_for(key))
+            session.commit()
+            return grant
         session.commit()
     except BaseException:
         session.close()
@@ -133,7 +153,8 @@ def resume_scopes_with_lease(session_factory,
                 reports[key.scope] = ResumeReport(
                     key, None, (), (), (), (),
                     (f"lease_held_by_live_owner:"
-                     f"owner={held.owner_id}"
+                     f"owner_sha256="
+                     f"{hashlib.sha256(str(held.owner_id).encode()).hexdigest()[:12]}"
                      f":generation={held.generation}"
                      f":state={held.state}",), None)
                 break
