@@ -306,6 +306,8 @@ def test_finish_boot_waits_for_resume_then_marks_ready(monkeypatch):
 
         async def resume():
             await gate.wait()
+            api.app.state.boot_progress_resume = {
+                "status": "completed", "scopes": {}}
             order.append("resume")
 
         async def fake_observers(alert_service, native_spot):
@@ -393,3 +395,41 @@ def test_boot_resume_on_postgresql(tmp_path):
         engine.dispose()
     finally:
         server.cleanup()
+
+
+def test_finish_boot_top_level_resume_failure_stays_not_ready(monkeypatch):
+    """A top-level resume failure must not start live evaluation
+    or declare ready: bounds were never reconciled.  Named
+    per-scope blockers inside a completed resume are separate."""
+    import asyncio
+
+    from capitalguard.interfaces.api import main as api
+
+    order = []
+
+    async def scenario():
+        async def resume():
+            api.app.state.boot_progress_resume = {
+                "status": "failed", "error": "RuntimeError"}
+
+        async def fake_observers(alert_service, native_spot):
+            order.append("observers")
+
+        class Outbox:
+            async def start(self):
+                order.append("outbox")
+
+        monkeypatch.setattr(api, "_start_market_observers",
+                            fake_observers)
+        api.app.state.ready = False
+        api.app.state.runtime_status = "starting"
+        resume_task = asyncio.create_task(resume())
+        await api._finish_boot_after_resume(
+            resume_task, object(), None, Outbox())
+        assert order == []
+        assert api.app.state.ready is False
+        assert api.app.state.runtime_status == "boot_resume_failed"
+        assert api.liveness_check()["runtime_status"] == \
+            "boot_resume_failed"
+
+    asyncio.run(scenario())

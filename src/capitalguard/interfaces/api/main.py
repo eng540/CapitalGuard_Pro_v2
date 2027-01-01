@@ -194,6 +194,20 @@ async def _finish_boot_after_resume(resume_task, alert_service,
     bounds.
     """
     await resume_task
+    resume_state = app.state.boot_progress_resume or {}
+    if resume_state.get("status") != "completed":
+        # Top-level resume failure (scope discovery/DB down):
+        # bounds were never reconciled, so live evaluation must
+        # not start and ready must not be declared.  Named
+        # per-scope blockers inside a completed resume are the
+        # separate designed path and do not land here.
+        app.state.ready = False
+        app.state.runtime_status = "boot_resume_failed"
+        log.error(
+            "Boot progress resume failed at top level; market "
+            "observers and outbox NOT started, service stays "
+            "not-ready until a successful restart.")
+        return
     await _start_market_observers(alert_service, native_spot)
     log.info("AlertService background tasks started.")
     if publication_outbox:
