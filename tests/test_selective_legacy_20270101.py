@@ -518,3 +518,134 @@ def test_vision_archive_bracketed_checked_status(monkeypatch):
         client.fetch_vision_agg_trades_bracketed(
             symbol="ETHUSDT", start_ms=start,
             end_ms_exclusive=start + MIN, market="FUTURES")
+
+
+def test_seed_bounds_normalized_from_producer_semantics():
+    # watermark = last covered id, observed_head = newest seen
+    # dropped id: missing interval is [watermark+1, head+1).
+    service = SelectiveRecoveryService(enabled=True)
+    gap = service.seed_legacy_holds([{
+        "key": "ETHUSDT:Futures", "item_type": "recommendation",
+        "id": 26, "watermark_agg_id": 99,
+        "observed_head_agg_id": 105}])[0]
+    assert gap.start_agg_id == 100
+    assert gap.end_agg_id_exclusive == 106
+    # Empty producer interval seeds no invented id bounds.
+    bare = SelectiveRecoveryService(enabled=True)
+    gap = bare.seed_legacy_holds([{
+        "key": "ETHUSDT:Futures", "item_type": "recommendation",
+        "id": 26, "watermark_agg_id": 105,
+        "observed_head_agg_id": 105}])[0]
+    assert gap.start_agg_id is None
+    assert gap.end_agg_id_exclusive is None
+
+
+def test_archive_partial_day_absent_does_not_close_unprovable():
+    # Cross-midnight window: first UTC day archive 404, second
+    # day present with required prints.  The present day is
+    # captured; absence of one day never closes the whole
+    # window UNPROVABLE (reviewer 20589).
+    from types import SimpleNamespace
+    import capitalguard.application.services.alert_service as alerts
+    from capitalguard.infrastructure.market.binance_client import (
+        VisionArchiveAbsent)
+    alert = object.__new__(alerts.AlertService)
+    day = 86_400_000
+    start = ETH_ACTIVATED - ETH_ACTIVATED % day + day - 30_000
+    task = SimpleNamespace(start_ms=start,
+                           end_ms_exclusive=start + 90_000)
+    gap = SimpleNamespace(market="futures", symbol="ETHUSDT")
+    calls = []
+
+    class Archive:
+        def fetch_vision_agg_trades_bracketed(self, **kw):
+            calls.append((kw["start_ms"], kw["end_ms_exclusive"]))
+            if kw["start_ms"] < start + 30_000:
+                raise VisionArchiveAbsent(
+                    "vision_archive_day_absent:2026-12-29")
+            stamp = datetime.fromtimestamp(
+                (start + 40_000) / 1000, tz=timezone.utc)
+            return [{"timestamp": stamp, "price": Decimal("1558"),
+                     "trade_id": 42}]
+
+    alert._selective_candle_client = Archive()
+    prints = alert._selective_fetch_agg_archive(task, gap)
+    assert [p.agg_id for p in prints] == [42]
+    # Captured day by day: segment split exactly at UTC midnight.
+    assert calls == [(start, start + 30_000),
+                     (start + 30_000, start + 90_000)]
+
+
+def _settlement_alert(monkeypatch, cleared, refreshed):
+    import asyncio
+    from types import SimpleNamespace
+    import capitalguard.application.services.alert_service as alerts
+    alert = object.__new__(alerts.AlertService)
+    alert.active_triggers = {"ETHUSDT:Futures": [
+        {"id": 26}, {"id": 27}]}
+    alert._bg_loop = SimpleNamespace(is_running=lambda: True)
+    alert._evidence_gap_held = {
+        ("ETHUSDT:Futures", "recommendation", 26): {
+            "key": "ETHUSDT:Futures",
+            "item_type": "recommendation", "id": 26,
+            "window_start_ms": 1_000, "window_end_ms": 2_000},
+        ("ETHUSDT:Futures", "recommendation", 27): {
+            "key": "ETHUSDT:Futures",
+            "item_type": "recommendation", "id": 27,
+            "window_start_ms": 5_000, "window_end_ms": 6_000},
+    }
+
+    async def clear(records):
+        cleared.extend(r["id"] for r in records)
+        return len(records)
+
+    alert._clear_holds = clear
+    alert._refresh_card_face = refreshed.append
+    alert._live_resync_proven = lambda *a: False
+    real_run = asyncio.run
+    monkeypatch.setattr(
+        alerts.asyncio, "run_coroutine_threadsafe",
+        lambda coro, loop: SimpleNamespace(
+            result=lambda timeout=None: real_run(coro)))
+    return alerts, alert
+
+
+def test_settlement_scoped_to_gap_window_not_symbol(monkeypatch):
+    # Two non-overlapping holds, same symbol: the gap matching
+    # the first window settles only it; the second keeps its
+    # protection (reviewer 20590).
+    cleared, refreshed = [], []
+    _alerts, alert = _settlement_alert(monkeypatch, cleared,
+                                       refreshed)
+    alert._settle_selective_recovery_reports([{
+        "status": "unprovable",
+        "gap": {"symbol": "ETHUSDT", "market": "futures",
+                "start_time_ms": 1_000,
+                "end_time_ms_exclusive": 2_000}}])
+    assert cleared == [26]
+    assert refreshed == [26]
+
+
+def test_settlement_db_failure_logged_named_hold_stands(
+        monkeypatch, caplog):
+    # Forced settlement state-read failure: named log, no clear,
+    # hold stands (reviewer 20595).
+    import logging
+    cleared, refreshed = [], []
+    alerts, alert = _settlement_alert(monkeypatch, cleared,
+                                      refreshed)
+
+    def boom():
+        raise RuntimeError("db down")
+
+    monkeypatch.setattr(alerts, "session_scope", boom)
+    with caplog.at_level(logging.WARNING):
+        alert._settle_selective_recovery_reports([{
+            "status": "closed",
+            "gap": {"symbol": "ETHUSDT", "market": "futures",
+                    "start_time_ms": 1_000,
+                    "end_time_ms_exclusive": 2_000}}])
+    assert cleared == [] and refreshed == []
+    assert "selective settlement state read failed for 26" in \
+        caplog.text
+    assert "RuntimeError" in caplog.text

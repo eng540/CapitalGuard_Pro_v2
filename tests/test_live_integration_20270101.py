@@ -468,13 +468,29 @@ def _bare_alert():
     return alert
 
 
-def test_snapshots_without_db_proof_carry_no_levels_or_flags():
+def test_snapshots_without_db_proof_carry_no_levels_or_flags(
+        monkeypatch):
     # Levels are proven from the DB row + event ledger or not at
     # all (legacy batch): the index trigger alone proves nothing,
     # so an unproven snapshot carries no influencers and every
     # proof flag stays False -- no candle is excluded on trust.
     # The DB-proven shape (levels + flags) is pinned in
-    # test_selective_legacy_20270101.
+    # test_selective_legacy_20270101.  The DB read is pinned to
+    # "row absent" here so the test never depends on whatever a
+    # shared CI database happens to contain.
+    import capitalguard.application.services.alert_service as alerts
+
+    class _Session:
+        def __enter__(self):
+            return self
+
+        def __exit__(self, *exc):
+            return False
+
+        def get(self, model, item_id):
+            return None
+
+    monkeypatch.setattr(alerts, "session_scope", lambda: _Session())
     alert = _bare_alert()
     gap = SimpleNamespace(market="futures", symbol="BTCUSDT",
                           start_time_ms=0, end_time_ms_exclusive=60_000)

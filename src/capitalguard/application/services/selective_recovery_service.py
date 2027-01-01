@@ -827,10 +827,18 @@ class SelectiveRecoveryService:
             if type(start_ms) is not int or type(end_ms) is not int \
                     or end_ms <= start_ms:
                 start_ms = end_ms = None
-            start_id = record.get("watermark_agg_id")
-            end_id = record.get("observed_head_agg_id")
-            if type(start_id) is not int or type(end_id) is not int \
-                    or end_id <= start_id:
+            # Producer semantics (reviewer 20592): watermark is
+            # the last covered agg id (first_dropped - 1) and
+            # observed_head is the newest seen id, dropped
+            # unevaluated.  The missing half-open interval is
+            # therefore [watermark + 1, observed_head + 1) --
+            # copying either bound raw shifts it by one.
+            watermark = record.get("watermark_agg_id")
+            head = record.get("observed_head_agg_id")
+            if type(watermark) is int and type(head) is int \
+                    and head > watermark:
+                start_id, end_id = watermark + 1, head + 1
+            else:
                 start_id = end_id = None
             seeded.append(self.on_gap_detected({
                 "venue": "binance", "market": market, "symbol": symbol,

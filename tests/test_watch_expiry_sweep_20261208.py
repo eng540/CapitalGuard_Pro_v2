@@ -81,13 +81,18 @@ def test_no_age_check_anywhere_in_the_engine():
     # "EXPIRED" may appear only inside an `in (...)` membership
     # tuple -- never assigned, returned, or passed as a new status.
     tree = ast.parse(textwrap.dedent(src))
+    # Only the exact terminal-status membership expression is
+    # allowed: `status in (..., "EXPIRED", ...)` -- any other
+    # `value in ("EXPIRED",)` shape still fails (reviewer 20595).
     membership_literals = set()
     for node in ast.walk(tree):
-        if isinstance(node, ast.Compare):
-            for op, comparator in zip(node.ops, node.comparators):
-                if isinstance(op, (ast.In, ast.NotIn)):
-                    for sub in ast.walk(comparator):
-                        membership_literals.add(id(sub))
+        if isinstance(node, ast.Compare) and len(node.ops) == 1 \
+                and isinstance(node.ops[0], ast.In) \
+                and isinstance(node.left, ast.Name) \
+                and node.left.id == "status" \
+                and isinstance(node.comparators[0], ast.Tuple):
+            for sub in node.comparators[0].elts:
+                membership_literals.add(id(sub))
     offenders = [
         node.lineno for node in ast.walk(tree)
         if isinstance(node, ast.Constant) and node.value == "EXPIRED"

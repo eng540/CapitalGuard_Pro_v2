@@ -2458,8 +2458,27 @@ class AlertService:
             market = "Spot" if gap.get("market") == "spot" \
                 else "Futures"
             key = f"{symbol}:{market}"
-            held = [dict(r) for (k, _t, _i), r
-                    in self._held_map().items() if k == key]
+            # Scope is the gap's own proven window, never the
+            # symbol alone (reviewer 20590): a hold settles only
+            # when its recorded window is contained in this gap's
+            # window.  A separate non-overlapping (or wider, or
+            # unbounded) hold for the same symbol keeps its
+            # protection -- one gap must not silently drop it.
+            gap_start = gap.get("start_time_ms")
+            gap_end = gap.get("end_time_ms_exclusive")
+            if type(gap_start) is not int or type(gap_end) is not int:
+                continue
+            held = []
+            for (k, _t, _i), r in self._held_map().items():
+                if k != key:
+                    continue
+                rec_start = r.get("window_start_ms")
+                rec_end = r.get("window_end_ms")
+                if type(rec_start) is not int \
+                        or type(rec_end) is not int:
+                    continue
+                if gap_start <= rec_start and rec_end <= gap_end:
+                    held.append(dict(r))
             if not held:
                 continue
             settle = []
@@ -2893,25 +2912,61 @@ class AlertService:
         client = self.__dict__.get("_selective_candle_client")
         if client is None:
             client = self._selective_candle_client = BinanceClient()
-        try:
-            rows = client.fetch_vision_agg_trades_bracketed(
-                symbol=gap.symbol, start_ms=task.start_ms,
-                end_ms_exclusive=task.end_ms_exclusive,
-                market=gap.market.upper())
-        except VisionArchiveAbsent as absent:
+        # Capture day by day (reviewer 20589): merged ambiguous
+        # windows can span UTC days, and one day's absent archive
+        # file proves only that day.  Present days are captured
+        # and judged by the same sequence gates -- a bracketed
+        # consecutive id sequence across the absent day proves
+        # completeness arithmetically, a discontinuity holds the
+        # gap named.  ProvenAbsence (UNPROVABLE) requires the
+        # checked absence to cover the WHOLE required window:
+        # every day segment absent.
+        rows_by_id: dict = {}
+        absent_segments = []
+        present_segments = 0
+        segment_start = task.start_ms
+        while segment_start < task.end_ms_exclusive:
+            day_start = segment_start - segment_start % 86_400_000
+            segment_end = min(task.end_ms_exclusive,
+                              day_start + 86_400_000)
+            try:
+                segment_rows = \
+                    client.fetch_vision_agg_trades_bracketed(
+                        symbol=gap.symbol, start_ms=segment_start,
+                        end_ms_exclusive=segment_end,
+                        market=gap.market.upper())
+            except VisionArchiveAbsent as absent:
+                absent_segments.append(
+                    (segment_start, segment_end, str(absent)))
+            except VisionArchiveUnavailable as unavailable:
+                raise _SelectiveRecoveryProviderUnavailable(
+                    f"vision_archive_unavailable:{unavailable}"
+                ) from unavailable
+            else:
+                present_segments += 1
+                for row in segment_rows:
+                    rows_by_id[row.get("trade_id")] = row
+            segment_start = segment_end
+        if absent_segments and not present_segments:
             log.warning(
                 "AlertService: selective recovery archive checked "
-                "absent for %s:%s window %s (%s).",
-                gap.market, gap.symbol, task.start_ms, absent)
+                "absent for %s:%s window %s (all %d day segments).",
+                gap.market, gap.symbol, task.start_ms,
+                len(absent_segments))
             raise ProvenAbsence(AbsenceEvidence(
                 reason=UnprovableReason.RETENTION_EXPIRED_NO_ARCHIVE,
                 retention_expired=True,
                 self_archive_available=False,
-                lawful_source_available=False)) from absent
-        except VisionArchiveUnavailable as unavailable:
-            raise _SelectiveRecoveryProviderUnavailable(
-                f"vision_archive_unavailable:{unavailable}"
-            ) from unavailable
+                lawful_source_available=False))
+        if absent_segments:
+            log.warning(
+                "AlertService: selective recovery archive partial "
+                "for %s:%s window %s: %d day segment(s) absent, "
+                "%d present; sequence verification decides.",
+                gap.market, gap.symbol, task.start_ms,
+                len(absent_segments), present_segments)
+        rows = [rows_by_id[k] for k in sorted(
+            rows_by_id, key=lambda v: (v is None, v))]
         prints = []
         for row in rows:
             price = _decimal_or_none(row.get("price"))
