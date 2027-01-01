@@ -494,6 +494,32 @@ jobs:
         env:
           CG_TEST_PG_CORRECTION_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci
         run: pytest -q tests/test_confirmed_market_reading_v3.py
+      - name: Verify decisive live acceptance on PostgreSQL (67 cases, no skips)
+        # Reviewer 20378: this file ran only in the core job, where its
+        # PostgreSQL parameter skips, so a green run never proved the 67
+        # cases against the dialect production runs. Run it here with
+        # CG_LIVE_ACCEPTANCE_REQUIRE_PG=1 (missing/invalid PostgreSQL is a
+        # failure, not a skip) and the existing cluster id resolved above
+        # into CG_TEST_PG_CLUSTER_ID. A dedicated database on the same
+        # cluster, like the Stage D / channel-audit steps, because the
+        # file truncates its tables and must not inherit the schema state
+        # the migration steps leave in cg_test_ci.
+        timeout-minutes: 5
+        env:
+          CG_TEST_PG_URL: postgresql+psycopg2://postgres@127.0.0.1:5432/cg_test_ci_live_acceptance
+          CG_LIVE_ACCEPTANCE_REQUIRE_PG: "1"
+        run: |
+          createdb -h 127.0.0.1 -U postgres cg_test_ci_live_acceptance
+          pytest -q -rsx -p no:cacheprovider --junitxml=pg_live_acceptance.xml tests/test_live_acceptance_decisive_20270101.py
+          python - <<'PY'
+          import sys, xml.etree.ElementTree as ET
+          cases = ET.parse("pg_live_acceptance.xml").findall(".//testcase")
+          skipped = sum(case.find("skipped") is not None for case in cases)
+          bad = sum(case.find("failure") is not None or case.find("error") is not None for case in cases)
+          print(f"Live acceptance PostgreSQL: {len(cases)} cases, {skipped} skipped, {bad} failed")
+          if skipped or bad or len(cases) != 67:
+              sys.exit(f"Live acceptance must run all 67 cases on PostgreSQL (cases={len(cases)}, skipped={skipped}, failed={bad})")
+          PY
       - name: Dump PostgreSQL activity and locks (only if the migrations step failed or timed out)
         if: failure() || cancelled()
         run: |
