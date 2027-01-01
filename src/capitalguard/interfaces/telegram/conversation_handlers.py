@@ -960,14 +960,56 @@ async def _save_reviewed_draft(service, user_id, db_session, draft):
 
 
 async def _renew_market_review(update, context, exc):
+    """A refused confirmation renews the signed preview, never strands it.
+
+    The refusal itself is correct (e.g. the venue price moved past the
+    signed slippage band); the defect was answering it by dropping the
+    session into the bare prices state, which then swallowed later lines
+    until /newrec. The preserved values are re-previewed at a live price
+    for a fresh explicit approval. If no fresh preview can be issued, the
+    session ends guided: the draft is saved resumable and no input state
+    stays armed behind it.
+    """
     draft = context.user_data[DRAFT_KEY]
     draft.pop(_MARKET_REVIEW_KEY, None)
+    draft.pop(_FIXED_REVIEW_KEY, None)
     draft.pop('token', None)
-    draft.pop('entry', None)
+    if str(draft.get('order_type')).upper() == 'MARKET':
+        draft.pop('entry', None)  # the reviewed entry belonged to the refused signing
     detail = str(exc) if isinstance(exc, WebMarketReviewChanged) and str(exc).startswith('لم تُنشأ توصية: سعر المعاينة ') else (
-        'لم تُحفظ توصية. انتهت المعاينة أو لا يوجد سعر سوق موثّق وحديث. اطلب معاينة جديدة.')
-    await safe_edit_message(update.callback_query, text=f"{detail}\n{_MARKET_INPUT_REQUIRED}")
-    return AWAITING_PRICES
+        'لم تُحفظ توصية. انتهت المعاينة أو لا يوجد سعر سوق موثّق وحديث.')
+    query = update.callback_query
+    try:
+        await query.message.reply_text(
+            f"{detail}\nالاعتماد السابق لم يُنفَّذ. تُجدَّد الآن معاينة جديدة بسعر حي "
+            "وبقيمك المحفوظة كما هي؛ راجعها واعتمدها صراحة من جديد أو ألغِها.")
+    except Exception as notice_exc:
+        log.warning('market review renewal notice failed (%s)', type(notice_exc).__name__)
+    try:
+        next_state = await show_review_card(update, context)
+    except Exception as renew_exc:
+        log.warning('market review renewal failed (%s)', type(renew_exc).__name__)
+        next_state = AWAITING_PRICES
+    if next_state == AWAITING_REVIEW:
+        return AWAITING_REVIEW
+    from capitalguard.interfaces.telegram import text_signal_handler as tsh
+    saved_pid = tsh.save_draft(context, {**draft, "raw_text": draft.get("raw_text") or ""})
+    clean_creation_state(context)
+    clear_stray_input_state(context)
+    if saved_pid:
+        await safe_edit_message(
+            query,
+            text=(f"{detail}\nتعذّر إصدار معاينة جديدة الآن ولم يُنشأ شيء. "
+                  "مسودتك محفوظة بقيمها؛ استأنفها من الزر أسفل متى عاد السعر الحديث."),
+            reply_markup=InlineKeyboardMarkup([[
+                InlineKeyboardButton("▶️ استئناف المسودة",
+                                     callback_data=f"txtrec:resume:{saved_pid}")]]))
+    else:
+        await safe_edit_message(
+            query,
+            text=(f"{detail}\nتعذّر إصدار معاينة جديدة الآن ولم يُنشأ شيء، "
+                  "وتعذّر حفظ مسودة للاستئناف؛ ابدأ من جديد بالأمر /newrec."))
+    return ConversationHandler.END
 
 
 async def prices_handler(update: Update, context: ContextTypes.DEFAULT_TYPE) -> int:

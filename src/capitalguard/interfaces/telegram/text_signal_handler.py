@@ -1483,7 +1483,7 @@ def preview_keyboard(preview: Dict[str, Any]) -> InlineKeyboardMarkup:
     edit_rows = ([
         [InlineKeyboardButton(f"✏️ {_FIELD_LABELS[f]}", callback_data=f"txtrec:ed:{f}:{pid}") for f in chunk]
         for chunk in (_EDITABLE_FIELDS[:4], _EDITABLE_FIELDS[4:])
-    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم", web_app=WebAppInfo(url=form_url))],
+    ] if _is_forward(preview) else [[InlineKeyboardButton("✏️ تعديل القيم (صفحة Web)", web_app=WebAppInfo(url=form_url))],
                                     [InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]]
         if (form_url := _preview_form_url(preview)) else
         [[InlineKeyboardButton("✏️ تعديل القيم نصياً", callback_data=f"txtrec:ed:values:{pid}")]])

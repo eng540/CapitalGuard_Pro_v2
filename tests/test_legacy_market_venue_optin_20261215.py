@@ -160,6 +160,7 @@ async def test_futures_rest_supports_unwatched_symbol_without_rebasing_age_or_sp
     monkeypatch.setenv('MARKET_DATA_PROVIDER','binance')
     monkeypatch.setattr(webapp,'datetime',Clock)
     monkeypatch.setattr(card_quotes,'datetime',Clock)
+    monkeypatch.setattr(prices,'datetime',Clock)
     monkeypatch.setattr(prices,'price_cache',prices.InMemoryCache(ttl_seconds=10))
     responses = {'BTCUSDT': {'symbol':'BTCUSDT','price':'104','time':int(base.timestamp()*1000)}}
     async def ticker(url, *, params, timeout):
@@ -177,9 +178,14 @@ async def test_futures_rest_supports_unwatched_symbol_without_rebasing_age_or_sp
         assert second['price']==104 and second['remaining_ms']==1000 and second['observed_at']==first['observed_at']
         clock[0]+=timedelta(seconds=1)
         assert (await client.get(futures)).json()['status']=='unavailable'
-        get.assert_awaited_once_with(binance.BINANCE_FUT_TICKER,params={'symbol':'BTCUSDT'},timeout=4.0)
+        # At venue expiry the cache dies with the timestamp and one bounded
+        # re-fetch is attempted (2027-01-01 creation closure); it returns
+        # the same stale print here, so the answer stays unavailable and
+        # the age is never rebased.
+        assert [c.args[0] for c in get.await_args_list] == [binance.BINANCE_FUT_TICKER, binance.BINANCE_FUT_TICKER]
+        assert all(c.kwargs == {'params': {'symbol': 'BTCUSDT'}, 'timeout': 4.0} for c in get.await_args_list)
         assert (await client.get(spot)).json()['status']=='unavailable'
-        assert [c.args[0] for c in get.await_args_list] == [binance.BINANCE_FUT_TICKER, binance.BINANCE_SPOT_AGGTRADE, binance.BINANCE_SPOT_TICKER]
+        assert [c.args[0] for c in get.await_args_list] == [binance.BINANCE_FUT_TICKER, binance.BINANCE_FUT_TICKER, binance.BINANCE_SPOT_AGGTRADE, binance.BINANCE_SPOT_TICKER]
 
 
 @pytest.mark.asyncio
