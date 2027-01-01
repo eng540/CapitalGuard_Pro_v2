@@ -285,17 +285,19 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
             ":afp,'',now())"),
             {"fp": "a" * 64, "afp": "b" * 64})
     with eng.connect() as conn:
-        for stmt in (
-                "UPDATE market_event_batch_head SET event_count=9",
-                "DELETE FROM market_event_log_anchor",
-                "UPDATE market_event_log_anchor "
-                "SET prev_anchor_fingerprint='x'"):
-            try:
+        for stmt, marker in (
+                ("UPDATE market_event_batch_head SET event_count=9",
+                 "market_event_batch_head_append_only"),
+                ("DELETE FROM market_event_log_anchor",
+                 "market_event_log_anchor_append_only"),
+                ("UPDATE market_event_log_anchor "
+                 "SET prev_anchor_fingerprint='x'",
+                 "market_event_log_anchor_not_monotonic")):
+            with pytest.raises(Exception) as caught:
                 conn.execute(text(stmt))
                 conn.commit()
-                raise AssertionError(f"must block: {stmt}")
-            except Exception:
-                conn.rollback()
+            assert marker in str(caught.value), stmt
+            conn.rollback()
     # Insert guard on the migrated schema: sealed batch rejects,
     # same-transaction head+event lands.
     with eng.connect() as conn:
