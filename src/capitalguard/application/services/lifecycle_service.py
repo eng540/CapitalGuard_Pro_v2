@@ -5087,6 +5087,25 @@ class LifecycleService:
             prior.append(EntryPlanEffect.from_record(data['plan_effect']))
         return tuple(prior)
 
+    def stage_selective_recovery_plan_effects(self, session, item_id, effects) -> bool:
+        """Stage candle-proven plan effects on the existing writer.
+
+        Selective recovery proved the crossing from final candles
+        (single influencer, no competitor, written level governs);
+        this only binds the row lock + committed revision and
+        delegates to the one ordered entry-plan writer.  No scalar
+        fallback, no invented price: the reducer re-validates the
+        complete effect prefix against committed events.
+        """
+        rec = self.repo.get_for_update(session, item_id)
+        if rec is None:
+            return False
+        revision = rec.native_acceptance_revision
+        if not revision:
+            return False
+        return self._stage_ordered_entry_plan_locked(
+            session, rec, revision, tuple(effects))
+
     def _stage_ordered_entry_plan_locked(self, session, rec, revision, effects, *, effect_points=()):
         """Stage one pre-verified effect suffix on the existing recommendation writer.
 

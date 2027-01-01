@@ -506,6 +506,9 @@ class PeriodVerdict:
     folded_peak: Optional[Decimal] = None
     folded_stop: Optional[Decimal] = None
     proven_price: Optional[Decimal] = None  # e.g. open beyond level
+    # Which recommendation the single proven influencer belongs to,
+    # so the existing engine can apply exactly that event.
+    recommendation_id: Optional[str] = None
 
 
 _UP_KINDS_LONG = frozenset({
@@ -664,10 +667,20 @@ def classify_candle(candle: Candle, gap_scope: tuple,
         return PeriodVerdict(
             classification=PeriodClass.CANDLE_PROVEN,
             reasons=("final_candle_close_condition_proven",),
-            touched=(inf.kind.value,), proven_price=candle.close, **base)
-    if snap.path is PathKind.PLAN or inf.requires_exact_print:
+            touched=(inf.kind.value,), proven_price=candle.close,
+            recommendation_id=inf.recommendation_id, **base)
+    if inf.requires_exact_print or (
+            snap.path is PathKind.PLAN and inf.kind in (
+                InfluencerKind.ENTRY_LIMIT,
+                InfluencerKind.ENTRY_STOP_MARKET)):
         # Range reaching a leg/edge does not prove an exact print there;
-        # a jump over it is held, never converted to a fill.
+        # a jump over it is held, never converted to a fill.  A written
+        # stop/target after activation is different: the candle range
+        # proves the crossing and the written level is the price
+        # (owner stop/replay decision 2026-12-30), so a single such
+        # influencer with no competitor is candle-proven even on a
+        # plan path -- unfilled legs are influencers of their own and
+        # would have made this period ambiguous above.
         return ambiguous("plan_exact_print_unproven_by_candle",
                          touched=[inf.kind.value])
     if snap.path is PathKind.NATIVE and \
@@ -679,13 +692,15 @@ def classify_candle(candle: Candle, gap_scope: tuple,
             return PeriodVerdict(
                 classification=PeriodClass.CANDLE_PROVEN,
                 reasons=("opened_beyond_level_open_is_proven_price",),
-                touched=(inf.kind.value,), proven_price=candle.open, **base)
+                touched=(inf.kind.value,), proven_price=candle.open,
+                recommendation_id=inf.recommendation_id, **base)
         return ambiguous("first_crossing_price_unproven_by_candle",
                          touched=[inf.kind.value])
     return PeriodVerdict(
         classification=PeriodClass.CANDLE_PROVEN,
         reasons=("single_influencer_no_competitor_candle_proven",),
-        touched=(inf.kind.value,), **base)
+        touched=(inf.kind.value,), proven_price=inf.level,
+        recommendation_id=inf.recommendation_id, **base)
 
 
 def _close_met(candle: Candle, inf: Influencer) -> bool:
@@ -732,7 +747,8 @@ def _classify_trailing(candle: Candle, inf: Influencer,
                 classification=PeriodClass.STATE_FOLD,
                 reasons=("trailing_peak_folded_no_exit_any_order",),
                 touched=(inf.kind.value,), folded_peak=candle.high,
-                folded_stop=max(inf.trailing_stop, candidate), **base)
+                folded_stop=max(inf.trailing_stop, candidate),
+                recommendation_id=inf.recommendation_id, **base)
         return PeriodVerdict(
             classification=PeriodClass.AMBIGUOUS_NEEDS_AGG,
             reasons=("trailing_peak_vs_fall_order_unproven",),
@@ -751,7 +767,8 @@ def _classify_trailing(candle: Candle, inf: Influencer,
             classification=PeriodClass.STATE_FOLD,
             reasons=("trailing_peak_folded_no_exit_any_order",),
             touched=(inf.kind.value,), folded_peak=candle.low,
-            folded_stop=min(inf.trailing_stop, candidate), **base)
+            folded_stop=min(inf.trailing_stop, candidate),
+                recommendation_id=inf.recommendation_id, **base)
     return PeriodVerdict(
         classification=PeriodClass.AMBIGUOUS_NEEDS_AGG,
         reasons=("trailing_peak_vs_rise_order_unproven",),
@@ -831,6 +848,7 @@ def build_proof_plan(gap: MarketGap, candles: Sequence[Candle],
             "proof plan requires proven gap time bounds; an unknown end "
             "must be proven before planning capture")
     ordered = sorted(candles, key=lambda c: c.start_ms)
+    current = list(snapshots)
     periods: list[PeriodVerdict] = []
     tasks: list[CaptureTask] = []
     cursor = gap.start_time_ms
@@ -870,8 +888,38 @@ def build_proof_plan(gap: MarketGap, candles: Sequence[Candle],
                              "partial_edge_candle")
             cursor = gap.end_time_ms_exclusive
             continue
-        verdict = classify_candle(candle, gap.scope, snapshots)
+        verdict = classify_candle(candle, gap.scope, current)
         periods.append(verdict)
+        # Sequential state fold: a proven terminal event ends that
+        # recommendation for later periods (they are AFTER_TERMINAL,
+        # not a second stop), and a proven trailing fold updates
+        # the peak/stop the next candle is judged against.  Without
+        # this, every post-stop candle re-proves the same stop.
+        if verdict.recommendation_id and verdict.classification in (
+                PeriodClass.CANDLE_PROVEN, PeriodClass.STATE_FOLD):
+            folded = []
+            for snap in current:
+                if snap.recommendation_id != verdict.recommendation_id:
+                    folded.append(snap)
+                    continue
+                if verdict.classification is PeriodClass.STATE_FOLD:
+                    influencers = tuple(
+                        replace(inf,
+                                trailing_peak=verdict.folded_peak,
+                                trailing_stop=verdict.folded_stop)
+                        if inf.kind is InfluencerKind.TRAILING else inf
+                        for inf in snap.influencers)
+                    folded.append(replace(
+                        snap, influencers=influencers))
+                elif verdict.touched and verdict.touched[0] in (
+                        InfluencerKind.STOP.value,
+                        InfluencerKind.INVALIDATION.value,
+                        InfluencerKind.FIXED_EXIT.value):
+                    folded.append(replace(
+                        snap, terminal_at_ms=candle.end_ms_exclusive))
+                else:
+                    folded.append(snap)
+            current = folded
         if verdict.classification is PeriodClass.AMBIGUOUS_NEEDS_AGG:
             tasks.append(CaptureTask(
                 kind="agg", start_ms=candle.start_ms,

@@ -676,6 +676,14 @@ class SelectiveRecoveryService:
                 item_count=candle_check.count,
                 verified=candle_check.ok, reasons=candle_check.reasons)
         plan = self.plan(gap, candles, snapshots)
+        # Retention-expired ambiguity is NOT closed here
+        # (reviewer 20501): it goes through capture like every
+        # ambiguous period, and the injected fetch_agg provider
+        # routes expired windows through the existing archive
+        # source.  Archive evidence passes the same coverage /
+        # sequence / fingerprint verification below; UNPROVABLE
+        # is reachable only when the provider raises a validated
+        # ProvenAbsence after actually checking the archive.
         report["plan"] = {
             "coverage_complete": plan.coverage_complete,
             "periods": [[p.start_ms, p.end_ms_exclusive,
@@ -780,6 +788,69 @@ class SelectiveRecoveryService:
                                   reason=gap.held_reason)
             report["gap"] = self.owner_gap_view(gap)
         return [report for _gap, report, _plan, _ev in prepared]
+
+    def seed_legacy_holds(self, records) -> list:
+        """Seed durable gaps from pre-existing held records.
+
+        Legacy holds (declared before the gap sink existed, e.g.
+        BTC 1228 / ETH item-26 from 2026-12-29) live only in the
+        durable held store; without seeding, run_pending never sees
+        them and the symbol stays degraded forever.  Only proven
+        bounds are seeded: a timed window, or watermark/head agg
+        ids.  A hold with neither is recorded with unknown bounds
+        and held named by _prepare -- never fetched whole, never
+        given invented bounds.  Idempotent: re-seeding merges into
+        the one open gap per scope (on_gap_detected overlap merge).
+
+        Flag gate is literal (reviewer 20503): seeding writes
+        durable MarketGap rows, so with evaluation disabled it
+        writes nothing at all and returns [].
+        """
+        if not self.evaluation_enabled:
+            return []
+        seeded = []
+        for record in records or ():
+            key = str(record.get("key") or "")
+            symbol, _, market = key.partition(":")
+            symbol = str(record.get("symbol") or symbol).upper()
+            market = str(record.get("market") or market or "").lower()
+            if market in ("futures", "future"):
+                market = "futures"
+            elif market == "spot":
+                market = "spot"
+            if not symbol or market not in ("futures", "spot"):
+                continue
+            start_ms = record.get("window_start_ms")
+            end_ms = record.get("window_end_ms")
+            if type(start_ms) is not int:
+                start_ms = record.get("replay_from_ms")
+            if type(start_ms) is not int or type(end_ms) is not int \
+                    or end_ms <= start_ms:
+                start_ms = end_ms = None
+            # Producer semantics (reviewer 20592): watermark is
+            # the last covered agg id (first_dropped - 1) and
+            # observed_head is the newest seen id, dropped
+            # unevaluated.  The missing half-open interval is
+            # therefore [watermark + 1, observed_head + 1) --
+            # copying either bound raw shifts it by one.
+            watermark = record.get("watermark_agg_id")
+            head = record.get("observed_head_agg_id")
+            if type(watermark) is int and type(head) is int \
+                    and head > watermark:
+                start_id, end_id = watermark + 1, head + 1
+            else:
+                start_id = end_id = None
+            seeded.append(self.on_gap_detected({
+                "venue": "binance", "market": market, "symbol": symbol,
+                "cause": "disconnect",
+                "start_agg_id": start_id,
+                "end_agg_id_exclusive": end_id,
+                "start_time_ms": start_ms,
+                "end_time_ms_exclusive": end_ms,
+                "detected_at_ms": record.get("declared_at_ms"),
+                "financial_decisiveness": 1,
+            }))
+        return seeded
 
     def run_gap(self, gap: MarketGap, **providers) -> dict:
         """Single-gap convenience over ``run_pending`` (same gates)."""
