@@ -27,6 +27,14 @@ Proven diagnosis (code, not hypothesis):
    save_draft, whose whitelist dropped target_channel_ids while
    clean_creation_state dropped the picker selection, so a custom
    audience silently widened to every active channel on resume.
+5. Reviewer 20308: a preserved channel can deactivate/unlink between save
+   and resume. Reinstalling it only re-refused in the bare prices state
+   (the text promised a reselection that did not exist), and renewal
+   saved the dead ids again, looping the failure. The refusal now opens
+   the real picker from that point: dead ids are removed declared by
+   name (never replaced, never widened), the still-active remainder
+   stays selected, values stay intact, and no later save can persist
+   the invalid ids.
 """
 import asyncio
 import time
@@ -444,3 +452,278 @@ def test_explicitly_empty_selection_is_preserved_not_widened():
     ctx2 = NS(user_data={})
     tsh.save_draft(ctx2, {"asset": "BTCUSDT", "raw_text": "x"})
     assert "target_channel_ids" not in ctx2.user_data[tsh.SAVED_DRAFT_KEY]
+
+
+# --- 5: reviewer 20308 — channel dies between save and resume -------------
+
+def _reselection_setup(monkeypatch, db_session, actor_id, channels=3):
+    """Analyst with `channels` active channels + the real preview service."""
+    from contextlib import nullcontext
+
+    from capitalguard.config import settings
+    from capitalguard.infrastructure.db.models import Channel
+    from capitalguard.infrastructure.market.card_quotes import CardObservedQuote
+    from tests.test_webapp_analyst_preview_confirm import (
+        _analyst_and_channel, _creation_service)
+
+    analyst, first = _analyst_and_channel(db_session, actor_id)
+    created = [first]
+    for index in range(2, channels + 1):
+        extra = Channel(analyst_id=analyst.id,
+                        telegram_channel_id=-1000000000000 - actor_id - index,
+                        title=f"Preview Channel {index}", is_active=True)
+        db_session.add(extra)
+        created.append(extra)
+    db_session.flush()
+    monkeypatch.setattr(settings, "API_KEY", "fixture-preview-key")
+    service = _creation_service(with_outbox=True)
+    service.alert_service = NS(observed_card_quote=lambda asset, market:
+        CardObservedQuote(asset, market, "BINANCE_WS", Decimal("49250"),
+                          datetime.now(timezone.utc)))
+    service.price_service.get_cached_price = AsyncMock(
+        return_value=Decimal("49250"))
+    monkeypatch.setattr(ch, "independent_read_session",
+                        lambda: nullcontext(db_session))
+    monkeypatch.setattr(ch, "get_service",
+                        lambda _, name, _type: service
+                        if name == "creation_service" else service.price_service)
+    return analyst, created
+
+
+def _market_values():
+    return {"asset": "BTCUSDT", "market": "Futures", "side": "LONG",
+            "order_type": "MARKET", "entry": Decimal("49250"),
+            "stop_loss": Decimal("47750"),
+            "targets": [{"price": Decimal("50400"), "close_percent": 50.0},
+                        {"price": Decimal("51700"), "close_percent": 50.0}],
+            "market_slippage_pct": "0.10", "notes": ""}
+
+
+def _press_picker(context, analyst, db_session, actor_id, callback_data):
+    """Press one real picker button through channel_picker_handler."""
+    import inspect
+
+    message = NS(message_id=99, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    query = NS(id="picker-press", data=callback_data, answer=AsyncMock(),
+               edit_message_text=AsyncMock(),
+               edit_message_reply_markup=AsyncMock(), message=message,
+               from_user=NS(id=actor_id))
+    update = NS(callback_query=query,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    context.user_data[ch.LAST_ACTIVITY_KEY_CREATION] = time.time()
+    state = asyncio.run(inspect.unwrap(ch.channel_picker_handler)(
+        update, context, db_session=db_session, db_user=analyst))
+    return state, query
+
+
+def _button(markup, text):
+    return next(b for b in _buttons(markup) if b.text == text)
+
+
+def test_channel_deactivating_between_save_and_resume_recovers_by_reselection(
+        monkeypatch, db_session):
+    actor_id = 9100785
+    analyst, (first, second, third) = _reselection_setup(
+        monkeypatch, db_session, actor_id)
+
+    # Save with a custom audience {second only}; then it deactivates.
+    context = NS(user_data={}, bot_data={})
+    assert tsh.save_draft(context, {
+        **_market_values(), "raw_text": "BTCUSDT MARKET",
+        "shares_choice": "as_written",
+        "target_channel_ids": {second.telegram_channel_id}}) == "saved"
+    saved = context.user_data[tsh.SAVED_DRAFT_KEY]
+    assert saved["target_channel_ids"] == [second.telegram_channel_id]
+    second.is_active = False
+    db_session.flush()
+
+    # Resume carries the preserved selection exactly (not widened).
+    captured = {}
+
+    async def capture_preview(_message, _ctx, preview, **_kw):
+        captured["preview"] = preview
+
+    monkeypatch.setattr(tsh, "send_creation_preview", capture_preview)
+    message = NS(message_id=77, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    resume_query = NS(data="txtrec:resume:saved", answer=AsyncMock(),
+                      edit_message_text=AsyncMock(), message=message,
+                      from_user=NS(id=actor_id))
+    asyncio.run(tsh.text_signal_callback(
+        NS(callback_query=resume_query), context))
+    preview = captured["preview"]
+    assert preview["target_channel_ids"] == {second.telegram_channel_id}
+    seeded = tsh.seed_draft_from_preview(preview)
+    assert seeded["target_channel_ids"] == {second.telegram_channel_id}
+
+    # Approval hits the refusal: real reselection opens there, not the
+    # bare prices state and not a promise of a nonexistent path.
+    review_context = NS(user_data={ch.DRAFT_KEY: seeded}, bot_data={})
+    review_message = NS(message_id=88, chat_id=actor_id,
+                        reply_text=AsyncMock(), reply_html=AsyncMock())
+    review_update = NS(callback_query=None,
+                       effective_user=NS(id=actor_id, is_bot=False),
+                       effective_message=review_message, message=review_message)
+    state = asyncio.run(ch.show_review_card(review_update, review_context))
+    assert state == ch.AWAITING_CHANNELS
+    face = review_message.reply_html.await_args
+    assert "أعد اختيار قنوات النشر" in face.args[0]
+    assert "«Preview Channel 2» لم تعد مرتبطة مفعّلة بحسابك" in face.args[0]
+    assert "أُزيلت من اختيارك وحدها ولم تُستبدل بأي قناة أخرى" in face.args[0]
+    assert "قيم توصيتك كما هي لم تتغير" in face.args[0]
+    assert "الوقف 47750" in face.args[0] and "50400" in face.args[0]
+    # Dead id removed declared; audience NOT widened to {first, third}.
+    assert seeded["target_channel_ids"] == set()
+    assert review_context.user_data[ch.CHANNEL_PICKER_KEY] == set()
+    assert seeded["stop_loss"] == Decimal("47750")
+    assert seeded["market_slippage_pct"] == "0.10"
+    markup = face.kwargs["reply_markup"]
+    assert _button(markup, "💾 حفظ مسودة") is not None
+    assert _button(markup, "❌ إلغاء الإنشاء") is not None
+
+    # The dead channel cannot be re-added from the picker.
+    dead_button = _button(markup, "⛔ غير مفعّلة للنشر — Preview Channel 2")
+    state, query = _press_picker(
+        review_context, analyst, db_session, actor_id,
+        dead_button.callback_data)
+    assert state == ch.AWAITING_CHANNELS
+    assert review_context.user_data[ch.CHANNEL_PICKER_KEY] == set()
+    assert "فلم تُضف إلى اختيارك" in query.edit_message_text.await_args.kwargs["text"]
+
+    # Pick the third channel only; confirm signs exactly that audience.
+    third_button = _button(markup, "⬜ Preview Channel 3")
+    state, _query = _press_picker(
+        review_context, analyst, db_session, actor_id,
+        third_button.callback_data)
+    assert state == ch.AWAITING_CHANNELS
+    assert review_context.user_data[ch.CHANNEL_PICKER_KEY] == {
+        third.telegram_channel_id}
+    confirm = next(b for b in _buttons(markup)
+                   if b.text.startswith("🔎 مراجعة المختارة"))
+    state, query = _press_picker(
+        review_context, analyst, db_session, actor_id, confirm.callback_data)
+    assert state == ch.AWAITING_REVIEW
+    assert seeded["target_channel_ids"] == {third.telegram_channel_id}
+    edit = query.edit_message_text.await_args
+    declared = edit.kwargs["text"].split("قنوات النشر المختارة:")[1].split("\n")[0]
+    assert declared.strip() == "Preview Channel 3"  # first never added
+    assert any(b.text == "✅ اعتماد ونشر"
+               for b in _buttons(edit.kwargs["reply_markup"]))
+    assert seeded["stop_loss"] == Decimal("47750")
+    assert [t["price"] for t in seeded["targets"]] == [
+        Decimal("50400"), Decimal("51700")]
+
+
+def test_reselection_keeps_still_active_remainder_for_fixed_order(
+        monkeypatch, db_session):
+    actor_id = 9100786
+    analyst, (first, second, third) = _reselection_setup(
+        monkeypatch, db_session, actor_id)
+    second.is_active = False
+    db_session.flush()
+    draft = {**_market_values(), "order_type": "LIMIT",
+             "entry": Decimal("49000"),
+             "target_channel_ids": {second.telegram_channel_id,
+                                    third.telegram_channel_id}}
+    draft.pop("market_slippage_pct")
+    context = NS(user_data={ch.DRAFT_KEY: draft}, bot_data={})
+    message = NS(message_id=88, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    update = NS(callback_query=None,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    assert asyncio.run(ch.show_review_card(update, context)) == ch.AWAITING_CHANNELS
+    face = message.reply_html.await_args
+    assert "بقية اختيارك كما هو ومحددة الآن: Preview Channel 3" in face.args[0]
+    assert "الدخول 49000" in face.args[0]
+    # Remainder kept exactly; first (active, unchosen) never added.
+    assert draft["target_channel_ids"] == {third.telegram_channel_id}
+    assert context.user_data[ch.CHANNEL_PICKER_KEY] == {
+        third.telegram_channel_id}
+    confirm = next(b for b in _buttons(face.kwargs["reply_markup"])
+                   if b.text.startswith("🔎 مراجعة المختارة"))
+    state, query = _press_picker(
+        context, analyst, db_session, actor_id, confirm.callback_data)
+    assert state == ch.AWAITING_REVIEW
+    assert draft["target_channel_ids"] == {third.telegram_channel_id}
+    assert draft["entry"] == Decimal("49000")
+    edit = query.edit_message_text.await_args
+    declared = edit.kwargs["text"].split("قنوات النشر المختارة:")[1].split("\n")[0]
+    assert declared.strip() == "Preview Channel 3"
+    assert any(b.text == "✅ اعتماد ونشر"
+               for b in _buttons(edit.kwargs["reply_markup"]))
+
+
+def test_renewal_opens_reselection_instead_of_saving_dead_ids(
+        monkeypatch, db_session):
+    actor_id = 9100787
+    analyst, (first, second) = _reselection_setup(
+        monkeypatch, db_session, actor_id, channels=2)
+    second.is_active = False
+    db_session.flush()
+    draft = {**_market_values(), "raw_text": "BTCUSDT MARKET",
+             "token": "refused-token",
+             "target_channel_ids": {second.telegram_channel_id},
+             ch._MARKET_REVIEW_KEY: {"revision": "refused-token"}}
+    context = NS(user_data={ch.DRAFT_KEY: draft,
+                            ch.CHANNEL_PICKER_KEY: {second.telegram_channel_id}},
+                 bot_data={})
+    message = NS(message_id=77, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    query = NS(edit_message_text=AsyncMock(),
+               edit_message_reply_markup=AsyncMock(), message=message,
+               from_user=NS(id=actor_id))
+    update = NS(callback_query=query,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    state = asyncio.run(ch._renew_market_review(
+        update, context, WebMarketReviewChanged(_SLIPPAGE_REFUSAL)))
+    # Reselection, not END-with-saved-dead-ids: the loop is broken here.
+    assert state == ch.AWAITING_CHANNELS
+    assert tsh.SAVED_DRAFT_KEY not in context.user_data
+    assert draft["target_channel_ids"] == set()
+    assert context.user_data[ch.CHANNEL_PICKER_KEY] == set()
+    assert draft["stop_loss"] == Decimal("47750")
+    face = query.edit_message_text.await_args
+    assert "أعد اختيار قنوات النشر" in face.kwargs["text"]
+
+    # Saving from reselection persists the cleaned selection, not the dead id.
+    save_button = _button(face.kwargs["reply_markup"], "💾 حفظ مسودة")
+    state, _query = _press_picker(
+        context, analyst, db_session, actor_id, save_button.callback_data)
+    assert state == ConversationHandler.END
+    saved = context.user_data[tsh.SAVED_DRAFT_KEY]
+    assert saved["target_channel_ids"] == []
+    assert saved["asset"] == "BTCUSDT" and str(saved["stop_loss"]) == "47750"
+
+
+def test_reselection_without_any_active_channel_guides_to_link_and_save(
+        monkeypatch, db_session):
+    actor_id = 9100788
+    analyst, (only,) = _reselection_setup(
+        monkeypatch, db_session, actor_id, channels=1)
+    only.is_active = False
+    db_session.flush()
+    draft = {**_market_values(),
+             "target_channel_ids": {only.telegram_channel_id}}
+    context = NS(user_data={ch.DRAFT_KEY: draft}, bot_data={})
+    message = NS(message_id=88, chat_id=actor_id, reply_text=AsyncMock(),
+                 reply_html=AsyncMock())
+    update = NS(callback_query=None,
+                effective_user=NS(id=actor_id, is_bot=False),
+                effective_message=message, message=message)
+    assert asyncio.run(ch.show_review_card(update, context)) == ch.AWAITING_CHANNELS
+    face = message.reply_html.await_args
+    assert "لا قنوات مفعّلة متاحة للاختيار الآن" in face.args[0]
+    assert "/link_channel" in face.args[0]
+    assert draft["target_channel_ids"] == set()
+    save_button = _button(face.kwargs["reply_markup"], "💾 حفظ مسودة")
+    state, _query = _press_picker(
+        context, analyst, db_session, actor_id, save_button.callback_data)
+    assert state == ConversationHandler.END
+    saved = context.user_data[tsh.SAVED_DRAFT_KEY]
+    assert saved["target_channel_ids"] == []  # dead id never re-saved
+    assert saved["asset"] == "BTCUSDT" and str(saved["stop_loss"]) == "47750"
+    assert [str(t["price"]) for t in saved["targets"]] == ["50400", "51700"]
