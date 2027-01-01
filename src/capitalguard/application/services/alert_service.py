@@ -4313,6 +4313,17 @@ class AlertService:
             wake.clear()
             if self.__dict__.get("_stopping"):
                 break
+            if not self._evaluation_checkpoint_wired():
+                # Kill switch off after the thread started: release
+                # every lease so a wired owner can take over, and
+                # write nothing else (mirrors the flush gate).
+                try:
+                    self._release_all_worker_leases()
+                except Exception as _exc:
+                    _log_swallowed(
+                        log, "alert_service:lease_release_unwired",
+                        _exc, level=logging.WARNING)
+                continue
             for step, name in (
                     (self._renew_worker_leases, "lease_renew"),
                     (self._flush_evaluation_checkpoints,
@@ -4583,6 +4594,9 @@ class AlertService:
                         log, "alert_service:lease_renew_rollback",
                         _rb_exc, level=logging.WARNING)
                 outcomes[key] = f"lease_renew_error:{type(_exc).__name__}"
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_outcomes", {})[key] = (
+                        outcomes[key])
                 _log_swallowed(
                     log, "alert_service:lease_renew", _exc,
                     level=logging.WARNING)
@@ -4658,11 +4672,48 @@ class AlertService:
         return released
 
     def _release_all_worker_leases(self, session_factory=None) -> Dict[str, bool]:
-        """Release every held lease, per-symbol isolated: one
-        symbol's release failure never keeps another's lease."""
-        return {
-            key: self._release_worker_lease(key, session_factory)
-            for key in list(self._lease_grants())}
+        """Release every held lease in ONE transaction: shutdown
+        makes a single bounded DB attempt however many symbols are
+        held, never one connection wait per symbol.  Each release
+        is its own owner+generation CAS; a DB failure rolls the
+        batch back and every lease is left to expire by TTL, named
+        per symbol.  Grants are dropped either way."""
+        grants = dict(self._lease_grants())
+        if not grants:
+            return {}
+        factory = self._checkpoint_session_factory(session_factory)
+        released: Dict[str, bool] = {}
+        session = factory()
+        try:
+            for key, grant in grants.items():
+                released[key] = WorkerLeaseStore().release(
+                    session, grant.key, grant.owner_id,
+                    grant.generation)
+            session.commit()
+        except Exception as _exc:
+            try:
+                session.rollback()
+            except Exception as _rb_exc:
+                _log_swallowed(
+                    log, "alert_service:lease_release_rollback",
+                    _rb_exc, level=logging.WARNING)
+            released = {key: False for key in grants}
+            for key in grants:
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_outcomes", {})[key] = (
+                        f"lease_release_error:{type(_exc).__name__}")
+            _log_swallowed(
+                log, "alert_service:lease_release_all", _exc,
+                level=logging.WARNING)
+        finally:
+            session.close()
+        for key, done in released.items():
+            self._drop_lease_grant(key)
+            if done:
+                self.__dict__.setdefault(
+                    "_evaluation_checkpoint_outcomes", {})[key] = (
+                        "lease_released")
+        return released
 
     def _tick_checkpoint_key(self, obj):
         """(key, CheckpointKey, ctx) when this commit belongs to the
@@ -6940,7 +6991,8 @@ class AlertService:
                         # (standing hold / trailing pause), so they
                         # do not start a second recovery here.
                         _interval_complete[0] = False
-                        if isinstance(_e, (StaleLeaseError, StaleGenerationError)):
+                        if isinstance(_e, (StaleLeaseError, StaleGenerationError,
+                                          LeaseHeldError)):
                             # Fenced whole: this process no longer
                             # owns the symbol.  The live owner is
                             # evaluating it, so no evaluation
