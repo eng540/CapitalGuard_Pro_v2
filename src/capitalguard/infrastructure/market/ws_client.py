@@ -388,6 +388,15 @@ class BinanceWSClient:
         self._removed_symbols: Set[str] = set()
         self._backfill_task_by_symbol: Dict[str, asyncio.Task] = {}
         self._gap_start_mono: Dict[str, float] = {}
+        # Selective-recovery gap sink (evaluation only, owner-only):
+        # injected via set_gap_sink; None (default) = no notification
+        # and exactly the pre-existing feed behaviour.  The sink only
+        # records the detected gap; it never alters degraded/backfill
+        # state here and is never emitted to the tick handler.
+        self._gap_sink = None
+        self._gap_notified: Dict[str, tuple] = {}
+        self._last_tick_ts: Dict[str, int] = {}
+        self._gap_time_hint: Dict[str, tuple] = {}
         self._rejects: Dict[str, int] = {}
         self._recovery_price_rejects: Dict[str, int] = {}
 
@@ -456,8 +465,11 @@ class BinanceWSClient:
             value: Any = set()
         elif name in ("_sync_gen", "_backfill_task_by_symbol",
                       "_restored_watermarks", "_emit_inflight",
-                      "_seed_watermarks", "_recovery_gen"):
+                      "_seed_watermarks", "_recovery_gen",
+                      "_gap_notified", "_last_tick_ts", "_gap_time_hint"):
             value = {}
+        elif name == "_gap_sink":
+            value = None
         else:
             raise AttributeError(name)
         self.__dict__[name] = value
@@ -686,6 +698,7 @@ class BinanceWSClient:
         if from_agg_id - 1 < current:
             self._last_agg_id[key] = from_agg_id - 1
         self._gap_start_mono.setdefault(key, time.monotonic())
+        self._notify_gap(key, "local_drop")
         return self._start_resync(key)
 
     def restore_watermarks(self, watermarks, degraded=()) -> int:
@@ -710,6 +723,7 @@ class BinanceWSClient:
                 self._degraded.add(key)
                 self._resync_buffers.setdefault(key, [])
                 self._gap_start_mono.setdefault(key, time.monotonic())
+                self._notify_gap(key, "restart")
             restored += 1
         return restored
 
@@ -1086,6 +1100,9 @@ class BinanceWSClient:
         self._backfill_failures.pop(key, None)
         self._resync_total_failures.pop(key, None)
         self._gap_start_mono.pop(key, None)
+        self._gap_notified.pop(key, None)
+        self._gap_time_hint.pop(key, None)
+        self._last_tick_ts.pop(key, None)
         self._rejects.pop(key, None)
         self._recovery_price_rejects.pop(key, None)
         handle = self._retry_timers.pop(key, None)
@@ -1185,6 +1202,9 @@ class BinanceWSClient:
                         if key in self._last_agg_id:
                             self._backfill_failures.pop(key, None)
                             self._gap_start_mono.setdefault(key, time.monotonic())
+                            self._gap_time_hint.setdefault(
+                                key, (self._last_tick_ts.get(key), None))
+                            self._notify_gap(key, "disconnect")
                             self._start_resync(key)
 
                     while self._running:
@@ -1424,10 +1444,15 @@ class BinanceWSClient:
                 # Live-stream gap while connected: buffer this tick and resync
                 # from last+1. The gap starts now.
                 self._gap_start_mono.setdefault(symbol, time.monotonic())
+                self._gap_time_hint[symbol] = (
+                    self._last_tick_ts.get(symbol), tick.get("venue_ts"))
+                self._notify_gap(symbol, "id_jump")
                 self._start_resync(symbol)
                 self._buffer_tick(symbol, tick)
                 return
         self._last_agg_id[symbol] = agg_id
+        if type(tick.get("venue_ts")) is int:
+            self._last_tick_ts[symbol] = tick["venue_ts"]
         out = {"symbol": symbol, "price": tick["price"], "venue_ts": tick["venue_ts"],
                "agg_id": agg_id, "replay": False}
         for key in ("plan_price", "plan_first_trade_id", "plan_last_trade_id"):
@@ -1510,6 +1535,7 @@ class BinanceWSClient:
             return False
         self._last_agg_id[symbol] = agg_id
         self._gap_start_mono.setdefault(symbol, time.monotonic())
+        self._notify_gap(symbol, "local_drop")
         return self._start_resync(symbol) in ('launched', 'scheduled', 'running')
 
     def _retry_backfill(self, symbol: str, gen: Optional[int] = None) -> None:
@@ -1626,6 +1652,51 @@ class BinanceWSClient:
 
     def set_evaluated_frontier_provider(self, provider) -> None:
         self._evaluated_frontier_provider = provider
+
+    def set_gap_sink(self, sink) -> None:
+        """Wire the selective-recovery gap recorder (owner-only).
+
+        ``sink(payload)`` receives one dict per newly detected /
+        newly extended gap episode.  Unset (default) changes nothing:
+        degraded/backfill behaviour is identical with or without it,
+        and a sink failure is logged by type and swallowed -- gap
+        recording must never break the live feed.
+        """
+        self._gap_sink = sink
+
+    def _notify_gap(self, symbol: str, cause: str) -> None:
+        sink = getattr(self, "_gap_sink", None)
+        if sink is None or symbol in self._removed_symbols:
+            return
+        watermark = self._last_agg_id.get(symbol)
+        if watermark is None:
+            return  # no proven bound: nothing honest to record yet
+        start_id = watermark + 1
+        head = self._observed_head.get(symbol)
+        end_id = head if head is not None and head > start_id else None
+        start_ms, end_ms = self._gap_time_hint.get(symbol, (None, None))
+        key = (start_id, end_id, start_ms, end_ms, cause)
+        if self._gap_notified.get(symbol) == key:
+            return  # same episode already recorded; retries stay quiet
+        self._gap_notified[symbol] = key
+        payload = {
+            "owner_only": True,
+            "venue": "binance",
+            "market": self.MARKET.lower(),
+            "symbol": symbol,
+            "cause": cause,
+            "start_agg_id": start_id,
+            "end_agg_id_exclusive": end_id,
+            "start_time_ms": start_ms,
+            "end_time_ms_exclusive": end_ms,
+            "detected_at_ms": int(time.time() * 1000),
+        }
+        try:
+            sink(payload)
+        except Exception as exc:  # recording never breaks the feed
+            log.warning(
+                "BinanceWSClient: gap sink failed for %s (%s); "
+                "feed state unchanged.", symbol, type(exc).__name__)
 
     async def _await_evaluation_headroom(self, symbol: str,
                                          agg_id: int,

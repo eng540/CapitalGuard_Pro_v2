@@ -292,3 +292,100 @@ def test_durable_intake_merges_in_repository_and_manifests_evidence():
     assert ("proof_plan", True) in kinds
     assert ("agg", True) in kinds
     assert repo.get(gap.gap_id).state is GapState.CLOSED_PROVEN
+
+
+# ------------------------------------------------------- feed detection
+
+@pytest.mark.asyncio
+async def test_feed_id_jump_notifies_sink_owner_only_once():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    rows = [{"a": 1001, "p": "101", "T": T0 + 1000},
+            {"a": 1002, "p": "102", "T": T0 + 2000}]
+    client = BinanceWSClient(rest_get=AsyncMock(return_value=rows))
+    seen = []
+
+    async def handler(payload):
+        seen.append(payload)
+
+    client.handler = handler
+    service = SelectiveRecoveryService()  # disabled: record only
+    client.set_gap_sink(service.on_gap_detected)
+
+    def tick(agg_id, ts):
+        return {"symbol": "BTCUSDT", "price": 100.0, "venue_ts": ts,
+                "agg_id": agg_id}
+
+    await client._route_tick(tick(1000, T0))
+    await client._route_tick(tick(1003, T0 + 3000))  # 1001-1002 missing
+    for _ in range(100):
+        if not client._backfill_tasks:
+            break
+        await asyncio.wait(client._backfill_tasks, timeout=1)
+    assert len(service._known_gaps) == 1
+    gap = service._known_gaps[0]
+    assert (gap.start_agg_id, gap.end_agg_id_exclusive) == (1001, 1003)
+    assert (gap.start_time_ms, gap.end_time_ms_exclusive) == (T0, T0 + 3000)
+    assert gap.cause.value == "id_jump"
+    assert gap.state is GapState.OPEN
+    # the sink payload never reaches the tick handler / user surface
+    assert all("owner_only" not in p for p in seen)
+
+
+@pytest.mark.asyncio
+async def test_feed_without_sink_and_sink_failure_leave_feed_unchanged():
+    import asyncio
+    from unittest.mock import AsyncMock
+
+    from capitalguard.infrastructure.market.ws_client import BinanceWSClient
+    rows = [{"a": 11, "p": "101", "T": 1001},
+            {"a": 12, "p": "102", "T": 1002}]
+
+    async def run(sink):
+        client = BinanceWSClient(rest_get=AsyncMock(return_value=rows))
+        seen = []
+
+        async def handler(payload):
+            seen.append(payload)
+
+        client.handler = handler
+        if sink is not None:
+            client.set_gap_sink(sink)
+        await client._route_tick({"symbol": "BTCUSDT", "price": 100.0,
+                                  "venue_ts": 1000, "agg_id": 10})
+        await client._route_tick({"symbol": "BTCUSDT", "price": 103.0,
+                                  "venue_ts": 1003, "agg_id": 13})
+        for _ in range(100):
+            if not client._backfill_tasks:
+                break
+            await asyncio.wait(client._backfill_tasks, timeout=1)
+        return client, seen
+
+    plain_client, plain_seen = await run(None)
+    assert "BTCUSDT" not in plain_client._degraded
+
+    def boom(payload):
+        raise RuntimeError("sink down")
+
+    sink_client, sink_seen = await run(boom)
+    assert "BTCUSDT" not in sink_client._degraded
+    assert [p.get("control") or p["agg_id"] for p in sink_seen] == \
+        [p.get("control") or p["agg_id"] for p in plain_seen]
+
+
+def test_price_streamer_forwards_gap_sink_to_both_clients():
+    from types import SimpleNamespace
+
+    from capitalguard.infrastructure.sched.price_streamer import (
+        PriceStreamer)
+    streamer = object.__new__(PriceStreamer)
+    got = []
+    streamer.client = SimpleNamespace(
+        set_gap_sink=lambda sink: got.append(("futures", sink)))
+    streamer.spot_client = SimpleNamespace(
+        set_gap_sink=lambda sink: got.append(("spot", sink)))
+    sentinel = object()
+    streamer.set_gap_sink(sentinel)
+    assert got == [("futures", sentinel), ("spot", sentinel)]
