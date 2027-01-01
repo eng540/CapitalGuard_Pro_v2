@@ -826,15 +826,21 @@ def test_models_registered_and_migration_chained():
     versions = Path(__file__).resolve().parents[1] / "alembic" / "versions"
     migration = (versions / "20261231_progress_checkpoints.py").read_text()
     assert "revision = '20261231_progress_checkpoints'" in migration
-    assert "down_revision = '20261231_path_leases'" in migration
-    # Single chain: path_leases alone revises the anchor head, this
-    # revision alone revises path_leases (no competing branch), and
-    # it is the single Alembic head.
+    assert "down_revision = '20261231_market_gaps'" in migration
+    # Single chain: path_leases alone revises the anchor head,
+    # market_gaps (selective recovery, merged to main first) alone
+    # revises path_leases, this revision alone revises market_gaps
+    # (no competing branch), and it is the single Alembic head.
     anchor_successors = [p.name for p in versions.glob("*.py")
                          if "down_revision = '20261231_event_log_anchor'"
                          in p.read_text()]
     assert anchor_successors == ["20261231_path_leases.py"]
+    leases_successors = [p.name for p in versions.glob("*.py")
+                         if "down_revision = '20261231_path_leases'"
+                         in p.read_text()]
+    assert leases_successors == [
+        "20261231_market_gaps_selective_recovery.py"]
     successors = [p.name for p in versions.glob("*.py")
-                  if "down_revision = '20261231_path_leases'"
+                  if "down_revision = '20261231_market_gaps'"
                   in p.read_text()]
     assert successors == ["20261231_progress_checkpoints.py"]

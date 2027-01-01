@@ -5,15 +5,18 @@ Persisted / Evaluated / Financially committed / Evidence complete
 contiguous bounds with named holes, durable intake receipts, and
 the section-5.2 archive manifest.  Built on the phase-1 event log
 and phase-2 evaluation checkpoints; no existing table changes.
+Chained behind the selective-recovery market_gaps migration (merged
+to main first): path_leases -> market_gaps -> progress_checkpoints,
+one head.
 
 Revision ID: 20261231_progress_checkpoints
-Revises: 20261231_path_leases
+Revises: 20261231_market_gaps
 """
 from alembic import op
 import sqlalchemy as sa
 
 revision = '20261231_progress_checkpoints'
-down_revision = '20261231_path_leases'
+down_revision = '20261231_market_gaps'
 branch_labels = None
 depends_on = None
 
