@@ -44,6 +44,7 @@ import asyncio
 import logging
 import os
 from dataclasses import dataclass
+from datetime import datetime, timezone
 from typing import Optional
 
 from capitalguard.infrastructure.cache import InMemoryCache
@@ -150,38 +151,63 @@ class PriceService:
     # Public API
     # ─────────────────────────────────────────────────────────────
 
+    async def _get_timed_quote(self, symbol: str, market: str, fetch, *,
+                               cached_only: bool = False) -> Optional[CardObservedQuote]:
+        """One timed-quote read whose cache dies with the venue timestamp.
+
+        The cache TTL is the quote's remaining documented life
+        (CARD_QUOTE_MAX_AGE from its venue observed_at), never 10s from
+        fetch time: anchoring to fetch kept serving an already-expired
+        print, and every retry inside that window refused instead of
+        re-fetching. A transient fetch failure is negative-cached only
+        briefly (bounded retry), not for the whole freshness window.
+        Callers still gate age on the original timestamp themselves.
+        """
+        from capitalguard.infrastructure.market.card_quotes import CARD_QUOTE_MAX_AGE
+
+        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
+            return None
+        normalized = self._normalize_symbol(symbol)
+        key = f"price:venue-observed:{market}:{normalized}"
+        cached = price_cache.get(key)
+        if cached is not None:
+            if isinstance(cached, CardObservedQuote):
+                age = (datetime.now(timezone.utc) - cached.observed_at).total_seconds()
+                if 0 <= age < CARD_QUOTE_MAX_AGE:
+                    return cached
+                price_cache.delete(key)  # expired print: re-fetch, never re-serve
+            else:
+                return None  # brief negative cache still bounding retries
+        if cached_only:
+            return None
+        quote = await fetch(normalized)
+        if quote is None:
+            price_cache.set(key, False, ttl_seconds=1)
+        else:
+            remaining = CARD_QUOTE_MAX_AGE - (
+                datetime.now(timezone.utc) - quote.observed_at).total_seconds()
+            if remaining > 0:
+                price_cache.set(key, quote, ttl_seconds=remaining)
+            else:
+                # Already-expired print: bound re-fetching the same stale
+                # print (a quiet symbol's last trade) like a failure.
+                price_cache.set(key, False, ttl_seconds=1)
+        return quote
+
     async def get_timed_futures_quote(self, symbol: str, *, cached_only: bool = False) -> Optional[CardObservedQuote]:
         """Opt-in only. Bound sequential REST calls without renewing the venue timestamp.
 
         This is not a shared single-flight claim and does not update the scalar cache used by Core.
         The browser-facing reader independently checks the original timestamp on every response.
         """
-        if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
-            return None
-        normalized = self._normalize_symbol(symbol)
-        key = f"price:venue-observed:futures:{normalized}"
-        cached = price_cache.get(key)
-        if cached is not None:
-            return cached if isinstance(cached, CardObservedQuote) else None
-        if cached_only:
-            return None
-        quote = await BinancePricing.get_timed_futures_price(normalized)
-        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
-        return quote
+        return await self._get_timed_quote(
+            symbol, "futures", BinancePricing.get_timed_futures_price,
+            cached_only=cached_only)
 
     async def get_timed_spot_quote(self, symbol: str, *, cached_only: bool = False) -> Optional[CardObservedQuote]:
-        if os.getenv('MARKET_DATA_PROVIDER', 'binance').lower() != 'binance':
-            return None
-        normalized = self._normalize_symbol(symbol)
-        key = f'price:venue-observed:spot:{normalized}'
-        value = price_cache.get(key)
-        if value is not None:
-            return value if isinstance(value, CardObservedQuote) else None
-        if cached_only:
-            return None
-        quote = await BinancePricing.get_timed_spot_price(normalized)
-        price_cache.set(key, quote if quote is not None else False, ttl_seconds=10)
-        return quote
+        return await self._get_timed_quote(
+            symbol, "spot", BinancePricing.get_timed_spot_price,
+            cached_only=cached_only)
 
     async def get_spot_display_quote(self, symbol: str) -> Optional[SpotReceiptQuote]:
         if os.getenv("MARKET_DATA_PROVIDER", "binance").lower() != "binance":
