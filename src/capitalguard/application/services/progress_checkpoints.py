@@ -595,6 +595,19 @@ class ProgressCheckpointStore:
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems)
         problems = list(tail_anchor_problems(session, key.scope, heads))
+        # One rows query for the whole scope, grouped in memory:
+        # a query per batch made boot verification O(batches)
+        # remote round-trips before the process could serve.
+        rows_by_batch: dict = {}
+        if heads:
+            for row in session.execute(
+                    select(MarketEventLog).where(
+                        MarketEventLog.venue == key.venue,
+                        MarketEventLog.market == key.market,
+                        MarketEventLog.symbol == key.symbol)
+                    .order_by(MarketEventLog.batch_seq,
+                              MarketEventLog.position)).scalars():
+                rows_by_batch.setdefault(row.batch_seq, []).append(row)
         prev_fp = ""
         expected_seq = None
         for head in heads:
@@ -604,13 +617,7 @@ class ProgressCheckpointStore:
             if head.prev_fingerprint != prev_fp:
                 problems.append(f"prev_link_broken:{head.batch_seq}")
             prev_fp = head.fingerprint
-            rows = session.execute(
-                select(MarketEventLog).where(
-                    MarketEventLog.venue == key.venue,
-                    MarketEventLog.market == key.market,
-                    MarketEventLog.symbol == key.symbol,
-                    MarketEventLog.batch_seq == head.batch_seq)
-                .order_by(MarketEventLog.position)).scalars().all()
+            rows = rows_by_batch.get(head.batch_seq, [])
             if len(rows) != head.event_count:
                 problems.append(f"count_mismatch:{head.batch_seq}")
                 continue

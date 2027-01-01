@@ -177,8 +177,14 @@ class BootProgressResumer:
                 if reconstructed:
                     reconciled.append(
                         f"legacy_receipts_reconstructed:{reconstructed}")
+                # The whole chain was just verified above in this
+                # same transaction; pass that horizon so sync does
+                # not re-verify every batch/row a second time
+                # (double full-chain scan per scope at boot).
                 _state, problems = self._progress.sync_persisted(
-                    session, key)
+                    session, key,
+                    verified_through_batch_seq=(
+                        heads[-1].batch_seq if heads else None))
                 if problems and problems != ("awaiting_batch",):
                     session.rollback()
                     return ResumeReport(

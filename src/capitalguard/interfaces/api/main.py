@@ -174,6 +174,36 @@ async def _start_market_observers(alert_service, native_spot):
     alert_service.start()
 
 
+async def _finish_boot_after_resume(resume_task, alert_service,
+                                    native_spot, publication_outbox):
+    """Start live evaluation only after boot resume completes.
+
+    Boot resume verifies the whole persisted chain per scope; that
+    reconciliation must precede live evaluation (its lease
+    generation must never fence a live tick), but it must not hold
+    the HTTP port hostage: uvicorn serves nothing until the
+    lifespan startup handler returns, so awaiting resume inside
+    on_startup meant /live never answered during a long verify
+    and the platform killed/restarted the container in a loop
+    (Hostless deploy of 93fdefbe, 2027-01-01).  Resume therefore
+    runs as a background task and this finisher -- also background
+    -- starts the market observers and outbox and only then marks
+    ready.  Until then /live answers with runtime_status
+    "starting" and /ready stays not-ready: liveness is not
+    readiness, and no live tick is evaluated over unreconciled
+    bounds.
+    """
+    await resume_task
+    await _start_market_observers(alert_service, native_spot)
+    log.info("AlertService background tasks started.")
+    if publication_outbox:
+        await publication_outbox.start()
+        log.info("PublicationOutbox worker started.")
+    app.state.ready = True
+    app.state.runtime_status = "ready"
+    log.info("🚀 Application startup sequence complete.")
+
+
 # ✅ WEBAPP SUPPORT: Mount static files for WebApp
 app.mount("/static", StaticFiles(directory="src/capitalguard/interfaces/api/static"), name="static")
 
@@ -320,10 +350,17 @@ async def on_startup():
 
     # Boot progress resume: reconcile the five progress checkpoints
     # to the last contiguous proven bound per scope before any live
-    # evaluation (market observers start far below).  Off the event
-    # loop so /live answers while it verifies; a named failure here
-    # does not stop startup or healthy symbols.
-    await asyncio.to_thread(_run_boot_progress_resume)
+    # evaluation.  It runs in the background and the market
+    # observers start only after it completes (see
+    # _finish_boot_after_resume): awaiting it here blocked the
+    # lifespan handler, so uvicorn never served /live during a
+    # long whole-chain verify and the deploy timed out in a
+    # restart loop.  A named failure here does not stop startup
+    # or healthy symbols.
+    boot_resume_task = asyncio.create_task(
+        asyncio.to_thread(_run_boot_progress_resume),
+        name="boot-progress-resume")
+    _register_background_task(boot_resume_task)
 
     # Redis stays the backend while it answers; when it does not (or is
     # unset) PTB persistence runs on the existing PostgreSQL database.
@@ -392,8 +429,13 @@ async def on_startup():
     alert_service: AlertService = app.state.services.get("alert_service")
     if not alert_service:
         raise RuntimeError("AlertService is required; refusing to start without it.")
-    await _start_market_observers(alert_service, app.state.services.get('native_spot_evidence_owner'))
-    log.info("AlertService background tasks started.")
+    publication_outbox = app.state.services.get("publication_outbox_service")
+    _register_background_task(asyncio.create_task(
+        _finish_boot_after_resume(
+            boot_resume_task, alert_service,
+            app.state.services.get('native_spot_evidence_owner'),
+            publication_outbox),
+        name="boot-finish-after-resume"))
 
     async def _feed_evidence_loop():
         # One small durable snapshot a minute: degradation evidence
@@ -418,10 +460,8 @@ async def on_startup():
     _register_background_task(asyncio.create_task(
         _feed_evidence_loop(), name="feed-evidence"))
 
-    publication_outbox = app.state.services.get("publication_outbox_service")
-    if publication_outbox:
-        await publication_outbox.start()
-        log.info("PublicationOutbox worker started.")
+    # PublicationOutbox starts in _finish_boot_after_resume, after
+    # boot resume and the market observers.
 
     # Backups are manual-only (owner order 2026-12-29): no scheduled
     # backup task is created at startup, whatever the environment says.
@@ -470,9 +510,12 @@ async def on_startup():
     if ptb_app.bot:
         log.info(f"✅ Bot is running as @{ptb_app.bot.username}")
 
-    app.state.ready = True
-    app.state.runtime_status = "ready"
-    log.info("🚀 Application startup sequence complete.")
+    # Ready is marked by _finish_boot_after_resume once boot
+    # resume, market observers and outbox are actually running;
+    # until then runtime_status stays "starting" and /ready
+    # reports not-ready while /live already answers.
+    log.info("Startup handler complete; awaiting boot resume "
+             "before live evaluation and ready.")
 
 @app.on_event("shutdown")
 async def on_shutdown():

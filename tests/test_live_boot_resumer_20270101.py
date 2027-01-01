@@ -272,13 +272,92 @@ def test_startup_wiring_runs_resume_before_market_observers(db_path, monkeypatch
     assert api.app.state.boot_progress_resume == {
         "status": "failed", "error": "RuntimeError"}
 
-    # Ordering in the real startup sequence: resume is awaited
-    # before the market observers (alert evaluation) start, so the
-    # resumer generation never fences a live tick.
+    # Ordering in the real startup sequence: resume starts before
+    # the market observers (alert evaluation) and the finisher
+    # awaits it before starting them, so the resumer generation
+    # never fences a live tick -- but on_startup itself must not
+    # await the whole-chain verify, or uvicorn serves nothing
+    # (not even /live) until it finishes and the deploy times
+    # out in a restart loop (93fdefbe on Hostless, 2027-01-01).
     source = Path(api.__file__).read_text()
     startup = source[source.index("async def on_startup"):]
-    assert startup.index("_run_boot_progress_resume") < startup.index(
+    assert "await asyncio.to_thread(_run_boot_progress_resume)" \
+        not in startup
+    assert startup.index("boot_resume_task = asyncio.create_task") \
+        < startup.index("_finish_boot_after_resume(")
+    finisher = source[source.index(
+        "async def _finish_boot_after_resume"):]
+    assert finisher.index("await resume_task") < finisher.index(
         "_start_market_observers")
+
+
+def test_finish_boot_waits_for_resume_then_marks_ready(monkeypatch):
+    """Live evaluation and ready wait for resume; liveness does
+    not.  While resume is pending the finisher must not start
+    observers/outbox nor mark ready."""
+    import asyncio
+
+    from capitalguard.interfaces.api import main as api
+
+    order = []
+
+    async def scenario():
+        gate = asyncio.Event()
+
+        async def resume():
+            await gate.wait()
+            order.append("resume")
+
+        async def fake_observers(alert_service, native_spot):
+            order.append("observers")
+
+        class Outbox:
+            async def start(self):
+                order.append("outbox")
+
+        monkeypatch.setattr(api, "_start_market_observers",
+                            fake_observers)
+        api.app.state.ready = False
+        api.app.state.runtime_status = "starting"
+        resume_task = asyncio.create_task(resume())
+        finisher = asyncio.create_task(api._finish_boot_after_resume(
+            resume_task, object(), None, Outbox()))
+        await asyncio.sleep(0.05)
+        # Port/liveness path is free (startup handler returned);
+        # nothing live has started and ready is still false.
+        assert order == []
+        assert api.app.state.ready is False
+        assert api.liveness_check()["runtime_status"] == "starting"
+        gate.set()
+        await finisher
+        assert order == ["resume", "observers", "outbox"]
+        assert api.app.state.ready is True
+        assert api.app.state.runtime_status == "ready"
+
+    asyncio.run(scenario())
+
+
+def test_boot_resume_verifies_chain_once_per_scope(db_path, monkeypatch):
+    """resume_scope verified the whole chain, then sync_persisted
+    re-verified it: double full scan per scope at boot.  The
+    verified horizon must be passed through."""
+    seed(db_path, [(ETH, 1, 5, 1), (ETH, 6, 9, 2)])
+    engine, factory = factory_for(db_path)
+    calls = []
+    original = ProgressCheckpointStore.verify_chain_and_anchor
+
+    def counting(self, session, key):
+        calls.append(key.scope)
+        return original(self, session, key)
+
+    monkeypatch.setattr(ProgressCheckpointStore,
+                        "verify_chain_and_anchor", counting)
+    try:
+        reports = run_boot_progress_resume(factory)
+    finally:
+        engine.dispose()
+    assert bound(reports[ETH.scope], ProgressPoint.PERSISTED) == 9
+    assert calls == [ETH.scope]
 
 
 def test_boot_resume_on_postgresql(tmp_path):
