@@ -49,7 +49,7 @@ from sqlalchemy import and_, func, select
 from sqlalchemy.orm import Session
 
 from capitalguard.application.services.evaluation_checkpoint import (
-    CheckpointKey, _row_event)
+    CheckpointKey, _row_event, _row_interval)
 from capitalguard.domain.market_event import batch_fingerprint
 from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
     EvaluationCheckpoint, EvaluationIntervalDeposit, EvaluationResult)
@@ -611,6 +611,14 @@ class ProgressCheckpointStore:
                 if _row_event(row).fingerprint() != row.fingerprint:
                     problems.append(
                         f"event_tampered:{head.batch_seq}:{row.agg_id}")
+                row_start, row_end = _row_interval(row)
+                if row_start < head.id_min or row_end > head.id_max:
+                    # The head range must bound its actual rows:
+                    # sync completeness relies on it (a fully covered
+                    # head range covers every row interval inside).
+                    problems.append(
+                        f"row_outside_head_range:{head.batch_seq}:"
+                        f"{row.agg_id}")
             if batch_fingerprint(
                     scope=key.scope, batch_seq=head.batch_seq,
                     id_min=head.id_min, id_max=head.id_max,
@@ -658,21 +666,67 @@ class ProgressCheckpointStore:
         last_synced = persisted_row.last_batch_seq \
             if persisted_row is not None else None
         # Incremental folding trusts last_batch_seq only when the
-        # stored coverage actually covers every head up to it.  A
-        # writer landing the first post-progress batch on a legacy
-        # scope sets last_batch_seq past batches whose coverage was
-        # never folded; trusting it would strand the persisted
-        # bound at origin-1 forever and no later sync could repair
-        # it.  Detect that from the heads (already loaded) and
-        # refold the whole verified horizon once.
+        # stored coverage actually covers the interval of every
+        # actual log row in the batches it claims folded.  A writer
+        # landing the first post-progress batch on a legacy scope
+        # sets last_batch_seq past batches whose coverage was never
+        # folded; trusting it would strand the persisted bound at
+        # origin-1 forever and no later sync could repair it, so a
+        # missing row interval refolds the whole verified horizon
+        # once.  Completeness is per actual row, never per head
+        # range: a permanent hole between rows inside one batch
+        # leaves the head's [id_min, id_max] uncovered forever, and
+        # checking the range made every repeated sync refold the
+        # entire log (reviewer HOLD 20132-20134).  The hole stays a
+        # named hole capping the bound; it is not missing coverage.
+        # Batches past last_batch_seq are the incremental fold set,
+        # not part of completeness -- counting them would likewise
+        # force a full refold on every sync that folds a new batch.
+        # Bounded: a head whose whole range is covered needs no row
+        # fetch (verify-before-use enforces every row interval lies
+        # inside its head range, so each such row is covered); only
+        # heads whose range is not fully covered fetch their actual
+        # rows (interval columns only) and check each row interval,
+        # with the row count matched to the head so a deleted row
+        # cannot pass as complete.
         coverage = _coverage_of(persisted_row) \
             if persisted_row is not None else []
+
         def _covered(start, end):
             return any(cov_start <= start and end <= cov_end
                        for cov_start, cov_end in coverage)
-        horizon_heads = [h for h in heads if h.batch_seq <= through]
-        coverage_complete = persisted_row is not None and all(
-            _covered(h.id_min, h.id_max) for h in horizon_heads)
+
+        coverage_complete = False
+        if persisted_row is not None and last_synced is not None:
+            claimed_through = min(last_synced, through)
+            uncovered_heads = [
+                h for h in heads
+                if h.batch_seq <= claimed_through
+                and not _covered(h.id_min, h.id_max)]
+            if not uncovered_heads:
+                coverage_complete = True
+            else:
+                actual_rows = session.execute(
+                    select(MarketEventLog.batch_seq,
+                           MarketEventLog.agg_id,
+                           MarketEventLog.window_n).where(
+                        MarketEventLog.venue == key.venue,
+                        MarketEventLog.market == key.market,
+                        MarketEventLog.symbol == key.symbol,
+                        MarketEventLog.batch_seq.in_(
+                            [h.batch_seq for h in uncovered_heads]))
+                ).all()
+                counts: dict = {}
+                for batch_seq, _agg_id, _window_n in actual_rows:
+                    counts[batch_seq] = counts.get(batch_seq, 0) + 1
+                coverage_complete = all(
+                    counts.get(h.batch_seq, 0) == h.event_count
+                    for h in uncovered_heads) and all(
+                    _covered(
+                        agg_id - (window_n if type(window_n) is int
+                                  and window_n > 1 else 1) + 1,
+                        agg_id)
+                    for _batch_seq, agg_id, window_n in actual_rows)
         stmt = select(MarketEventLog).where(
             MarketEventLog.venue == key.venue,
             MarketEventLog.market == key.market,
@@ -681,11 +735,7 @@ class ProgressCheckpointStore:
         if last_synced is not None and coverage_complete:
             stmt = stmt.where(MarketEventLog.batch_seq > last_synced)
         log_rows = session.execute(stmt).scalars().all()
-        intervals = []
-        for row in log_rows:
-            window = row.window_n if type(row.window_n) is int \
-                and row.window_n > 1 else 1
-            intervals.append((row.agg_id - window + 1, row.agg_id))
+        intervals = [_row_interval(row) for row in log_rows]
         if not intervals and persisted_row is not None:
             if last_synced is None or last_synced < through:
                 # Coverage already covers the horizon; only the
@@ -696,9 +746,15 @@ class ProgressCheckpointStore:
                     last_batch_seq=through)
                 return state, ()
             return self._state(persisted_row, ProgressPoint.PERSISTED), ()
+        # A repair sync to an earlier horizon never regresses the
+        # folded-through marker past batches already claimed folded;
+        # their completeness is rechecked on the next sync whose
+        # horizon reaches them.
+        folded_through = through if last_synced is None \
+            else max(last_synced, through)
         state = self._apply(
             session, key, ProgressPoint.PERSISTED, intervals,
-            last_batch_seq=through)
+            last_batch_seq=folded_through)
         return state, ()
 
     def record_persisted_intervals(self, session: Session,

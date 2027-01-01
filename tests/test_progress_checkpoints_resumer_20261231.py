@@ -655,6 +655,120 @@ def test_writer_first_batch_on_legacy_scope_persisted_repairs(db_path):
     engine.dispose()
 
 
+def ensure_gapped_batch(session, intervals, batch_seq, key=KEY):
+    """One batch whose actual rows leave a permanent hole inside the
+    head range: rows cover ``intervals``, the head spans first start
+    to last end, and the ids between intervals were never persisted."""
+    fingerprints = []
+    for position, (start, end) in enumerate(intervals):
+        event = MarketEvent(
+            venue=key.venue, market=key.market, symbol=key.symbol,
+            agg_id=end, price="100", qty="1", event_time_ms=1000,
+            receive_time_ms=1000, source="live",
+            sequence_state="window", window_n=end - start + 1,
+            low="99", high="101", event_time_end_ms=1000,
+            legs_json=None)
+        fingerprints.append(event.fingerprint())
+        session.add(MarketEventLog(
+            venue=key.venue, market=key.market, symbol=key.symbol,
+            agg_id=end, price="100", qty="1", event_time_ms=1000,
+            receive_time_ms=1000, sources="live",
+            sequence_state="window", window_n=end - start + 1,
+            low="99", high="101", event_time_end_ms=1000,
+            legs_json=None, fingerprint=event.fingerprint(),
+            batch_seq=batch_seq, position=position))
+    previous = (session.query(MarketEventBatchHead)
+                .filter_by(venue=key.venue, market=key.market,
+                           symbol=key.symbol)
+                .filter(MarketEventBatchHead.batch_seq < batch_seq)
+                .order_by(MarketEventBatchHead.batch_seq.desc()).first())
+    prev_fp = previous.fingerprint if previous is not None else ""
+    start, end = intervals[0][0], intervals[-1][1]
+    head_fp = batch_fingerprint(
+        scope=key.scope, batch_seq=batch_seq, id_min=start, id_max=end,
+        event_fingerprints=fingerprints, prev_fingerprint=prev_fp)
+    session.add(MarketEventBatchHead(
+        venue=key.venue, market=key.market, symbol=key.symbol,
+        batch_seq=batch_seq, id_min=start, id_max=end,
+        event_count=len(intervals), fingerprint=head_fp,
+        prev_fingerprint=prev_fp))
+    session.flush()
+    upsert_tail_anchor(session, key.scope, batch_seq=batch_seq,
+                       head_fingerprint=head_fp, id_max=end,
+                       event_count=len(intervals))
+    session.flush()
+
+
+def test_repeated_sync_permanent_hole_never_refolds_log(db_path):
+    # Reviewer HOLD 20132-20134: coverage_complete was checked
+    # against each head's whole [id_min, id_max] range, so a
+    # permanent hole between actual rows inside one batch made it
+    # false forever and every repeated sync refolded the whole log.
+    # Completeness is per actual row interval: the hole stays named,
+    # the bound stays at the hole, and a repeat sync loads no log
+    # row entity at all.
+    from sqlalchemy import event as sa_event
+
+    engine, factory = factory_for(db_path)
+    session = factory()
+    ensure_gapped_batch(session, [(1, 10), (21, 30)], 1)
+    ensure_batch(session, 31, 40, 2)
+    ensure_batch(session, 41, 50, 3)
+    session.commit()
+    progress = ProgressCheckpointStore()
+    progress.reconcile_legacy_receipts(session, KEY)
+    state, problems = progress.sync_persisted(
+        session, KEY, verified_through_batch_seq=3)
+    session.commit()
+    assert problems == ()
+    assert state.contiguous_bound == 10
+    assert [(h.start, h.end) for h in state.holes] == [(11, 20)]
+    assert state.max_seen_agg_id == 50
+
+    loaded = []
+
+    def _record_load(target, context):
+        loaded.append(target.agg_id)
+
+    sa_event.listen(MarketEventLog, "load", _record_load)
+    try:
+        session.expunge_all()
+        for _ in range(3):
+            state, problems = progress.sync_persisted(
+                session, KEY, verified_through_batch_seq=3)
+            session.commit()
+            assert problems == ()
+            assert state.contiguous_bound == 10
+            assert [(h.start, h.end) for h in state.holes] == [(11, 20)]
+            assert state.max_seen_agg_id == 50
+            # No refold: not one already-folded log row is reloaded.
+            assert loaded == []
+        row = session.query(PathProgressCheckpoint).filter_by(
+            point="persisted").one()
+        assert row.last_batch_seq == 3
+        # A later batch folds incrementally: only its own row loads,
+        # the permanent hole still caps the bound and stays named.
+        ensure_batch(session, 51, 60, 4)
+        session.commit()
+        loaded.clear()
+        session.expunge_all()
+        state, problems = progress.sync_persisted(
+            session, KEY, verified_through_batch_seq=4)
+        session.commit()
+        assert problems == ()
+        assert loaded == [60]
+        assert state.contiguous_bound == 10
+        assert [(h.start, h.end) for h in state.holes] == [(11, 20)]
+        assert state.max_seen_agg_id == 60
+        row = session.query(PathProgressCheckpoint).filter_by(
+            point="persisted").one()
+        assert row.last_batch_seq == 4
+    finally:
+        sa_event.remove(MarketEventLog, "load", _record_load)
+    session.close()
+    engine.dispose()
+
+
 def test_manifest_object_key_scope_mismatch_named(db_path):
     engine, factory = factory_for(db_path)
     session = factory()
