@@ -48,9 +48,13 @@ _TRANSPORT_VERIFICATION_MAX_AGE_SECONDS = 180
 # A False verdict (including a read failure, named "read-error", never
 # "fresh") is cached only briefly: it means "not yet", and caching it
 # for the full window hid a marker committed seconds later for up to
-# 30s (CI PostgreSQL Stage B, 2027-01-01). Evidence committed through
-# this owner expires a fresh False at once; a fresh True is never
-# expired by new evidence, so it cannot flicker fail-closed.
+# 30s (CI PostgreSQL Stage B, 2027-01-01). Only a confirmed
+# acceptance-order marker commit through this owner expires a fresh
+# False at once (reviewer 20335/20336): apply returns True solely for
+# that settlement, so swallowed SQL errors, failed commits, no-op
+# applies and fence-only binds never expire False/read-error and never
+# re-run the aggregation under pressure. A fresh True is never expired
+# by new evidence, so it cannot flicker fail-closed.
 _ACCEPTANCE_ORDER_CACHE_SECONDS = 30.0
 _ACCEPTANCE_ORDER_FALSE_CACHE_SECONDS = 5.0
 _WRITER_RENEW_SECONDS = 5.0
@@ -188,14 +192,19 @@ class LiveSpotEvidenceOwner:
             self._acceptance_order_refreshing = False
 
     def _note_acceptance_evidence_committed(self):
-        """Expire a fresh False after this owner commits evidence.
+        """Expire a fresh False after a confirmed marker commit only.
 
-        The committed page may carry the first acceptance-order
-        marker, so a False cached just before it must not hide that
-        marker until its window ends. A fresh True is left alone
-        (expiring it would flicker verified to fail-closed), and an
-        unknown/stale cache is left to the refresh already due --
-        its landing False is bounded by the short False window.
+        Callers invoke this solely when apply confirmed that a new or
+        changed acceptance-order marker committed (its write scope
+        exited normally) -- never after an unconditional apply, whose
+        swallowed SQLAlchemyError, failed commit or no-op return would
+        otherwise expire False/read-error and re-run the aggregation
+        under pressure (reviewer 20335/20336). A False cached just
+        before that marker must not hide it until its window ends. A
+        fresh True is left alone (expiring it would flicker verified
+        to fail-closed), and an unknown/stale cache is left to the
+        refresh already due -- its landing False is bounded by the
+        short False window.
         """
         self._ensure_acceptance_order_cache()
         with self._acceptance_order_lock:
@@ -351,10 +360,11 @@ class LiveSpotEvidenceOwner:
     async def _apply_verified(self, eligible, points):
         claim = _PROBE_CLAIM.get()
         if claim is None:
-            await self._on_verified_page.apply(eligible, points)
+            confirmed_marker = await self._on_verified_page.apply(eligible, points)
         else:
-            await self._on_verified_page.apply(eligible, points, claim=claim)
-        self._note_acceptance_evidence_committed()
+            confirmed_marker = await self._on_verified_page.apply(eligible, points, claim=claim)
+        if confirmed_marker:
+            self._note_acceptance_evidence_committed()
 
     async def _continue_verified_stream(self, ws, source, eligible, points):
         # Stay on the same WS already corroborated by REST. Never use the
@@ -1005,7 +1015,11 @@ class LiveSpotEvidenceOwner:
                     if identity in settled:
                         self._armed_acceptances.pop(identity, None)
                         self._armed_horizons.pop(identity, None)
-                        self._note_acceptance_evidence_committed()
+                        # No cache expiry here: a settled bind writes only
+                        # the sequence fence (or is an applied=False
+                        # no-op), never the acceptance-order marker, so
+                        # it cannot flip the verdict. The writer apply
+                        # that commits the marker expires the cache.
                         self._page_event.set()  # writer can now evaluate the original successor
             if not self._closing and any(row is not None for row in self._armed_acceptances.values()):
                 # Never strand a frozen row: re-wake after overflow, a failed
@@ -1139,8 +1153,8 @@ class LiveSpotEvidenceOwner:
                     context = _ACTIVE.set(trace)
                     self._writer_safe_to_finish = False
                     try:
-                        await self._on_verified_page.apply(eligible, points, claim=claim)
-                        self._note_acceptance_evidence_committed()
+                        if await self._on_verified_page.apply(eligible, points, claim=claim):
+                            self._note_acceptance_evidence_committed()
                         self._writer_safe_to_finish = trace.write_settled() and self._on_verified_page.writer_settled()
                         verify_owner = self._writer_safe_to_finish and trace.fence_refused()
                     finally:

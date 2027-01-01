@@ -9,13 +9,21 @@ receipts were inserted one ORM row per aggTrade event, and a serial
 outbox batch never yielded the API loop between deliveries.
 """
 import asyncio
+from contextlib import contextmanager
 import threading
 import time
+from types import SimpleNamespace
 
+import pytest
+from sqlalchemy.exc import SQLAlchemyError
+
+from capitalguard.application.services import native_stage_b_spot_live as live
 from capitalguard.application.services.event_log_shadow import (
     EventLogShadowWriter)
 from capitalguard.application.services.native_stage_b_spot_live import (
     LiveSpotEvidenceOwner)
+from capitalguard.application.services.native_stage_b_spot_sequence import (
+    NativeSpotSequenceDispatch)
 
 
 class _Gate:
@@ -23,8 +31,10 @@ class _Gate:
 
 
 class _Dispatch:
-    def __init__(self, value=True, delay=0.0, fail=False):
+    def __init__(self, value=True, delay=0.0, fail=False, confirmed=False):
         self.value, self.delay, self.fail = value, delay, fail
+        # apply() result: True only for a confirmed marker commit.
+        self.confirmed = confirmed
         self.calls = 0
         self.entered = threading.Event()
         self.release = threading.Event()
@@ -40,6 +50,7 @@ class _Dispatch:
 
     async def apply(self, eligible, points, claim=None):
         self.applied = getattr(self, "applied", 0) + 1
+        return self.confirmed
 
 
 def _wait_for(predicate, timeout=5.0):
@@ -100,9 +111,10 @@ def test_diagnostics_read_failure_stays_false():
 def test_fresh_false_expires_on_committed_evidence_and_sees_true():
     # CI PostgreSQL Stage B 2027-01-01: diagnostics called before the
     # marker committed cached a fresh False, and the 30s window hid
-    # the marker committed seconds later. Committing evidence through
-    # this owner expires that False at once.
-    dispatch = _Dispatch(value=False)
+    # the marker committed seconds later. A confirmed marker commit
+    # through this owner (apply returns True) expires that False at
+    # once.
+    dispatch = _Dispatch(value=False, confirmed=True)
     owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
     owner.diagnostics()
     assert _wait_for(
@@ -125,6 +137,171 @@ def test_fresh_false_expires_on_committed_evidence_and_sees_true():
     assert result["native_spot_acceptance_order_verified"] is True
     assert result["native_spot_acceptance_order_state"] == "fresh"
     assert dispatch.calls == calls
+
+
+@pytest.mark.parametrize("state", ["fresh", "read-error"])
+@pytest.mark.parametrize("confirmed", [False, None])
+def test_unconfirmed_apply_never_expires_false_cache(state, confirmed):
+    # Reviewer 20335/20336: _note_acceptance_evidence_committed ran
+    # unconditionally after apply, so a swallowed SQLAlchemyError, a
+    # failed commit or a no-op return expired a fresh False/read-error
+    # and re-ran the aggregation under pressure. Only a confirmed
+    # marker commit (apply returns True) may expire it.
+    dispatch = _Dispatch(value=True, confirmed=confirmed)
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner._acceptance_order_cache = (False, time.monotonic(), state)
+    asyncio.run(owner._apply_verified([(1, "rev")], [object()]))
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == state
+    assert dispatch.calls == 0  # the aggregation was not re-run
+
+
+class _FakeSession:
+    def get_bind(self):
+        return SimpleNamespace(dialect=SimpleNamespace(name="postgresql"))
+
+    def execute(self, statement):
+        return None
+
+
+class _FakeLifecycle:
+    """Entry-suffix staging double: behavior decides the outcome."""
+
+    def __init__(self, behavior, rec):
+        self.behavior = behavior
+        self.repo = SimpleNamespace(get=lambda session, item_id: rec)
+
+    async def stage_native_spot_entry_suffix(
+            self, session, item_id, *, revision, points, paper_analyst):
+        if self.behavior == "sql-error":
+            raise SQLAlchemyError("staging failed")
+        if self.behavior == "marker":
+            rec = self.repo.get(session, item_id)
+            rec.native_entry_progress = {
+                **rec.native_entry_progress,
+                "acceptance_order": {"v": 2, "revision": revision},
+            }
+            return True
+        return False  # no-op: cursor-only / nothing staged, no marker
+
+    async def bind_native_spot_sequence(
+            self, session, item_id, *, revision, fence, paper_analyst):
+        if self.behavior == "sql-error":
+            raise SQLAlchemyError("bind failed")
+        return self.behavior == "marker"  # True=fence written, False=no-op
+
+
+def _real_dispatch_rig(behavior, *, commit_fails=False, rec="default"):
+    if rec == "default":
+        rec = SimpleNamespace(
+            native_acceptance_revision="rev",
+            native_entry_progress={"spot_entry_cursor": {"point": {}}},
+            status=SimpleNamespace(value="PENDING"))
+    session = _FakeSession()
+
+    @contextmanager
+    def write_scope():
+        yield session
+        if commit_fails:
+            raise SQLAlchemyError("commit failed")
+
+    dispatch = NativeSpotSequenceDispatch(
+        _FakeLifecycle(behavior, rec), lambda: None, write_scope,
+        paper_analyst=1)
+    reads = {"calls": 0}
+
+    def reader():
+        reads["calls"] += 1
+        return True
+
+    dispatch.acceptance_order_verified_any = reader
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner._acceptance_order_cache = (False, time.monotonic(), "read-error")
+    return dispatch, owner, reads
+
+
+@pytest.mark.parametrize("behavior,commit_fails", [
+    ("sql-error", False),   # SQLAlchemyError swallowed while staging
+    ("marker", True),       # marker staged, commit failed
+    ("noop", False),        # no-op return, no marker staged
+])
+def test_real_apply_without_confirmed_marker_keeps_cache(
+        behavior, commit_fails):
+    dispatch, owner, reads = _real_dispatch_rig(
+        behavior, commit_fails=commit_fails)
+    result = asyncio.run(
+        dispatch.apply([(1, "rev")], (object(),)))
+    assert result is False
+    asyncio.run(owner._apply_verified([(1, "rev")], (object(),)))
+    diagnostics = owner.diagnostics()
+    assert diagnostics["native_spot_acceptance_order_verified"] is False
+    assert diagnostics["native_spot_acceptance_order_state"] == "read-error"
+    assert reads["calls"] == 0  # no re-query under pressure
+
+
+def test_real_apply_confirmed_marker_commit_expires_cache():
+    dispatch, owner, reads = _real_dispatch_rig("marker")
+    assert asyncio.run(dispatch.apply([(1, "rev")], (object(),))) is True
+    # The same confirmed settlement through the owner expires the
+    # cached read-error False and the refresh sees the marker. A
+    # fresh rig: re-applying over the already-committed marker is a
+    # no-change page and correctly expires nothing.
+    dispatch, owner, reads = _real_dispatch_rig("marker")
+    asyncio.run(owner._apply_verified([(1, "rev")], (object(),)))
+    assert owner.diagnostics()[
+        "native_spot_acceptance_order_state"] == "unknown"
+    assert _wait_for(
+        lambda: owner.diagnostics()
+        ["native_spot_acceptance_order_verified"] is True)
+    assert reads["calls"] == 1
+
+
+def test_real_apply_noop_returns_are_false():
+    dispatch, owner, reads = _real_dispatch_rig("marker")
+    assert asyncio.run(dispatch.apply([(1, "rev")], ())) is False
+    assert asyncio.run(dispatch.apply([], (object(),))) is False
+    held, _, _ = _real_dispatch_rig("marker", rec=None)  # scope held
+    assert asyncio.run(held.apply([(1, "rev")], (object(),))) is False
+    assert reads["calls"] == 0
+
+
+def test_settled_fence_bind_never_expires_cache(monkeypatch):
+    # A settled bind writes only the sequence fence (or is an
+    # applied=False no-op); it never writes the acceptance-order
+    # marker, so it must not expire False/read-error either. The
+    # writer apply committing the marker is what expires the cache.
+    dispatch = _Dispatch(value=True)
+    owner = LiveSpotEvidenceOwner(_Gate(), dispatch)
+    owner._acceptance_order_cache = (False, time.monotonic(), "read-error")
+    owner._armed_acceptances[(1, "rev")] = {"id": 10}
+    owner._acceptance_work.set()
+    monkeypatch.setattr(
+        live, "verified_sequence_points",
+        lambda symbol, page: (SimpleNamespace(sequence=10),))
+
+    def bind(ids, point):
+        owner._closing = True  # one pass, then the lane exits
+        return list(ids)
+
+    dispatch.bind_acceptance_only = bind
+    asyncio.run(owner._commit_live_acceptances(None))
+    assert (1, "rev") not in owner._armed_acceptances  # settled, popped
+    result = owner.diagnostics()
+    assert result["native_spot_acceptance_order_verified"] is False
+    assert result["native_spot_acceptance_order_state"] == "read-error"
+    assert dispatch.calls == 0
+
+
+@pytest.mark.parametrize("behavior,settled", [
+    ("noop", [(1, "rev")]),    # applied=False no-op still settles the arm
+    ("sql-error", []),         # swallowed SQLAlchemyError settles nothing
+])
+def test_bind_acceptance_only_settlement_contract(behavior, settled):
+    dispatch, owner, reads = _real_dispatch_rig(behavior)
+    point = SimpleNamespace(sequence=10)
+    assert dispatch.bind_acceptance_only([(1, "rev")], point) == settled
+    assert reads["calls"] == 0
 
 
 def test_false_verdict_expires_after_short_window():

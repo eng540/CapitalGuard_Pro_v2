@@ -1,5 +1,6 @@
 """Sequence evidence for the existing native Spot evaluator, not an execution clock."""
 import asyncio
+from copy import deepcopy
 import logging
 from dataclasses import replace
 from decimal import Decimal, InvalidOperation
@@ -217,8 +218,12 @@ class NativeSpotSequenceDispatch:
     def bind_acceptance_only(self, committed, point):
         """One immutable, row-locked fence for identities known to be committed.
 
-        Never writes an effect. A failed or ambiguous commit is retried with
-        the very same observation; the row lock prevents replacing a fence.
+        Never writes an effect or an acceptance-order marker (an unbound
+        case has no marker, and this writes only the sequence fence), so a
+        settled bind -- including an applied=False no-op -- can never flip
+        the acceptance-order verdict and must not expire its cache. A
+        failed or ambiguous commit is retried with the very same
+        observation; the row lock prevents replacing a fence.
         """
         ids = committed.unbound if isinstance(committed, _SequenceSnapshot) else committed
         settled = []
@@ -239,8 +244,18 @@ class NativeSpotSequenceDispatch:
         return settled
 
     async def apply(self, committed, points, *, claim=None):
+        """True only if a new/changed acceptance-order marker committed.
+
+        That is the sole outcome that can flip the acceptance-order
+        verdict, so it is the sole outcome allowed to expire a cached
+        False/read-error verdict. Every no-op return (no points, no
+        eligible case, writer busy/closing, fence outside the page,
+        scope held, fence/cut/cursor-only progress) and every swallowed
+        SQLAlchemyError -- staging or commit -- returns False.
+        """
         if not points:
-            return
+            return False
+        confirmed_marker = False
         loop = asyncio.get_running_loop()
         # A valid, committed fence cannot change within its revision. If that
         # exact sequence is not in this proven series, the locked writer cannot
@@ -252,7 +267,7 @@ class NativeSpotSequenceDispatch:
         for item_id, revision in committed:
             if self._closing or (self._writer is not None and not self._writer.done()):
                 note(Write.WRITER_BUSY)
-                return
+                return confirmed_marker
             if (present is not None and (item_id, revision) in fences
                     and fences[item_id, revision] not in present
                     and fences[item_id, revision] + 1 != retention_floor):
@@ -262,73 +277,97 @@ class NativeSpotSequenceDispatch:
             # network/probe await does not give another page ownership of it.
             self._writer = loop.run_in_executor(None, self._apply_sync, item_id, revision, points, claim, _ACTIVE.get())
             self._writer.add_done_callback(self._observe_writer_result)
-            await asyncio.shield(self._writer)
+            if await asyncio.shield(self._writer):
+                confirmed_marker = True
+        return confirmed_marker
 
     def _apply_sync(self, item_id, revision, points, claim, trace=None):
         token = _ACTIVE.set(trace)
         staged_token = _ACTIVATION_STAGED.set(False)
         try:
-            asyncio.run(self._apply_one(item_id, revision, points, claim=claim))
+            return asyncio.run(self._apply_one(item_id, revision, points, claim=claim))
         finally:
             _ACTIVATION_STAGED.reset(staged_token)
             _ACTIVE.reset(token)
 
     async def _apply_one(self, item_id, revision, points, *, claim=None):
+        """True only after the write scope commits a changed marker.
+
+        The marker is compared before/after staging inside the same
+        transaction and the result is claimed only once the scope has
+        exited normally: a staged marker whose commit raises, a
+        swallowed SQLAlchemyError while staging, and every no-op branch
+        (fence/cut/cursor-only writes included -- none of them writes
+        the acceptance-order marker) all return False.
+        """
         try:
             with timed_effect_write_scope(self.write_scope, item_id) as session:
                 self._bound_transaction(session)
                 if self.writer_fence is not None and not self.writer_fence(session, claim):
                     note(Write.FENCE_REFUSED)
-                    return
+                    return False
                 rec = self.lifecycle.repo.get(session, item_id)
                 if rec is None or rec.native_acceptance_revision != revision:
                     note(Match.SCOPE_HELD)
-                    return
+                    return False
                 progress = rec.native_entry_progress
+                marker_before = deepcopy(progress.get('acceptance_order')) \
+                    if isinstance(progress, dict) else None
+                bound = activated = False
                 if progress is None:
                     if self.live_acceptance_managed:
-                        return  # the single live acceptance lane owns this fence
+                        return False  # the single live acceptance lane owns this fence
                     bound = await self.lifecycle.bind_native_spot_sequence(
                         session, item_id, revision=revision, fence=points[-1], paper_analyst=self.paper_analyst)
-                    activated = False
                 else:
                     if not isinstance(progress, dict):
                         note(Match.SCOPE_HELD)
-                        return
+                        return False
                     fence_sequence = _snapshot_fence_sequence(revision, progress.get('sequence_fence'))
                     if 'spot_entry_cursor' in progress:
                         await self.lifecycle.stage_native_spot_entry_suffix(
                             session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
                         if _ACTIVATION_STAGED.get():
                             note(Coverage.CUT_STAGED)  # schedule the adjacent exit evaluation after commit
-                        return
-                    if ('spot_exit_cursor' in progress or (rec.status.value == 'ACTIVE'
+                        activated = _ACTIVATION_STAGED.get()
+                    elif ('spot_exit_cursor' in progress or (rec.status.value == 'ACTIVE'
                             and fence_sequence is not None and all(p.sequence != fence_sequence for p in points))):
                         await self.lifecycle.stage_native_spot_exit_suffix(
                             session, item_id, revision=revision, points=points, paper_analyst=self.paper_analyst)
-                        return  # write_scope still owns the durable commit
-                    if (fence_sequence is not None and points[0].sequence == fence_sequence + 1
-                            and rec.status.value == 'PENDING'):
-                        # The immutable persisted fence can be the exact
-                        # predecessor of the whole page, with no new cut.
-                        persisted = spot_point_from_record(progress['sequence_fence']['point'])
-                        points = (persisted, *points)
-                    evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
-                                                      self.lifecycle._native_stage_b_point_record)
-                    if evidence is None:
-                        return
-                    _, stored, window, suffix = evidence
-                    await self.lifecycle.stage_native_stage_b(
-                        session, item_id, revision=revision, evidence_item_id=item_id, stored=stored,
-                        window=window, points=suffix, paper_analyst=self.paper_analyst)
-                    bound = False
-                    activated = _ACTIVATION_STAGED.get()
+                        # Fall through: write_scope still owns the durable
+                        # commit, and only its normal exit confirms it.
+                    else:
+                        if (fence_sequence is not None and points[0].sequence == fence_sequence + 1
+                                and rec.status.value == 'PENDING'):
+                            # The immutable persisted fence can be the exact
+                            # predecessor of the whole page, with no new cut.
+                            persisted = spot_point_from_record(progress['sequence_fence']['point'])
+                            points = (persisted, *points)
+                        evidence = recover_after_sequence(item_id, revision, points, progress.get('sequence_fence'),
+                                                          self.lifecycle._native_stage_b_point_record)
+                        if evidence is None:
+                            return False
+                        _, stored, window, suffix = evidence
+                        await self.lifecycle.stage_native_stage_b(
+                            session, item_id, revision=revision, evidence_item_id=item_id, stored=stored,
+                            window=window, points=suffix, paper_analyst=self.paper_analyst)
+                        activated = _ACTIVATION_STAGED.get()
+                # Read the staged progress without a lazy load: after a
+                # savepoint rollback the attribute is expired, and forcing
+                # a SELECT here could turn a settled no-op into a failed
+                # transaction. Marker writes always assign a fresh
+                # progress dict, so a changed marker is present here.
+                progress_after = getattr(rec, '__dict__', {}).get('native_entry_progress')
+                marker_after = progress_after.get('acceptance_order') \
+                    if isinstance(progress_after, dict) else None
+                marker_staged = marker_after is not None and marker_after != marker_before
             # Only claim a commit after the existing write scope exits normally.
             if bound:
                 note(Coverage.FENCE_COMMITTED)
             note(Write.ACTIVATION_COMMIT_CONFIRMED if activated else Write.NO_ACTIVATION_COMMIT)
+            return marker_staged
         except SQLAlchemyError:
             # No distinction between an unconfirmed commit and a database error
             # before commit without further transaction evidence.
             note(Write.SQL_UNCONFIRMED)
-            return
+            return False
