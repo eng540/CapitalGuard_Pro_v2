@@ -666,3 +666,32 @@ def test_pg_late_refill_anchor_id_max_running_max(pg_factory):
     assert row.anchored_id_max == 5
     assert row.anchored_event_total == 5
     session.close()
+
+
+def test_pg_writer_late_refill_keeps_anchor_running_max(pg_factory):
+    from capitalguard.application.services.event_log_shadow import (
+        EventLogShadowWriter, event_from_payload)
+    engine, factory = pg_factory
+
+    def ticks(ids, replay=False):
+        return [event_from_payload(
+            {"symbol": "BTCUSDT", "market": "Futures",
+             "price": 49735.0, "venue_ts": 1798670000000 + i,
+             "agg_id": i, "replay": replay},
+            market="Futures", receive_time_ms=1) for i in ids]
+
+    writer = EventLogShadowWriter(factory, enabled=True)
+    writer.write_events(ticks([1, 2, 3]))
+    writer.write_events(ticks([5]))
+    writer.write_events(ticks([4], replay=True))
+    session = factory()
+    try:
+        anchor = session.query(MarketEventLogAnchor).one()
+        assert anchor.anchored_batch_seq == 3
+        assert anchor.anchored_id_max == 5
+        assert anchor.anchored_event_total == 5
+        assert [h.id_max for h in session.query(
+            MarketEventBatchHead).order_by(
+                MarketEventBatchHead.batch_seq)] == [3, 5, 4]
+    finally:
+        session.close()

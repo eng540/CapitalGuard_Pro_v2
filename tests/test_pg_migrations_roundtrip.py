@@ -303,3 +303,42 @@ def test_migrated_schema_head_anchor_triggers_roundtrip(cfg):
     assert "trg_market_event_head_immutable" in names
     assert "trg_market_event_anchor_guard" in names
     assert "trg_market_event_log_insert_guard" in names
+
+
+def test_migration_repairs_deficient_anchor_id_max(cfg):
+    from alembic import command
+    c, eng = cfg
+    command.upgrade(c, "20261231_progress_checkpoints")
+    with eng.begin() as conn:
+        for seq, id_max in ((1, 3), (2, 5), (3, 4)):
+            conn.execute(text(
+                "INSERT INTO market_event_batch_head (venue, market,"
+                " symbol, batch_seq, id_min, id_max, event_count,"
+                " fingerprint, prev_fingerprint) VALUES ('binance',"
+                "'Futures','BTCUSDT',:seq,:id,:id,1,:fp,'')"),
+                {"seq": seq, "id": id_max, "fp": str(seq) * 64})
+        conn.execute(text(
+            "INSERT INTO market_event_log_anchor (venue, market,"
+            " symbol, anchored_batch_seq, anchored_head_fingerprint,"
+            " anchored_id_max, anchored_event_total,"
+            " anchor_fingerprint, prev_anchor_fingerprint) VALUES "
+            "('binance','Futures','BTCUSDT',3,:fp,4,3,:afp,'')"),
+            {"fp": "3" * 64, "afp": "0" * 64})
+    command.upgrade(c, "head")
+    import hashlib
+    expected_fp = hashlib.sha256("|".join([
+        "event_log_anchor", "binance", "Futures", "BTCUSDT", "3",
+        "3" * 64, "5", "3", ""]).encode()).hexdigest()
+    with eng.connect() as conn:
+        row = conn.execute(text(
+            "SELECT anchored_id_max, anchor_fingerprint "
+            "FROM market_event_log_anchor")).one()
+    assert row[0] == 5
+    assert row[1] == expected_fp
+    command.downgrade(c, "-1")
+    command.upgrade(c, "head")
+    with eng.connect() as conn:
+        row = conn.execute(text(
+            "SELECT anchored_id_max, anchor_fingerprint "
+            "FROM market_event_log_anchor")).one()
+    assert (row[0], row[1]) == (5, expected_fp)
