@@ -3629,6 +3629,11 @@ class AlertService:
                     "_stop_unsettled_hold_writes", ())],
             "stop_drain_errors": list(
                 self.__dict__.get("_stop_drain_errors", ())),
+            # Owner-only: True while a stop() checkpoint-thread join
+            # timed out and the thread may still commit -- stop was
+            # declared incomplete and leases were not released.
+            "stop_checkpoint_thread_stuck": bool(self.__dict__.get(
+                "_stop_checkpoint_thread_stuck")),
             # Owner-only: intervals whose evaluation failed and whose
             # re-simulation has not covered them yet (HOLD 19080).
             "eval_failure_pending": sorted(
@@ -4778,22 +4783,32 @@ class AlertService:
         stop() sets _stopping and wakes the loop first, so an idle
         thread exits at once and a busy one exits after its current
         step; a thread still alive past the bound is named, never
-        waited on forever."""
+        waited on forever.  False is a declared degradation, not a
+        completed stop: the stuck thread may still commit after
+        stop() returns, so stop() must not release leases (inviting
+        the next owner under a possibly-committing predecessor) and
+        must not claim completion.  The stuck state stays named in
+        owner diagnostics until a later stop() joins the thread."""
         thread = self.__dict__.get("_evaluation_checkpoint_thread")
         if thread is None or not thread.is_alive() \
                 or thread is threading.current_thread():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = False
             return True
         thread.join(timeout=max(0.05, float(timeout)))
         if thread.is_alive():
+            self.__dict__["_stop_checkpoint_thread_stuck"] = True
             errors = self.__dict__.setdefault("_stop_drain_errors", [])
             named = "stop_checkpoint_thread_join_timeout"
             if named not in errors:
                 errors.append(named)
             log.error(
                 "AlertService: %s -- checkpoint thread did not exit "
-                "inside the bounded join; stop() returns with the "
-                "failure named.", named)
+                "inside the bounded join; stop() is INCOMPLETE, "
+                "leases are not released under the stuck thread "
+                "(they expire by TTL), and its in-flight commit may "
+                "still land.", named)
             return False
+        self.__dict__["_stop_checkpoint_thread_stuck"] = False
         return True
 
     def _evaluation_checkpoint_wired(self) -> bool:
@@ -9445,7 +9460,15 @@ class AlertService:
                 return (t.get("user_id") or "present") if _present_only else t.get("user_id")
         return None
 
-    def stop(self) -> None:
+    def stop(self) -> bool:
+        """Bounded shutdown.  Returns True only when the checkpoint
+        thread has actually exited (or never ran) and leases were
+        released under it; False when the bounded join timed out --
+        a declared incomplete stop: the stuck thread may still
+        commit, leases stay held until TTL expiry instead of being
+        released under it, and the caller must not claim a clean
+        stop.  Calling stop() again after the thread exits joins
+        it, releases the leases and returns True."""
         self._stopping = True
         wake = self.__dict__.get("_evaluation_checkpoint_wake")
         if wake is not None:
@@ -9745,8 +9768,20 @@ class AlertService:
         # its own sessions: join it (bounded by the drain budget)
         # before releasing leases, so no commit of its can land
         # after stop() returns and race the caller's session/engine
-        # teardown close().
-        self._join_evaluation_checkpoint_thread(drain_budget)
+        # teardown close().  A join timeout is handled explicitly,
+        # never ignored: releasing leases here would invite the
+        # next owner in while the stuck thread may still renew or
+        # commit a checkpoint under it, and returning as if stopped
+        # would be a false completion.  Leases stay held (expiring
+        # by TTL), the degradation stays named in owner
+        # diagnostics, and stop() reports incomplete; a later
+        # stop() retries the join and only then releases.
+        if not self._join_evaluation_checkpoint_thread(drain_budget):
+            log.error(
+                "AlertService: stop incomplete -- checkpoint thread "
+                "still alive past the bounded join; leases NOT "
+                "released, no clean-stop claim.")
+            return False
         # Release every held lease so the next owner acquires at
         # once at a higher generation instead of waiting out the
         # TTL.  Per-symbol isolated and best-effort: a release
@@ -9758,5 +9793,6 @@ class AlertService:
             log.error(
                 "Error releasing worker leases on stop. (%s)",
                 type(_e).__name__)
+        return True
 
 # --- END OF FULL, FINAL, AND CONFIRMED READY-TO-USE FILE ---

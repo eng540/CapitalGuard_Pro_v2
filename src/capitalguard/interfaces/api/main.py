@@ -490,9 +490,20 @@ async def on_shutdown():
     alert_service: AlertService | None = (
         app.state.services.get("alert_service") if app.state.services else None
     )
+    alert_stop_complete = True
     if alert_service:
-        alert_service.stop()
-        log.info("AlertService stopped.")
+        # False = declared incomplete stop (checkpoint thread stuck
+        # past its bounded join, leases not released under it): do
+        # not claim a clean stop, and do not write the graceful
+        # shutdown marker below while its commit may still land.
+        alert_stop_complete = alert_service.stop() is not False
+        if alert_stop_complete:
+            log.info("AlertService stopped.")
+        else:
+            log.error(
+                "AlertService stop INCOMPLETE: checkpoint thread "
+                "stuck past the bounded join; leases not released, "
+                "graceful marker withheld.")
     publication_outbox = app.state.services.get("publication_outbox_service") if app.state.services else None
     if publication_outbox:
         await publication_outbox.stop()
@@ -501,17 +512,19 @@ async def on_shutdown():
         await app.state.ptb_app.stop()
         await app.state.ptb_app.shutdown()
         log.info("Telegram app shut down.")
-    try:
-        from capitalguard.infrastructure.db.uow import session_scope as _gs
-        from capitalguard.infrastructure.observability.feed_evidence import (
-            mark_graceful_shutdown as _mark_graceful,
-        )
-        with _gs() as _graceful_session:
-            _mark_graceful(_graceful_session)
-    except Exception as _exc:
-        log.warning("Feed evidence graceful marker unavailable (%s)",
-                    type(_exc).__name__)
-    app.state.runtime_status = "stopped"
+    if alert_stop_complete:
+        try:
+            from capitalguard.infrastructure.db.uow import session_scope as _gs
+            from capitalguard.infrastructure.observability.feed_evidence import (
+                mark_graceful_shutdown as _mark_graceful,
+            )
+            with _gs() as _graceful_session:
+                _mark_graceful(_graceful_session)
+        except Exception as _exc:
+            log.warning("Feed evidence graceful marker unavailable (%s)",
+                        type(_exc).__name__)
+    app.state.runtime_status = (
+        "stopped" if alert_stop_complete else "stopped_incomplete")
     log.info("🔌 Application shutdown complete.")
 
 @app.get("/live", status_code=200, tags=["System"])
