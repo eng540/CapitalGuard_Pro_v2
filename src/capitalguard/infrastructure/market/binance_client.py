@@ -56,6 +56,17 @@ class HistoricalProviderThrottled(HistoricalMarketProviderError):
         self.gate_unavailable = gate_unavailable
 
 
+class VisionArchiveAbsent(RuntimeError):
+    """The Vision archive was checked and a required day is absent
+    (HTTP 404).  This is proven absence, distinct from transport
+    failure; callers may treat it as archive-unavailable proof."""
+
+
+class VisionArchiveUnavailable(RuntimeError):
+    """The Vision archive could not be read (transport, non-404
+    status, malformed archive).  Never proof of absence."""
+
+
 _THROTTLE_STORE = None
 
 
@@ -211,53 +222,179 @@ class BinanceClient:
         if deadline is not None and datetime.now(timezone.utc) >= deadline:
             raise TimeoutError("audit deadline")
 
-    def _fetch_vision_agg_trades(self, *, symbol: str, start: datetime, end: datetime, market: str) -> list[dict]:
-        """Stream one archive day and retain only the disputed minute."""
+    def _stream_vision_agg_day(self, *, symbol: str, day, market: str):
+        """Yield (trade_id, price, timestamp_ms) for one archive day.
+
+        Raises VisionArchiveAbsent only on a checked HTTP 404 for
+        that day, VisionArchiveUnavailable on transport / non-404
+        status / malformed archive -- absence is never inferred
+        from a failure to read.
+        """
         normalized_market = market.upper()
-        if normalized_market not in {"SPOT", "FUTURES"}:
-            return []
         market_path = "um" if normalized_market == "FUTURES" else "spot"
-        day = start.astimezone(timezone.utc).date().isoformat()
+        day_iso = day.isoformat()
         if normalized_market == "FUTURES":
-            url = f"https://data.binance.vision/data/futures/{market_path}/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day}.zip"
+            url = f"https://data.binance.vision/data/futures/{market_path}/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day_iso}.zip"
         else:
-            url = f"https://data.binance.vision/data/spot/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day}.zip"
+            url = f"https://data.binance.vision/data/spot/daily/aggTrades/{symbol}/{symbol}-aggTrades-{day_iso}.zip"
         self._audit_deadline_check()
         try:
             response = self._get_with_deadline(url, timeout=30)
-            if response.status_code != 200:
-                return []
+        except requests.RequestException as exc:
+            raise VisionArchiveUnavailable(
+                f"vision_archive_transport:{type(exc).__name__}") from exc
+        if response.status_code == 404:
+            raise VisionArchiveAbsent(
+                f"vision_archive_day_absent:{day_iso}")
+        if response.status_code != 200:
+            raise VisionArchiveUnavailable(
+                f"vision_archive_http_{response.status_code}:{day_iso}")
+        try:
             with zipfile.ZipFile(io.BytesIO(response.content)) as archive:
                 members = [name for name in archive.namelist() if name.lower().endswith((".csv", ".csv.gz"))]
                 if not members:
-                    return []
+                    raise VisionArchiveUnavailable(
+                        f"vision_archive_no_csv:{day_iso}")
                 raw = archive.open(members[0])
                 stream = gzip.open(raw, mode="rt", newline="") if members[0].lower().endswith(".gz") else io.TextIOWrapper(raw)
-                rows: list[dict] = []
                 try:
                     reader = csv.reader(stream)
                     for row in reader:
                         if len(row) < 6 or not row[0] or row[0].lower().startswith("agg"):
                             continue
                         try:
-                            timestamp = datetime.fromtimestamp(int(row[5]) / 1000, tz=timezone.utc)
+                            timestamp_ms = int(row[5])
+                            trade_id = int(row[0])
+                            price = self._positive_decimal(row[1])
                         except (ValueError, TypeError, OverflowError) as _exc:
-                            _log_swallowed(logger, "binance_client:119", _exc, level=logging.DEBUG)
+                            _log_swallowed(logger, "binance_client:vision_row", _exc, level=logging.DEBUG)
                             continue
-                        if timestamp < start:
-                            continue
-                        if timestamp > end:
-                            break
-                        try:
-                            rows.append({"timestamp": timestamp, "price": self._positive_decimal(row[1]), "trade_id": int(row[0])})
-                        except (ValueError, TypeError, OverflowError) as _exc:
-                            _log_swallowed(logger, "binance_client:127", _exc, level=logging.DEBUG)
-                            continue
+                        yield trade_id, price, timestamp_ms
                 finally:
                     stream.close()
-                return rows
-        except (requests.RequestException, zipfile.BadZipFile, OSError):
+        except (zipfile.BadZipFile, OSError) as exc:
+            raise VisionArchiveUnavailable(
+                f"vision_archive_malformed:{type(exc).__name__}") from exc
+
+    def _fetch_vision_agg_trades(self, *, symbol: str, start: datetime, end: datetime, market: str) -> list[dict]:
+        """Stream one archive day and retain only the disputed minute."""
+        normalized_market = market.upper()
+        if normalized_market not in {"SPOT", "FUTURES"}:
             return []
+        day = start.astimezone(timezone.utc).date()
+        start_ms = int(start.timestamp() * 1000)
+        end_ms = int(end.timestamp() * 1000)
+        rows: list[dict] = []
+        try:
+            for trade_id, price, timestamp_ms in self._stream_vision_agg_day(
+                    symbol=symbol, day=day, market=normalized_market):
+                if timestamp_ms < start_ms:
+                    continue
+                if timestamp_ms > end_ms:
+                    break
+                rows.append({
+                    "timestamp": datetime.fromtimestamp(
+                        timestamp_ms / 1000, tz=timezone.utc),
+                    "price": price, "trade_id": trade_id})
+        except (VisionArchiveAbsent, VisionArchiveUnavailable):
+            return []
+        return rows
+
+    def fetch_vision_agg_trades_bracketed(self, *, symbol: str,
+                                          start_ms: int,
+                                          end_ms_exclusive: int,
+                                          market: str) -> list[dict]:
+        """Checked archive capture of one window plus its bracket.
+
+        Returns the interior prints of [start_ms, end_ms_exclusive)
+        with the single predecessor print before the window and
+        the single successor print at/after its end (searching
+        neighbouring archive days when the bracket lies across
+        midnight), so callers can prove id continuity exactly as
+        with live evidence.  A required in-window archive day
+        checked absent raises VisionArchiveAbsent; transport or
+        malformed reads raise VisionArchiveUnavailable.  A bracket
+        that cannot be found within a bounded neighbouring-day
+        search is simply omitted -- verification then holds the
+        window named instead of assuming continuity.
+        """
+        from datetime import timedelta
+        normalized_market = market.upper()
+        if normalized_market not in {"SPOT", "FUTURES"}:
+            raise VisionArchiveUnavailable("vision_archive_market")
+        if end_ms_exclusive <= start_ms:
+            raise VisionArchiveUnavailable("vision_archive_empty_window")
+        start_day = datetime.fromtimestamp(
+            start_ms / 1000, tz=timezone.utc).date()
+        last_day = datetime.fromtimestamp(
+            (end_ms_exclusive - 1) / 1000, tz=timezone.utc).date()
+        predecessor = None
+        interior: list[dict] = []
+        successor = None
+        day = start_day
+        while day <= last_day:
+            for trade_id, price, timestamp_ms in \
+                    self._stream_vision_agg_day(
+                        symbol=symbol, day=day,
+                        market=normalized_market):
+                row = {
+                    "timestamp": datetime.fromtimestamp(
+                        timestamp_ms / 1000, tz=timezone.utc),
+                    "price": price, "trade_id": trade_id}
+                if timestamp_ms < start_ms:
+                    predecessor = row
+                elif timestamp_ms < end_ms_exclusive:
+                    interior.append(row)
+                    if len(interior) > 200_000:
+                        raise VisionArchiveUnavailable(
+                            "vision_archive_window_too_large")
+                else:
+                    successor = row
+                    break
+            if successor is not None:
+                break
+            day += timedelta(days=1)
+        # Bracket across midnight / illiquid edges: bounded search
+        # of neighbouring days.  Absence there is not proof about
+        # the window itself, so it only ends the search.
+        search_day = start_day - timedelta(days=1)
+        for _ in range(7):
+            if predecessor is not None:
+                break
+            try:
+                for trade_id, price, timestamp_ms in \
+                        self._stream_vision_agg_day(
+                            symbol=symbol, day=search_day,
+                            market=normalized_market):
+                    if timestamp_ms < start_ms:
+                        predecessor = {
+                            "timestamp": datetime.fromtimestamp(
+                                timestamp_ms / 1000, tz=timezone.utc),
+                            "price": price, "trade_id": trade_id}
+            except VisionArchiveAbsent:
+                break
+            search_day -= timedelta(days=1)
+        search_day = last_day + timedelta(days=1)
+        for _ in range(7):
+            if successor is not None:
+                break
+            try:
+                for trade_id, price, timestamp_ms in \
+                        self._stream_vision_agg_day(
+                            symbol=symbol, day=search_day,
+                            market=normalized_market):
+                    if timestamp_ms >= end_ms_exclusive:
+                        successor = {
+                            "timestamp": datetime.fromtimestamp(
+                                timestamp_ms / 1000, tz=timezone.utc),
+                            "price": price, "trade_id": trade_id}
+                        break
+            except VisionArchiveAbsent:
+                break
+            search_day += timedelta(days=1)
+        rows = ([predecessor] if predecessor else []) + interior \
+            + ([successor] if successor else [])
+        return sorted(rows, key=lambda r: r["trade_id"])
 
     def fetch_agg_trades(self, *, symbol: str, start: datetime, end: datetime, market: str = "SPOT", limit: int = 1000, timeout_seconds: float = 10.0, max_retries: int = 3) -> list[dict]:
         """Fetch aggregate trades for one disputed candle; replay policy remains outside the client."""

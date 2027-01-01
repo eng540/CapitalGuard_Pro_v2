@@ -85,7 +85,8 @@ from capitalguard.application.services.worker_lease import (
     LeaseHeldError, LeaseRenewalFailed, StaleLeaseError,
     WorkerLeaseStore)
 from capitalguard.application.services.selective_recovery_service import (
-    MarketGapRepository, SelectiveRecoveryService)
+    MarketGapRepository, ProvenAbsence, SelectiveRecoveryService,
+    evaluation_enabled_from_env)
 from capitalguard.domain.unconfirmed_watch import is_unconfirmed_watch
 from capitalguard.domain.scalar_crossing import ScalarCrossing
 from capitalguard.domain.crossed_level_index import CrossedLevelIndex, IndexedLevel
@@ -2382,11 +2383,14 @@ class AlertService:
                 # Legacy holds predate the gap sink: seed their
                 # durable gaps (proven bounds only) so BTC 1228 /
                 # ETH item-26 are visible to run_pending at all.
-                # Seeding records owner-only gaps; with the flag
-                # off run_pending still fetches/evaluates nothing.
+                # The flag gate is literal (reviewer 20503): with
+                # evaluation disabled there is NO durable state
+                # change at all -- seeding writes MarketGap rows,
+                # so it runs only behind the same env flag.
                 try:
-                    service.seed_legacy_holds(
-                        self.evidence_gap_hold_records())
+                    if evaluation_enabled_from_env():
+                        service.seed_legacy_holds(
+                            self.evidence_gap_hold_records())
                 except Exception as exc:
                     log.warning(
                         "AlertService: legacy gap seeding failed "
@@ -2482,7 +2486,13 @@ class AlertService:
                     if status in ("CLOSED", "CANCELLED", "EXPIRED",
                                   "INVALIDATED"):
                         settle.append(record)
-                except Exception:
+                except Exception as exc:
+                    # Never silent (CI 20511): the record stays
+                    # held and the failure is named owner-only.
+                    log.warning(
+                        "AlertService: selective settlement state "
+                        "read failed for %s (%s); hold stands.",
+                        record.get("id"), type(exc).__name__)
                     continue
             if not settle:
                 continue
@@ -2863,6 +2873,61 @@ class AlertService:
             conditions_versioned_throughout=True,
             external_events_resolved=True)
 
+    def _selective_fetch_agg_archive(self, task, gap):
+        """Retention-expired agg window from the Vision archive.
+
+        Uses the existing BinanceClient archive source in its
+        checked, bracketed form: interior prints plus the one
+        predecessor/successor context print, so the service's
+        coverage/sequence/fingerprint gates judge archive
+        evidence exactly as live evidence.  A checked-absent
+        archive raises ProvenAbsence (the only path to
+        UNPROVABLE here); transport/malformed failures raise a
+        named provider boundary and hold the gap instead.
+        """
+        from capitalguard.domain.selective_recovery import (
+            AbsenceEvidence, AggPrint, UnprovableReason)
+        from capitalguard.infrastructure.market.binance_client import (
+            BinanceClient, VisionArchiveAbsent,
+            VisionArchiveUnavailable)
+        client = self.__dict__.get("_selective_candle_client")
+        if client is None:
+            client = self._selective_candle_client = BinanceClient()
+        try:
+            rows = client.fetch_vision_agg_trades_bracketed(
+                symbol=gap.symbol, start_ms=task.start_ms,
+                end_ms_exclusive=task.end_ms_exclusive,
+                market=gap.market.upper())
+        except VisionArchiveAbsent as absent:
+            log.warning(
+                "AlertService: selective recovery archive checked "
+                "absent for %s:%s window %s (%s).",
+                gap.market, gap.symbol, task.start_ms, absent)
+            raise ProvenAbsence(AbsenceEvidence(
+                reason=UnprovableReason.RETENTION_EXPIRED_NO_ARCHIVE,
+                retention_expired=True,
+                self_archive_available=False,
+                lawful_source_available=False)) from absent
+        except VisionArchiveUnavailable as unavailable:
+            raise _SelectiveRecoveryProviderUnavailable(
+                f"vision_archive_unavailable:{unavailable}"
+            ) from unavailable
+        prints = []
+        for row in rows:
+            price = _decimal_or_none(row.get("price"))
+            stamp = row.get("timestamp")
+            stamp_ms = int(stamp.timestamp() * 1000) \
+                if stamp is not None else None
+            if price is None or type(row.get("trade_id")) is not int \
+                    or stamp_ms is None:
+                raise _SelectiveRecoveryProviderUnavailable(
+                    "archive_agg_row_malformed")
+            prints.append(AggPrint(row["trade_id"], price, stamp_ms))
+        if len(prints) > 200_002:
+            raise _SelectiveRecoveryProviderUnavailable(
+                "agg_window_too_large_for_one_capture")
+        return prints
+
     def _selective_fetch_agg(self, task, gap):
         """Ambiguous-window aggTrades plus bracketing context.
 
@@ -2875,6 +2940,15 @@ class AlertService:
         thread; the client coroutines run on the alert loop.
         """
         from capitalguard.domain.selective_recovery import AggPrint
+        # Retention-expired windows go through the existing
+        # Binance Vision archive source (reviewer 20501), never
+        # declared archive-less unexamined.  The archive prints
+        # pass the same coverage/sequence/fingerprint gates in
+        # the service; only a proven-absent archive (checked,
+        # 404 for a required day) may close UNPROVABLE, and a
+        # transport failure holds named instead.
+        if int(time.time() * 1000) - task.start_ms > 48 * 60 * 60 * 1000:
+            return self._selective_fetch_agg_archive(task, gap)
         market = "Spot" if gap.market == "spot" else "Futures"
         client = self._held_client(market)
         loop = getattr(self, "_bg_loop", None)
@@ -3012,47 +3086,73 @@ class AlertService:
             # The influencing recommendations are gone from the
             # index; claiming evaluation would invent it.
             return None
-        # Plan candle-proven effects go through the ordered plan
-        # writer first, in period order; scalar points through
-        # the tick router.  A plan trigger must never receive a
-        # scalar tick judgement.
-        plan_periods = [
-            period for _t, _s, _row, period in points
-            if period is not None
-            and period.classification is PeriodClass.CANDLE_PROVEN
-            and (by_id.get(period.recommendation_id) or {}).get(
-                "native_order_kind") == "PLAN"]
-        scalar_rows = [
-            row for _t, _s, row, period in points
-            if not (period is not None and period in plan_periods)]
-        # Agg prints for a symbol whose only triggers are plans
-        # still enter the router: the plan evidence owner consumes
-        # replay points there; scalar judgement is fenced inside
-        # _evaluate_core_triggers for native records.
-        for period in plan_periods:
-            if not self._stage_selective_plan_period(gap, period):
-                log.warning(
-                    "AlertService: selective recovery %s:%s held: "
-                    "plan_period_staging_refused:%s",
-                    gap.market, gap.symbol, period.touched)
-                return None
-        if scalar_rows:
-            records = [{"id": trigger.get("id")}
-                       for trigger in triggers]
+        # Pure temporal interleave (reviewer 20499): points are
+        # already in true time order, and each point takes its
+        # own path AT ITS OWN TIME.  A plan candle-proven effect
+        # is staged through the ordered plan writer only after
+        # every earlier agg/scalar point has been emitted AND
+        # its disposition awaited (_emit_held_points waits for
+        # the page-end disposition), so the ordered writer never
+        # sees a later plan effect before an earlier agg effect
+        # carrying a target/fill.  A plan trigger must never
+        # receive a scalar tick judgement; agg prints for a
+        # symbol whose only triggers are plans still enter the
+        # router (the plan evidence owner consumes replay points
+        # there; scalar judgement is fenced inside
+        # _evaluate_core_triggers for native records).
+        def is_plan_period(period) -> bool:
+            return period is not None \
+                and period.classification is PeriodClass.CANDLE_PROVEN \
+                and (by_id.get(period.recommendation_id) or {}).get(
+                    "native_order_kind") == "PLAN"
+
+        records = [{"id": trigger.get("id")} for trigger in triggers]
+        # Refuse before staging anything when scalar points exist
+        # but cannot be emitted: a partial interleave must not
+        # commit a plan effect whose neighbours never ran.
+        if any(not is_plan_period(period)
+               for _t, _s, _row, period in points):
             loop = getattr(self, "_bg_loop", None)
             if loop is None or not loop.is_running() \
-                    or self.price_queue is None:
+                    or getattr(self, "price_queue", None) is None:
                 return None
+        pending_rows: list = []
+
+        def flush_rows() -> bool:
+            """Emit accumulated earlier points; wait their fate."""
+            if not pending_rows:
+                return True
+            loop = getattr(self, "_bg_loop", None)
+            if loop is None or not loop.is_running() \
+                    or getattr(self, "price_queue", None) is None:
+                return False
+            rows = list(pending_rows)
+            pending_rows.clear()
 
             async def emit_all():
-                for offset in range(0, len(scalar_rows), 1000):
+                for offset in range(0, len(rows), 1000):
                     await self._emit_held_points(
-                        key, records,
-                        scalar_rows[offset:offset + 1000])
+                        key, records, rows[offset:offset + 1000])
 
             future = asyncio.run_coroutine_threadsafe(
                 emit_all(), loop)
             future.result(timeout=600)
+            return True
+
+        for _t, _s, row, period in points:
+            if is_plan_period(period):
+                if not flush_rows():
+                    return None
+                if not self._stage_selective_plan_period(gap, period):
+                    log.warning(
+                        "AlertService: selective recovery %s:%s held: "
+                        "plan_period_staging_refused:%s",
+                        gap.market, gap.symbol, period.touched)
+                    return None
+            else:
+                pending_rows.append(row)
+        if not flush_rows():
+            return None
         return "evaluated_by_existing_engine_true_order"
 
     def _stage_selective_plan_period(self, gap, period) -> bool:
@@ -3074,6 +3174,10 @@ class AlertService:
             row = session.get(Recommendation, rec_id)
             if row is None:
                 return False
+            evidence_id = (
+                f"selective-recovery:{gap.gap_id or gap.symbol}:"
+                f"{period.candle_fingerprint or period.start_ms}:"
+                f"{touched}:{period.proven_price}")
             prior_positions = []
             hit_targets = set()
             for event in sorted(row.events or (),
@@ -3081,6 +3185,12 @@ class AlertService:
                 data = event.event_data or {}
                 detail = data.get("plan_effect") if isinstance(
                     data, dict) else None
+                if isinstance(detail, dict) and \
+                        detail.get("id") == evidence_id:
+                    # Exact retry of an already-committed effect
+                    # (a later interleaved point failed last run):
+                    # already in the ledger at its true position.
+                    return True
                 if isinstance(detail, dict) and type(
                         detail.get("position")) is int:
                     prior_positions.append(detail["position"])
@@ -3108,10 +3218,7 @@ class AlertService:
                 if target_index is None or close_share is None:
                     return False
             effect = EntryPlanEffect(
-                evidence_id=(
-                    f"selective-recovery:{gap.gap_id or gap.symbol}:"
-                    f"{period.candle_fingerprint or period.start_ms}:"
-                    f"{touched}:{period.proven_price}"),
+                evidence_id=evidence_id,
                 position=(max(prior_positions) + 1
                           if prior_positions else 0),
                 kind="STOP" if touched == "stop" else "TARGET",

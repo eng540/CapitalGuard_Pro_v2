@@ -70,10 +70,30 @@ def test_no_age_constant_and_no_sweep_exist():
 
 
 def test_no_age_check_anywhere_in_the_engine():
+    import ast
+    import textwrap
     src = inspect.getsource(AlertService)
     assert "WATCH_MAX_AGE" not in src
     assert "published_at > " not in src and "- published_at >" not in src          # no age comparison on the post time
-    assert '"EXPIRED"' not in src and "'EXPIRED'" not in src                       # the engine never ends an item as expired
+    # The engine never ENDS an item as expired.  Reading a stored
+    # terminal status is different (selective-recovery settlement
+    # / snapshot proof check membership in the terminal set), so
+    # "EXPIRED" may appear only inside an `in (...)` membership
+    # tuple -- never assigned, returned, or passed as a new status.
+    tree = ast.parse(textwrap.dedent(src))
+    membership_literals = set()
+    for node in ast.walk(tree):
+        if isinstance(node, ast.Compare):
+            for op, comparator in zip(node.ops, node.comparators):
+                if isinstance(op, (ast.In, ast.NotIn)):
+                    for sub in ast.walk(comparator):
+                        membership_literals.add(id(sub))
+    offenders = [
+        node.lineno for node in ast.walk(tree)
+        if isinstance(node, ast.Constant) and node.value == "EXPIRED"
+        and id(node) not in membership_literals]
+    assert offenders == [], (
+        f"EXPIRED used outside terminal-status membership: {offenders}")
     assert "_expire_stale_watch_items" not in inspect.getsource(AlertService._run_index_sync)
 
 

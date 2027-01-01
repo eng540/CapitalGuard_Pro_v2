@@ -5,16 +5,19 @@ stop 1558, targets 1576/1582: final candles prove the stop with
 no target touched before it -> CANDLE_PROVEN at the written stop
 (-0.64%), no aggTrades (retention expired), no invented result.
 BTC shape: ambiguity remains after candle proof and agg retention
-is expired -> UNPROVABLE named, disposition stays None.
+is expired -> the period goes through the archive source; only a
+checked-absent archive closes UNPROVABLE named, archive prints
+that verify close proven, transport failure holds.
 """
 from datetime import datetime, timezone
 from decimal import Decimal
 
 from capitalguard.application.services.selective_recovery_service import (
-    SelectiveRecoveryService)
+    ProvenAbsence, SelectiveRecoveryService)
 from capitalguard.domain.selective_recovery import (
-    Candle, GapState, Influencer, InfluencerKind as IK, PathKind,
-    PeriodClass, RecommendationSnapshot, classify_candle)
+    AbsenceEvidence, AggPrint, Candle, GapState, Influencer,
+    InfluencerKind as IK, PathKind, PeriodClass,
+    RecommendationSnapshot, UnprovableReason, classify_candle)
 
 MIN = 60_000
 ETH_ACTIVATED = int(datetime(2026, 12, 29, 7, 29, 16,
@@ -131,18 +134,103 @@ def test_btc_ambiguous_expired_retention_is_unprovable_named():
                    Decimal("96000"), Decimal("94000"),
                    Decimal("95000"), Decimal("10"), True)]
 
+    # The expired ambiguous period MUST reach the archive-capable
+    # fetch_agg provider (20501); UNPROVABLE only on its validated
+    # proven-absence claim after checking the archive.
+    fetched = []
+
+    def fetch_agg(task, g):
+        fetched.append((task.start_ms, task.end_ms_exclusive))
+        raise ProvenAbsence(AbsenceEvidence(
+            reason=UnprovableReason.RETENTION_EXPIRED_NO_ARCHIVE,
+            retention_expired=True, self_archive_available=False,
+            lawful_source_available=False))
+
     report = service.run_gap(
         gap, fetch_candles=fetch_candles,
         snapshots_for=lambda g: [snap],
-        fetch_agg=lambda t, g: (_ for _ in ()).throw(
-            AssertionError("expired agg must not be fetched whole")),
+        fetch_agg=fetch_agg,
         engine_evaluate=lambda *a: (_ for _ in ()).throw(
             AssertionError("engine must not invent a result")),
         now_ms=NOW)
+    assert fetched == [(gap_start, gap_start + MIN)]
     assert report["status"] == "unprovable"
     assert report["reason"] == "retention_expired_no_archive"
     assert gap.state is GapState.UNPROVABLE
     assert gap.disposition is None
+
+
+def _btc_ambiguous_gap(service):
+    gap_start = ETH_ACTIVATED
+    gap = service.seed_legacy_holds([{
+        "key": "BTCUSDT:Futures", "item_type": "recommendation",
+        "id": 1228, "symbol": "BTCUSDT", "market": "Futures",
+        "window_start_ms": gap_start,
+        "window_end_ms": gap_start + 2 * MIN}])[0]
+    snap = RecommendationSnapshot(
+        "1228", PathKind.SCALAR,
+        (Influencer(IK.STOP, "1228", Decimal("90000")),
+         Influencer(IK.TARGET, "1228", Decimal("100000"))),
+        start_state_proven=True, conditions_versioned_throughout=True,
+        external_events_resolved=True)
+
+    def fetch_candles(g):
+        return [
+            Candle("binance", "futures", "BTCUSDT", gap_start,
+                   gap_start + MIN, Decimal("95000"),
+                   Decimal("100001"), Decimal("89999"),
+                   Decimal("95000"), Decimal("10"), True),
+            Candle("binance", "futures", "BTCUSDT", gap_start + MIN,
+                   gap_start + 2 * MIN, Decimal("95000"),
+                   Decimal("96000"), Decimal("94000"),
+                   Decimal("95000"), Decimal("10"), True)]
+    return gap, snap, fetch_candles
+
+
+def test_btc_expired_archive_prints_verify_and_close_proven():
+    # Archive prints pass the same coverage/sequence gates: a
+    # bracketed consecutive sequence verifies and the existing
+    # engine disposition closes the gap -- no UNPROVABLE.
+    service = SelectiveRecoveryService(enabled=True)
+    gap, snap, fetch_candles = _btc_ambiguous_gap(service)
+    start = ETH_ACTIVATED
+
+    def fetch_agg(task, g):
+        return [
+            AggPrint(10, Decimal("95000"), start - 1000),
+            AggPrint(11, Decimal("100000"), start + 10_000),
+            AggPrint(12, Decimal("90000"), start + 20_000),
+            AggPrint(13, Decimal("95000"), start + MIN)]
+
+    def engine(g, plan, evidence):
+        assert [p.agg_id for e in evidence for p in e.prints] == [11, 12]
+        assert all(e.verified for e in evidence)
+        return "evaluated_by_existing_engine_true_order"
+
+    report = service.run_gap(
+        gap, fetch_candles=fetch_candles,
+        snapshots_for=lambda g: [snap], fetch_agg=fetch_agg,
+        engine_evaluate=engine, now_ms=NOW)
+    assert report["status"] == "closed"
+    assert gap.state is GapState.CLOSED_PROVEN
+
+
+def test_btc_expired_archive_transport_failure_holds_not_unprovable():
+    service = SelectiveRecoveryService(enabled=True)
+    gap, snap, fetch_candles = _btc_ambiguous_gap(service)
+
+    def fetch_agg(task, g):
+        raise RuntimeError("vision_archive_unavailable:http_503")
+
+    report = service.run_gap(
+        gap, fetch_candles=fetch_candles,
+        snapshots_for=lambda g: [snap], fetch_agg=fetch_agg,
+        engine_evaluate=lambda *a: (_ for _ in ()).throw(
+            AssertionError("no evaluation on transport failure")),
+        now_ms=NOW)
+    assert report["status"] == "held"
+    assert gap.state is not GapState.UNPROVABLE
+    assert "transport_failure" in (report["reason"] or "")
 
 
 def test_unproven_snapshot_never_closes_unprovable():
@@ -256,3 +344,177 @@ def test_snapshot_proven_from_db_and_refused_after_later_event(
     snap = service._selective_snapshot_for_trigger(
         gap, trigger, "Futures")
     assert not snap.start_state_proven
+
+
+def test_seed_legacy_holds_writes_nothing_with_flag_off(monkeypatch):
+    # Reviewer 20503: the gate is literal -- no durable MarketGap
+    # write while evaluation is disabled; seeding on enable.
+    from capitalguard.application.services.selective_recovery_service \
+        import EVALUATION_ENABLED_ENV
+    record = {"key": "BTCUSDT:Futures", "item_type": "recommendation",
+              "id": 1228, "window_start_ms": ETH_ACTIVATED,
+              "window_end_ms": ETH_ACTIVATED + MIN}
+    monkeypatch.delenv(EVALUATION_ENABLED_ENV, raising=False)
+    off = SelectiveRecoveryService()  # env-driven, default OFF
+    assert off.seed_legacy_holds([record]) == []
+    assert off._known_gaps == []
+    monkeypatch.setenv(EVALUATION_ENABLED_ENV, "1")
+    on = SelectiveRecoveryService()
+    seeded = on.seed_legacy_holds([record])
+    assert len(seeded) == 1 and len(on._known_gaps) == 1
+
+
+def test_plan_candle_effect_interleaves_after_earlier_agg(monkeypatch):
+    # Reviewer 20499 regression: mixed PLAN period -- an earlier
+    # agg point (target/fill carrier) must be emitted and its
+    # disposition awaited BEFORE the later plan candle effect is
+    # staged through the ordered writer, and a later agg point
+    # only after it.  Ledger order is the recorded order.
+    import asyncio
+    from types import SimpleNamespace
+    import capitalguard.application.services.alert_service as alerts
+    from capitalguard.domain.selective_recovery import (
+        PeriodVerdict, ProofPlan)
+    alert = object.__new__(alerts.AlertService)
+    alert.active_triggers = {"ETHUSDT:Futures": [{
+        "id": 26, "side": "LONG", "native_order_kind": "PLAN"}]}
+    alert.price_queue = object()
+    alert._bg_loop = SimpleNamespace(is_running=lambda: True)
+    order = []
+
+    async def emit(key, records, rows):
+        order.append(("emit", [row["T"] for row in rows]))
+
+    def stage(gap, period):
+        # Accounting at staging time: the earlier agg disposition
+        # is already in the ledger, the later one is not.
+        assert order == [("emit", [10_000])]
+        order.append(("stage", period.touched))
+        return True
+
+    alert._emit_held_points = emit
+    alert._stage_selective_plan_period = stage
+    real_run = asyncio.run
+
+    def run_sync(coro, loop):
+        return SimpleNamespace(
+            result=lambda timeout=None: real_run(coro))
+
+    monkeypatch.setattr(alerts.asyncio, "run_coroutine_threadsafe",
+                        run_sync)
+    plan = ProofPlan(
+        gap_scope=("binance", "futures", "ETHUSDT"),
+        periods=(PeriodVerdict(
+            60_000, 120_000, PeriodClass.CANDLE_PROVEN,
+            touched=("stop",), proven_price=Decimal("1558"),
+            recommendation_id="26"),),
+        capture_tasks=(), coverage_complete=True)
+    evidence = [SimpleNamespace(prints=[
+        AggPrint(1, Decimal("1576"), 10_000),
+        AggPrint(2, Decimal("1560"), 130_000)])]
+    gap = SimpleNamespace(market="futures", symbol="ETHUSDT",
+                          gap_id=1)
+    assert alert._selective_engine_evaluate(gap, plan, evidence) == \
+        "evaluated_by_existing_engine_true_order"
+    assert order == [("emit", [10_000]), ("stage", ("stop",)),
+                     ("emit", [130_000])]
+
+
+def test_alert_archive_provider_absent_vs_unavailable():
+    # Expired windows route to the Vision archive source; checked
+    # absence is the only UNPROVABLE path, transport holds named.
+    from types import SimpleNamespace
+    import pytest
+    import capitalguard.application.services.alert_service as alerts
+    from capitalguard.infrastructure.market.binance_client import (
+        VisionArchiveAbsent, VisionArchiveUnavailable)
+    alert = object.__new__(alerts.AlertService)
+    task = SimpleNamespace(start_ms=ETH_ACTIVATED,
+                           end_ms_exclusive=ETH_ACTIVATED + MIN)
+    gap = SimpleNamespace(market="futures", symbol="ETHUSDT")
+
+    class Archive:
+        def __init__(self, outcome):
+            self.outcome = outcome
+
+        def fetch_vision_agg_trades_bracketed(self, **kw):
+            if isinstance(self.outcome, Exception):
+                raise self.outcome
+            return self.outcome
+
+    stamp = datetime.fromtimestamp(ETH_ACTIVATED / 1000,
+                                   tz=timezone.utc)
+    alert._selective_candle_client = Archive([
+        {"timestamp": stamp, "price": Decimal("1558"),
+         "trade_id": 42}])
+    prints = alert._selective_fetch_agg(task, gap)
+    assert [(p.agg_id, p.event_time_ms) for p in prints] == [
+        (42, ETH_ACTIVATED)]
+
+    alert._selective_candle_client = Archive(
+        VisionArchiveAbsent("vision_archive_day_absent:2026-12-29"))
+    with pytest.raises(ProvenAbsence) as claim:
+        alert._selective_fetch_agg(task, gap)
+    assert claim.value.absence.validate() is \
+        UnprovableReason.RETENTION_EXPIRED_NO_ARCHIVE
+
+    alert._selective_candle_client = Archive(
+        VisionArchiveUnavailable("vision_archive_http_503"))
+    with pytest.raises(RuntimeError,
+                       match="vision_archive_unavailable"):
+        alert._selective_fetch_agg(task, gap)
+
+
+def test_vision_archive_bracketed_checked_status(monkeypatch):
+    # Real archive source, mocked transport: bracketed interior,
+    # 404 = proven absent, 503 = unavailable (never absence).
+    import pytest
+    from io import BytesIO
+    from zipfile import ZIP_DEFLATED, ZipFile
+    import capitalguard.infrastructure.market.binance_client as bc
+
+    start = ETH_ACTIVATED
+    rows = [(10, "1560", start - 1000), (11, "1558", start + 5000),
+            (12, "1561", start + MIN)]
+
+    def archive_bytes():
+        payload = ("agg_trade_id,price,qty,first_trade_id,"
+                   "last_trade_id,transact_time,is_buyer_maker,"
+                   "is_best_match\n")
+        payload += "\n".join(
+            f"{i},{p},1,{i},{i},{t},False,True" for i, p, t in rows)
+        buffer = BytesIO()
+        with ZipFile(buffer, "w", ZIP_DEFLATED) as archive:
+            archive.writestr("ETHUSDT-aggTrades-2026-12-29.csv",
+                             payload)
+        return buffer.getvalue()
+
+    class Response:
+        headers = {}
+
+        def __init__(self, status_code, content=b""):
+            self.status_code = status_code
+            self.content = content
+
+    client = bc.BinanceClient()
+    monkeypatch.setattr(
+        bc.requests, "get",
+        lambda url, **kw: Response(200, archive_bytes()))
+    got = client.fetch_vision_agg_trades_bracketed(
+        symbol="ETHUSDT", start_ms=start,
+        end_ms_exclusive=start + MIN, market="FUTURES")
+    assert [row["trade_id"] for row in got] == [10, 11, 12]
+
+    monkeypatch.setattr(bc.requests, "get",
+                        lambda url, **kw: Response(404))
+    with pytest.raises(bc.VisionArchiveAbsent):
+        client.fetch_vision_agg_trades_bracketed(
+            symbol="ETHUSDT", start_ms=start,
+            end_ms_exclusive=start + MIN, market="FUTURES")
+
+    monkeypatch.setattr(bc.requests, "get",
+                        lambda url, **kw: Response(503))
+    with pytest.raises(bc.VisionArchiveUnavailable):
+        client.fetch_vision_agg_trades_bracketed(
+            symbol="ETHUSDT", start_ms=start,
+            end_ms_exclusive=start + MIN, market="FUTURES")

@@ -676,42 +676,14 @@ class SelectiveRecoveryService:
                 item_count=candle_check.count,
                 verified=candle_check.ok, reasons=candle_check.reasons)
         plan = self.plan(gap, candles, snapshots)
-        if gap.market == "futures" and plan.needs_agg and snapshots and all(
-                snap.start_state_proven
-                and snap.conditions_versioned_throughout
-                and snap.external_events_resolved
-                for snap in snapshots):
-            # Ambiguity remains after final-candle proof with a
-            # fully proven snapshot: only aggTrades could decide
-            # it.  Futures aggTrades retention is 48h (documented
-            # in alert_service held replay); past it, with no
-            # self-archive of those prints, the period is
-            # UNPROVABLE named -- never invented, never full
-            # catch-up.  Unproven snapshots never take this path:
-            # our own proof gap must not close a recommendation.
-            retention_ms = 48 * 60 * 60 * 1000
-            oldest_ambiguous = min(
-                t.start_ms for t in plan.capture_tasks)
-            if now_ms - oldest_ambiguous > retention_ms:
-                from capitalguard.domain.selective_recovery import (
-                    AbsenceEvidence as _Absence,
-                    UnprovableReason as _Reason)
-                claim = ProvenAbsence(_Absence(
-                    reason=_Reason.RETENTION_EXPIRED_NO_ARCHIVE,
-                    retention_expired=True,
-                    self_archive_available=False,
-                    lawful_source_available=False))
-                report["plan"] = {
-                    "coverage_complete": plan.coverage_complete,
-                    "periods": [[p.start_ms, p.end_ms_exclusive,
-                                 p.classification.value,
-                                 list(p.reasons)]
-                                for p in plan.periods],
-                    "agg_tasks": [[t.start_ms, t.end_ms_exclusive]
-                                  for t in plan.capture_tasks],
-                }
-                return self._close_unprovable(
-                    gap, claim, report, now_ms), plan, []
+        # Retention-expired ambiguity is NOT closed here
+        # (reviewer 20501): it goes through capture like every
+        # ambiguous period, and the injected fetch_agg provider
+        # routes expired windows through the existing archive
+        # source.  Archive evidence passes the same coverage /
+        # sequence / fingerprint verification below; UNPROVABLE
+        # is reachable only when the provider raises a validated
+        # ProvenAbsence after actually checking the archive.
         report["plan"] = {
             "coverage_complete": plan.coverage_complete,
             "periods": [[p.start_ms, p.end_ms_exclusive,
@@ -829,7 +801,13 @@ class SelectiveRecoveryService:
         and held named by _prepare -- never fetched whole, never
         given invented bounds.  Idempotent: re-seeding merges into
         the one open gap per scope (on_gap_detected overlap merge).
+
+        Flag gate is literal (reviewer 20503): seeding writes
+        durable MarketGap rows, so with evaluation disabled it
+        writes nothing at all and returns [].
         """
+        if not self.evaluation_enabled:
+            return []
         seeded = []
         for record in records or ():
             key = str(record.get("key") or "")
