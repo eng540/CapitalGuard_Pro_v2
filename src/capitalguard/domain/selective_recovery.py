@@ -113,6 +113,10 @@ class AbsenceEvidence:
     self_archive_available: bool = False
     lawful_source_available: bool = False
     transport_failure: bool = False
+    # A bare conflict assertion is not proof: the caller must attest a
+    # proven, unresolvable conflict (e.g. quarantined duplicate ids
+    # with differing fingerprints from governing sources).
+    conflict_proven: bool = False
 
     def validate(self) -> UnprovableReason:
         if self.transport_failure or self.reason is None:
@@ -133,6 +137,11 @@ class AbsenceEvidence:
                 raise RecoveryError(
                     "unprovable_refused: archive/lawful source exists; "
                     "capture from it instead")
+        elif self.reason is UnprovableReason.UNRESOLVABLE_CONFLICT:
+            if not self.conflict_proven:
+                raise RecoveryError(
+                    "unprovable_refused: conflict not proven; a bare "
+                    "assertion never closes a gap")
         return self.reason
 
 

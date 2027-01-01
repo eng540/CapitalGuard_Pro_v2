@@ -344,7 +344,16 @@ class SelectiveRecoveryService:
             return gap.disposition
         gap.transition(GapState.EVALUATING, at_ms=now_ms)
         self._persist(gap, plan)
-        disposition = engine_evaluate(gap, plan, evidence)
+        try:
+            disposition = engine_evaluate(gap, plan, evidence)
+        except Exception as exc:
+            # An engine failure is held, never a stuck EVALUATING gap
+            # and never an invented disposition; the error propagates.
+            gap.transition(
+                GapState.VERIFIED_READY, at_ms=now_ms,
+                held_reason=f"evaluation_error:{type(exc).__name__}")
+            self._persist(gap, plan)
+            raise
         if not disposition:
             gap.transition(GapState.VERIFIED_READY, at_ms=now_ms,
                            held_reason="evaluation_held_no_disposition")

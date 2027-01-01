@@ -546,3 +546,45 @@ def test_short_directional_crossing_and_opened_beyond():
     v = classify(candle(o="93", h="94", l="92", c="93.5"), snap([i2]))
     assert v.classification is PeriodClass.CANDLE_PROVEN
     assert v.proven_price == Decimal("93")
+
+
+def test_unprovable_conflict_requires_proven_conflict():
+    g = gap(state=GapState.OPEN)
+    with pytest.raises(RecoveryError):
+        g.transition(GapState.UNPROVABLE, absence=AbsenceEvidence(
+            reason=UnprovableReason.UNRESOLVABLE_CONFLICT))
+    assert g.state is GapState.OPEN
+    g.transition(GapState.UNPROVABLE, absence=AbsenceEvidence(
+        reason=UnprovableReason.UNRESOLVABLE_CONFLICT,
+        conflict_proven=True))
+    assert g.state is GapState.UNPROVABLE
+
+
+def test_engine_exception_holds_gap_verified_ready_not_stuck():
+    service = SelectiveRecoveryService()
+    g, plan = ambiguous_job(service)
+    captured = service.capture(
+        [(g, plan)],
+        lambda t, gg: [AggPrint(i, Decimal("100"), T0)
+                       for i in range(1000, 2000)],
+        now_ms=T0)
+    ranges = {(T0, T0 + MIN): (1000, 2000, 999, 2000)}
+    assert service.verify(g, plan, captured[id(g)],
+                          expected_agg_ranges=ranges, now_ms=T0)
+
+    def boom(*a):
+        raise RuntimeError("engine down")
+
+    with pytest.raises(RuntimeError):
+        service.evaluate(g, plan, captured[id(g)], boom, now_ms=T0)
+    assert g.state is GapState.VERIFIED_READY
+    assert g.held_reason == "evaluation_error:RuntimeError"
+    assert g.disposition is None
+
+
+def test_market_gap_tables_registered_in_models_metadata():
+    from capitalguard.infrastructure.db import models
+    assert "market_gaps" in models.Base.metadata.tables
+    assert "market_gap_evidence" in models.Base.metadata.tables
+    assert models.MarketGapRow.__tablename__ == "market_gaps"
+    assert models.MarketGapEvidenceRow.__tablename__ == "market_gap_evidence"

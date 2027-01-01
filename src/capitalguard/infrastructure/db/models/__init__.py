@@ -66,6 +66,7 @@ from .role_menu_scope import RoleMenuScope
 from .channel_audit_retry_job import ChannelAuditRetryJob
 from .telegram_persistence import TelegramPersistenceEntry
 from .analyst_upgrade_request import AnalystUpgradeRequest
+from .market_gap import MarketGapRow, MarketGapEvidenceRow
 
 # Backward-compatible export used by existing service tests and integrations.
 UserTradeStatus = UserTradeStatusEnum
@@ -137,5 +138,7 @@ __all__ = [
     "EvaluationCheckpoint",
     "EvaluationIntervalDeposit",
     "EvaluationResult",
+    "MarketGapRow",
+    "MarketGapEvidenceRow",
 ]
 # --- END of models init ---
