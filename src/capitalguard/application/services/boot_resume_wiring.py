@@ -17,6 +17,7 @@ from __future__ import annotations
 
 import hashlib
 import logging
+import threading
 import time
 import uuid
 from dataclasses import replace
@@ -25,7 +26,9 @@ from capitalguard.application.services.progress_resumer import (
     BootProgressResumer, ResumeReport, iter_progress_scopes,
     existing_financial_proof_provider)
 from capitalguard.application.services.worker_lease import (
-    LeaseGrant, LeaseHeldError, WorkerLeaseStore, shard_key_for)
+    DEFAULT_LEASE_TTL_SECONDS, DEFAULT_RENEW_INTERVAL_SECONDS,
+    LeaseGrant, LeaseHeldError, LeaseRenewalFailed, WorkerLeaseStore,
+    shard_key_for)
 
 log = logging.getLogger(__name__)
 _NO_GRANT = object()
@@ -79,12 +82,79 @@ def _release(session_factory, lease_store, key, owner_id, grant,
         session.close()
 
 
+class _LeaseRenewer:
+    """Renew the boot lease while ``resume_scope`` verifies a scope.
+
+    The lease TTL is the live worker's (15s, renewed on a loop);
+    boot verification of a large scope over a remote database can
+    outlast it, and without renewal the scope fences itself stale
+    at its first healing write (``StaleLeaseError``, live
+    2027-01-02 BNB) even though nobody else took the lease.
+    Renewal is the same exact owner+generation CAS the live worker
+    uses: a foreign takeover or an already-expired lease fails the
+    CAS, renewal stops, and the fencing check inside the write
+    transaction still rejects whole, named -- renewal never
+    resurrects or extends a lost lease.  Stopped before release.
+    """
+
+    def __init__(self, session_factory, lease_store, key, owner_id,
+                 generation, *, ttl_seconds, interval_seconds):
+        self._session_factory = session_factory
+        self._lease_store = lease_store
+        self._key = key
+        self._owner_id = owner_id
+        self._generation = generation
+        self._ttl_seconds = ttl_seconds
+        self._interval = interval_seconds
+        self._stop = threading.Event()
+        self._thread = None
+
+    def __enter__(self):
+        self._thread = threading.Thread(
+            target=self._run, name="boot-lease-renewer", daemon=True)
+        self._thread.start()
+        return self
+
+    def __exit__(self, *exc):
+        self._stop.set()
+        if self._thread is not None:
+            self._thread.join(timeout=self._interval + 5)
+        return False
+
+    def _run(self):
+        while not self._stop.wait(self._interval):
+            session = self._session_factory()
+            try:
+                self._lease_store.renew(
+                    session, self._key, self._owner_id,
+                    self._generation, ttl_seconds=self._ttl_seconds)
+                session.commit()
+            except LeaseRenewalFailed:
+                session.rollback()
+                log.error(
+                    "Boot resume lease renewal lost for %s; "
+                    "fencing will reject any healing write named.",
+                    self._key.scope)
+                return
+            except Exception as exc:
+                session.rollback()
+                log.error(
+                    "Boot resume lease renewal failed for %s (%s); "
+                    "retrying next interval, fencing unchanged.",
+                    self._key.scope, _named_failure(exc))
+            finally:
+                session.close()
+
+
 def resume_scopes_with_lease(session_factory,
                              resumer: BootProgressResumer,
                              keys, *, lease_owner_id=None,
                              frontier_agg_id=None,
                              progress_callback=None,
-                             retry_delays=(2, 5)) -> dict:
+                             retry_delays=(2, 5),
+                             lease_ttl_seconds=(
+                                 DEFAULT_LEASE_TTL_SECONDS),
+                             lease_renew_interval_seconds=None) -> dict:
     """Resume each scope under its own acquired lease generation,
     with bounded retry on transient database failure (including a
     commit whose outcome is unknown -- resume is idempotent, so
@@ -96,6 +166,10 @@ def resume_scopes_with_lease(session_factory,
     # this exact owner+generation (reviewer 20846).
     resumer._lease_owner_id = owner_id
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
+    renew_interval = (
+        DEFAULT_RENEW_INTERVAL_SECONDS
+        if lease_renew_interval_seconds is None
+        else lease_renew_interval_seconds)
     reports = {}
     total = len(keys) if hasattr(keys, "__len__") else None
     done = 0
@@ -114,7 +188,8 @@ def resume_scopes_with_lease(session_factory,
                 _session = session_factory()
                 try:
                     grant = lease_store.acquire(
-                        _session, key, owner_id)
+                        _session, key, owner_id,
+                        ttl_seconds=lease_ttl_seconds)
                 except LeaseHeldError as held:
                     try:
                         _session.rollback()
@@ -138,7 +213,8 @@ def resume_scopes_with_lease(session_factory,
                         raise
                     try:
                         grant = lease_store.acquire(
-                            _session, key, owner_id)
+                            _session, key, owner_id,
+                            ttl_seconds=lease_ttl_seconds)
                     except BaseException:
                         _session.close()
                         raise
@@ -153,9 +229,18 @@ def resume_scopes_with_lease(session_factory,
                     _session.close()
                     raise
                 _session.close()
-                reports[key.scope] = resumer.resume_scope(
-                    key, generation=grant.generation,
-                    frontier_agg_id=frontier_agg_id)
+                # Renew the held lease for the whole verification:
+                # stopped before the finally-release below, so the
+                # live worker still acquires next at a higher
+                # generation immediately after this scope.
+                with _LeaseRenewer(
+                        session_factory, lease_store, key, owner_id,
+                        grant.generation,
+                        ttl_seconds=lease_ttl_seconds,
+                        interval_seconds=renew_interval):
+                    reports[key.scope] = resumer.resume_scope(
+                        key, generation=grant.generation,
+                        frontier_agg_id=frontier_agg_id)
                 break
             except LeaseHeldError as held:
                 reports[key.scope] = ResumeReport(

@@ -205,9 +205,25 @@ DEGRADED_BLOCKER_PREFIXES = (
     "reconcile_blocked:ordering:persisted_without_received",
 )
 
+# Exact degraded blocker codes (no prefix widening).  ``gap`` is the
+# verified recovery plan's named stop when the next verified batch
+# after the recorded one starts past ``last_evaluated + 1``: an
+# unevaluated hole between verified batches.  It is only reachable
+# after chain + tail anchor verified clean in ``resume_scope`` -- a
+# deleted or tampered intermediate batch stops earlier with its own
+# fatal code -- so it is the same source-data-absent class as
+# ``hole:received/persisted`` above, and classifying it fatal held
+# every healthy scope and startup hostage (live 2027-01-02: ten
+# Futures scopes, observers/outbox never started).  No interval is
+# handed over the hole and the marker never moves; selective
+# recovery is the designed healer.  The candidate form
+# ``gap:<a>-<b>`` and ``late_refill_batch:<seq>`` stay fatal.
+DEGRADED_BLOCKERS = frozenset({"gap"})
+
 
 def _is_degraded_blocker(blocker: str) -> bool:
-    return blocker.startswith(DEGRADED_BLOCKER_PREFIXES)
+    return blocker in DEGRADED_BLOCKERS or blocker.startswith(
+        DEGRADED_BLOCKER_PREFIXES)
 
 
 def degraded_boot_scopes(reports) -> dict:
