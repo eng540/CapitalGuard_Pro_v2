@@ -136,8 +136,23 @@ def calculate_historical_coverage(*, requested_start: datetime, requested_end: d
     # candles keep their established single grid.
     candidate_grids = [(market_grid_start, market_grid_end, expected_times)]
     if start == _floor_to_grid(start, interval) and interval < timedelta(days=1) and expected:
-        half_open_times = [start + interval * index for index in range(expected)]
-        candidate_grids.append((half_open_times[0], half_open_times[-1], half_open_times))
+        # Repair candidates are only candles complete inside the
+        # window: a half-open candle counts only when it closes at
+        # or before requested_end (the established exclusive-end
+        # microsecond, e.g. a full day ending 23:59:59.999999,
+        # still counts its last candle).  ``expected`` is a ceil of
+        # the duration, so a window ending inside a candle -- 30s
+        # into a 1m candle, or 1.5 intervals long -- has fewer
+        # complete repair candles than expected and must not be
+        # judged FULL on the still-open last candle; with no
+        # complete candle at all there is no repair candidate.
+        half_open_times = [
+            start + interval * index
+            for index in range(expected)
+            if start + interval * (index + 1) - timedelta(microseconds=1) <= end
+        ]
+        if len(half_open_times) == expected:
+            candidate_grids.append((half_open_times[0], half_open_times[-1], half_open_times))
 
     def _evaluate(grid_start, grid_end, grid_times):
         grid_set = set(grid_times)

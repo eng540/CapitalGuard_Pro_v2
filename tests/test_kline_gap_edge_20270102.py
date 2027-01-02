@@ -181,6 +181,68 @@ class _BinanceSemanticsClient:
             if start <= open_time <= end][:limit]
 
 
+def test_end_inside_candle_without_complete_candle_is_not_full():
+    # Reviewer 20869/20870: the half-open repair grid was built
+    # from the ceil expected count without checking that its last
+    # candle closes before requested_end, so a window ending 30s
+    # into a 1m candle returned FULL 1.0 on a still-open candle.
+    # No complete candle inside the window means no FULL.
+    start = datetime(2027, 1, 1, 10, tzinfo=UTC)
+    coverage = calculate_historical_coverage(
+        requested_start=start,
+        requested_end=start + timedelta(seconds=30),
+        candle_times=[start],
+        interval=timedelta(minutes=1))
+    assert coverage.status is CoverageStatus.PARTIAL_WINDOW
+    assert coverage.missing_candles == 1
+    assert coverage.is_complete is False
+
+
+def test_fractional_interval_window_last_open_is_not_counted():
+    # 1.5 and 2.5 interval windows: the last opening candle ends
+    # after requested_end, so counting it would declare FULL on
+    # an incomplete horizon.  Only complete candles are repair
+    # candidates, and they are fewer than the ceil expected.
+    start = datetime(2027, 1, 1, 10, tzinfo=UTC)
+    for minutes, opens in ((1.5, [0, 1]), (2.5, [0, 1, 2])):
+        coverage = calculate_historical_coverage(
+            requested_start=start,
+            requested_end=start + timedelta(minutes=minutes),
+            candle_times=[start + timedelta(minutes=i) for i in opens],
+            interval=timedelta(minutes=1))
+        assert coverage.status is CoverageStatus.PARTIAL_WINDOW
+        assert coverage.missing_candles == 1
+        assert coverage.is_complete is False
+    # The complete prefix alone does not complete the horizon
+    # either: the tail past the last complete candle is uncovered.
+    coverage = calculate_historical_coverage(
+        requested_start=start,
+        requested_end=start + timedelta(minutes=1.5),
+        candle_times=[start],
+        interval=timedelta(minutes=1))
+    assert coverage.status is not CoverageStatus.FULL
+    assert coverage.is_complete is False
+
+
+def test_provider_end_inside_candle_is_not_full():
+    # Same horizons through the provider path: the exclusive-end
+    # re-evaluation must not rescue a window ending inside a
+    # candle -- neither the 30s window with no complete candle
+    # nor the 1.5/2.5-interval windows, whose complete prefix it
+    # previously truncated to and declared FULL.
+    start = datetime(2027, 1, 1, 10, tzinfo=UTC)
+    for minutes, opens in ((0.5, [0]), (1.5, [0, 1]), (2.5, [0, 1, 2])):
+        client = _BinanceSemanticsClient(
+            [start + timedelta(minutes=i) for i in opens])
+        provider = BinanceHistoricalOhlcvProvider(client=client)
+        _candles, _endpoint, coverage = provider.fetch_with_coverage(
+            asset="BTCUSDT", market="FUTURES", interval="1m",
+            start=start, end=start + timedelta(minutes=minutes))
+        assert coverage.status is CoverageStatus.PARTIAL_WINDOW
+        assert coverage.missing_candles == 1
+        assert coverage.is_complete is False
+
+
 def test_repair_fetch_closes_both_live_windows():
     # End to end through the existing provider: the repair fetch
     # for each live window now closes the gap the detector

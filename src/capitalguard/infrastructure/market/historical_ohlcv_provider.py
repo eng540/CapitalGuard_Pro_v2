@@ -147,6 +147,14 @@ class BinanceHistoricalOhlcvProvider:
             last -= step  # the candle opened at `last` would still be running at the exclusive end
         if last < first:
             return coverage
+        # Re-evaluate only a horizon that actually ends at a candle
+        # boundary: the half-open end itself, or its established
+        # exclusive microsecond.  A window ending inside a candle
+        # (e.g. 1.5 intervals) keeps the detector's verdict --
+        # truncating it to the complete prefix would declare FULL
+        # on an incomplete horizon (reviewer 20869/20870).
+        if end_utc not in (last + step, last + step - timedelta(microseconds=1)):
+            return coverage
         expected = int((last - first) // step) + 1
         opens = {candle.open_time for candle in candles}
         if any((first + step * index) not in opens for index in range(expected)):
