@@ -347,7 +347,21 @@ class ProgressCheckpointStore:
         excess, never a new violation."""
         bounds = {p: points[p].contiguous_bound for p in ProgressPoint}
         excess = {}
+        # Adjacent relations plus the transitive ones over Received
+        # (and Financially over Persisted): with only adjacents, a
+        # pre-existing persisted>received let Evaluated climb to
+        # Persisted -- past the broken Received horizon -- without
+        # increasing any measured excess (reviewer 20854, R=10,
+        # P=20, E=10 -> 20).  Healing advances of Received or
+        # Persisted only ever shrink these excesses, so partial
+        # catch-up stays allowed exactly as before.
         pairs = list(zip(_CHAIN, _CHAIN[1:])) + [
+            (ProgressPoint.RECEIVED,
+             ProgressPoint.EVALUATED),
+            (ProgressPoint.RECEIVED,
+             ProgressPoint.FINANCIALLY_COMMITTED),
+            (ProgressPoint.PERSISTED,
+             ProgressPoint.FINANCIALLY_COMMITTED),
             (ProgressPoint.RECEIVED,
              ProgressPoint.EVIDENCE_COMPLETE)]
         for earlier, later in pairs:
@@ -1158,6 +1172,45 @@ class ProgressCheckpointStore:
                 break
         return covering if cursor > end else None
 
+    def _require_within_received(self, session, key, point,
+                                 intervals) -> None:
+        """Explicit guard (reviewer 20854): Evaluated and
+        Financially committed never advance past the Received
+        bound, even while a pre-existing persisted>received
+        violation stands and marker+deposits alone would allow
+        it.  Judged on the resulting contiguous bound, before any
+        mutation; an advance that does not raise the bound past
+        Received (coverage above a hole, or healing Received
+        first) is untouched.  A missing Received point bounds at
+        the shared origin-1, so nothing is certified over an
+        unproven intake horizon."""
+        if not intervals:
+            return
+        rows = self._rows(session, key)
+        origin = self._origin(
+            session, key,
+            candidate_start=min(s for s, _e in intervals))
+        if origin is None:
+            return  # _apply raises progress_origin_unknown
+        received = self._state(
+            rows.get(ProgressPoint.RECEIVED),
+            ProgressPoint.RECEIVED).contiguous_bound
+        if received is None:
+            received = origin - 1
+        current = self._state(
+            rows.get(point), point).contiguous_bound
+        if current is None:
+            current = origin - 1
+        existing = _coverage_of(rows[point]) if point in rows else []
+        bound, _holes, _max_seen = contiguous_state(
+            origin, merge_intervals(existing + list(intervals)),
+            hole_reason=f"{point.value}_gap")
+        if bound is not None and bound > received \
+                and bound > current:
+            raise ProgressOrderingError(
+                f"ordering:{point.value}>received:"
+                f"{bound}>{received}")
+
     def mark_evaluated(self, session: Session, key: CheckpointKey, *,
                        start: int, end: int, generation: int
                        ) -> PointState:
@@ -1179,6 +1232,8 @@ class ProgressCheckpointStore:
         if self._deposits_covering(session, key, start, end) is None:
             raise ProgressOrderingError(
                 f"evaluated_without_deposit_coverage:{start}-{end}")
+        self._require_within_received(
+            session, key, ProgressPoint.EVALUATED, [(start, end)])
         return self._apply(session, key, ProgressPoint.EVALUATED,
                            [(start, end)], generation=generation)
 
@@ -1216,6 +1271,9 @@ class ProgressCheckpointStore:
         elif not outbox_intent_keys:
             raise ProgressOrderingError(
                 f"financial_outbox_proof_required:{start}-{end}")
+        self._require_within_received(
+            session, key, ProgressPoint.FINANCIALLY_COMMITTED,
+            [(start, end)])
         return self._apply(
             session, key, ProgressPoint.FINANCIALLY_COMMITTED,
             [(start, end)], generation=generation)
@@ -1269,6 +1327,13 @@ class ProgressCheckpointStore:
                 intervals.append((start_i, end_i))
         if not intervals:
             return None
+        # Same explicit guard as mark_evaluated: deposits+marker
+        # never certify evaluation past the Received bound while
+        # persisted>received stands unhealed (reviewer 20854).
+        # Boot re-anchors Received from the verified log before
+        # this runs, so a healable scope passes here healed.
+        self._require_within_received(
+            session, key, ProgressPoint.EVALUATED, intervals)
         return self._apply(
             session, key, ProgressPoint.EVALUATED, intervals,
             generation=marker.generation)

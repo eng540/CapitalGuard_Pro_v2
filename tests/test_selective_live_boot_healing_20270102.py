@@ -321,6 +321,102 @@ def test_tamper_and_evaluated_ordering_stay_fatal():
         assert set(degraded_boot_scopes(reports)) == {KEY_C.scope}
 
 
+def _seed_persisted_past_received(factory, *, evaluated=10,
+                                  financial=None):
+    """Reviewer 20854 counterexample shape: R=10, P=20, E as given,
+    with a trusted marker at 20 and deposits covering 1-20, so
+    marker+deposits alone would let Evaluated climb to 20."""
+    session = factory()
+    progress = ProgressCheckpointStore()
+    progress.record_received(session, KEY_A, [ReceiptInput(
+        1, 10, "a" * 64, "live", 1000)])
+    _progress_row(session, KEY_A, ProgressPoint.PERSISTED, 1,
+                  [(1, 20)])
+    _progress_row(session, KEY_A, ProgressPoint.EVALUATED, 1,
+                  [(1, evaluated)])
+    if financial is not None:
+        _progress_row(session, KEY_A,
+                      ProgressPoint.FINANCIALLY_COMMITTED, 1,
+                      [(1, financial)])
+    session.add(EvaluationCheckpoint(
+        venue=KEY_A.venue, market=KEY_A.market, symbol=KEY_A.symbol,
+        interval_start_agg_id=11, last_evaluated_agg_id=20,
+        batch_seq=2, interval_fingerprint="e" * 64, generation=1))
+    for start, end, batch_seq in ((1, 10, 1), (11, 20, 2)):
+        session.add(EvaluationIntervalDeposit(
+            venue=KEY_A.venue, market=KEY_A.market,
+            symbol=KEY_A.symbol, interval_start_agg_id=start,
+            interval_end_agg_id=end, batch_seq=batch_seq,
+            interval_fingerprint="d" * 64, generation=1,
+            result_count=1, result_fingerprint="f" * 64))
+    session.commit()
+    session.close()
+
+
+def test_evaluated_never_crosses_received_under_persisted_gap(
+        factory):
+    """20854: both Evaluated-raising paths refuse to certify past
+    Received while persisted>received stands; once Received is
+    healed to Persisted the same backfill lands (guard, not a
+    blanket block)."""
+    _seed_persisted_past_received(factory)
+    session = factory()
+    progress = ProgressCheckpointStore()
+    snap = progress.snapshot(session, KEY_A)
+    assert snap.bound(ProgressPoint.RECEIVED) == 10
+    assert snap.bound(ProgressPoint.PERSISTED) == 20
+    assert snap.bound(ProgressPoint.EVALUATED) == 10
+    # Boot backfill path: deposits+marker for 11-20 must not raise
+    # E to 20 over the broken Received horizon.
+    with pytest.raises(ProgressOrderingError,
+                       match=r"ordering:evaluated>received:20>10"):
+        progress.backfill_evaluated_from_deposits(session, KEY_A)
+    session.rollback()
+    assert progress.snapshot(session, KEY_A).bound(
+        ProgressPoint.EVALUATED) == 10
+    # Live mark path: same refusal, before any mutation.
+    with pytest.raises(ProgressOrderingError,
+                       match=r"ordering:evaluated>received:20>10"):
+        progress.mark_evaluated(session, KEY_A, start=11, end=20,
+                                generation=1)
+    session.rollback()
+    assert progress.snapshot(session, KEY_A).bound(
+        ProgressPoint.EVALUATED) == 10
+    # Healing Received first (the boot re-anchor order) unblocks
+    # the identical backfill: E reaches 20 only over proven intake.
+    progress.record_received(session, KEY_A, [ReceiptInput(
+        11, 20, "b" * 64, "legacy_log_reconcile", 1000)])
+    state = progress.backfill_evaluated_from_deposits(
+        session, KEY_A)
+    session.commit()
+    assert state.contiguous_bound == 20
+    snap = progress.snapshot(session, KEY_A)
+    assert snap.bound(ProgressPoint.EVALUATED) == 20
+    assert snap.violations == ()
+    session.close()
+
+
+def test_financial_never_crosses_received_under_persisted_gap(
+        factory):
+    """20854, financial leg: even with Evaluated already standing
+    past Received (pre-existing), Financially committed must not
+    advance past Received on deposit+outbox proof alone."""
+    _seed_persisted_past_received(factory, evaluated=20,
+                                 financial=10)
+    session = factory()
+    progress = ProgressCheckpointStore()
+    with pytest.raises(
+            ProgressOrderingError,
+            match=r"ordering:financially_committed>received:20>10"):
+        progress.mark_financially_committed(
+            session, KEY_A, start=11, end=20, generation=1,
+            outbox_intent_keys=("intent-11-20",))
+    session.rollback()
+    assert progress.snapshot(session, KEY_A).bound(
+        ProgressPoint.FINANCIALLY_COMMITTED) == 10
+    session.close()
+
+
 def test_migration_deadlock_sqlstate_is_retryable():
     """Reviewer 20835 boundary: a 40P01 deadlock victim in the
     entrypoint migration retries bounded like the other lock-class
