@@ -209,7 +209,8 @@ def _run_boot_progress_resume() -> None:
         # Observers/outbox do not start and Ready is never
         # declared over unverified bounds; designed non-fatal
         # states (evaluator unavailable, financial proof pending,
-        # probe unavailable) do not land here.
+        # probe unavailable, awaiting first/next verified batch)
+        # do not land here.
         app.state.boot_progress_resume = {
             "status": "blocked", "scopes": summary,
             "fatal_blockers": {

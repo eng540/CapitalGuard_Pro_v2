@@ -163,6 +163,28 @@ NONFATAL_BLOCKER_PREFIXES = (
     "hole:evidence_complete:",
 )
 
+# Exact non-fatal blocker codes (no prefix widening).
+# ``awaiting_batch`` is the verified recovery plan's named stop
+# when chain + tail anchor verified clean and no unevaluated
+# batch exists after the recorded one: either the scope has no
+# batch yet (its checkpoint marker was created by lease
+# acquisition before the first tick batch landed) or it is fully
+# caught up to the anchored tail.  No interval is handed out, no
+# bound is consumed, and the next batch can only be written by
+# the market observers -- which start only after a completed
+# boot resume -- so classifying it fatal deadlocks startup
+# against itself (live 2027-01-02: 11 Spot scopes, observers and
+# outbox never started).  Integrity failures never reach the
+# report as this code: a tampered/deleted/unanchored tail stops
+# resume earlier with its own named blocker, and any hole or
+# ordering violation beside it keeps its own classification.
+NONFATAL_BLOCKERS = frozenset({"awaiting_batch"})
+
+
+def _is_nonfatal_blocker(blocker: str) -> bool:
+    return blocker in NONFATAL_BLOCKERS or blocker.startswith(
+        NONFATAL_BLOCKER_PREFIXES)
+
 
 # Scope-local degraded states (reviewer 20846, live 2027-01-02):
 # a received/persisted hole whose source data is absent from every
@@ -201,10 +223,10 @@ def degraded_boot_scopes(reports) -> dict:
 def fatal_boot_blockers(reports) -> dict:
     return {
         scope: tuple(b for b in report.blockers
-                     if not b.startswith(NONFATAL_BLOCKER_PREFIXES)
+                     if not _is_nonfatal_blocker(b)
                      and not _is_degraded_blocker(b))
         for scope, report in reports.items()
-        if any(not b.startswith(NONFATAL_BLOCKER_PREFIXES)
+        if any(not _is_nonfatal_blocker(b)
                and not _is_degraded_blocker(b)
                for b in report.blockers)}
 
