@@ -298,6 +298,28 @@ async def _finish_boot_after_resume(resume_task, alert_service,
             "observers and outbox NOT started, service stays "
             "not-ready until a successful restart.")
         return
+    degraded_scopes = resume_state.get("degraded_scopes") or {}
+    if degraded_scopes:
+        # Reviewer 20914: degraded is an operating gate, not a
+        # label.  Hand every degraded scope to AlertService
+        # BEFORE start so its ticks/replay/plan candles produce
+        # no result and no send over the hole while healthy
+        # scopes run; the gate lifts only on documented
+        # verified recovery.  If the gate cannot be applied,
+        # fail closed: observers do not start over the hole.
+        apply_gate = getattr(
+            alert_service, "apply_boot_degraded_scopes", None)
+        applied = apply_gate(degraded_scopes) \
+            if callable(apply_gate) else []
+        if len(applied) != len(degraded_scopes):
+            app.state.ready = False
+            app.state.runtime_status = "boot_resume_failed"
+            log.error(
+                "Boot degraded scope gate could not be applied "
+                "to all %d scope(s) (applied %s); market "
+                "observers and outbox NOT started.",
+                len(degraded_scopes), applied)
+            return
     await _start_market_observers(alert_service, native_spot)
     log.info("AlertService background tasks started.")
     if publication_outbox:

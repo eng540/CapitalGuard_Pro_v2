@@ -380,6 +380,17 @@ class AlertService:
         # A symbol leaves this set only via a consumed resync_done/unsubscribed.
         self._degraded_symbols: set = set()
         self._worker_degraded: set = set()  # keys whose worker consumed resync_start and awaits resync_done
+        # Boot-degraded scopes (reviewer 20914): scope -> blockers.
+        # A scope whose boot verification stopped at a named hole
+        # (e.g. Futures plan ``gap``) is gated BEFORE start: no live
+        # tick, ordinary replay or plan candle on it may produce a
+        # result or a send over the hole, while healthy scopes run.
+        # The gate lifts only on documented verified recovery
+        # (clear_boot_degraded_scope with evidence, via selective
+        # recovery settlement + proven live resync); a resync_done
+        # alone never lifts it and the marker stays at the last
+        # proven bound meanwhile.
+        self._boot_gap_scopes: Dict[str, tuple] = {}
         # End of the latest routed episode, awaiting its own worker acknowledgments.
         self._pending_resync_completion: Dict[str, set] = {}
         # Resync episode generation per scope, bumped by the
@@ -1659,6 +1670,10 @@ class AlertService:
             return
         if scope in self.__dict__.get("_legacy_gap_scopes", {}):
             return
+        if scope in self.__dict__.get("_boot_gap_scopes", {}):
+            # Boot hole unverified: only documented verified
+            # recovery lifts it (reviewer 20914).
+            return
         if scope in self._saturation_pending():
             return
         if self._eval_failure_outstanding_scope(scope):
@@ -2435,6 +2450,32 @@ class AlertService:
                 "gaps stand owner-only, nothing invented.",
                 type(exc).__name__)
 
+    def _maybe_clear_boot_gate(self, report, symbol, market) -> None:
+        """Lift a boot-degraded gate on documented verified
+        recovery only: the selective-recovery gap CLOSED on
+        verified evidence AND live resync proven.  UNPROVABLE
+        never lifts it (no result invented, gate stands named);
+        an unproven live resync keeps it too."""
+        scope = self._scope(symbol, market)
+        if scope not in self.__dict__.get("_boot_gap_scopes", {}):
+            return
+        if report.get("status") != "closed":
+            return
+        if not self._live_resync_proven(symbol, market):
+            log.warning(
+                "AlertService: selective recovery closed %s:%s "
+                "but live resync unproven; boot gate stands "
+                "owner-only.", market, symbol)
+            return
+        gap = report.get("gap") or {}
+        self.clear_boot_degraded_scope(
+            scope,
+            evidence=(
+                f"selective_recovery_closed:"
+                f"{gap.get('gap_id') or symbol}:"
+                f"{report.get('disposition') or 'verified'}"
+                f"+live_resync_proven"))
+
     def _settle_selective_recovery_reports(self, reports) -> None:
         """Settle holds/degradation/card after a recovery run.
 
@@ -2467,6 +2508,9 @@ class AlertService:
             gap_start = gap.get("start_time_ms")
             gap_end = gap.get("end_time_ms_exclusive")
             if type(gap_start) is not int or type(gap_end) is not int:
+                if not any(k == key for k, _t, _i in self._held_map()):
+                    self._maybe_clear_boot_gate(
+                        report, symbol, market)
                 continue
             held = []
             for (k, _t, _i), r in self._held_map().items():
@@ -2480,6 +2524,7 @@ class AlertService:
                 if gap_start <= rec_start and rec_end <= gap_end:
                     held.append(dict(r))
             if not held:
+                self._maybe_clear_boot_gate(report, symbol, market)
                 continue
             settle = []
             for record in held:
@@ -2533,6 +2578,7 @@ class AlertService:
                     self._refresh_card_face(record.get("id"))
             # Degradation lifts only with proven live resync.
             if self._live_resync_proven(symbol, market):
+                self._maybe_clear_boot_gate(report, symbol, market)
                 self._maybe_lift_symbol_gate(
                     self._scope_of_key(key))
             else:
@@ -3864,7 +3910,85 @@ class AlertService:
         """Symbols whose price stream is degraded (evaluation suspended)."""
         paused = {self._scope_of_key(key) for key, queue in list(self._symbol_queues.items())
                   if isinstance(queue, _SymbolQueue) and queue.trailing_db_pause is not None}
-        return sorted(self._degraded_symbols | paused)
+        return sorted(self._degraded_symbols | paused
+                      | set(self.__dict__.get("_boot_gap_scopes") or ()))
+
+    # ── Boot-degraded scope gate (reviewer 20914) ──────────────────
+    @staticmethod
+    def _boot_scope_name(scope) -> Optional[str]:
+        """Alert scope for a boot scope: (venue, market, symbol)
+        tuple or 'venue:market:symbol' string -> symbol (Futures)
+        or 'symbol:Market'.  Unparseable -> None (never guessed)."""
+        if isinstance(scope, (tuple, list)) and len(scope) == 3:
+            _venue, market, symbol = (str(part) for part in scope)
+        elif isinstance(scope, str):
+            parts = scope.split(":")
+            if len(parts) != 3:
+                return None
+            _venue, market, symbol = parts
+        else:
+            return None
+        symbol = symbol.strip().upper()
+        market = market.strip()
+        if not symbol or not market:
+            return None
+        return AlertService._scope(symbol, market)
+
+    def apply_boot_degraded_scopes(self, degraded) -> List[str]:
+        """Gate every boot-degraded scope BEFORE start().
+
+        ``degraded`` is the boot report's degraded mapping
+        ({scope: blockers}).  Each scope enters _boot_gap_scopes
+        and _degraded_symbols, so its worker drops live/ordinary
+        replay ticks and plan candles unevaluated (no result, no
+        send over the hole) while healthy scopes evaluate.
+        Returns the gated alert scopes, sorted."""
+        gated = self.__dict__.setdefault("_boot_gap_scopes", {})
+        applied = []
+        for scope, blockers in dict(degraded or {}).items():
+            name = self._boot_scope_name(scope)
+            if name is None:
+                log.error(
+                    "AlertService: unparseable boot degraded scope "
+                    "%r; not gated by guess.", scope)
+                continue
+            gated[name] = tuple(str(b) for b in (blockers or ()))
+            self._degraded_symbols.add(name)
+            applied.append(name)
+        if applied:
+            log.warning(
+                "AlertService: boot-degraded scope gate applied "
+                "before start: %s (evaluation suspended per scope "
+                "until documented verified recovery).",
+                sorted(applied))
+        return sorted(applied)
+
+    def boot_gap_scopes(self) -> Dict[str, tuple]:
+        return dict(self.__dict__.get("_boot_gap_scopes") or {})
+
+    def clear_boot_degraded_scope(self, scope, *, evidence) -> bool:
+        """Lift one boot gate ONLY on documented verified recovery.
+
+        ``evidence`` must name the verified recovery (e.g. the
+        closed selective-recovery gap id + proven live resync);
+        an empty evidence refuses and the gate stands.  Lifting
+        the gate never by itself clears other degradation: the
+        shared lift still checks every other gate debt."""
+        if not str(evidence or "").strip():
+            log.error(
+                "AlertService: boot gate lift for %s refused: no "
+                "verified-recovery evidence named.", scope)
+            return False
+        gated = self.__dict__.setdefault("_boot_gap_scopes", {})
+        if scope not in gated:
+            return False
+        blockers = gated.pop(scope)
+        log.warning(
+            "AlertService: boot-degraded gate lifted for %s "
+            "(was %s) on verified recovery: %s",
+            scope, "; ".join(blockers), evidence)
+        self._maybe_lift_symbol_gate(scope)
+        return True
 
     def symbol_tick_ages(self) -> Dict[str, float]:
         """Per-symbol-key seconds since the last routed tick (monotonic clock)."""
@@ -5233,7 +5357,8 @@ class AlertService:
         if scope in self._saturation_pending() \
                 or scope in self.__dict__.get(
                     "_hold_persist_blocked_symbols", ()) \
-                or scope in self.__dict__.get("_legacy_gap_scopes", {}):
+                or scope in self.__dict__.get("_legacy_gap_scopes", {}) \
+                or scope in self.__dict__.get("_boot_gap_scopes", {}):
             return
         self._worker_degraded.discard(key)
         if scope not in self._pending_resync_completion \
@@ -7303,6 +7428,7 @@ class AlertService:
         if symbol in self.__dict__.get(
                 "_hold_persist_blocked_symbols", ()) \
                 or symbol in self.__dict__.get("_legacy_gap_scopes", {}) \
+                or symbol in self.__dict__.get("_boot_gap_scopes", {}) \
                 or self._eval_failure_outstanding_scope(symbol):
             # Blocker 3: a resync control never opens the gate while
             # a hold write is unpersisted or a legacy migration is
@@ -8268,6 +8394,8 @@ class AlertService:
                                     "_hold_persist_blocked_symbols", ()) \
                                 and sym not in self.__dict__.get(
                                     "_legacy_gap_scopes", {}) \
+                                and sym not in self.__dict__.get(
+                                    "_boot_gap_scopes", {}) \
                                 and not self._eval_failure_outstanding(
                                     key) \
                                 and not self._lease_resync_outstanding(
@@ -8291,6 +8419,8 @@ class AlertService:
                                 if sym not in self._saturation_pending() \
                                         and sym not in self.__dict__.get(
                                             "_hold_persist_blocked_symbols", ()) \
+                                        and sym not in self.__dict__.get(
+                                            "_boot_gap_scopes", {}) \
                                         and not \
                                         self._eval_failure_outstanding_scope(
                                             sym) \
@@ -8305,6 +8435,12 @@ class AlertService:
                                            "transitions": []})
                         async with self._triggers_lock:
                             plans = [t for t in self.active_triggers.get(key, ()) if t.get('native_order_kind') == 'PLAN']
+                        if self._scope_of_key(key) in self.__dict__.get(
+                                "_boot_gap_scopes", {}):
+                            # Boot hole: no plan result/send over
+                            # it until verified recovery lifts
+                            # the gate (reviewer 20914).
+                            plans = []
                         if key in self._worker_degraded:
                             _eligible = self._post_gap_live_ids(key, plans)
                             plans = [t for t in plans
@@ -8385,6 +8521,20 @@ class AlertService:
                 is_replay = isinstance(payload, dict) and bool(payload.get("replay"))
 
                 _gate_scope = self._scope_of_key(key)
+                if _gate_scope in self.__dict__.get(
+                        "_boot_gap_scopes", {}) and not (
+                        isinstance(payload, dict)
+                        and payload.get("_held_replay_ids")):
+                    # Boot-degraded scope (reviewer 20914): live
+                    # ticks and ordinary replay over the hole are
+                    # dropped unevaluated -- no result, no send --
+                    # while healthy scopes evaluate.  Only the
+                    # documented verified-recovery replay
+                    # (_held_replay_ids, selective recovery on
+                    # VERIFIED_READY evidence) may evaluate here,
+                    # in true order; it is what heals the scope.
+                    done(complete=False)
+                    continue
                 _live_partial_ids = None
                 if not is_replay and key in self._worker_degraded \
                         and _gate_scope not in self.__dict__.get(
