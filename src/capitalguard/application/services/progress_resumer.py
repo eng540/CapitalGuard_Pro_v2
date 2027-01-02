@@ -125,6 +125,12 @@ class ResumeReport:
     reconciled: tuple
     blockers: tuple
     snapshot: object
+    # Per-scope boot healing report (owner-only, reviewer 20846):
+    # what was re-anchored from the verified log, what ordering
+    # healed, and what remains named degraded because the source
+    # data is absent/unproven.  Empty only for reports built
+    # outside resume_scope (lease-held / resume-failed wiring).
+    healing: tuple = ()
 
 
 _SAFE_BLOCKER_RE = re.compile(
@@ -158,12 +164,48 @@ NONFATAL_BLOCKER_PREFIXES = (
 )
 
 
+# Scope-local degraded states (reviewer 20846, live 2027-01-02):
+# a received/persisted hole whose source data is absent from every
+# durable table, or a persisted>received ordering that re-anchoring
+# receipts from the verified log could not close.  Verification
+# still ran in full and no bound is consumed past the hole; the
+# scope is declared degraded owner-only and must not hold healthy
+# scopes or startup hostage.  This is deliberately narrow:
+# integrity failures (tamper/anchor/chain), evaluated/financial
+# ordering, lease-held and resume failures stay fatal below --
+# no verification threshold is widened or disabled.
+DEGRADED_BLOCKER_PREFIXES = (
+    "hole:received:",
+    "hole:persisted:",
+    "ordering:persisted>received",
+    "ordering:persisted_without_received",
+    "reconcile_blocked:ordering:persisted>received",
+    "reconcile_blocked:ordering:persisted_without_received",
+)
+
+
+def _is_degraded_blocker(blocker: str) -> bool:
+    return blocker.startswith(DEGRADED_BLOCKER_PREFIXES)
+
+
+def degraded_boot_scopes(reports) -> dict:
+    """{scope: degraded blockers} for scopes declared degraded at
+    boot: named, owner-only, and not blocking the other scopes."""
+    return {
+        scope: tuple(b for b in report.blockers
+                     if _is_degraded_blocker(b))
+        for scope, report in reports.items()
+        if any(_is_degraded_blocker(b) for b in report.blockers)}
+
+
 def fatal_boot_blockers(reports) -> dict:
     return {
         scope: tuple(b for b in report.blockers
-                     if not b.startswith(NONFATAL_BLOCKER_PREFIXES))
+                     if not b.startswith(NONFATAL_BLOCKER_PREFIXES)
+                     and not _is_degraded_blocker(b))
         for scope, report in reports.items()
         if any(not b.startswith(NONFATAL_BLOCKER_PREFIXES)
+               and not _is_degraded_blocker(b)
                for b in report.blockers)}
 
 
@@ -172,7 +214,8 @@ class BootProgressResumer:
                  verified_ready_provider=None,
                  financial_proof_provider=None,
                  object_probe=None,
-                 orphan_after_seconds: int = 3600):
+                 orphan_after_seconds: int = 3600,
+                 lease_owner_id=None):
         self._session_factory = session_factory
         # Boot ownership is the worker lease, acquired by the
         # wiring loop (boot_resume_wiring) which passes the
@@ -183,20 +226,74 @@ class BootProgressResumer:
         self._financial_proof_provider = financial_proof_provider
         self._object_probe = object_probe
         self._orphan_after_seconds = orphan_after_seconds
+        # Set by the wiring loop that acquired the lease: healing
+        # writes verify fencing (exact owner+generation) inside
+        # their transaction and stamp that generation, never a
+        # side path (reviewer 20846).
+        self._lease_owner_id = lease_owner_id
         self._progress = ProgressCheckpointStore()
         self._checkpoints = EvaluationCheckpointStore()
+
+    def _verify_fencing(self, session, key, generation):
+        owner = getattr(self, "_lease_owner_id", None)
+        if owner and type(generation) is int:
+            from capitalguard.application.services.worker_lease import (
+                WorkerLeaseStore)
+            WorkerLeaseStore().verify_fencing(
+                session, key, owner, generation)
+
+    @staticmethod
+    def _healing_entries(before, after, reconstructed):
+        """Per-scope proof report: re-anchored / healed / remained
+        degraded, from the snapshots bracketing reconciliation."""
+        entries = []
+        if reconstructed:
+            entries.append(
+                f"receipts_reconstructed:{reconstructed}"
+                ":reanchored_from_verified_log")
+        before_violations = before.violations if before else ()
+        after_violations = after.violations if after else ()
+        ordering_before = [v for v in before_violations
+                           if v.startswith(
+                               ("ordering:persisted>received",
+                                "ordering:persisted_without_received"))]
+        ordering_after = [v for v in after_violations
+                          if v.startswith(
+                              ("ordering:persisted>received",
+                               "ordering:persisted_without_received"))]
+        if ordering_before and not ordering_after:
+            entries.append(
+                "ordering_healed:persisted<=received"
+                f":received_bound="
+                f"{after.bound(ProgressPoint.RECEIVED)}")
+        for violation in ordering_after:
+            entries.append(f"degraded:{violation}:remained")
+        if after is not None:
+            for point in (ProgressPoint.RECEIVED,
+                          ProgressPoint.PERSISTED):
+                for hole in after.points[point].holes:
+                    entries.append(
+                        f"degraded:{point.value}_gap:"
+                        f"{hole.start}-{hole.end}"
+                        ":source_data_absent_or_unproven")
+        if not entries:
+            entries.append("verified_no_healing_needed")
+        return tuple(dict.fromkeys(entries))
 
     def resume_scope(self, key: CheckpointKey, *, generation=None,
                      frontier_agg_id=None) -> ResumeReport:
         key = key.normalized()
         reconciled: list = []
         blockers: list = []
+        reconstructed = 0
+        before = None
         session = self._session_factory()
         try:
             if generation is None:
                 generation = self._checkpoints.acquire(session, key)
                 session.commit()
                 reconciled.append(f"ownership_acquired:{generation}")
+            before = self._progress.snapshot(session, key)
             # (3) Verify before any use.  An empty scope has no chain
             # to verify and simply awaits its first batch.
             context = self._progress.verify_chain_context(
@@ -206,31 +303,58 @@ class BootProgressResumer:
                 problems = context.problems
                 if problems:
                     session.rollback()
+                    snapshot = self._progress.snapshot(session, key)
                     return ResumeReport(
                         key, generation, (), (), (),
-                        tuple(reconciled), problems,
-                        self._progress.snapshot(session, key))
-            # (4) Reconcile ambiguous commitments, one transaction.
-            # An ordering/conflict refusal here is a named blocker
-            # for this scope, never an exception escaping resume:
-            # the transaction rolls back whole and nothing is
-            # consumed over the inconsistency.
+                        tuple(reconciled), problems, snapshot,
+                        healing=(f"healing_not_attempted:"
+                                 f"{problems[0]}",))
+            # (4a) Re-anchor Received from the verified log first,
+            # in its own fenced transaction: reconstructed receipts
+            # are proven facts (idempotent), so they land even if a
+            # later reconcile step refuses -- the healing that can
+            # land must not roll back with the part that cannot
+            # (live 2027-01-02: 29 scopes, every boot).
             try:
-                reconstructed = self._progress.reconcile_legacy_receipts(
-                    session, key)
+                self._verify_fencing(session, key, generation)
+                reconstructed = \
+                    self._progress.reconcile_legacy_receipts(
+                        session, key, generation=generation)
                 if reconstructed:
                     reconciled.append(
                         f"legacy_receipts_reconstructed:{reconstructed}")
+                session.commit()
+            except ValueError as exc:
+                session.rollback()
+                snapshot = self._progress.snapshot(session, key)
+                return ResumeReport(
+                    key, generation, (), (), (), tuple(reconciled),
+                    (f"reconcile_blocked:{_safe_blocker(exc)}",),
+                    snapshot,
+                    healing=self._healing_entries(
+                        before, snapshot, 0))
+            # (4b) Reconcile the remaining ambiguous commitments,
+            # one fenced transaction.  An ordering/conflict refusal
+            # here is a named blocker for this scope, never an
+            # exception escaping resume: this transaction rolls
+            # back whole and nothing is consumed over the
+            # inconsistency (the receipts above already landed).
+            try:
+                self._verify_fencing(session, key, generation)
                 # Reuse the one verification context from above:
                 # sync neither reloads heads nor rechecks the
                 # anchor nor reverifies settled history.
                 _state, problems = self._progress.sync_persisted(
-                    session, key, verified_context=context)
+                    session, key, verified_context=context,
+                    generation=generation)
                 if problems and problems != ("awaiting_batch",):
                     session.rollback()
+                    snapshot = self._progress.snapshot(session, key)
                     return ResumeReport(
                         key, generation, (), (), (), tuple(reconciled),
-                        problems, self._progress.snapshot(session, key))
+                        problems, snapshot,
+                        healing=self._healing_entries(
+                            before, snapshot, reconstructed))
                 if self._progress.backfill_evaluated_from_deposits(
                         session, key) is not None:
                     reconciled.append(
@@ -252,12 +376,16 @@ class BootProgressResumer:
                     session, key, generation, reconciled, blockers)
             except ValueError as exc:
                 session.rollback()
+                snapshot = self._progress.snapshot(session, key)
                 return ResumeReport(
                     key, generation, (), (), (), tuple(reconciled),
                     (f"reconcile_blocked:{_safe_blocker(exc)}",),
-                    self._progress.snapshot(session, key))
+                    snapshot,
+                    healing=self._healing_entries(
+                        before, snapshot, reconstructed))
             violations = self._progress.snapshot(session, key).violations
-            if violations:
+            if violations and not all(
+                    _is_degraded_blocker(v) for v in violations):
                 session.rollback()
                 # The reconcile transaction rolled back whole: no
                 # financially-committed interval from it may be
@@ -265,10 +393,18 @@ class BootProgressResumer:
                 reconciled = [item for item in reconciled
                               if not item.startswith(
                                   "financial_reconciled:")]
+                snapshot = self._progress.snapshot(session, key)
                 return ResumeReport(
                     key, generation, (), (), (),
-                    tuple(reconciled), tuple(violations),
-                    self._progress.snapshot(session, key))
+                    tuple(reconciled), tuple(violations), snapshot,
+                    healing=self._healing_entries(
+                        before, snapshot, reconstructed))
+            if violations:
+                # Degraded-class ordering remains after re-anchoring
+                # everything the log proves: commit the healing,
+                # declare the scope degraded named, consume nothing
+                # past the hole, and let the other scopes proceed.
+                blockers.extend(violations)
             session.commit()
         finally:
             session.close()
@@ -350,7 +486,9 @@ class BootProgressResumer:
                 key, generation, tuple(evaluated),
                 tuple(financial_done), tuple(already),
                 tuple(reconciled), tuple(dict.fromkeys(blockers)),
-                snapshot)
+                snapshot,
+                healing=self._healing_entries(
+                    before, snapshot, reconstructed))
         finally:
             session.close()
 
@@ -708,5 +846,8 @@ def boot_resume_summary(reports) -> dict:
                 list(i) for i in report.already_recorded_intervals],
             "reconciled": list(report.reconciled),
             "blockers": list(report.blockers),
+            "healing": list(getattr(report, "healing", ())),
+            "degraded": any(_is_degraded_blocker(b)
+                            for b in report.blockers),
         }
     return summary

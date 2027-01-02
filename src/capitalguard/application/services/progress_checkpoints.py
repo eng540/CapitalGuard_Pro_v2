@@ -338,6 +338,33 @@ class ProgressCheckpointStore:
         return ProgressSnapshot(key, points, tuple(violations))
 
     @staticmethod
+    def _ordering_excess(points: dict) -> dict:
+        """{(later, earlier): excess} for every ordering relation
+        currently broken, excess = how far the later bound stands
+        past the earlier one.  A missing earlier point counts from
+        the shared origin (bound origin-1), so a healing advance
+        that first creates the earlier point registers as a smaller
+        excess, never a new violation."""
+        bounds = {p: points[p].contiguous_bound for p in ProgressPoint}
+        excess = {}
+        pairs = list(zip(_CHAIN, _CHAIN[1:])) + [
+            (ProgressPoint.RECEIVED,
+             ProgressPoint.EVIDENCE_COMPLETE)]
+        for earlier, later in pairs:
+            if bounds[later] is None:
+                continue
+            if bounds[earlier] is not None:
+                if bounds[later] > bounds[earlier]:
+                    excess[(later, earlier)] = (
+                        bounds[later] - bounds[earlier])
+            else:
+                origin = (points[earlier].origin_agg_id
+                          or points[later].origin_agg_id)
+                floor = origin - 1 if origin is not None else 0
+                excess[(later, earlier)] = bounds[later] - floor
+        return excess
+
+    @staticmethod
     def _ordering_violations(points: dict) -> list:
         violations = []
         bounds = {p: points[p].contiguous_bound for p in ProgressPoint}
@@ -387,11 +414,26 @@ class ProgressCheckpointStore:
         # with no row yet has no bound and cannot violate by absence
         # unless a later point advances past it (checked above).
         violations = self._ordering_violations(points)
-        # Evidence regressing on a missing object is the one named
-        # exception to monotonicity (section 5.2 incident); it can
-        # only lower the evidence bound, never break the chain.
         if violations:
-            raise ProgressOrderingError(";".join(violations))
+            # Reject only violations this advance creates or
+            # worsens.  A pre-existing violation (live 2027-01-02:
+            # persisted>received in 29 scopes) must not reject the
+            # partial healing advances that close it --
+            # reconcile_legacy_receipts reconstructs receipts in
+            # chunks, and rejecting every chunk that still lags
+            # Persisted rolled the whole healing back at every
+            # boot, permanently.  Thresholds are unchanged: an
+            # advance that breaks a relation, or widens a broken
+            # one, still rejects whole before any mutation.
+            before_points = {p: self._state(rows.get(p), p)
+                             for p in ProgressPoint}
+            before = self._ordering_excess(before_points)
+            after = self._ordering_excess(points)
+            worsened = [relation for relation, excess
+                        in after.items()
+                        if excess > before.get(relation, 0)]
+            if worsened:
+                raise ProgressOrderingError(";".join(violations))
         row = rows.get(point)
         if row is None:
             row = PathProgressCheckpoint(
@@ -427,7 +469,8 @@ class ProgressCheckpointStore:
 
     # -- Received ------------------------------------------------------
     def record_received(self, session: Session, key: CheckpointKey,
-                        receipts, *, origin_explicit=None) -> PointState:
+                        receipts, *, origin_explicit=None,
+                        generation=None) -> PointState:
         """Durable intake receipts before processing.  Idempotent per
         agg_id; same id with a different fingerprint is a conflict.
         One bounded lookup for the whole call, never one query per
@@ -479,7 +522,7 @@ class ProgressCheckpointStore:
         return self._apply(
             session, key, ProgressPoint.RECEIVED,
             [(r.first_agg_id, r.agg_id) for r in receipts],
-            origin_explicit=origin_explicit)
+            origin_explicit=origin_explicit, generation=generation)
 
     def _missing_receipt_log_rows(self, session, key, *,
                                   through_batch_seq=None,
@@ -525,7 +568,8 @@ class ProgressCheckpointStore:
 
     def reconcile_legacy_receipts(self, session: Session,
                                   key: CheckpointKey, *,
-                                  through_batch_seq=None) -> int:
+                                  through_batch_seq=None,
+                                  generation=None) -> int:
         """Boot reconciliation for scopes persisted before receipts
         existed: reconstruct each missing receipt from the log row's
         own receive time, named ``legacy_log_reconcile``.  Returns
@@ -587,7 +631,7 @@ class ProgressCheckpointStore:
                     intervals.append((first, agg))
             if intervals:
                 self._apply(session, key, ProgressPoint.RECEIVED,
-                            intervals)
+                            intervals, generation=generation)
         # Missing receipts in bounded chunks; each chunk records
         # idempotently, so an ambiguous commit retry observes the
         # landed receipts instead of duplicating them.
@@ -598,11 +642,13 @@ class ProgressCheckpointStore:
                 after_agg_id=after):
             chunk.append(self._legacy_receipt(row))
             if len(chunk) >= 1000:
-                self.record_received(session, key, chunk)
+                self.record_received(session, key, chunk,
+                                     generation=generation)
                 total += len(chunk)
                 chunk = []
         if chunk:
-            self.record_received(session, key, chunk)
+            self.record_received(session, key, chunk,
+                                 generation=generation)
             total += len(chunk)
         return total
 
@@ -898,7 +944,7 @@ class ProgressCheckpointStore:
 
     def sync_persisted(self, session: Session, key: CheckpointKey, *,
                        verified_through_batch_seq=None,
-                       verified_context=None):
+                       verified_context=None, generation=None):
         """Fold verified event-log coverage into Persisted.
 
         With ``verified_context`` (the boot path) the chain/anchor
@@ -1028,14 +1074,14 @@ class ProgressCheckpointStore:
             if last_synced is None or last_synced < through:
                 state = self._apply(
                     session, key, ProgressPoint.PERSISTED, [],
-                    last_batch_seq=through)
+                    last_batch_seq=through, generation=generation)
             else:
                 state = self._state(
                     persisted_row, ProgressPoint.PERSISTED)
         else:
             state = self._apply(
                 session, key, ProgressPoint.PERSISTED, intervals,
-                last_batch_seq=folded_through)
+                last_batch_seq=folded_through, generation=generation)
         # Record the trusted horizon only over the verified tail
         # actually folded here, in the same transaction.
         if tail_fp and folded_through == through:

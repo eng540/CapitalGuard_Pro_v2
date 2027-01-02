@@ -92,6 +92,9 @@ def resume_scopes_with_lease(session_factory,
     One scope's blocker or failure stops that scope named, never
     the others; the lease is held only for that scope."""
     owner_id = lease_owner_id or f"boot-resumer:{uuid.uuid4().hex}"
+    # Healing writes inside resume_scope verify fencing against
+    # this exact owner+generation (reviewer 20846).
+    resumer._lease_owner_id = owner_id
     lease_store: WorkerLeaseStore = WorkerLeaseStore()
     reports = {}
     total = len(keys) if hasattr(keys, "__len__") else None

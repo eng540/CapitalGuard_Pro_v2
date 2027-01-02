@@ -8,7 +8,10 @@ bound.  A transient lock (the old process finishing a transaction,
 a session draining) must not kill the boot, and a permanent lock
 must fail named after a bounded budget instead of looping.
 
-Only lock-class failures retry: SQLSTATE 55P03 (lock_not_available,
+Only lock-class failures retry: SQLSTATE 40P01 (deadlock_detected
+-- this attempt was chosen as the victim; a fresh attempt on a new
+connection is the standard convergence, reviewer 20835), 55P03
+(lock_not_available,
 our declared lock_timeout) and 57014 (query_canceled, the
 statement_timeout bound -- e.g. CREATE INDEX CONCURRENTLY waiting
 on old transactions, which lock_timeout does not bound), plus
@@ -31,7 +34,8 @@ import time
 
 # SQLSTATEs that mean "blocked behind another session", not
 # "schema is wrong".
-RETRYABLE_SQLSTATES = frozenset({"55P03", "57014", "42701"})
+RETRYABLE_SQLSTATES = frozenset(
+    {"40P01", "55P03", "57014", "42701"})
 
 DEFAULT_ATTEMPTS = 4
 DEFAULT_BACKOFF_SECONDS = 2.0

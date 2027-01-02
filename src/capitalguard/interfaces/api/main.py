@@ -151,7 +151,8 @@ def _run_boot_progress_resume() -> None:
     from capitalguard.application.services.boot_resume_wiring import (
         run_boot_progress_resume)
     from capitalguard.application.services.progress_resumer import (
-        boot_resume_summary, fatal_boot_blockers)
+        boot_resume_summary, degraded_boot_scopes,
+        fatal_boot_blockers)
     from capitalguard.infrastructure.db.uow import _session_factory
 
     def _progress(done, total, scope):
@@ -222,9 +223,21 @@ def _run_boot_progress_resume() -> None:
             log.error("Boot resume fatal blocker %s: %s",
                       ":".join(scope), "; ".join(blockers))
         return
+    degraded = degraded_boot_scopes(reports)
     app.state.boot_progress_resume = {
         "status": "completed", "scopes": summary,
+        "degraded_scopes": {
+            ":".join(scope): list(blockers)
+            for scope, blockers in degraded.items()},
         "attempts": attempt}
+    for scope, blockers in sorted(degraded.items()):
+        # Declared degraded, owner-only (reviewer 20846): source
+        # data absent/unproven for this scope, no bound consumed
+        # past its hole, other scopes and startup proceed.  Feed/
+        # evidence gaps are never a user surface.
+        log.warning(
+            "Boot resume degraded scope %s: %s",
+            ":".join(scope), "; ".join(blockers))
     blocked = {scope: entry["blockers"]
                for scope, entry in summary.items()
                if entry["blockers"]}
