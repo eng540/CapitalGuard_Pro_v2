@@ -74,9 +74,18 @@ def _expected_market_grid(*, requested_start: datetime, requested_end: datetime,
     start = _utc(requested_start)
     end = _utc(requested_end)
     floor_start = _floor_to_grid(start, interval)
-    # A completed UTC daily candle opened at requested_start covers the whole
-    # requested day; preserve the established minute-level signal boundary rule.
-    market_grid_start = floor_start if interval >= timedelta(days=1) and start == floor_start else floor_start + interval
+    # Established signal-boundary grid: for intraday intervals the
+    # first expected candle opens after the requested start (the
+    # candle containing a decision instant is partial and does not
+    # count); a daily candle opened exactly at the start counts.
+    # calculate_historical_coverage additionally recognises the
+    # half-open repair grid for grid-aligned intraday starts --
+    # see the comment there.
+    market_grid_start = (
+        floor_start
+        if interval >= timedelta(days=1) and start == floor_start
+        else floor_start + interval
+    )
     duration = end - start
     expected_count = int((duration + interval - timedelta(microseconds=1)) // interval)
     expected_count = max(0, expected_count)
@@ -100,7 +109,6 @@ def calculate_historical_coverage(*, requested_start: datetime, requested_end: d
     market_grid_start, market_grid_end, expected_times = _expected_market_grid(
         requested_start=start, requested_end=end, interval=interval
     )
-    expected_set = set(expected_times)
     expected = len(expected_times)
     normalized_times = {_utc(item) for item in candle_times if start <= _utc(item) <= end}
     observed = sorted(normalized_times)
@@ -108,32 +116,67 @@ def calculate_historical_coverage(*, requested_start: datetime, requested_end: d
         return HistoricalCoverage(start, end, None, None, expected, 0, 0.0, CoverageStatus.UNAVAILABLE, interval=interval)
 
     actual_start, actual_end = observed[0], observed[-1]
-    actual = min(len(observed), expected)
-    missing = sorted(expected_set - normalized_times)
-    gaps: list[tuple[datetime, datetime]] = []
-    if missing:
-        gap_start = previous = missing[0]
-        for timestamp in missing[1:]:
-            if timestamp != previous + interval:
-                gaps.append((gap_start, previous + interval))
-                gap_start = timestamp
-            previous = timestamp
-        gaps.append((gap_start, previous + interval))
 
-    boundaries_complete = (
-        bool(expected_times)
-        and actual_start <= market_grid_start
-        and actual_end >= market_grid_end
-    )
-    if boundaries_complete and missing:
-        status = CoverageStatus.GAPPED
-        # F-26: with a hole, a candle outside the expected grid (the start instant) must not fill it in the
-        # count: a gapped window never reports 1.0. Windows without holes keep the established count.
-        actual = len(normalized_times & expected_set)
-    elif boundaries_complete:
-        status = CoverageStatus.FULL
+    # Two boundary conventions meet in this detector.  Signal
+    # windows use the established grid above: candles opening in
+    # (start, end], so an aligned start expects start+interval
+    # first and the closing-edge candle last.  Repair/gap windows
+    # are half-open [start, end): the fetchers return the opening
+    # candle and exclude the closing edge, which belongs to the
+    # next window.  Judging a complete half-open repair set by the
+    # signal grid alone reported exactly one missing kline -- the
+    # closing edge -- in every scope (live 2027-01-02, eleven
+    # scopes, 2h and 4h windows of exactly one interval).  For a
+    # grid-aligned intraday start both grids are therefore
+    # evaluated: a set complete under either convention is FULL,
+    # otherwise the grid with fewer missing candles describes the
+    # gap (ties keep the established signal grid).  No interior
+    # hole is forgiven under either grid, a set missing both edge
+    # candles stays incomplete, and off-grid starts and daily
+    # candles keep their established single grid.
+    candidate_grids = [(market_grid_start, market_grid_end, expected_times)]
+    if start == _floor_to_grid(start, interval) and interval < timedelta(days=1) and expected:
+        half_open_times = [start + interval * index for index in range(expected)]
+        candidate_grids.append((half_open_times[0], half_open_times[-1], half_open_times))
+
+    def _evaluate(grid_start, grid_end, grid_times):
+        grid_set = set(grid_times)
+        grid_missing = sorted(grid_set - normalized_times)
+        grid_gaps: list[tuple[datetime, datetime]] = []
+        if grid_missing:
+            gap_start = previous = grid_missing[0]
+            for timestamp in grid_missing[1:]:
+                if timestamp != previous + interval:
+                    grid_gaps.append((gap_start, previous + interval))
+                    gap_start = timestamp
+                previous = timestamp
+            grid_gaps.append((gap_start, previous + interval))
+        boundaries_complete = (
+            bool(grid_times)
+            and actual_start <= grid_start
+            and actual_end >= grid_end
+        )
+        if boundaries_complete and grid_missing:
+            grid_status = CoverageStatus.GAPPED
+            # F-26: with a hole, a candle outside the expected grid (the start instant) must not fill it in the
+            # count: a gapped window never reports 1.0. Windows without holes keep the established count.
+            grid_actual = len(normalized_times & grid_set)
+        elif boundaries_complete:
+            grid_status = CoverageStatus.FULL
+            grid_actual = min(len(observed), expected)
+        else:
+            grid_status = CoverageStatus.PARTIAL_WINDOW
+            grid_actual = min(len(observed), expected)
+        return grid_status, grid_actual, tuple(grid_gaps), len(grid_missing)
+
+    evaluations = [_evaluate(*grid) for grid in candidate_grids]
+    full = [item for item in evaluations if item[0] is CoverageStatus.FULL]
+    if full:
+        status, actual, gaps, _missing_count = full[0]
     else:
-        status = CoverageStatus.PARTIAL_WINDOW
+        status, actual, gaps, _missing_count = min(
+            evaluations, key=lambda item: item[3]
+        )
 
     ratio = min(1.0, actual / expected) if expected else 0.0
     return HistoricalCoverage(

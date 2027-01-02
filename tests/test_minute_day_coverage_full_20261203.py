@@ -18,7 +18,10 @@ def test_full_day_1440_of_1440_is_full():
     s = datetime(2024, 10, 21, tzinfo=U)
     opens = [s + M * i for i in range(1440)]
     old, new = _run(s, s + timedelta(days=1) - timedelta(microseconds=1), opens)
-    assert old.status is CoverageStatus.PARTIAL_WINDOW
+    # Since the kline-gap edge fix (2027-01-02) the detector itself
+    # judges the aligned half-open day complete; the provider's
+    # exclusive-end re-evaluation agrees instead of rescuing it.
+    assert old.status is CoverageStatus.FULL
     assert new.status is CoverageStatus.FULL and new.actual_candles == 1440
 
 
