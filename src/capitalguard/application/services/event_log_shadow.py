@@ -1136,6 +1136,18 @@ class EventLogShadowWriter:
 
         from capitalguard.infrastructure.db.models.event_log import (
             MarketEventBatchHead, MarketEventLogAnchor)
+        # Bound verification to the tail captured FIRST (reviewer
+        # 20937, same race as count_mismatch): reading the anchor
+        # first and the heads in later statements let a batch +
+        # anchor committed between the reads appear as a false
+        # fatal unanchored_tail_batch:N+1.  A batch committed after
+        # the capture is outside this verification (the next boot /
+        # cycle verifies it); a genuinely unanchored batch at or
+        # below the captured tail stays named.
+        captured_tail = (session.query(
+            func.max(MarketEventBatchHead.batch_seq))
+            .filter_by(venue=scope[0], market=scope[1],
+                       symbol=scope[2]).scalar())
         row = (session.query(MarketEventLogAnchor)
                .filter_by(venue=scope[0], market=scope[1],
                           symbol=scope[2]).first())
@@ -1144,7 +1156,7 @@ class EventLogShadowWriter:
                             symbol=scope[2]))
         if row is None:
             return (["tail_anchor_missing"]
-                    if heads.limit(1).first() is not None else []), False
+                    if captured_tail is not None else []), False
         problems = []
         if anchor_fingerprint(
                 scope, batch_seq=row.anchored_batch_seq,
@@ -1187,11 +1199,15 @@ class EventLogShadowWriter:
             problems.append(
                 f"anchored_event_total_mismatch:{total}"
                 f"!={row.anchored_event_total}")
-        unanchored = [seq for (seq,) in session.query(
+        unanchored_query = session.query(
             MarketEventBatchHead.batch_seq).filter_by(
             venue=scope[0], market=scope[1], symbol=scope[2]).filter(
             MarketEventBatchHead.batch_seq
-            > row.anchored_batch_seq).order_by(
+            > row.anchored_batch_seq)
+        if captured_tail is not None:
+            unanchored_query = unanchored_query.filter(
+                MarketEventBatchHead.batch_seq <= captured_tail)
+        unanchored = [seq for (seq,) in unanchored_query.order_by(
             MarketEventBatchHead.batch_seq).limit(101)]
         problems.extend(
             f"unanchored_tail_batch:{seq}" for seq in unanchored[:100])

@@ -53,11 +53,26 @@ async def test_gap_scope_no_result_no_send_until_verified_recovery(
     assert "BTCUSDT" in env.svc.degraded_symbols()
     await env.start()
     try:
+        # Evaluation marker before gated ticks (reviewer 20922:
+        # assert it literally, not only structurally).
+        from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+            EvaluationCheckpoint)
+
+        def marker():
+            env.s.expire_all()
+            row = (env.s.query(EvaluationCheckpoint)
+                   .filter_by(venue="binance", market="Futures",
+                              symbol="BTCUSDT").first())
+            return None if row is None else (
+                row.last_evaluated_agg_id, row.batch_seq)
+
+        marker_before = marker()
         # Live tick through the target: no result, no send.
         await env.feed(106, 106, 106)
         assert env.events() == []
         assert env.deliveries() == []
         assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert marker() == marker_before
         # Ordinary replay through the stop: still nothing.
         await env.svc.price_queue.put({
             "symbol": "BTCUSDT", "market": "Futures", "low": 94,
@@ -66,6 +81,7 @@ async def test_gap_scope_no_result_no_send_until_verified_recovery(
         assert env.events() == []
         assert env.deliveries() == []
         assert env.rec().status == RecommendationStatusEnum.ACTIVE
+        assert marker() == marker_before
         # A resync_done alone never lifts the boot gate.
         await env.svc.price_queue.put({
             "symbol": "BTCUSDT", "market": "Futures",
@@ -185,3 +201,66 @@ async def test_finisher_fails_closed_when_gate_unapplicable(monkeypatch):
     assert order == []
     assert api.app.state.ready is False
     assert api.app.state.runtime_status == "boot_resume_failed"
+
+
+async def test_boot_hole_seeded_then_gate_lifts_on_closed_coverage(
+        registry):
+    """2027-01-02: boot holes seed durable gaps; after a verified
+    close, a restart re-naming the hole lifts only with resync."""
+    import json
+
+    from capitalguard.application.services.selective_recovery_service import (
+        SelectiveRecoveryService)
+    from capitalguard.infrastructure.db.models.event_log import (
+        MarketEventLog)
+    from capitalguard.infrastructure.db.models.market_gap import (
+        MarketGapRow)
+    from capitalguard.infrastructure.db.models.progress_checkpoint import (
+        PathProgressCheckpoint)
+
+    env = _Env(registry, "LONG", RecommendationStatusEnum.ACTIVE,
+               "100", "95", TARGETS, True)
+    # Progress coverage [1,100] + [201,300]: hole 101-200.
+    for point in ("received", "persisted"):
+        env.s.add(PathProgressCheckpoint(
+            venue="binance", market="Futures", symbol="BTCUSDT",
+            point=point, origin_agg_id=1, contiguous_bound=100,
+            max_seen_agg_id=300,
+            coverage_json=json.dumps([[1, 100], [201, 300]]),
+            holes_json=json.dumps(
+                [{"start": 101, "end": 200,
+                  "reason": f"{point}_gap"}]),
+            fingerprint=""))
+    for agg_id, stamp in ((100, 1_000_000), (201, 1_600_000)):
+        env.s.add(MarketEventLog(
+            venue="binance", market="Futures", symbol="BTCUSDT",
+            agg_id=agg_id, price="100", qty="1",
+            event_time_ms=stamp, receive_time_ms=stamp,
+            sources="live", fingerprint="f" * 64,
+            batch_seq=agg_id, position=0))
+    env.s.commit()
+    env.svc.apply_boot_degraded_scopes(
+        {"binance:Futures:BTCUSDT": ["hole:received:101-200"]})
+    service = SelectiveRecoveryService(
+        repository=env.svc._selective_recovery_service().repository,
+        enabled=True)
+    env.svc._seed_boot_degraded_scopes(service)
+    env.s.expire_all()
+    rows = env.s.query(MarketGapRow).all()
+    assert len(rows) == 1
+    assert (rows[0].start_agg_id,
+            rows[0].end_agg_id_exclusive) == (101, 201)
+    assert (rows[0].start_time_ms,
+            rows[0].end_time_ms_exclusive) == (1_000_000, 1_600_001)
+    assert "BTCUSDT" in env.svc.boot_gap_scopes()
+    # Verified close lands; restart re-names the same hole.
+    rows[0].state = "CLOSED_NO_EFFECT"
+    env.s.commit()
+    env.svc._live_resync_proven = lambda symbol, market: False
+    env.svc._seed_boot_degraded_scopes(service)
+    assert "BTCUSDT" in env.svc.boot_gap_scopes()  # resync unproven
+    assert env.s.query(MarketGapRow).count() == 1  # not re-seeded
+    env.svc._live_resync_proven = lambda symbol, market: True
+    env.svc._seed_boot_degraded_scopes(service)
+    assert env.svc.boot_gap_scopes() == {}
+    assert "BTCUSDT" not in env.svc.degraded_symbols()

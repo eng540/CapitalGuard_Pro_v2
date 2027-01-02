@@ -119,6 +119,21 @@ class _LeaseRenewer:
         self._stop.set()
         if self._thread is not None:
             self._thread.join(timeout=self._interval + 5)
+            if self._thread.is_alive():
+                # Join edge (reviewer 20918): a database call hung
+                # past the join timeout does not prove the thread
+                # ended before release.  Release still proceeds:
+                # renewal is an exact owner+generation CAS on an
+                # active, unexpired lease, so a late renewal either
+                # lands before release (same generation, then
+                # released) or fails the CAS after it -- it can
+                # never resurrect or extend a released lease, and
+                # a foreign takeover stays StaleLeaseError fatal.
+                # Named, never silent.
+                log.error(
+                    "Boot resume lease renewer for %s still alive "
+                    "after join timeout; release proceeds, CAS "
+                    "prevents resurrection.", self._key.scope)
         return False
 
     def _run(self):

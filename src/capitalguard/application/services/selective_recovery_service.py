@@ -138,6 +138,23 @@ class MarketGapRepository:
                 .all())
         return order_gaps([gap_from_row(r) for r in rows], now_ms)
 
+    def closed_gaps(self, venue: str, market: str,
+                    symbol: str) -> list:
+        """Gaps closed on verified evidence for one scope.
+
+        CLOSED_PROVEN / CLOSED_NO_EFFECT only: an UNPROVABLE gap is
+        terminal but proves no result, so it never counts as
+        documented verified recovery for a boot gate."""
+        from capitalguard.infrastructure.db.models.market_gap import (
+            MarketGapRow)
+        rows = (self.session.query(MarketGapRow)
+                .filter_by(venue=venue, market=market, symbol=symbol)
+                .filter(MarketGapRow.state.in_(
+                    [GapState.CLOSED_PROVEN.value,
+                     GapState.CLOSED_NO_EFFECT.value]))
+                .all())
+        return [gap_from_row(r) for r in rows]
+
     def find_open_overlapping(self, venue: str, market: str, symbol: str,
                               start_agg_id, end_agg_id_exclusive
                               ) -> Optional[MarketGap]:
@@ -851,6 +868,89 @@ class SelectiveRecoveryService:
                 "financial_decisiveness": 1,
             }))
         return seeded
+
+    def seed_boot_degraded(self, records) -> list:
+        """Seed durable gaps for boot-degraded scopes (2027-01-02).
+
+        A scope the boot resumer declared degraded (``gap`` /
+        ``hole:received`` / ``hole:persisted`` / ordering) is gated
+        in memory only; without a durable MarketGap ``run_pending``
+        never sees its hole, nothing ever closes, and the gate --
+        which lifts only on a closed gap + proven live resync --
+        stands forever (live 2027-01-02: 28 Futures scopes gated
+        for over an hour with no lift).  ``records`` carries, per
+        scope, the proven hole intervals derived by the caller from
+        the durable progress snapshot and the neighbouring event-log
+        rows: ``{venue, market, symbol, intervals: [(start_agg_id,
+        end_agg_id_exclusive, start_time_ms, end_time_ms_exclusive),
+        ...]}`` with time bounds None when unproven (the gap then
+        holds named ``gap_time_bounds_unproven``, never fetched
+        whole).  An interval already covered by a gap CLOSED on
+        verified evidence is not re-seeded -- selective recovery
+        writes no progress receipts, so the next boot re-names the
+        same hole; the closed gap is the documented recovery and
+        the caller lifts the gate once live resync is proven.
+        UNPROVABLE coverage never counts.  Idempotent through the
+        on_gap_detected overlap merge.  Flag gate is literal, as
+        with legacy seeding: disabled writes nothing, returns [].
+
+        Returns one entry per record: ``{venue, market, symbol,
+        seeded: [gap...], covered: [(interval, gap_id)...],
+        uncovered: [interval...]}`` so the caller can lift a gate
+        whose every interval is covered and name the rest.
+        """
+        if not self.evaluation_enabled:
+            return []
+        results = []
+        for record in records or ():
+            venue = str(record.get("venue") or "binance").lower()
+            market = str(record.get("market") or "").lower()
+            symbol = str(record.get("symbol") or "").upper()
+            if market in ("futures", "future"):
+                market = "futures"
+            if not symbol or market not in ("futures", "spot"):
+                continue
+            closed = []
+            if self.repository is not None:
+                closed = self.repository.closed_gaps(
+                    venue, market, symbol)
+            else:
+                closed = [g for g in self._known_gaps
+                          if g.scope == (venue, market, symbol)
+                          and g.state in (GapState.CLOSED_PROVEN,
+                                          GapState.CLOSED_NO_EFFECT)]
+            seeded, covered, uncovered = [], [], []
+            for interval in record.get("intervals") or ():
+                start_id, end_id, start_ms, end_ms = interval
+                covering = None
+                if type(start_id) is int and type(end_id) is int:
+                    for gap in closed:
+                        if (type(gap.start_agg_id) is int
+                                and type(gap.end_agg_id_exclusive)
+                                is int
+                                and gap.start_agg_id <= start_id
+                                and gap.end_agg_id_exclusive >= end_id):
+                            covering = gap
+                            break
+                if covering is not None:
+                    covered.append((tuple(interval),
+                                    covering.gap_id))
+                    continue
+                uncovered.append(tuple(interval))
+                seeded.append(self.on_gap_detected({
+                    "venue": venue, "market": market,
+                    "symbol": symbol, "cause": "restart",
+                    "start_agg_id": start_id,
+                    "end_agg_id_exclusive": end_id,
+                    "start_time_ms": start_ms,
+                    "end_time_ms_exclusive": end_ms,
+                    "financial_decisiveness": 1,
+                }))
+            results.append({
+                "venue": venue, "market": market, "symbol": symbol,
+                "seeded": seeded, "covered": covered,
+                "uncovered": uncovered})
+        return results
 
     def run_gap(self, gap: MarketGap, **providers) -> dict:
         """Single-gap convenience over ``run_pending`` (same gates)."""

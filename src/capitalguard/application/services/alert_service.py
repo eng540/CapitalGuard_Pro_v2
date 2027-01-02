@@ -306,6 +306,11 @@ class _SessionPerCallGapRepository(MarketGapRepository):
             _SessionPerCallGapRepository, self).record_evidence(
                 gap, **kwargs))
 
+    def closed_gaps(self, venue, market, symbol):
+        return self._run(lambda: super(
+            _SessionPerCallGapRepository, self).closed_gaps(
+                venue, market, symbol))
+
 
 class _SelectiveRecoveryProviderUnavailable(RuntimeError):
     """A named provider boundary: held, never an invented result."""
@@ -2390,6 +2395,155 @@ class AlertService:
             target=self._run_selective_recovery_pending,
             name="selective-recovery", daemon=True).start()
 
+    def _boot_degraded_gap_records(self) -> list:
+        """Proven hole intervals per boot-degraded scope, from DB.
+
+        The gate in memory names only blockers; the intervals come
+        from the durable progress snapshot (received/persisted
+        holes) plus the evaluation plan gap (marker behind the
+        next verified batch head), merged where they overlap.
+        Time bounds are the neighbouring event-log rows' event
+        times -- the missing prints lie between them in agg order
+        -- or None when a neighbour is absent (held named, never
+        invented).  A scope with no derivable interval is returned
+        with ``intervals=[]`` so its gate stands named, not seeded
+        on a guess."""
+        from capitalguard.application.services.evaluation_checkpoint import (
+            CheckpointKey)
+        from capitalguard.application.services.progress_checkpoints import (
+            ProgressCheckpointStore, ProgressPoint)
+        from capitalguard.infrastructure.db.models.evaluation_checkpoint import (
+            EvaluationCheckpoint)
+        from capitalguard.infrastructure.db.models.event_log import (
+            MarketEventBatchHead, MarketEventLog)
+        records = []
+        gated = dict(self.__dict__.get("_boot_gap_scopes") or {})
+        if not gated:
+            return records
+        session = self._checkpoint_session_factory()()
+        try:
+            store = ProgressCheckpointStore()
+            for scope in sorted(gated):
+                symbol, _, market = scope.partition(":")
+                market = market or "Futures"
+                key = CheckpointKey(
+                    "binance", market, symbol).normalized()
+                intervals = []
+                snapshot = store.snapshot(session, key)
+                for point in (ProgressPoint.RECEIVED,
+                              ProgressPoint.PERSISTED):
+                    for hole in snapshot.points[point].holes:
+                        intervals.append((hole.start, hole.end))
+                marker = (session.query(EvaluationCheckpoint)
+                          .filter_by(venue=key.venue,
+                                     market=key.market,
+                                     symbol=key.symbol).first())
+                if (marker is not None
+                        and type(marker.last_evaluated_agg_id) is int):
+                    next_head = (
+                        session.query(MarketEventBatchHead)
+                        .filter_by(venue=key.venue,
+                                   market=key.market,
+                                   symbol=key.symbol)
+                        .filter(MarketEventBatchHead.batch_seq
+                                > (marker.batch_seq or 0))
+                        .order_by(MarketEventBatchHead.batch_seq)
+                        .first())
+                    if (next_head is not None
+                            and next_head.id_min
+                            > marker.last_evaluated_agg_id + 1):
+                        intervals.append((
+                            marker.last_evaluated_agg_id + 1,
+                            next_head.id_min - 1))
+                merged = []
+                for start, end in sorted(intervals):
+                    if merged and start <= merged[-1][1] + 1:
+                        merged[-1] = (merged[-1][0],
+                                      max(merged[-1][1], end))
+                    else:
+                        merged.append((start, end))
+                proven = []
+                for start, end in merged:
+                    prev_row = (
+                        session.query(MarketEventLog.event_time_ms)
+                        .filter_by(venue=key.venue,
+                                   market=key.market,
+                                   symbol=key.symbol)
+                        .filter(MarketEventLog.agg_id < start)
+                        .order_by(MarketEventLog.agg_id.desc())
+                        .first())
+                    next_row = (
+                        session.query(MarketEventLog.event_time_ms)
+                        .filter_by(venue=key.venue,
+                                   market=key.market,
+                                   symbol=key.symbol)
+                        .filter(MarketEventLog.agg_id > end)
+                        .order_by(MarketEventLog.agg_id)
+                        .first())
+                    start_ms = prev_row[0] if prev_row else None
+                    end_ms = next_row[0] + 1 if next_row else None
+                    if (type(start_ms) is not int
+                            or type(end_ms) is not int
+                            or end_ms <= start_ms):
+                        start_ms = end_ms = None
+                    proven.append((start, end + 1, start_ms, end_ms))
+                records.append({
+                    "venue": key.venue, "market": key.market,
+                    "symbol": key.symbol, "scope": scope,
+                    "intervals": proven})
+            return records
+        finally:
+            session.close()
+
+    def _seed_boot_degraded_scopes(self, service) -> None:
+        """Seed boot holes; lift gates already covered closed.
+
+        Runs only behind the evaluation flag (the caller checks):
+        seeding writes durable MarketGap rows.  A scope whose
+        every proven interval is covered by a gap closed on
+        verified evidence lifts only with proven live resync --
+        the same documented-recovery rule as settlement, applied
+        after a restart re-named the hole."""
+        records = self._boot_degraded_gap_records()
+        for record in records:
+            if not record["intervals"]:
+                signature = ("boot_no_interval", record["scope"])
+                if signature != self.__dict__.get(
+                        "_boot_seed_log_signature"):
+                    self._boot_seed_log_signature = signature
+                    log.warning(
+                        "AlertService: boot-degraded scope %s has "
+                        "no proven hole interval in the progress "
+                        "snapshot; gate stands owner-only, "
+                        "nothing seeded on a guess.",
+                        record["scope"])
+        for result in service.seed_boot_degraded(records):
+            if result["uncovered"] or not result["covered"]:
+                continue
+            symbol = result["symbol"]
+            market = ("Spot" if result["market"] == "spot"
+                      else "Futures")
+            scope = self._scope(symbol, market)
+            if scope not in self.__dict__.get(
+                    "_boot_gap_scopes", {}):
+                continue
+            if not self._live_resync_proven(symbol, market):
+                log.warning(
+                    "AlertService: boot-degraded scope %s covered "
+                    "by closed selective-recovery gap(s) %s but "
+                    "live resync unproven; gate stands owner-only.",
+                    scope,
+                    [gap_id for _i, gap_id in result["covered"]])
+                continue
+            self.clear_boot_degraded_scope(
+                scope,
+                evidence=(
+                    "selective_recovery_closed_covering:"
+                    + ",".join(
+                        str(gap_id)
+                        for _i, gap_id in result["covered"])
+                    + "+live_resync_proven"))
+
     def _run_selective_recovery_pending(self) -> None:
         try:
             while True:
@@ -2406,9 +2560,33 @@ class AlertService:
                     if evaluation_enabled_from_env():
                         service.seed_legacy_holds(
                             self.evidence_gap_hold_records())
+                        # Boot-degraded scopes are gated in memory
+                        # only: seed their proven holes as durable
+                        # gaps or run_pending never sees them and
+                        # the gate can never lift (live
+                        # 2027-01-02).  Same literal flag gate.
+                        self._seed_boot_degraded_scopes(service)
+                    elif self.__dict__.get("_boot_gap_scopes"):
+                        # Named once, not silent: gated scopes with
+                        # evaluation disabled cannot lift, and with
+                        # no seeded gaps run_pending reports nothing.
+                        signature = tuple(sorted(
+                            self.__dict__["_boot_gap_scopes"]))
+                        if signature != self.__dict__.get(
+                                "_boot_gate_disabled_signature"):
+                            self._boot_gate_disabled_signature = \
+                                signature
+                            log.warning(
+                                "AlertService: %d boot-degraded "
+                                "scope(s) gated but selective "
+                                "recovery evaluation is disabled "
+                                "(SELECTIVE_RECOVERY_EVALUATION_"
+                                "ENABLED off); gates stand "
+                                "owner-only until activation: %s",
+                                len(signature), list(signature))
                 except Exception as exc:
                     log.warning(
-                        "AlertService: legacy gap seeding failed "
+                        "AlertService: gap seeding failed "
                         "(%s); holds stand.", type(exc).__name__)
                 reports = service.run_pending(
                     fetch_candles=self._selective_fetch_candles,
