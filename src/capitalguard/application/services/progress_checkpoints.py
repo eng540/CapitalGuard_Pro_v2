@@ -807,7 +807,21 @@ class ProgressCheckpointStore:
         single verification later boot stages reuse.  A missing or
         tampered horizon verifies in full once (or blocks named
         when tampered) -- unprocessed/unproven batches are never
-        bypassed."""
+        bypassed.
+
+        The verification is bounded to the tail captured first:
+        heads and the event-row stream both stop at that
+        batch_seq.  The reads below are separate statements with
+        no shared snapshot and the event-log writer is not fenced
+        by the boot lease, so a batch committed by a live writer
+        while verification runs would otherwise appear in a later
+        heads page with no rows in the earlier row stream and be
+        named a false ``count_mismatch`` -- fatal, holding the
+        whole boot.  A batch past the captured tail is outside
+        this verification (nothing is consumed past the verified
+        bound; the live path / next boot verifies it), while a
+        real count mismatch at or below the tail stays fatal
+        named exactly as before."""
         key = key.normalized()
         from capitalguard.application.services.event_log_shadow import (
             tail_anchor_problems_bounded)
@@ -856,7 +870,8 @@ class ProgressCheckpointStore:
             MarketEventLog.legs_json, MarketEventLog.fingerprint).where(
             MarketEventLog.venue == key.venue,
             MarketEventLog.market == key.market,
-            MarketEventLog.symbol == key.symbol)
+            MarketEventLog.symbol == key.symbol,
+            MarketEventLog.batch_seq <= tail.batch_seq)
         if trusted_seq is not None:
             event_stmt = event_stmt.where(
                 MarketEventLog.batch_seq > trusted_seq)
@@ -877,7 +892,8 @@ class ProgressCheckpointStore:
                     MarketEventBatchHead.venue == key.venue,
                     MarketEventBatchHead.market == key.market,
                     MarketEventBatchHead.symbol == key.symbol,
-                    MarketEventBatchHead.batch_seq > cursor)
+                    MarketEventBatchHead.batch_seq > cursor,
+                    MarketEventBatchHead.batch_seq <= tail.batch_seq)
                 .order_by(MarketEventBatchHead.batch_seq)
                 .limit(page_size)).scalars().all()
             if not heads:
